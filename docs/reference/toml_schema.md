@@ -79,7 +79,11 @@ history. Most configurations should leave it unset. The values are:
   cannot tell which provider issued it. An item left with no text is removed. An
   ID-only item is kept unless the request sets `store: false`.
 - `"drop"`: remove all reasoning items. Use it for a backend, such as llama.cpp,
-  that rejects reasoning from other providers.
+  that rejects reasoning from other providers. `"drop"` also removes replayed
+  `web_search_call` items: a conversation that ran a hosted web search replays
+  them, and a local server such as llama.cpp rejects them with 400
+  `Cannot determine type of 'item'`. The search results stay in the assistant
+  message that follows.
 
 All modes keep messages, tool calls and tool results. Set an explicit value when
 `"auto"` picks the wrong mode, for example an Azure OpenAI deployment with a custom

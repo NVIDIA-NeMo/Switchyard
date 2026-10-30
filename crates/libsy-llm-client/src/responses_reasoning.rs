@@ -25,7 +25,8 @@ pub enum ResponsesReasoningPolicy {
     /// Switchyard cannot tell which provider issued an encrypted payload, so it
     /// removes the payload and keeps any `summary` or `content` beside it.
     PreservePlaintext,
-    /// Drop all reasoning items while preserving messages and tool-call history.
+    /// Drop all reasoning items and replayed hosted web searches while preserving
+    /// messages and tool-call history.
     ///
     /// Use this for local Responses-compatible servers that cannot consume
     /// another provider's reasoning representation.
@@ -51,6 +52,16 @@ impl ResponsesReasoningPolicy {
                 let keep = policy.keep(item, has_stored_reasoning, &mut stats.removed_payloads);
                 stats.removed_items += usize::from(!keep);
                 keep
+            }
+            // A hosted provider's server-side web search is replayed as a `web_search_call`
+            // item, which a local server cannot run or type (llama.cpp answers 400 "Cannot
+            // determine type of 'item'"). Its findings are in the assistant message that
+            // follows it.
+            Some(item)
+                if policy == Self::Drop
+                    && item.get("type").and_then(Value::as_str) == Some("web_search_call") =>
+            {
+                false
             }
             _ => true,
         });
