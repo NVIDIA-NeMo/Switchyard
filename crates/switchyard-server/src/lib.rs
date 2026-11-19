@@ -175,6 +175,8 @@ struct DecisionTargetResponse {
     extra_body: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    reasoning_effort_map: BTreeMap<String, String>,
 }
 
 /// Non-secret client settings needed to call a selected model.
@@ -397,6 +399,7 @@ fn decision_response(
         },
         extra_body: target.extra_body,
         reasoning_effort: target.reasoning_effort,
+        reasoning_effort_map: target.reasoning_effort_map,
     };
     Some(DecisionResponse {
         selected: convert(description.selected),

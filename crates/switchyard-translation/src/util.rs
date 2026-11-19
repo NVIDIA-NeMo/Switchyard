@@ -280,6 +280,35 @@ pub fn exact_preserved_response(
         .flatten()
 }
 
+/// Rewrites a caller-supplied reasoning effort using the selected target's map.
+///
+/// Apply this to the outgoing provider body after translation. Supported formats
+/// are `openai_chat`, `openai_responses`, `anthropic_messages`, and
+/// `gemini_generate_content`. Unknown formats, absent efforts, and efforts with
+/// no matching key leave the body unchanged. Keys are case-sensitive.
+pub fn remap_reasoning_effort(
+    body: &mut Value,
+    format: &str,
+    effort_map: &BTreeMap<String, String>,
+) {
+    if effort_map.is_empty() {
+        return;
+    }
+    let pointer = match format {
+        "openai_chat" => "/reasoning_effort",
+        "openai_responses" => "/reasoning/effort",
+        "anthropic_messages" => "/output_config/effort",
+        "gemini_generate_content" => "/generationConfig/thinkingConfig/thinkingLevel",
+        _ => return,
+    };
+    let Some(effort) = body.pointer_mut(pointer) else {
+        return;
+    };
+    if let Some(mapped) = effort.as_str().and_then(|effort| effort_map.get(effort)) {
+        *effort = Value::String(mapped.clone());
+    }
+}
+
 /// Applies a selected target model.
 ///
 /// Preserved built-in bodies get the new model so exact replay keeps caller fields that are not

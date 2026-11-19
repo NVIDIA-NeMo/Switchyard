@@ -51,6 +51,8 @@ pub struct DecisionTarget {
     pub extra_body: BTreeMap<String, Value>,
     /// Effort the target forces, so a caller that dispatches the call itself can apply it.
     pub reasoning_effort: Option<String>,
+    /// Rewrites caller effort when a decision consumer dispatches the request.
+    pub reasoning_effort_map: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
