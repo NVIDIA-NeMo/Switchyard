@@ -7,10 +7,9 @@ video `file` block. Answer still images stay unchanged.
 
 ## Run
 
-Install libvpx for CPU VP8/VP9 decoding, or use a compatible NVIDIA GPU with
-matching CUDA/NVDEC driver libraries for H.264, HEVC and AV1. Set `NVIDIA_API_KEY`
-for Inference Hub. From the
-repository root, start the server:
+Install libvpx to decode VP8 or VP9 on the CPU, or use an NVIDIA GPU for H.264,
+HEVC, and AV1. Set `NVIDIA_API_KEY` for Inference Hub. From the repository root,
+start the server:
 
 ```bash
 cargo run -p switchyard-server --locked -- \
@@ -31,11 +30,7 @@ curl --fail-with-body http://localhost:8080/v1/chat/completions \
 EOF
 ```
 
-For a still image, use an `image_url` block containing a public HTTPS URL or a
-base64 data URI. To make the judge text-only, set its media `max_images = 0`
-and `video = "omit"`.
-
-See the [media reference](../../crates/libsy-llm-client/MEDIA.md) for formats,
-limits, and runtime requirements. Preparation runs in the LLM client, independently
-for each target. Frame sampling can miss brief events; this example demonstrates
-request handling and does not measure routing accuracy.
+For a still image, use an `image_url` block with a public HTTPS URL or a base64
+data URI. See the [media settings](../../crates/libsy-llm-client/MEDIA.md) for
+formats and limits. This example shows request handling. It does not measure
+routing accuracy.
