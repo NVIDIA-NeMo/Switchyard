@@ -3184,7 +3184,7 @@ such clients.</p>
 <td><code>media</code></td>
 <td style="text-align: center;">No</td>
 <td>unset</td>
-<td>Per-target image resizing, video format, frame sampling, and preparation limits. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/c7746f01b7dd78edba57f6a8b5f59e798ba59def/crates/libsy-llm-client/MEDIA.md">media settings</a>.</td>
+<td>Per-target image resizing, video format, frame sampling, and preparation limits. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/d919ab5f331b53311adc22427caf7ff2f96611e1/crates/libsy-llm-client/MEDIA.md">media settings</a>.</td>
 </tr>
 </tbody>
 </table>
@@ -3328,7 +3328,7 @@ counts. Plain <code>decide</code> and <code>execute</code> retain task routing. 
 </span></code></pre></div>
 <p>All keys are required. Limits must be positive. Missing or stale observations retain
 the task decision. See the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/c7746f01b7dd78edba57f6a8b5f59e798ba59def/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/d919ab5f331b53311adc22427caf7ff2f96611e1/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
 for collection and capacity safeguards.</p>
 <h3 id="noop"><code>noop</code><a class="headerlink" href="#noop" title="Permanent link">&para;</a></h3>
 <p>Returns a buffered assistant response containing <code>OK</code> without calling an
@@ -3513,7 +3513,7 @@ dependencies available in the active virtual environment.</p>
 <td><code>judge_max_images</code></td>
 <td style="text-align: center;">No</td>
 <td>unset</td>
-<td>Capability/custom modes only. <code>0</code> omits images from the judge; <code>N &gt; 0</code> rejects judge input exceeding <code>N</code> images across selected messages and nested tool results. Images are not sampled or reordered. Unset preserves all images. Does not resize images or change the answer request.</td>
+<td>Capability and custom modes only. Limits images sent to the judge: <code>0</code> removes them; <code>N</code> rejects requests with more than <code>N</code>. See <a href="../../routing_algorithms/llm_classifier_routing/#control-images-shown-to-the-judge">Control images shown to the judge</a>.</td>
 </tr>
 <tr>
 <td><code>response_format_type</code></td>
@@ -4541,7 +4541,7 @@ verification policy, tool turns, handoff behavior, and serving modes.</p>
 </tbody>
 </table>
 <p>Start with the <a href="../../routing_algorithms/vgr_routing/#configure-a-route">route configuration</a>
-or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/c7746f01b7dd78edba57f6a8b5f59e798ba59def/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
+or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/d919ab5f331b53311adc22427caf7ff2f96611e1/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
 <h2 id="validation-errors">Validation Errors<a class="headerlink" href="#validation-errors" title="Permanent link">&para;</a></h2>
 <p><code>--dry-run</code> prefixes configuration failures with
 <code>invalid server config &lt;path&gt;:</code>. Within that wrapper, TOML deserialization
