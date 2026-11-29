@@ -276,7 +276,7 @@
 <a href=#276 id=276 data-nosnippet>276</a></span><span class="kw">fn </span>without_judge_images(block: <span class="kw-2">&amp;</span>ContentBlock) -&gt; ContentBlock {
 <a href=#277 id=277 data-nosnippet>277</a>    <span class="kw">match </span>block {
 <a href=#278 id=278 data-nosnippet>278</a>        ContentBlock::Image { .. } =&gt; ContentBlock::Text {
-<a href=#279 id=279 data-nosnippet>279</a>            text: <span class="string">"[Image omitted from judge input.]"</span>.to_string(),
+<a href=#279 id=279 data-nosnippet>279</a>            text: <span class="string">"[image omitted]"</span>.to_string(),
 <a href=#280 id=280 data-nosnippet>280</a>        },
 <a href=#281 id=281 data-nosnippet>281</a>        ContentBlock::ToolResult(result) =&gt; ContentBlock::ToolResult(ToolResult {
 <a href=#282 id=282 data-nosnippet>282</a>            tool_call_id: result.tool_call_id.clone(),
@@ -1055,7 +1055,7 @@
 <a href=#1055 id=1055 data-nosnippet>1055</a>        input.judge_max_images = <span class="prelude-val">Some</span>(<span class="number">0</span>);
 <a href=#1056 id=1056 data-nosnippet>1056</a>        <span class="kw">let </span>messages = input.messages(<span class="kw-2">&amp;</span>request);
 <a href=#1057 id=1057 data-nosnippet>1057</a>        <span class="kw">let </span>omitted = ContentBlock::Text {
-<a href=#1058 id=1058 data-nosnippet>1058</a>            text: <span class="string">"[Image omitted from judge input.]"</span>.into(),
+<a href=#1058 id=1058 data-nosnippet>1058</a>            text: <span class="string">"[image omitted]"</span>.into(),
 <a href=#1059 id=1059 data-nosnippet>1059</a>        };
 <a href=#1060 id=1060 data-nosnippet>1060</a>        <span class="macro">assert_eq!</span>(messages[<span class="number">0</span>].content[<span class="number">0</span>], omitted);
 <a href=#1061 id=1061 data-nosnippet>1061</a>        <span class="kw">let </span>ContentBlock::ToolResult(result) = <span class="kw-2">&amp;</span>messages[<span class="number">0</span>].content[<span class="number">1</span>] <span class="kw">else </span>{
