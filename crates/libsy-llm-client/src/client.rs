@@ -164,6 +164,11 @@ impl TranslatingLlmClient {
     /// Builds a client over the given [`ModelConfig`]s, with a fresh shared HTTP
     /// client and the built-in translation codecs.
     pub fn new(model_configs: &[ModelConfig]) -> Result<Self> {
+        let media_error = |error: MediaError| LlmClientError::Configuration {
+            message: error.to_string(),
+        };
+        let slots = Arc::new(Semaphore::new(2));
+        let mut media_processors = HashMap::new();
         // Pre-populate so concurrent calls update only atomics and keep map access lock-free.
         let mut unavailable_until = HashMap::new();
         for config in model_configs {
@@ -172,12 +177,13 @@ impl TranslatingLlmClient {
             {
                 backend.validate_configured_headers(&config.target_name)?;
                 if let Some(media) = &config.media {
-                    media.validate(backend.wire_format()).map_err(|error| {
-                        LlmClientError::Configuration {
-                            message: error.to_string(),
-                        }
-                    })?;
+                    media.validate(backend.wire_format()).map_err(media_error)?;
                 }
+            }
+            if let Some(media) = &config.media {
+                let processor =
+                    MediaProcessor::new(media.clone(), slots.clone()).map_err(media_error)?;
+                media_processors.insert(config.target_name.clone(), processor);
             }
             unavailable_until.insert(config.target_name.clone(), AtomicU64::new(0));
         }
@@ -196,18 +202,6 @@ impl TranslatingLlmClient {
             .map(|config| (config.target_name.clone(), config.clone()))
             .collect();
 
-        let slots = Arc::new(Semaphore::new(2));
-        let media_processors = configs_by_target
-            .values()
-            .filter_map(|config| config.media.as_ref().map(|media| (config, media)))
-            .map(|(config, media)| {
-                MediaProcessor::new(media.clone(), slots.clone())
-                    .map(|processor| (config.target_name.clone(), processor))
-                    .map_err(|error| LlmClientError::Configuration {
-                        message: error.to_string(),
-                    })
-            })
-            .collect::<Result<_>>()?;
         Ok(Self {
             media_processors,
             configs_by_target,

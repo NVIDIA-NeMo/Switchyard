@@ -3540,11 +3540,7 @@ prompt = "route to premium"
             assert_eq!(calls[0]["model"], "model/classifier");
             let judge = &calls[0]["messages"][1]["content"];
             if limit == Some(0) {
-                let omitted = if target_media {
-                    "[image omitted]"
-                } else {
-                    "[Image omitted from judge input.]"
-                };
+                let omitted = "[image omitted]";
                 if target_media {
                     assert_eq!(
                         judge,

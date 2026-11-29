@@ -276,7 +276,7 @@ fn judge_image_count(block: &ContentBlock) -> usize {
 fn without_judge_images(block: &ContentBlock) -> ContentBlock {
     match block {
         ContentBlock::Image { .. } => ContentBlock::Text {
-            text: "[Image omitted from judge input.]".to_string(),
+            text: "[image omitted]".to_string(),
         },
         ContentBlock::ToolResult(result) => ContentBlock::ToolResult(ToolResult {
             tool_call_id: result.tool_call_id.clone(),
@@ -1055,7 +1055,7 @@ mod tests {
         input.judge_max_images = Some(0);
         let messages = input.messages(&request);
         let omitted = ContentBlock::Text {
-            text: "[Image omitted from judge input.]".into(),
+            text: "[image omitted]".into(),
         };
         assert_eq!(messages[0].content[0], omitted);
         let ContentBlock::ToolResult(result) = &messages[0].content[1] else {

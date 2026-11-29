@@ -1380,12 +1380,7 @@ fn sanitize_routing_header_value(value: &str) -> Option<String> {
 
 fn algorithm_error(error: LibsyError) -> Response {
     match &error {
-        LibsyError::InvalidRequest { message } => error_response(
-            StatusCode::BAD_REQUEST,
-            message,
-            "invalid_request_error",
-            "invalid_request_error",
-        ),
+        LibsyError::InvalidRequest { message } => invalid_request_error(message),
         LibsyError::ClientCall { source, .. } => client_error(source),
         _ => server_error(error.to_string()),
     }
@@ -1414,12 +1409,7 @@ fn client_error(error: &LlmClientError) -> Response {
             "response_state_conflict",
         ),
         LlmClientError::InvalidRequest { message }
-        | LlmClientError::RequestTranslation(message) => error_response(
-            StatusCode::BAD_REQUEST,
-            message,
-            "invalid_request_error",
-            "invalid_request_error",
-        ),
+        | LlmClientError::RequestTranslation(message) => invalid_request_error(message),
         LlmClientError::Configuration { message } => error_response(
             StatusCode::BAD_GATEWAY,
             message,
@@ -1581,6 +1571,15 @@ fn server_error(message: impl Into<String>) -> Response {
 
 fn invalid_body_error(status: StatusCode, message: impl Into<String>) -> Response {
     error_response(status, message, "invalid_request_error", "invalid_body")
+}
+
+fn invalid_request_error(message: impl Into<String>) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        message,
+        "invalid_request_error",
+        "invalid_request_error",
+    )
 }
 
 fn error_response(

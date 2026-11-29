@@ -32,13 +32,7 @@ pub(crate) async fn resize(
     edge: u32,
     slots: Arc<Semaphore>,
 ) -> Result<(&'static str, Vec<u8>)> {
-    let permit = slots
-        .acquire_owned()
-        .await
-        .map_err(|_| MediaError::Invalid("media worker closed"))?;
-    tokio::task::spawn_blocking(move || {
-        // Keep the permit in the worker even if the caller cancels its wait.
-        let _permit = permit;
+    run_blocking(slots, move || {
         // ImageReader limits adapted from Dynamo (Apache-2.0):
         // https://github.com/ai-dynamo/dynamo/blob/c3deae7507717409d4d1ff0d6f7e575180bd03d7/lib/llm/src/preprocessor/media/decoders/image/backends/image_reader.rs
         let mut reader = ImageReader::new(Cursor::new(&bytes))
@@ -57,6 +51,11 @@ pub(crate) async fn resize(
             return Err(MediaError::Invalid("image exceeds decode allocation limit"));
         }
         let orientation = decoder.orientation()?;
+        let (width, height) = decoder.dimensions();
+        if width <= edge && height <= edge && orientation == Orientation::NoTransforms {
+            drop(decoder);
+            return Ok((format.to_mime_type(), bytes));
+        }
         let decoded = if format == ImageFormat::Jpeg {
             drop(decoder);
             let (rgb, height, width) = decode_rgb_exif_transposed(
@@ -78,12 +77,6 @@ pub(crate) async fn resize(
             decoded.apply_orientation(orientation);
             decoded
         };
-        if decoded.width() <= edge
-            && decoded.height() <= edge
-            && orientation == Orientation::NoTransforms
-        {
-            return Ok((format.to_mime_type(), bytes));
-        }
         let resized = if decoded.width() > edge || decoded.height() > edge {
             if decoded.color().has_alpha() {
                 // Dynamo's RGB resampler cannot preserve transparency.
@@ -121,7 +114,6 @@ pub(crate) async fn resize(
         Ok((mime, output.into_inner()))
     })
     .await
-    .map_err(|_| MediaError::Invalid("image worker failed"))?
 }
 
 pub(crate) async fn frames(
@@ -131,17 +123,27 @@ pub(crate) async fn frames(
     slots: Arc<Semaphore>,
     remaining_bytes: usize,
 ) -> Result<EncodedFrames> {
+    run_blocking(slots, move || {
+        decode_video_frames(&bytes, count, edge, remaining_bytes)
+    })
+    .await
+}
+
+async fn run_blocking<T: Send + 'static>(
+    slots: Arc<Semaphore>,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     let permit = slots
         .acquire_owned()
         .await
         .map_err(|_| MediaError::Invalid("media worker closed"))?;
     tokio::task::spawn_blocking(move || {
-        // Retain the worker permit even if the request deadline cancels the wait.
+        // Keep the permit in the worker even if the caller cancels its wait.
         let _permit = permit;
-        decode_video_frames(&bytes, count, edge, remaining_bytes)
+        work()
     })
     .await
-    .map_err(|_| MediaError::Invalid("video worker failed"))?
+    .map_err(|_| MediaError::Invalid("media worker failed"))?
 }
 
 fn decode_video_frames(

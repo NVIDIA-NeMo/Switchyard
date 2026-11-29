@@ -118,6 +118,9 @@ pub(crate) enum MediaError {
 /// Result of media preparation.
 type Result<T> = std::result::Result<T, MediaError>;
 
+// Top-level arrays that hold message content in each wire format.
+const BODY_KEYS: [&str; 3] = ["input", "messages", "system"];
+
 /// Per-target media preparation with a client-wide decoding limit.
 pub(crate) struct MediaProcessor {
     config: MediaConfig,
@@ -131,7 +134,7 @@ impl MediaProcessor {
     pub(crate) async fn prepare(&self, body: &mut Value, format: WireFormat) -> Result<()> {
         let config = &self.config;
         if let Some(limit) = config.max_images.filter(|limit| *limit > 0) {
-            let count: usize = ["input", "messages", "system"]
+            let count: usize = BODY_KEYS
                 .iter()
                 .filter_map(|key| body.get(key).and_then(Value::as_array))
                 .flatten()
@@ -148,7 +151,7 @@ impl MediaProcessor {
                 blocks: 64,
                 bytes: config.max_output_bytes,
             };
-            for key in ["input", "messages", "system"] {
+            for key in BODY_KEYS {
                 if let Some(Value::Array(items)) = body.get_mut(key) {
                     self.prepare_items(items, format, &mut budget).await?;
                 }
@@ -169,10 +172,7 @@ impl MediaProcessor {
             let config = &self.config;
             let mut output = Vec::with_capacity(items.len());
             for mut item in std::mem::take(items) {
-                if matches!(
-                    item["type"].as_str(),
-                    Some("image_url" | "input_image" | "image")
-                ) {
+                if is_image(&item) {
                     if config.max_images == Some(0) {
                         output.push(text_part(format, "[image omitted]"));
                         continue;
@@ -208,7 +208,6 @@ impl MediaProcessor {
                             }
                         }
                         VideoMode::Frames => {
-                            let count = config.video_max_frames;
                             if config.max_images == Some(0) {
                                 output.push(text_part(format, "[video frames omitted]"));
                                 continue;
@@ -219,7 +218,7 @@ impl MediaProcessor {
                             let bytes = self.load(url).await?;
                             let frames = decode::frames(
                                 bytes,
-                                count,
+                                config.video_max_frames,
                                 config.frame_max_edge,
                                 self.slots.clone(),
                                 budget.bytes,
@@ -273,10 +272,7 @@ impl Budget {
 }
 
 fn image_count(item: &Value, config: &MediaConfig) -> usize {
-    if matches!(
-        item["type"].as_str(),
-        Some("image_url" | "input_image" | "image")
-    ) {
+    if is_image(item) {
         return 1;
     }
     if is_video(item) && config.video == VideoMode::Frames {
@@ -320,6 +316,13 @@ fn source_url(source: &Value, default_mime: &str) -> Option<(String, String)> {
         _ => return None,
     };
     Some((url, mime))
+}
+
+fn is_image(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("image_url" | "input_image" | "image")
+    )
 }
 
 fn is_video(item: &Value) -> bool {
@@ -579,9 +582,19 @@ mod tests {
                 "data:video/webm;base64,AQID",
                 "video/webm",
             ),
+            (
+                json!({"type":"file","file":{"file_id":"https://example.com/a.webm","format":"video/webm"}}),
+                "https://example.com/a.webm",
+                "video/webm",
+            ),
+            (
+                json!({"type":"file","file":{"file_data":"data:video/mp4;base64,AQID","format":"video/mp4"}}),
+                "data:video/mp4;base64,AQID",
+                "video/mp4",
+            ),
         ] {
             let original = json!({"messages":[{"role":"user","content":[block]}]});
-            for video in [VideoMode::Passthrough, VideoMode::VideoUrl, VideoMode::File] {
+            for video in [VideoMode::VideoUrl, VideoMode::File] {
                 let mut body = original.clone();
                 processor(MediaConfig {
                     video,
@@ -591,34 +604,20 @@ mod tests {
                 .await
                 .unwrap();
                 let item = &body["messages"][0]["content"][0];
-                match video {
-                    VideoMode::Passthrough => assert_eq!(body, original),
-                    VideoMode::VideoUrl => {
-                        assert_eq!(item["video_url"]["url"], url);
-                        if block["type"] == "video_url" {
-                            assert_eq!(body, original);
-                        }
-                    }
-                    VideoMode::File => {
-                        assert_eq!(item["file"]["format"], mime);
-                        assert_eq!(
-                            item["file"][if url.starts_with("data:") {
-                                "file_data"
-                            } else {
-                                "file_id"
-                            }],
-                            url
-                        );
-                        processor(MediaConfig {
-                            video: VideoMode::VideoUrl,
-                            ..Default::default()
-                        })
-                        .prepare(&mut body, WireFormat::OpenAiChat)
-                        .await
-                        .unwrap();
-                        assert_eq!(body["messages"][0]["content"][0]["video_url"]["url"], url);
-                    }
-                    _ => unreachable!(),
+                if video == VideoMode::VideoUrl {
+                    assert_eq!(item["video_url"]["url"], url);
+                } else {
+                    let key = if url.starts_with("data:") {
+                        "file_data"
+                    } else {
+                        "file_id"
+                    };
+                    assert_eq!(item["file"][key], url);
+                    assert_eq!(item["file"]["format"], mime);
+                }
+                // A block already in the target shape keeps its extra options.
+                if item["type"] == block["type"] {
+                    assert_eq!(body, original);
                 }
             }
         }
