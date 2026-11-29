@@ -3814,19 +3814,60 @@ fn responses_custom_tool_calls_decode_from_the_finished_item() -> TestResult {
 // Each new call id must open its own slot instead of being merged into slot 0.
 #[test]
 fn chat_stream_tool_calls_without_index_get_separate_slots() -> TestResult {
+    let calls = anthropic_tool_calls_from_chat_stream(&[
+        json!({"id": "call_a", "function": {"name": "alpha", "arguments": "{\"x\":"}}),
+        json!({"function": {"arguments": "1}"}}),
+        json!({"id": "call_b", "function": {"name": "beta", "arguments": "{}"}}),
+    ])?;
+    assert_eq!(
+        calls,
+        vec![
+            tool_call("call_a", "alpha", r#"{"x":1}"#),
+            tool_call("call_b", "beta", "{}"),
+        ]
+    );
+    Ok(())
+}
+
+// The id of an index-less call can arrive after its first fragment; it still belongs to that call.
+#[test]
+fn chat_stream_late_tool_call_id_without_index_keeps_one_slot() -> TestResult {
+    let calls = anthropic_tool_calls_from_chat_stream(&[
+        json!({"function": {"name": "alpha", "arguments": "{\"x\":"}}),
+        json!({"id": "call_a", "function": {"arguments": "1}"}}),
+        json!({"id": "call_b", "function": {"name": "beta", "arguments": "{}"}}),
+    ])?;
+    assert_eq!(
+        calls,
+        vec![
+            tool_call("call_a", "alpha", r#"{"x":1}"#),
+            tool_call("call_b", "beta", "{}"),
+        ]
+    );
+    Ok(())
+}
+
+// (id, name, arguments)
+type ToolCall = (String, String, String);
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    (id.to_string(), name.to_string(), arguments.to_string())
+}
+
+// Streams each Chat tool call fragment to Anthropic and rebuilds (id, name, arguments) per block.
+fn anthropic_tool_calls_from_chat_stream(
+    fragments: &[serde_json::Value],
+) -> Result<Vec<ToolCall>, Box<dyn std::error::Error + Send + Sync>> {
     let engine = TranslationEngine::default();
     let mut state =
         StreamTranslationState::new(WireFormat::OpenAiChat, WireFormat::AnthropicMessages);
     let mut events = Vec::new();
-    for event in [
-        json!({"choices": [{"delta": {"tool_calls": [{"id": "call_a",
-            "function": {"name": "alpha", "arguments": "{\"x\":"}}]}}]}),
-        json!({"choices": [{"delta": {"tool_calls": [{
-            "function": {"arguments": "1}"}}]}}]}),
-        json!({"choices": [{"delta": {"tool_calls": [{"id": "call_b",
-            "function": {"name": "beta", "arguments": "{}"}}]}}]}),
-        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
-    ] {
+    let mut chunks: Vec<_> = fragments
+        .iter()
+        .map(|fragment| json!({"choices": [{"delta": {"tool_calls": [fragment]}}]}))
+        .collect();
+    chunks.push(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}));
+    for event in chunks {
         events.extend(engine.translate_event(
             &mut state,
             WireFormat::OpenAiChat,
@@ -3835,10 +3876,33 @@ fn chat_stream_tool_calls_without_index_get_separate_slots() -> TestResult {
         )?);
     }
     events.extend(engine.finish_stream(&mut state, WireFormat::AnthropicMessages)?);
-    let names: Vec<_> = events
-        .iter()
-        .filter_map(|event| event.get("content_block")?.get("name")?.as_str())
-        .collect();
-    assert_eq!(names, vec!["alpha", "beta"]);
-    Ok(())
+
+    let mut calls = std::collections::BTreeMap::new();
+    for event in &events {
+        let Some(index) = event.get("index").and_then(|index| index.as_u64()) else {
+            continue;
+        };
+        if let Some(block) = event
+            .get("content_block")
+            .filter(|block| block["type"] == "tool_use")
+        {
+            calls.insert(
+                index,
+                tool_call(
+                    block["id"].as_str().unwrap_or_default(),
+                    block["name"].as_str().unwrap_or_default(),
+                    "",
+                ),
+            );
+        }
+        if let (Some(call), Some(json)) = (
+            calls.get_mut(&index),
+            event
+                .get("delta")
+                .and_then(|delta| delta["partial_json"].as_str()),
+        ) {
+            call.2.push_str(json);
+        }
+    }
+    Ok(calls.into_values().collect())
 }

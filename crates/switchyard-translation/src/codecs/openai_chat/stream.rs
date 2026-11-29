@@ -176,12 +176,12 @@ fn decode_openai_chat_stream(
                         let call_id = tool_call.get("id").and_then(Value::as_str);
                         // Some backends (e.g. Gemini's OpenAI-compatible endpoint) omit `index`.
                         // Without it, a new call id starts a new slot; id-less deltas continue
-                        // the current one.
+                        // the current one, which also takes the first id if it arrives late.
                         let index = match tool_call.get("index").and_then(Value::as_u64) {
                             Some(index) => index as usize,
                             None => match (&state.chat_tool_slot, call_id) {
                                 (None, _) => 0,
-                                (Some((slot, _)), None) => *slot,
+                                (Some((slot, _)), None) | (Some((slot, None)), Some(_)) => *slot,
                                 (Some((slot, Some(last))), Some(id)) if last == id => *slot,
                                 (Some((slot, _)), Some(_)) => slot + 1,
                             },
