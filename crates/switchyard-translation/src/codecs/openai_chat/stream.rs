@@ -486,6 +486,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finish_reason_maps_unknown_provider_reasons_into_openai_vocabulary() {
+        assert_eq!(openai_finish_reason(Some("end_turn")), "stop");
+        assert_eq!(openai_finish_reason(Some("max_tokens")), "length");
+        assert_eq!(openai_finish_reason(Some("tool_use")), "tool_calls");
+        assert_eq!(openai_finish_reason(Some("refusal")), "stop");
+        // OpenAI-native values pass through unchanged.
+        assert_eq!(openai_finish_reason(Some("length")), "length");
+        assert_eq!(openai_finish_reason(Some("tool_calls")), "tool_calls");
+        assert_eq!(
+            openai_finish_reason(Some("content_filter")),
+            "content_filter"
+        );
+        // Reasons with no OpenAI equivalent must not leak through verbatim.
+        assert_eq!(openai_finish_reason(Some("pause_turn")), "stop");
+        assert_eq!(
+            openai_finish_reason(Some("model_context_window_exceeded")),
+            "stop"
+        );
+    }
+
+    #[test]
     fn recognizes_stream_completion() {
         let codec = OpenAiChatStreamCodec;
         assert!(codec.sse_done_is_terminal());
