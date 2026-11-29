@@ -1065,6 +1065,39 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn decision_judge_rejects_excess_images_before_calling_the_judge() -> Result<()> {
+        use crate::{RuntimeModels, drive};
+
+        let image = ContentBlock::Image {
+            source: ImageSource::Url {
+                url: "https://example.test/frame.png".into(),
+                detail: None,
+            },
+        };
+        let mut request = classify_request();
+        request
+            .llm_request
+            .messages
+            .push(Message::new(Role::User, vec![image; 2]));
+        let router: Arc<dyn Algorithm> =
+            Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                config: TaskClassifierConfig {
+                    judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig::default()),
+                    fail_open: true,
+                    judge_max_images: Some(1),
+                    ..TaskClassifierConfig::default()
+                },
+            })?);
+        let models = Arc::new(RuntimeModels::new(runtime_models()));
+        let result = drive(router, request, models, |_| async {
+            panic!("the judge must not be called")
+        })
+        .await;
+        assert!(matches!(result, Err(LibsyError::InvalidRequest { .. })));
+        Ok(())
+    }
+
     fn test_config(base_threshold: f64) -> TaskClassifierConfig {
         TaskClassifierConfig {
             judge: CapabilityJudgeConfig::Llm(llm_config(base_threshold)),
@@ -1722,24 +1755,7 @@ mod tests {
             ("provider error", 0.0, false, None),
             ("dropped reply", 0.0, true, Some("capable")),
             ("custom choices", 0.45, false, Some("capable")),
-            ("image limit", 0.0, true, None),
         ] {
-            let mut request = request.clone();
-            if name == "image limit" {
-                request.llm_request.messages.push(Message {
-                    phase: None,
-                    role: Role::User,
-                    content: vec![
-                        ContentBlock::Image {
-                            source: ImageSource::Url {
-                                url: "https://example.test/frame.png".into(),
-                                detail: None,
-                            },
-                        };
-                        2
-                    ],
-                });
-            }
             let mut config = settings.clone();
             if name == "below" {
                 config.instructions = Some("Choose capable when the task needs it.".into());
@@ -1757,7 +1773,6 @@ mod tests {
                         judge: CapabilityJudgeConfig::Decision(config),
                         fail_open,
                         recent_turn_window: None,
-                        judge_max_images: Some(1),
                         classify_trigger: ClassifyTrigger::NewSession,
                         ..TaskClassifierConfig::default()
                     },
@@ -1856,15 +1871,9 @@ mod tests {
             };
             let models = Arc::new(RuntimeModels::new(runtime_models()));
             let result = drive(router.clone(), request.clone(), models.clone(), &serve).await;
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                usize::from(name != "image limit"),
-                "{name}"
-            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{name}");
             let Some(expected) = expected else {
-                if name == "image limit" {
-                    assert!(matches!(result, Err(LibsyError::InvalidRequest { .. })));
-                } else if name == "provider error" {
+                if name == "provider error" {
                     assert!(
                         matches!(result, Err(LibsyError::ClientCall { .. })),
                         "{name}"

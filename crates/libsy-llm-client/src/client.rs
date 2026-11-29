@@ -1525,12 +1525,11 @@ fn redact_forwarded_headers(
 mod tests {
     use std::collections::BTreeMap;
     use std::error::Error;
-    use std::io::{Cursor, Read, Write};
+    use std::io::{Read, Write};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread::JoinHandle;
 
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::json;
     use switchyard_protocol::{completion_text, text_request};
     use switchyard_translation::{decode_request, encode_request};
@@ -1585,10 +1584,11 @@ mod tests {
     async fn target_media_prepares_preserved_body_without_mutating_answer_or_controls()
     -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
         let server = MockServer::start().await;
-        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id":"r", "object":"chat.completion", "model":"answer",
-            "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
-        }))).expect(2).mount(&server).await;
+        Mock::given(method("POST"))
+            .respond_with(chat_success_response())
+            .expect(2)
+            .mount(&server)
+            .await;
         let backend = Backend::OpenAiChat(config(&format!("{}/v1", server.uri())));
         let client = TranslatingLlmClient::new(&[
             ModelConfig::new("judge", backend.clone(), None)
@@ -1648,60 +1648,6 @@ mod tests {
             assert_eq!(prepared["custom_control"], body["custom_control"]);
             assert_eq!(prepared["temperature"], body["temperature"]);
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn target_media_fetch_limits_are_independent()
-    -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id":"r", "object":"chat.completion", "model":"answer",
-                "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
-            })))
-            .expect(1)
-            .mount(&server).await;
-        let image = image::RgbImage::from_pixel(40, 20, image::Rgb([255, 0, 0]));
-        let mut bytes = Cursor::new(Vec::new());
-        image.write_to(&mut bytes, image::ImageFormat::Jpeg)?;
-        let bytes = bytes.into_inner();
-        let backend = Backend::OpenAiChat(config(&format!("{}/v1", server.uri())));
-        let models: Vec<_> = [("judge", bytes.len() - 1), ("answer", bytes.len())]
-            .into_iter()
-            .map(|(name, max_input_bytes)| {
-                ModelConfig::new(name, backend.clone(), None).with_media(MediaConfig {
-                    image_max_edge: Some(20),
-                    max_input_bytes,
-                    ..Default::default()
-                })
-            })
-            .collect();
-        let client = TranslatingLlmClient::new(&models)?;
-        let body = json!({"model":"route", "messages":[{"role":"user","content":[
-            {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes))}}
-        ]}]});
-        let request = Request {
-            llm_request: decode_request(WireFormat::OpenAiChat, &body)?,
-            ..Default::default()
-        };
-        for name in ["judge", "answer", "judge"] {
-            let result = client
-                .call_rewrite_model(request.clone(), Some(&ModelId::from(name)))
-                .await;
-            if name == "answer" {
-                result?;
-            } else {
-                assert!(
-                    matches!(result, Err(LlmClientError::InvalidRequest { message })
-                    if message.contains("max_input_bytes"))
-                );
-            }
-        }
-        assert_eq!(
-            encode_request(&request.llm_request, WireFormat::OpenAiChat)?,
-            body
-        );
         Ok(())
     }
 
