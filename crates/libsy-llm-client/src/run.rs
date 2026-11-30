@@ -19,7 +19,7 @@
 //! targets it retains the canonical history needed to materialize the continuation.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt, stream};
@@ -35,7 +35,7 @@ use switchyard_protocol::{
     ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient, RoutedLlmClient,
     RoutingFallbackReason, Usage, WireFormat,
 };
-use switchyard_translation::prepare_request_for_target;
+use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
 
 use crate::observation::{ModelCallObservation, RunObservation, RunObserver};
 use crate::{metrics, observability};
@@ -171,9 +171,11 @@ async fn report_usage(
         }
         LlmResponse::Stream(mut upstream) => {
             response.llm_response = LlmResponse::Stream(Box::pin(async_stream::stream! {
+                static CODECS: LazyLock<StreamCodecRegistry> = LazyLock::new(StreamCodecRegistry::with_builtins);
                 let mut usage = None;
                 let mut stopped = false;
                 let mut failed = false;
+                let mut reported = false;
                 while let Some(item) = upstream.next().await {
                     match &item {
                         Ok(event) => for chunk in event.normalized() {
@@ -186,9 +188,20 @@ async fn report_usage(
                         },
                         Err(_) => failed = true,
                     }
+                    // Native clients can drop the stream on its terminal event. Chat's
+                    // finish reason can precede usage or an error, so wait for its EOF.
+                    if stopped && !failed && !reported && let Ok(event) = &item
+                        && let Some(frame) = event.preservation()
+                        && CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
+                            codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
+                        })
+                    {
+                        algorithm.observe_usage(&session, agent.as_deref(), &model, usage.as_ref()).await;
+                        reported = true;
+                    }
                     yield item;
                 }
-                if stopped && !failed {
+                if stopped && !failed && !reported {
                     algorithm.observe_usage(&session, agent.as_deref(), &model, usage.as_ref()).await;
                 }
             }));
@@ -1745,46 +1758,46 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
+    struct UsageRecorder(Mutex<Vec<(ModelId, Option<u64>)>>);
+
+    #[async_trait]
+    impl Algorithm for UsageRecorder {
+        fn name(&self) -> &str {
+            "usage_test"
+        }
+
+        async fn route(
+            self: Arc<Self>,
+            driver: Driver,
+            request: Request,
+        ) -> Result<RoutingOutcome> {
+            Arc::new(CandidateAlgorithm {}).route(driver, request).await
+        }
+
+        fn tracks_usage(&self, _: &Request) -> bool {
+            true
+        }
+
+        async fn observe_usage(
+            &self,
+            session: &str,
+            agent: Option<&str>,
+            model: &ModelId,
+            usage: Option<&Usage>,
+        ) {
+            assert_eq!(session, "chat");
+            assert_eq!(agent, Some("agent"));
+            self.0
+                .lock()
+                .push((model.clone(), usage.and_then(Usage::cached_input_tokens)));
+        }
+    }
+
     #[tokio::test]
     async fn usage_feedback_uses_the_served_model_and_trailing_stream_usage()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        #[derive(Default)]
-        struct Recorder(Mutex<Vec<(ModelId, Option<u64>)>>);
-
-        #[async_trait]
-        impl Algorithm for Recorder {
-            fn name(&self) -> &str {
-                "usage_test"
-            }
-
-            async fn route(
-                self: Arc<Self>,
-                driver: Driver,
-                request: Request,
-            ) -> Result<RoutingOutcome> {
-                Arc::new(CandidateAlgorithm {}).route(driver, request).await
-            }
-
-            fn tracks_usage(&self, _: &Request) -> bool {
-                true
-            }
-
-            async fn observe_usage(
-                &self,
-                session: &str,
-                agent: Option<&str>,
-                model: &ModelId,
-                usage: Option<&Usage>,
-            ) {
-                assert_eq!(session, "chat");
-                assert_eq!(agent, Some("agent"));
-                self.0
-                    .lock()
-                    .push((model.clone(), usage.and_then(Usage::cached_input_tokens)));
-            }
-        }
-
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Arc::new(UsageRecorder::default());
         let client = Arc::new(CandidateClient {
             calls: Mutex::default(),
             requests: Mutex::default(),
@@ -1837,6 +1850,89 @@ mod tests {
             &*recorder.0.lock(),
             &[("strong".into(), None), ("weak".into(), Some(73))]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usage_feedback_is_available_when_the_client_sees_the_native_terminal()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use switchyard_translation::TranslationEngine;
+
+        for (format, frames) in [
+            (
+                WireFormat::OpenAiResponses,
+                vec![json!({
+                    "type": "response.completed", "response": {"usage": {
+                        "input_tokens": 100, "input_tokens_details": {"cached_tokens": 73}
+                    }}
+                })],
+            ),
+            (
+                WireFormat::AnthropicMessages,
+                vec![
+                    json!({"type":"message_start", "message":{"usage": {
+                        "input_tokens": 27, "cache_read_input_tokens": 73
+                    }}}),
+                    json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"}, "usage":{"output_tokens":3}}),
+                    json!({"type":"message_stop"}),
+                ],
+            ),
+            (
+                WireFormat::OpenAiChat,
+                vec![
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    json!({"choices":[], "usage": {"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":73}}}),
+                ],
+            ),
+        ] {
+            let mut bytes = String::new();
+            for frame in &frames {
+                bytes.push_str(&format!("data: {frame}\n\n"));
+            }
+            bytes.push_str("data: [DONE]\n\n");
+            let upstream = TranslationEngine::default()
+                .decode_stream(format, stream::iter([Ok(bytes.into_bytes())]))?;
+            let upstream = if format == WireFormat::OpenAiChat {
+                upstream
+            } else {
+                upstream.chain(stream::pending()).boxed()
+            };
+            let recorder = Arc::new(UsageRecorder::default());
+            let response = report_usage(
+                recorder.clone(),
+                "chat".into(),
+                Some("agent".into()),
+                "weak".into(),
+                Response {
+                    llm_response: LlmResponse::Stream(upstream),
+                    metadata: None,
+                    upstream_headers: Default::default(),
+                },
+            )
+            .await;
+            let LlmResponse::Stream(mut stream) = response.llm_response else {
+                panic!("expected stream")
+            };
+            for _ in 1..frames.len() {
+                assert!(stream.try_next().await?.is_some());
+                assert!(recorder.0.lock().is_empty());
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), stream.try_next())
+                    .await??
+                    .is_some()
+            );
+            if format == WireFormat::OpenAiChat {
+                // Chat clients receive [DONE] after the encoder consumes EOF.
+                assert!(stream.try_next().await?.is_none());
+            }
+            drop(stream);
+            assert_eq!(
+                &*recorder.0.lock(),
+                &[("weak".into(), Some(73))],
+                "{format}"
+            );
+        }
         Ok(())
     }
 
