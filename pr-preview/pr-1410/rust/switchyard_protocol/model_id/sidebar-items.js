@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["ModelId"]};
+window.SIDEBAR_ITEMS = {"struct":["ModelCapabilities","ModelId"]};
