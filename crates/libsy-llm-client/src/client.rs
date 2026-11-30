@@ -441,6 +441,9 @@ impl TranslatingLlmClient {
                     MediaError::Timeout => LlmClientError::Timeout {
                         source: Box::new(error),
                     },
+                    MediaError::Fetch => LlmClientError::Transport {
+                        source: Box::new(error),
+                    },
                     _ => LlmClientError::InvalidRequest {
                         message: format!("media preparation: {error}"),
                     },

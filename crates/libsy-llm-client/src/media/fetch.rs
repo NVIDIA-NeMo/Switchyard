@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use dynamo_multimodal::MmError;
 use dynamo_multimodal::fetch::{FetchPolicy, MediaFetcher};
 use tokio::sync::Semaphore;
 
@@ -31,9 +32,14 @@ impl MediaProcessor {
 
     pub(super) async fn load(&self, source: String) -> Result<Vec<u8>> {
         // Dynamo errors may contain URLs or hostnames. Keep request data out of errors.
-        let bytes =
-            self.fetcher.fetch(source).await.map_err(|_| {
-                MediaError::Invalid("media fetch failed or exceeds max_input_bytes")
+        let bytes = self
+            .fetcher
+            .fetch(source)
+            .await
+            .map_err(|error| match error {
+                // Dynamo reports network failures and host 5xx as internal errors.
+                MmError::Internal { .. } => MediaError::Fetch,
+                _ => MediaError::Invalid("media fetch failed or exceeds max_input_bytes"),
             })?;
         if bytes.len() > self.config.max_input_bytes {
             return Err(MediaError::Invalid("media exceeds max_input_bytes"));
@@ -82,5 +88,8 @@ mod tests {
                 "media fetch failed or exceeds max_input_bytes"
             );
         }
+        // Network failures may pass, so they are not reported as invalid input.
+        let error = fetcher.load("https://media.invalid/a".into()).await;
+        assert!(matches!(error, Err(MediaError::Fetch)));
     }
 }

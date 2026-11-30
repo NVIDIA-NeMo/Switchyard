@@ -108,6 +108,9 @@ pub(crate) enum MediaError {
     /// The preparation wait timed out.
     #[error("media preparation timed out")]
     Timeout,
+    /// A network error or server error from the media host.
+    #[error("media fetch failed")]
+    Fetch,
     /// Invalid media, endpoint settings, or resource limit.
     #[error("{0}")]
     Invalid(&'static str),

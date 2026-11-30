@@ -40,8 +40,9 @@ setting `judge_max_images` limits only images; use these target settings for vid
 
 `max_images` counts images in every message, including tool results. In `frames`
 mode, it counts `video_max_frames` for each video before downloading it, even if
-the clip has fewer frames. It never picks or reorders images. A judge with
-`fail_open` enabled still returns the HTTP 400.
+the clip has fewer frames. It never picks or reorders images. On a judge
+target, a rejected request counts as a judge failure, so `fail_open` routes it
+without a verdict.
 
 ## Video modes
 

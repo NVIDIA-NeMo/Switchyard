@@ -3525,6 +3525,14 @@ prompt = "route to premium"
             )
             .await?;
             let calls = upstream.calls.lock().await;
+            if limit == Some(1) && target_media {
+                // The judge target rejects the images, so the judge fails open.
+                assert_eq!(response.status, StatusCode::OK);
+                assert_eq!(calls.len(), 1);
+                assert_ne!(calls[0]["model"], "model/classifier");
+                assert_eq!(calls[0]["messages"][0]["content"], images);
+                continue;
+            }
             if limit == Some(1) {
                 assert_eq!(response.status, StatusCode::BAD_REQUEST);
                 assert!(
