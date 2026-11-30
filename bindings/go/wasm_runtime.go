@@ -226,18 +226,25 @@ func (guest *guestModule) guestError(ptr uint32) error {
 	return &wasmGuestError{message: string(message)}
 }
 
+var errWasmInputMissing = errors.New("Switchyard wasm call is missing its JSON input")
+
 // callOut calls export(handles..., input, out) and returns the pointer written to out.
-// A nil input is left out of the arguments.
+// Missing input is an error, so it can never change the call's argument count.
 func (guest *guestModule) callOut(ctx context.Context, export string, input []byte, handles ...uint64) (uint32, error) {
-	args := append([]uint64{}, handles...)
-	if input != nil {
-		inputPtr, inputLen, err := guest.cstring(ctx, input)
-		if err != nil {
-			return 0, err
-		}
-		defer guest.free(context.Background(), inputPtr, inputLen)
-		args = append(args, uint64(inputPtr))
+	if len(input) == 0 {
+		return 0, fmt.Errorf("%s: %w", export, errWasmInputMissing)
 	}
+	inputPtr, inputLen, err := guest.cstring(ctx, input)
+	if err != nil {
+		return 0, err
+	}
+	defer guest.free(context.Background(), inputPtr, inputLen)
+	args := append([]uint64{}, handles...) // a copy, so the caller's slice is never written
+	return guest.callOutArgs(ctx, export, append(args, uint64(inputPtr))...)
+}
+
+// callOutArgs calls export(args..., out) and returns the pointer written to out.
+func (guest *guestModule) callOutArgs(ctx context.Context, export string, args ...uint64) (uint32, error) {
 	outPtr, err := guest.alloc(ctx, make([]byte, 4))
 	if err != nil {
 		return 0, err
@@ -262,7 +269,17 @@ func (guest *guestModule) callOut(ctx context.Context, export string, input []by
 
 // callJSON calls export like callOut and returns the JSON string it wrote.
 func (guest *guestModule) callJSON(ctx context.Context, export string, input []byte, handles ...uint64) ([]byte, error) {
-	outputPtr, err := guest.callOut(ctx, export, input, handles...)
+	return guest.takeJSON(guest.callOut(ctx, export, input, handles...))
+}
+
+// callJSONWithoutInput calls export(args..., out), which takes no JSON input, and returns
+// the JSON string it wrote.
+func (guest *guestModule) callJSONWithoutInput(ctx context.Context, export string, args ...uint64) ([]byte, error) {
+	return guest.takeJSON(guest.callOutArgs(ctx, export, args...))
+}
+
+// takeJSON reads and frees the JSON string a call wrote.
+func (guest *guestModule) takeJSON(outputPtr uint32, err error) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}

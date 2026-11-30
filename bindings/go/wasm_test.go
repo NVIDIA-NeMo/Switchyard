@@ -403,3 +403,26 @@ func TestWasmStreamIsLostAfterGuestFailure(t *testing.T) {
 		t.Fatalf("Close disturbed the new guest: %v", err)
 	}
 }
+
+// A call that needs JSON input fails in Go without it, before reaching the guest, so the
+// guest and its streams keep working.
+func TestWasmCallWithoutRequiredInput(t *testing.T) {
+	stream, err := NewStreamTranslator("openai_chat", "anthropic_messages", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	handle := stream.state.handle.(*wasmStream)
+	_, err = handle.call(func(guest *guestModule) ([]byte, error) {
+		return guest.callJSON(context.Background(), "sy_stream_translate", nil, uint64(handle.ptr))
+	})
+	if !errors.Is(err, errWasmInputMissing) {
+		t.Fatalf("err=%v, want errWasmInputMissing", err)
+	}
+	if _, err := stream.Translate(json.RawMessage(`{"id":"1","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`)); err != nil {
+		t.Fatalf("translate after the rejected call: %v", err)
+	}
+	if _, err := stream.Finish(); err != nil {
+		t.Fatalf("finish after the rejected call: %v", err)
+	}
+}
