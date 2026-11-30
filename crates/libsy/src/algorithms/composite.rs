@@ -330,13 +330,11 @@ mod tests {
 
     #[test]
     fn updates_at_capacity_preserve_other_sessions() -> Result<()> {
-        let setter = CompositeRouter::tier_setter(
-            CompositeJudgeConfig::Capability(TaskClassifierConfig {
+        let setter =
+            CompositeRouter::tier_setter(CompositeJudgeConfig::Capability(TaskClassifierConfig {
                 classify_trigger: ClassifyTrigger::UserTurn,
                 ..TaskClassifierConfig::default()
-            }),
-            Tier::Efficient,
-        )?;
+            }))?;
         for index in 0..MAX_ASSIGNMENTS {
             setter.retain(
                 RoutingIdentity::Session(format!("session-{index}")),
