@@ -29,6 +29,9 @@ pub struct State {
     /// so routers must treat absence as "no signal yet".
     #[serde(skip)]
     pub tool_signals: Option<ToolSignals>,
+    /// Recent solver usage for cache-aware Stage routing in this session.
+    #[serde(skip)]
+    pub stage_cache: crate::StageCacheHistory,
     /// Per-model prompts for this routing outcome, cleared after routing.
     #[serde(skip)]
     pub target_prompts: HashMap<switchyard_protocol::ModelId, String>,

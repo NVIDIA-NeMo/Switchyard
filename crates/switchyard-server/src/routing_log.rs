@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use humantime::format_rfc3339_millis;
@@ -27,7 +28,7 @@ const TRIAL_ID_HEADER: &str = "x-switchyard-trial-id";
 /// Append-only writer for one routing JSONL file.
 pub(crate) struct RoutingLog {
     file: fs::File,
-    pub(crate) pricing: Pricing,
+    pub(crate) pricing: Arc<Pricing>,
 }
 
 impl RoutingLog {
@@ -46,7 +47,7 @@ impl RoutingLog {
             .map_err(|error| routing_log_error(&path, error))?;
         Ok(Self {
             file,
-            pricing: Pricing::bundled().map_err(ServerError::new)?,
+            pricing: Arc::new(Pricing::bundled().map_err(ServerError::new)?),
         })
     }
 

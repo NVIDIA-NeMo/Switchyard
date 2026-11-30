@@ -17,6 +17,7 @@ keywords = ["llm", "client", "openai", "anthropic"]
 publish = ["crates-io"]
 
 [dependencies]
+async-stream.workspace = true
 switchyard-libsy.workspace = true
 switchyard-protocol.workspace = true
 switchyard-translation.workspace = true

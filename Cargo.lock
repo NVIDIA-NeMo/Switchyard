@@ -2542,6 +2542,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shlex",
+ "switchyard-costs",
  "switchyard-protocol",
  "switchyard-translation",
  "thiserror 2.0.18",
@@ -2557,6 +2558,7 @@ dependencies = [
 name = "switchyard-llm-client"
 version = "0.4.0"
 dependencies = [
+ "async-stream",
  "async-trait",
  "futures",
  "futures-util",
@@ -2688,6 +2690,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum_macros",
+ "switchyard-costs",
  "switchyard-libsy",
  "switchyard-llm-client",
  "switchyard-protocol",

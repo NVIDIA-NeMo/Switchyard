@@ -316,7 +316,7 @@ impl EligibleLanes {
             &self.decision_clients,
         )?;
         // Construction is synchronous; no model I/O or await occurs under this lock.
-        let (lane, _) = self.deployment.build_lane(
+        let (mut lane, _) = self.deployment.build_lane(
             &self.route_name,
             &algorithm,
             &targets,
@@ -324,6 +324,7 @@ impl EligibleLanes {
             &self.clients,
             None,
         )?;
+        lane.inherit_pricing(standard);
         let lane = Arc::new(lane);
         lanes.insert(key, Arc::clone(&lane));
         Ok(lane)

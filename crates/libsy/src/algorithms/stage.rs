@@ -157,6 +157,8 @@ pub struct StageRouterConfig {
     pub mode: PickerMode,
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
     pub confidence_threshold: f64,
+    /// Maximum discount applied to a switch score when staying saves input cost, in `[0, 1]`.
+    pub cache_weight: f64,
     /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
     pub capable_first_threshold: f64,
     /// Trailing tool results the signals are computed over. `None` uses
@@ -193,6 +195,7 @@ impl StageRouterConfig {
             mode,
             tier_targets: None,
             confidence_threshold,
+            cache_weight: 0.0,
             capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
@@ -212,6 +215,7 @@ impl StageRouterConfig {
 /// the picker's default tier closes the cascade so a turn is never left unrouted.
 pub struct StageRouter {
     route: FallThrough,
+    cache_aware: bool,
 }
 
 impl StageRouter {
@@ -224,6 +228,7 @@ impl StageRouter {
     /// turn, so `classify_trigger` and `message_hash_fallback` would do nothing.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
         Ok(Self {
+            cache_aware: config.cache_weight > 0.0,
             route: build_stage_route(config, false)?,
         })
     }
@@ -233,6 +238,22 @@ impl StageRouter {
 impl Algorithm for StageRouter {
     fn name(&self) -> &str {
         STAGE_ROUTER
+    }
+
+    fn tracks_usage(&self, _request: &Request) -> bool {
+        self.cache_aware
+    }
+
+    async fn observe_usage(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        served_model: &switchyard_protocol::ModelId,
+        usage: Option<&switchyard_protocol::Usage>,
+    ) {
+        self.route
+            .record_usage(session_id, agent_id, served_model, usage)
+            .await;
     }
 
     async fn route(
@@ -263,6 +284,7 @@ pub(crate) fn build_stage_route(
     }
     for (name, threshold) in [
         ("confidence_threshold", config.confidence_threshold),
+        ("cache_weight", config.cache_weight),
         ("capable_first_threshold", config.capable_first_threshold),
     ] {
         if !(0.0..=1.0).contains(&threshold) {
@@ -293,6 +315,9 @@ pub(crate) fn build_stage_route(
         .with_capable_first_threshold(config.capable_first_threshold)
         .with_compaction_override(config.compaction_override)
         .with_capable_hold_turns(config.capable_hold_turns);
+    if config.cache_weight > 0.0 {
+        classifier = classifier.with_cache_weight(config.cache_weight)?;
+    }
     classifier.reset_on_user_turn = reset_on_user_turn;
     classifier.tier_targets = config.tier_targets;
     if let Some(turns) = config.efficient_hold_turns {
@@ -450,6 +475,52 @@ mod tests {
             ),
         ]
         .into()
+    }
+
+    #[tokio::test]
+    async fn cache_feedback_uses_the_served_model_and_session() -> Result<()> {
+        let mut config = config();
+        config.cache_weight = 1.0;
+        config.capable_hold_turns = 0;
+        let router = Arc::new(StageRouter::new(config)?);
+        let recorder = Arc::new(Recorder::default());
+        let models = crate::RuntimeModels::new(runtime_models()).with_provider_models(
+            [
+                ("weak".into(), "cold".into()),
+                ("strong".into(), "warm".into()),
+            ]
+            .into(),
+        );
+        let prices = switchyard_costs::Pricing::parse(br#"{"prices":[{"models":["cold","warm"],"input":10,"cache_read":0,"cache_write":10,"output":10}]}"#).unwrap();
+        models.set_pricing(Arc::new(prices));
+        let run = |request| {
+            test_drive_with_models(router.clone(), request, models.clone(), recorder.serve())
+        };
+        assert!(router.tracks_usage(&production_request()));
+        for (model, cached) in [("cold", 0), ("warm", 90)] {
+            assert_eq!(run(production_request()).await?.0.as_str(), "weak");
+            let usage = switchyard_protocol::Usage {
+                input_tokens: Some(100 - cached),
+                cache: switchyard_protocol::Usage::cache_details(Some(cached), None),
+                ..Default::default()
+            };
+            router
+                .observe_usage("session-1", None, &model.into(), Some(&usage))
+                .await;
+        }
+        // The host reported a fallback to warm, though Stage had selected cold.
+        assert_eq!(run(production_request()).await?.0.as_str(), "strong");
+        let mut other = production_request();
+        other.metadata.as_mut().unwrap().session_id = Some("other".into());
+        assert_eq!(run(other).await?.0.as_str(), "weak");
+        let mut child = production_request();
+        child.metadata.as_mut().unwrap().agent_id = Some("child".into());
+        assert_eq!(run(child).await?.0.as_str(), "weak");
+        router
+            .observe_usage("session-1", None, &"warm".into(), None)
+            .await;
+        assert_eq!(run(production_request()).await?.0.as_str(), "weak");
+        Ok(())
     }
 
     #[test]

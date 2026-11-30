@@ -197,6 +197,30 @@ impl FallThrough {
         }
     }
 
+    fn existing_session(&self, session_id: &str) -> Option<Arc<AsyncMutex<State>>> {
+        self.session_states
+            .as_ref()?
+            .lock()
+            .get(session_id)
+            .map(|entry| Arc::clone(&entry.state))
+    }
+
+    pub(crate) async fn record_usage(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        model: &ModelId,
+        usage: Option<&switchyard_protocol::Usage>,
+    ) {
+        if let Some(state) = self.existing_session(session_id) {
+            state
+                .lock()
+                .await
+                .stage_cache
+                .record(agent_id, model, usage);
+        }
+    }
+
     /// Returns this request's retained state without holding the registry lock.
     fn session_state(&self, request: &Request) -> Option<Arc<AsyncMutex<State>>> {
         let states = self.session_states.as_ref()?;
@@ -313,14 +337,7 @@ impl Algorithm for FallThrough {
     }
 
     async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
-        let Some(states) = &self.session_states else {
-            return;
-        };
-        let Some(state) = states
-            .lock()
-            .get(session_id)
-            .map(|session| Arc::clone(&session.state))
-        else {
+        let Some(state) = self.existing_session(session_id) else {
             return;
         };
         let mut state = state.lock().await;

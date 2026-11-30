@@ -116,6 +116,26 @@ impl Algorithm for SubagentRouter {
         self.parent.name()
     }
 
+    fn tracks_usage(&self, request: &Request) -> bool {
+        !request
+            .metadata
+            .as_ref()
+            .is_some_and(Metadata::is_subagent_work)
+            && self.parent.tracks_usage(request)
+    }
+
+    async fn observe_usage(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        served_model: &switchyard_protocol::ModelId,
+        usage: Option<&switchyard_protocol::Usage>,
+    ) {
+        self.parent
+            .observe_usage(session_id, agent_id, served_model, usage)
+            .await;
+    }
+
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         if request
             .metadata
