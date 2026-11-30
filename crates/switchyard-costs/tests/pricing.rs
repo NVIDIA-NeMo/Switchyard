@@ -74,6 +74,8 @@ fn grouped_and_keyed_files_price_the_same_usage() -> TestResult {
             assert_eq!(cost.source, CostSource::Estimated);
             let observed = prices.observed_spend(model, &usage);
             assert_eq!(observed.cost, Some(cost));
+            assert_eq!(observed.input_usd, Some(1.0));
+            assert_eq!(observed.output_usd, Some(4.0));
             assert_eq!(observed.cache_read_usd, Some(0.3));
             assert_eq!(observed.cache_write_usd, Some(7.75));
         }

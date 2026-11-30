@@ -6,7 +6,6 @@
 mod anthropic;
 pub mod api;
 
-use api::CallCost;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -105,6 +104,17 @@ impl PricingFile {
     }
 }
 
+/// Spend on one completed call. The total retains its source. Catalog components
+/// are optional and can differ in sum from the provider's charge.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct CallCost {
+    pub cost: Option<RecordedCost>,
+    pub input_usd: Option<f64>,
+    pub output_usd: Option<f64>,
+    pub cache_read_usd: Option<f64>,
+    pub cache_write_usd: Option<f64>,
+}
+
 /// This value identifies how a saved monetary amount was obtained.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,14 +134,17 @@ pub struct RecordedCost {
     pub source: CostSource,
 }
 
-fn provider_charge(usage: &Usage) -> Option<RecordedCost> {
-    let usd = usage
-        .provider_cost
-        .filter(|usd| usd.is_finite() && *usd >= 0.0)?;
-    Some(RecordedCost {
-        usd,
-        source: CostSource::ProviderReported,
-    })
+impl RecordedCost {
+    /// The charge supplied by the provider, including an explicit zero.
+    pub fn from_provider(usage: &Usage) -> Option<Self> {
+        let usd = usage
+            .provider_cost
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)?;
+        Some(Self {
+            usd,
+            source: CostSource::ProviderReported,
+        })
+    }
 }
 
 impl Pricing {
@@ -202,7 +215,7 @@ impl Pricing {
 
     /// Provider charges take precedence because token rates may omit provider surcharges.
     pub fn cost(&self, model: &str, usage: &Usage) -> Option<RecordedCost> {
-        provider_charge(usage).or_else(|| self.estimate(model, usage))
+        RecordedCost::from_provider(usage).or_else(|| self.estimate(model, usage))
     }
 
     /// Uses catalog rates even when the provider supplies a charge.
@@ -217,16 +230,14 @@ impl Pricing {
                 ..CallCost::default()
             };
         };
+        let input = usage.input_tokens.map(|n| n as f64 * rate.input);
+        let output = usage.output_tokens.map(|n| n as f64 * rate.output);
         let read = usage
             .cached_input_tokens()
             .map(|n| n as f64 * rate.cache_read);
         let write = anthropic::cache_write_cost(usage, rate.cache_write, rate.cache_write_1h);
         let cost = reported.or_else(|| {
-            let usd = (usage.input_tokens? as f64 * rate.input
-                + usage.output_tokens? as f64 * rate.output
-                + read.unwrap_or(0.0)
-                + write?)
-                / 1_000_000.0;
+            let usd = (input? + output? + read.unwrap_or(0.0) + write?) / 1_000_000.0;
             Some(RecordedCost {
                 usd,
                 source: CostSource::Estimated,
@@ -234,6 +245,8 @@ impl Pricing {
         });
         CallCost {
             cost,
+            input_usd: input.map(|value| value / 1_000_000.0),
+            output_usd: output.map(|value| value / 1_000_000.0),
             cache_read_usd: read.map(|value| value / 1_000_000.0),
             cache_write_usd: usage
                 .cache_creation_input_tokens()

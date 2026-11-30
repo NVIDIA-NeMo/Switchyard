@@ -10,20 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use switchyard_protocol::Usage;
 
-use crate::{CostTotals, Pricing, RecordedCost, provider_charge};
-
-/// The cache portions use catalog rates. A provider may independently report the total charge.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-pub struct CallCost {
-    pub cost: Option<RecordedCost>,
-    pub cache_read_usd: Option<f64>,
-    pub cache_write_usd: Option<f64>,
-}
+pub use crate::CallCost;
+use crate::{CostTotals, Pricing, RecordedCost};
 
 impl Pricing {
     /// Prices the existing normalized usage for one served model, including available cache costs.
     pub fn observed_spend(&self, model: &str, usage: &Usage) -> CallCost {
-        self.price_call(model, usage, provider_charge(usage))
+        self.price_call(model, usage, RecordedCost::from_provider(usage))
     }
 }
 
