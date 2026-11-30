@@ -1521,22 +1521,33 @@ async fn buffered_routing_closes_observation_before_replay() -> switchyard_libsy
     Ok(())
 }
 
-struct FailingStreamClient(bool);
+fn context_window_error(request: &Request) -> LlmClientError {
+    LlmClientError::ContextWindowExceeded {
+        model: request.model_id().unwrap_or_default(),
+        message: LEAKED_CONTENT.into(),
+    }
+}
+
+enum FailingStreamClient {
+    InBand,
+    UpstreamHttp,
+    ContextWindow,
+}
 
 #[async_trait]
 impl RoutedLlmClient for FailingStreamClient {
-    async fn call(&self, _request: Request) -> Result<Response, LlmClientError> {
-        let failure = if self.0 {
-            Err(LlmClientError::UpstreamHttp {
+    async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
+        let failure = match self {
+            Self::InBand => Ok(LlmResponseChunk::StreamError {
+                message: LEAKED_CONTENT.into(),
+            }
+            .into()),
+            Self::UpstreamHttp => Err(LlmClientError::UpstreamHttp {
                 status: http::StatusCode::BAD_GATEWAY,
                 body: LEAKED_CONTENT.into(),
                 headers: Box::default(),
-            })
-        } else {
-            Ok(LlmResponseChunk::StreamError {
-                message: LEAKED_CONTENT.into(),
-            }
-            .into())
+            }),
+            Self::ContextWindow => Err(context_window_error(&request)),
         };
         Ok(Response {
             llm_response: LlmResponse::Stream(
@@ -1561,12 +1572,26 @@ impl RoutedLlmClient for FailingStreamClient {
 async fn routing_stream_error_is_recorded_once_without_upstream_body() {
     let _guard = serialize_test().lock().await;
     let (_, _, _, exporter, _) = telemetry();
-    for http_error in [false, true] {
-        let model = if http_error {
-            "routing-http-stream-error"
-        } else {
-            "routing-in-band-error"
-        };
+    for (client, model, error_type, error) in [
+        (
+            FailingStreamClient::InBand,
+            "routing-in-band-error",
+            "502",
+            "upstream HTTP 502",
+        ),
+        (
+            FailingStreamClient::UpstreamHttp,
+            "routing-http-stream-error",
+            "502",
+            "upstream HTTP 502",
+        ),
+        (
+            FailingStreamClient::ContextWindow,
+            "routing-context-window-stream",
+            "context_window_exceeded",
+            "context window exceeded for model routing-context-window-stream",
+        ),
+    ] {
         let mut request = request_with_metadata(model, model);
         request.llm_request.stream = true;
         assert!(
@@ -1575,7 +1600,7 @@ async fn routing_stream_error_is_recorded_once_without_upstream_body() {
                     name: model.into(),
                     target: model.into()
                 }),
-                Arc::new(FailingStreamClient(http_error)),
+                Arc::new(client),
                 request,
             )
             .await
@@ -1584,8 +1609,8 @@ async fn routing_stream_error_is_recorded_once_without_upstream_body() {
         let call = find_otel_span(exporter, &format!("chat {model}"), model);
         for (key, expected) in [
             ("outcome", OtelValue::String("error".into())),
-            ("error.type", OtelValue::String("502".into())),
-            ("error", OtelValue::String("upstream HTTP 502".into())),
+            ("error.type", OtelValue::String(error_type.into())),
+            ("error", OtelValue::String(error.into())),
             ("gen_ai.usage.input_tokens", OtelValue::I64(11)),
             ("gen_ai.usage.output_tokens", OtelValue::I64(3)),
         ] {
@@ -1616,104 +1641,13 @@ impl RoutedLlmClient for TimeoutClient {
     }
 }
 
-struct HostErrorClient;
+struct BufferedErrorClient(fn(&Request) -> LlmClientError);
 
 #[async_trait]
-impl RoutedLlmClient for HostErrorClient {
-    async fn call(&self, _request: Request) -> Result<Response, LlmClientError> {
-        Err(LlmClientError::Host {
-            source: Box::new(TestError(LEAKED_CONTENT)),
-        })
-    }
-}
-
-// A provider's context-window message can quote the request back.
-struct ContextWindowClient {
-    stream: bool,
-}
-
-#[async_trait]
-impl RoutedLlmClient for ContextWindowClient {
+impl RoutedLlmClient for BufferedErrorClient {
     async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
-        let error = LlmClientError::ContextWindowExceeded {
-            model: request.model_id().unwrap_or_default(),
-            message: LEAKED_CONTENT.to_string(),
-        };
-        if !self.stream {
-            return Err(error);
-        }
-        Ok(Response {
-            llm_response: LlmResponse::Stream(futures::stream::iter([Err(error)]).boxed()),
-            metadata: None,
-            upstream_headers: http::HeaderMap::new(),
-        })
+        Err((self.0)(&request))
     }
-}
-
-#[tokio::test]
-async fn context_window_message_is_redacted_from_the_client_call_span() {
-    let _guard = serialize_test().lock().await;
-    let (store, _, _, _, _) = telemetry();
-    const MODEL: &str = "obs-context-window-model";
-    let result = run(
-        algo("obs-context-window-algo", MODEL),
-        Arc::new(ContextWindowClient { stream: false }),
-        request_with_metadata("obs-context-window-session", "obs-context-window-corr"),
-    )
-    .await;
-    // The caller still gets the complete typed error.
-    assert!(matches!(
-        result,
-        Err(LibsyError::ClientCall {
-            source: LlmClientError::ContextWindowExceeded { message, .. },
-            ..
-        }) if message == LEAKED_CONTENT
-    ));
-
-    let spans = store.spans();
-    let client_span = find_span(&spans, "libsy.client_call", "selected_model", MODEL);
-    assert_eq!(
-        client_span.fields.get("error.type").map(String::as_str),
-        Some("context_window_exceeded")
-    );
-    let error = client_span
-        .fields
-        .get("error")
-        .map(String::as_str)
-        .unwrap_or("");
-    assert!(error.contains("context window exceeded"), "{client_span:?}");
-    assert!(
-        !format!("{client_span:?}").contains(LEAKED_CONTENT),
-        "{client_span:?}"
-    );
-}
-
-#[tokio::test]
-async fn streamed_context_window_message_is_redacted_from_the_client_call_span() {
-    let _guard = serialize_test().lock().await;
-    let (_, _, _, exporter, _) = telemetry();
-    const MODEL: &str = "routing-context-window-stream";
-    let mut request = request_with_metadata(MODEL, MODEL);
-    request.llm_request.stream = true;
-    assert!(
-        run(
-            Arc::new(RoutingCallAlgo {
-                name: MODEL.into(),
-                target: MODEL.into()
-            }),
-            Arc::new(ContextWindowClient { stream: true }),
-            request,
-        )
-        .await
-        .is_err()
-    );
-    let call = find_otel_span(exporter, &format!("chat {MODEL}"), MODEL);
-    let attributes = format!("{:?}", call.attributes);
-    assert!(
-        attributes.contains("context_window_exceeded"),
-        "{attributes}"
-    );
-    assert!(!attributes.contains(LEAKED_CONTENT), "{attributes}");
 }
 
 #[tokio::test]
@@ -1843,26 +1777,50 @@ async fn typed_client_failure_records_semantic_error_type() {
     );
 }
 
-// Host error text must not appear in the client span.
 #[tokio::test]
-async fn host_error_source_is_redacted_from_the_client_call_span() {
+async fn buffered_client_error_is_redacted_from_the_client_call_span() {
     let _guard = serialize_test().lock().await;
     let (store, _, _, _, _) = telemetry();
-    const MODEL: &str = "obs-host-error-model";
-    let _ = run(
-        algo("obs-host-error-algo", MODEL),
-        Arc::new(HostErrorClient),
-        request_with_metadata("obs-host-error-session", "obs-host-error-corr"),
-    )
-    .await;
-
-    let spans = store.spans();
-    let client_span = find_span(&spans, "libsy.client_call", "selected_model", MODEL);
-    assert_eq!(
-        client_span.fields.get("error.type").map(String::as_str),
-        Some("host")
-    );
-    assert!(!format!("{client_span:?}").contains(LEAKED_CONTENT));
+    for (model, error_type, client) in [
+        (
+            "obs-host-error-model",
+            "host",
+            BufferedErrorClient(|_| LlmClientError::Host {
+                source: Box::new(TestError(LEAKED_CONTENT)),
+            }),
+        ),
+        (
+            "obs-context-window-model",
+            "context_window_exceeded",
+            BufferedErrorClient(context_window_error),
+        ),
+    ] {
+        let result = run(
+            algo(model, model),
+            Arc::new(client),
+            request_with_metadata(model, model),
+        )
+        .await;
+        let span = find_span(&store.spans(), "libsy.client_call", "selected_model", model);
+        assert_eq!(
+            span.fields.get("error.type").map(String::as_str),
+            Some(error_type)
+        );
+        assert!(!format!("{span:?}").contains(LEAKED_CONTENT), "{span:?}");
+        if error_type == "context_window_exceeded" {
+            assert!(matches!(
+                result,
+                Err(LibsyError::ClientCall {
+                    source: LlmClientError::ContextWindowExceeded { message, .. },
+                    ..
+                }) if message == LEAKED_CONTENT
+            ));
+            assert!(
+                span.fields["error"].contains("context window exceeded"),
+                "{span:?}"
+            );
+        }
+    }
 }
 
 /// Verifies that the client span retains the HTTP status without the upstream body.
