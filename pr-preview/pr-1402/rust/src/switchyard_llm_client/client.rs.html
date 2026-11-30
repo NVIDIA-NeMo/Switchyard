@@ -1024,7 +1024,7 @@
 <a href=#1024 id=1024 data-nosnippet>1024</a>        } <span class="kw">else </span>{
 <a href=#1025 id=1025 data-nosnippet>1025</a>            is_allowed_metadata_header(name.as_str())
 <a href=#1026 id=1026 data-nosnippet>1026</a>        };
-<a href=#1027 id=1027 data-nosnippet>1027</a>        <span class="kw">if </span>is_allowed &amp;&amp; !is_non_forwardable_header(name.as_str(), headers) {
+<a href=#1027 id=1027 data-nosnippet>1027</a>        <span class="kw">if </span>is_allowed &amp;&amp; is_forwardable_header(name.as_str(), headers) {
 <a href=#1028 id=1028 data-nosnippet>1028</a>            forwarded.append(name, value.clone());
 <a href=#1029 id=1029 data-nosnippet>1029</a>        }
 <a href=#1030 id=1030 data-nosnippet>1030</a>    }
@@ -1434,11 +1434,11 @@
 <a href=#1434 id=1434 data-nosnippet>1434</a>        .any(|allowed| name.eq_ignore_ascii_case(allowed))
 <a href=#1435 id=1435 data-nosnippet>1435</a>}
 <a href=#1436 id=1436 data-nosnippet>1436</a>
-<a href=#1437 id=1437 data-nosnippet>1437</a><span class="kw">fn </span>is_non_forwardable_header(name: <span class="kw-2">&amp;</span>str, headers: <span class="kw-2">&amp;</span>HeaderMap) -&gt; bool {
-<a href=#1438 id=1438 data-nosnippet>1438</a>    NON_FORWARDABLE_HEADERS
+<a href=#1437 id=1437 data-nosnippet>1437</a><span class="kw">fn </span>is_forwardable_header(name: <span class="kw-2">&amp;</span>str, headers: <span class="kw-2">&amp;</span>HeaderMap) -&gt; bool {
+<a href=#1438 id=1438 data-nosnippet>1438</a>    !NON_FORWARDABLE_HEADERS
 <a href=#1439 id=1439 data-nosnippet>1439</a>        .iter()
 <a href=#1440 id=1440 data-nosnippet>1440</a>        .any(|blocked| name.eq_ignore_ascii_case(blocked))
-<a href=#1441 id=1441 data-nosnippet>1441</a>        || headers.get_all(<span class="string">"connection"</span>).iter().any(|value| {
+<a href=#1441 id=1441 data-nosnippet>1441</a>        &amp;&amp; !headers.get_all(<span class="string">"connection"</span>).iter().any(|value| {
 <a href=#1442 id=1442 data-nosnippet>1442</a>            value
 <a href=#1443 id=1443 data-nosnippet>1443</a>                .as_bytes()
 <a href=#1444 id=1444 data-nosnippet>1444</a>                .split(|byte| <span class="kw-2">*</span>byte == <span class="string">b','</span>)
@@ -1459,7 +1459,7 @@
 <a href=#1459 id=1459 data-nosnippet>1459</a>        <span class="kw">return </span>body;
 <a href=#1460 id=1460 data-nosnippet>1460</a>    };
 <a href=#1461 id=1461 data-nosnippet>1461</a>    <span class="kw">for </span>(name, value) <span class="kw">in </span>headers {
-<a href=#1462 id=1462 data-nosnippet>1462</a>        <span class="kw">if </span>is_non_forwardable_header(name.as_str(), headers) {
+<a href=#1462 id=1462 data-nosnippet>1462</a>        <span class="kw">if </span>!is_forwardable_header(name.as_str(), headers) {
 <a href=#1463 id=1463 data-nosnippet>1463</a>            <span class="kw">continue</span>;
 <a href=#1464 id=1464 data-nosnippet>1464</a>        }
 <a href=#1465 id=1465 data-nosnippet>1465</a>        <span class="kw">let </span><span class="prelude-val">Ok</span>(value) = value.to_str() <span class="kw">else </span>{
