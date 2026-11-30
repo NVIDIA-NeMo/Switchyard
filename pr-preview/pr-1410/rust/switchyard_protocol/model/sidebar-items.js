@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["ModelCallObservation","ModelCapabilities","ModelId","SessionHarness"]};
+window.SIDEBAR_ITEMS = {"struct":["Harness","HarnessCapabilities","Model","ModelCallObservation","ModelCapabilities","ModelId"]};
