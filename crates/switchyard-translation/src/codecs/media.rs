@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Media payloads shared by the OpenAI Chat and Responses codecs.
+//! Media source parsing and content blocks shared by codecs and outgoing request preparation.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
+use crate::codecs::openai_chat::decode_image_source;
 use crate::error::{Result, TranslationError};
 use crate::format::WireFormat;
 use crate::llm::{ContentBlock, FileSource, ImageSource, MediaSource};
@@ -28,12 +29,54 @@ pub(super) fn image_payload(source: &ImageSource) -> Option<ImagePayload> {
                 detail: None,
             })
         }
-        ImageSource::Raw(raw) => raw_image_payload(raw),
+        ImageSource::Raw(raw) => raw_image_payload(raw, "application/octet-stream"),
+    }
+}
+
+/// Read a fetchable URL or data URI from a provider image block. File IDs stay opaque.
+pub fn image_url(block: &Value) -> Option<String> {
+    if !matches!(
+        block["type"].as_str(),
+        Some("image_url" | "input_image" | "image")
+    ) {
+        return None;
+    }
+    let source = decode_image_source(block.as_object()?)?;
+    let payload = match &source {
+        ImageSource::Raw(raw) => raw_image_payload(raw, "image/png"),
+        _ => image_payload(&source),
+    }?;
+    Some(payload.url)
+}
+
+/// Encode a URL or data URI as an image block in the target wire format.
+pub fn image_part(format: WireFormat, url: &str, detail: Option<&str>) -> Value {
+    match format {
+        WireFormat::OpenAiChat => {
+            let mut source = json!({"url": url});
+            if let Some(detail) = detail {
+                source["detail"] = detail.into();
+            }
+            json!({"type":"image_url", "image_url":source})
+        }
+        WireFormat::OpenAiResponses => {
+            let mut part = json!({"type":"input_image", "image_url":url});
+            if let Some(detail) = detail {
+                part["detail"] = detail.into();
+            }
+            part
+        }
+        WireFormat::AnthropicMessages => match split_base64_data_uri(url) {
+            Some((mime, data)) => json!({"type":"image", "source":{
+                "type":"base64", "media_type":mime, "data":data
+            }}),
+            None => json!({"type":"image", "source":{"type":"url", "url":url}}),
+        },
     }
 }
 
 // Recognizes common raw image shapes emitted by Anthropic and Responses.
-fn raw_image_payload(raw: &Value) -> Option<ImagePayload> {
+fn raw_image_payload(raw: &Value, default_mime: &str) -> Option<ImagePayload> {
     let object = raw.as_object()?;
     let object = if object.get("type").and_then(Value::as_str) == Some("image") {
         let source = object.get("source").and_then(Value::as_object)?;
@@ -63,7 +106,7 @@ fn raw_image_payload(raw: &Value) -> Option<ImagePayload> {
     let media_type = object
         .get("media_type")
         .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream");
+        .unwrap_or(default_mime);
     Some(ImagePayload {
         url: format!("data:{media_type};base64,{data}"),
         detail: None,
@@ -233,8 +276,8 @@ pub(super) fn file_source_text(source: &FileSource) -> String {
     }
 }
 
-// Normalize common Chat/Responses video extensions before judge construction or translation.
-pub(super) fn decode_video_source(block: &Map<String, Value>) -> MediaSource {
+/// Normalize a video block into a URL, inline data, or an unrecognized raw source.
+pub fn decode_video_source(block: &Map<String, Value>) -> MediaSource {
     if let Some(source) = block.get("source") {
         let media_type = source
             .get("media_type")
@@ -299,4 +342,20 @@ pub(super) fn video_part(source: &MediaSource) -> Value {
         }
         MediaSource::Raw(raw) => raw.clone(),
     }
+}
+
+// Splits `data:<media type>[;<parameter>...];base64,<payload>`, the form OpenAI-compatible
+// clients use for inline images. A percent-encoded payload has to be decoded before it is
+// base64, and a data URI with no media type leaves Anthropic's `media_type` with nothing to
+// carry, so both keep the handling they had before and are relayed as-is.
+pub(super) fn split_base64_data_uri(url: &str) -> Option<(&str, &str)> {
+    let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
+    let parameters = metadata.strip_suffix(";base64")?;
+    let media_type = parameters
+        .split_once(';')
+        .map_or(parameters, |(media_type, _)| media_type);
+    if media_type.is_empty() || data.contains('%') {
+        return None;
+    }
+    Some((media_type, data))
 }

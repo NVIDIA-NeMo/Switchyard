@@ -14,7 +14,8 @@ use dynamo_multimodal::fetch::MediaFetcher;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use switchyard_protocol::WireFormat;
+use switchyard_protocol::{MediaSource, WireFormat};
+use switchyard_translation::media::{decode_video_source, image_part, image_url};
 use tokio::sync::Semaphore;
 
 /// Representation expected by the target endpoint.
@@ -232,7 +233,11 @@ impl MediaProcessor {
                                 budget.consume_bytes(jpeg.len())?;
                                 output
                                     .push(text_part(format, &format!("[video sample {time:.3}s]")));
-                                output.push(image_part(format, &data_uri("image/jpeg", &jpeg)));
+                                output.push(image_part(
+                                    format,
+                                    &data_uri("image/jpeg", &jpeg),
+                                    None,
+                                ));
                             }
                             continue;
                         }
@@ -294,30 +299,6 @@ fn child_content_key(item: &Value) -> Option<&'static str> {
     }
 }
 
-fn image_url(item: &Value) -> Option<String> {
-    match item.get("type")?.as_str()? {
-        "image_url" | "input_image" => item["image_url"]
-            .as_str()
-            .or_else(|| item["image_url"]["url"].as_str())
-            .map(str::to_owned),
-        "image" => source_url(&item["source"], "image/png").map(|(url, _)| url),
-        _ => None,
-    }
-}
-
-fn source_url(source: &Value, default_mime: &str) -> Option<(String, String)> {
-    let mime = source["media_type"]
-        .as_str()
-        .unwrap_or(default_mime)
-        .to_owned();
-    let url = match source["type"].as_str() {
-        Some("url") => source["url"].as_str()?.to_owned(),
-        Some("base64") => format!("data:{mime};base64,{}", source["data"].as_str()?),
-        _ => return None,
-    };
-    Some((url, mime))
-}
-
 fn is_image(item: &Value) -> bool {
     matches!(
         item["type"].as_str(),
@@ -338,52 +319,37 @@ fn is_video(item: &Value) -> bool {
 // Accept video blocks emitted by the Chat, Responses, and Anthropic codecs,
 // plus the Gemini-on-Hub file form exposed by VideoMode::File.
 fn video_source(item: &Value) -> Option<(String, String)> {
-    if item["type"] == "video" {
-        return source_url(&item["source"], "video/mp4");
+    let (url, mime) = match decode_video_source(item.as_object()?) {
+        MediaSource::Url { url, media_type } => (url, media_type),
+        MediaSource::Base64 { data, media_type } => {
+            let mime = media_type
+                .or_else(|| item["media_type"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "video/mp4".to_owned());
+            return Some((format!("data:{mime};base64,{data}"), mime));
+        }
+        MediaSource::Raw(_) => return None,
+    };
+    if let Some(mime) = mime {
+        return Some((url, mime));
     }
-    if item["type"] == "file" {
-        let file = &item["file"];
-        return Some((
-            file["file_data"]
-                .as_str()
-                .or_else(|| file["file_id"].as_str())?
-                .to_owned(),
-            file["format"].as_str()?.to_owned(),
-        ));
-    }
-    let mime = item["media_type"].as_str().unwrap_or("video/mp4");
-    if let Some(url) = item["video_url"]
-        .as_str()
-        .or_else(|| item["video_url"]["url"].as_str())
+    let mime = if item["type"] == "video" {
+        "video/mp4"
+    } else if let Some((mime, _)) = url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(';'))
     {
-        let inferred = if let Some(mime) = item["media_type"].as_str() {
-            mime.to_owned()
-        } else if let Some((mime, _)) = url
-            .strip_prefix("data:")
-            .and_then(|rest| rest.split_once(';'))
-        {
-            mime.to_owned()
-        } else {
-            let parsed = url::Url::parse(url).ok();
-            match parsed
-                .as_ref()
-                .map(|url| url.path().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some(path) if path.ends_with(".webm") => "video/webm".to_owned(),
-                Some(path) if path.ends_with(".mov") => "video/quicktime".to_owned(),
-                Some(path) if path.ends_with(".mkv") => "video/x-matroska".to_owned(),
-                _ => mime.to_owned(),
-            }
-        };
-        return Some((url.to_owned(), inferred));
+        mime
+    } else {
+        let path = url::Url::parse(&url).map(|url| url.path().to_ascii_lowercase());
+        match path.as_deref() {
+            Ok(path) if path.ends_with(".webm") => "video/webm",
+            Ok(path) if path.ends_with(".mov") => "video/quicktime",
+            Ok(path) if path.ends_with(".mkv") => "video/x-matroska",
+            _ => "video/mp4",
+        }
     }
-    let source = &item["video"];
-    let mime = source["media_type"].as_str().unwrap_or(mime);
-    Some((
-        format!("data:{mime};base64,{}", source["data"].as_str()?),
-        mime.to_owned(),
-    ))
+    .to_owned();
+    Some((url, mime))
 }
 
 fn data_uri(mime: &str, bytes: &[u8]) -> String {
@@ -394,27 +360,12 @@ fn text_part(format: WireFormat, text: &str) -> Value {
     json!({"type": if format == WireFormat::OpenAiResponses { "input_text" } else { "text" }, "text":text})
 }
 
-// Preparation runs after request translation, so frames use the target's wire format.
-fn image_part(format: WireFormat, url: &str) -> Value {
-    match format {
-        WireFormat::OpenAiChat => json!({"type":"image_url","image_url":{"url":url}}),
-        WireFormat::OpenAiResponses => json!({"type":"input_image","image_url":url}),
-        WireFormat::AnthropicMessages => {
-            let (header, data) = url.split_once(',').expect("generated data URI");
-            let mime = header
-                .trim_start_matches("data:")
-                .trim_end_matches(";base64");
-            json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}})
-        }
-    }
-}
-
 fn replace_image_source(item: &mut Value, url: &str) -> Result<()> {
     match item["type"].as_str() {
         Some("image_url") if item["image_url"].is_object() => item["image_url"]["url"] = url.into(),
         Some("image_url" | "input_image") => item["image_url"] = url.into(),
         Some("image") => {
-            item["source"] = image_part(WireFormat::AnthropicMessages, url)["source"].take()
+            item["source"] = image_part(WireFormat::AnthropicMessages, url, None)["source"].take()
         }
         _ => return Err(MediaError::Invalid("unrecognized image source")),
     }
@@ -447,7 +398,7 @@ mod tests {
             WireFormat::OpenAiResponses,
             WireFormat::AnthropicMessages,
         ] {
-            let image = image_part(format, &still_image());
+            let image = image_part(format, &still_image(), None);
             let key = if format == WireFormat::OpenAiResponses {
                 "input"
             } else {
@@ -578,6 +529,11 @@ mod tests {
                 "video/webm",
             ),
             (
+                json!({"type":"input_video","video":{"data":"AQID"},"media_type":"video/quicktime"}),
+                "data:video/quicktime;base64,AQID",
+                "video/quicktime",
+            ),
+            (
                 json!({"type":"video","source":{"type":"base64","media_type":"video/webm","data":"AQID"}}),
                 "data:video/webm;base64,AQID",
                 "video/webm",
@@ -663,7 +619,7 @@ mod tests {
             slots.clone(),
         )
         .unwrap();
-        let mut body = json!({"input":[{"role":"user","content":[image_part(WireFormat::OpenAiResponses, &still_image())]}]});
+        let mut body = json!({"input":[{"role":"user","content":[image_part(WireFormat::OpenAiResponses, &still_image(), None)]}]});
         let mut original = body.clone();
         let result = waiting_target
             .prepare(&mut body, WireFormat::OpenAiResponses)
