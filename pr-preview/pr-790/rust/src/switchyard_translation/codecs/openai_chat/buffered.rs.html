@@ -11,8 +11,8 @@
 <a href=#11 id=11 data-nosnippet>11</a>    first_nonempty_string, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
 <a href=#12 id=12 data-nosnippet>12</a>    reasoning_text_from_details, scale_temperature, text_from_blocks,
 <a href=#13 id=13 data-nosnippet>13</a>};
-<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span><span class="kw">crate</span>::codecs::openai_media::{
-<a href=#15 id=15 data-nosnippet>15</a>    ImagePayload, file_payload, file_source_text, image_payload, image_source_text,
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span><span class="kw">crate</span>::codecs::media::{
+<a href=#15 id=15 data-nosnippet>15</a>    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
 <a href=#16 id=16 data-nosnippet>16</a>};
 <a href=#17 id=17 data-nosnippet>17</a><span class="kw">use </span><span class="kw">crate</span>::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 <a href=#18 id=18 data-nosnippet>18</a><span class="kw">use </span><span class="kw">crate</span>::codecs::{
@@ -639,7 +639,7 @@
 <a href=#639 id=639 data-nosnippet>639</a>                        }
 <a href=#640 id=640 data-nosnippet>640</a>                    }
 <a href=#641 id=641 data-nosnippet>641</a>                    <span class="prelude-val">Some</span>(<span class="string">"video_url" </span>| <span class="string">"input_video"</span>) =&gt; content.push(ContentBlock::Video {
-<a href=#642 id=642 data-nosnippet>642</a>                        source: <span class="kw">crate</span>::codecs::openai_media::decode_video_source(block),
+<a href=#642 id=642 data-nosnippet>642</a>                        source: <span class="kw">crate</span>::codecs::media::decode_video_source(block),
 <a href=#643 id=643 data-nosnippet>643</a>                    }),
 <a href=#644 id=644 data-nosnippet>644</a>                    <span class="prelude-val">Some</span>(<span class="string">"file"</span>)
 <a href=#645 id=645 data-nosnippet>645</a>                        <span class="kw">if </span>block
@@ -649,7 +649,7 @@
 <a href=#649 id=649 data-nosnippet>649</a>                            .is_some_and(|mime| mime.starts_with(<span class="string">"video/"</span>)) =&gt;
 <a href=#650 id=650 data-nosnippet>650</a>                    {
 <a href=#651 id=651 data-nosnippet>651</a>                        content.push(ContentBlock::Video {
-<a href=#652 id=652 data-nosnippet>652</a>                            source: <span class="kw">crate</span>::codecs::openai_media::decode_video_source(block),
+<a href=#652 id=652 data-nosnippet>652</a>                            source: <span class="kw">crate</span>::codecs::media::decode_video_source(block),
 <a href=#653 id=653 data-nosnippet>653</a>                        })
 <a href=#654 id=654 data-nosnippet>654</a>                    }
 <a href=#655 id=655 data-nosnippet>655</a>                    <span class="prelude-val">Some</span>(<span class="string">"input_audio"</span>) =&gt; content.push(ContentBlock::Audio {
@@ -1161,7 +1161,7 @@
 <a href=#1161 id=1161 data-nosnippet>1161</a>    }
 <a href=#1162 id=1162 data-nosnippet>1162</a>    <span class="kw">let </span><span class="kw-2">mut </span>blocks = Vec::new();
 <a href=#1163 id=1163 data-nosnippet>1163</a>    <span class="kw">for </span>block <span class="kw">in </span>content {
-<a href=#1164 id=1164 data-nosnippet>1164</a>        <span class="kw">crate</span>::codecs::openai_media::validate_media(block, WireFormat::OpenAiChat)<span class="question-mark">?</span>;
+<a href=#1164 id=1164 data-nosnippet>1164</a>        <span class="kw">crate</span>::codecs::media::validate_media(block, WireFormat::OpenAiChat)<span class="question-mark">?</span>;
 <a href=#1165 id=1165 data-nosnippet>1165</a>        <span class="kw">match </span>block {
 <a href=#1166 id=1166 data-nosnippet>1166</a>            ContentBlock::Text { text } =&gt; blocks.push(<span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"text"</span>, <span class="string">"text"</span>: text})),
 <a href=#1167 id=1167 data-nosnippet>1167</a>            ContentBlock::Refusal { text } =&gt; blocks.push(<span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"text"</span>, <span class="string">"text"</span>: text})),
@@ -1188,10 +1188,10 @@
 <a href=#1188 id=1188 data-nosnippet>1188</a>                }
 <a href=#1189 id=1189 data-nosnippet>1189</a>            },
 <a href=#1190 id=1190 data-nosnippet>1190</a>            ContentBlock::Audio { source } =&gt; {
-<a href=#1191 id=1191 data-nosnippet>1191</a>                blocks.push(<span class="kw">crate</span>::codecs::openai_media::audio_part(source)<span class="question-mark">?</span>);
+<a href=#1191 id=1191 data-nosnippet>1191</a>                blocks.push(<span class="kw">crate</span>::codecs::media::audio_part(source)<span class="question-mark">?</span>);
 <a href=#1192 id=1192 data-nosnippet>1192</a>            }
 <a href=#1193 id=1193 data-nosnippet>1193</a>            ContentBlock::Video { source } =&gt; {
-<a href=#1194 id=1194 data-nosnippet>1194</a>                blocks.push(<span class="kw">crate</span>::codecs::openai_media::video_part(source));
+<a href=#1194 id=1194 data-nosnippet>1194</a>                blocks.push(<span class="kw">crate</span>::codecs::media::video_part(source));
 <a href=#1195 id=1195 data-nosnippet>1195</a>            }
 <a href=#1196 id=1196 data-nosnippet>1196</a>            ContentBlock::Mcp(<span class="kw">_</span>) =&gt; {
 <a href=#1197 id=1197 data-nosnippet>1197</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(TranslationError::LossyConversion(
@@ -1222,156 +1222,149 @@
 <a href=#1222 id=1222 data-nosnippet>1222</a>
 <a href=#1223 id=1223 data-nosnippet>1223</a><span class="kw">fn </span>openai_image_part(source: <span class="kw-2">&amp;</span>ImageSource) -&gt; <span class="prelude-ty">Option</span>&lt;Value&gt; {
 <a href=#1224 id=1224 data-nosnippet>1224</a>    <span class="kw">let </span>ImagePayload { url, detail } = image_payload(source)<span class="question-mark">?</span>;
-<a href=#1225 id=1225 data-nosnippet>1225</a>    <span class="kw">let </span><span class="kw-2">mut </span>image_url = <span class="macro">json!</span>({});
-<a href=#1226 id=1226 data-nosnippet>1226</a>    image_url[<span class="string">"url"</span>] = Value::String(url);
-<a href=#1227 id=1227 data-nosnippet>1227</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(detail) = detail {
-<a href=#1228 id=1228 data-nosnippet>1228</a>        image_url[<span class="string">"detail"</span>] = Value::String(detail);
-<a href=#1229 id=1229 data-nosnippet>1229</a>    }
-<a href=#1230 id=1230 data-nosnippet>1230</a>    <span class="kw">let </span><span class="kw-2">mut </span>part = <span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"image_url"</span>});
-<a href=#1231 id=1231 data-nosnippet>1231</a>    part[<span class="string">"image_url"</span>] = image_url;
-<a href=#1232 id=1232 data-nosnippet>1232</a>    <span class="prelude-val">Some</span>(part)
-<a href=#1233 id=1233 data-nosnippet>1233</a>}
-<a href=#1234 id=1234 data-nosnippet>1234</a>
-<a href=#1235 id=1235 data-nosnippet>1235</a><span class="kw">fn </span>openai_file_part(source: <span class="kw-2">&amp;</span>FileSource) -&gt; <span class="prelude-ty">Option</span>&lt;Value&gt; {
-<a href=#1236 id=1236 data-nosnippet>1236</a>    <span class="kw">let </span><span class="kw-2">mut </span>part = <span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"file"</span>});
-<a href=#1237 id=1237 data-nosnippet>1237</a>    part[<span class="string">"file"</span>] = Value::Object(file_payload(source)<span class="question-mark">?</span>);
-<a href=#1238 id=1238 data-nosnippet>1238</a>    <span class="prelude-val">Some</span>(part)
-<a href=#1239 id=1239 data-nosnippet>1239</a>}
-<a href=#1240 id=1240 data-nosnippet>1240</a>
-<a href=#1241 id=1241 data-nosnippet>1241</a><span class="doccomment">/// Encodes normalized tool definitions into OpenAI tool JSON.
-<a href=#1242 id=1242 data-nosnippet>1242</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>encode_openai_tools(tools: <span class="kw-2">&amp;</span>[Tool]) -&gt; <span class="prelude-ty">Result</span>&lt;Value&gt; {
-<a href=#1243 id=1243 data-nosnippet>1243</a>    <span class="kw">let </span><span class="kw-2">mut </span>names = std::collections::HashSet::new();
-<a href=#1244 id=1244 data-nosnippet>1244</a>    <span class="prelude-val">Ok</span>(Value::Array(
-<a href=#1245 id=1245 data-nosnippet>1245</a>        tools
-<a href=#1246 id=1246 data-nosnippet>1246</a>            .iter()
-<a href=#1247 id=1247 data-nosnippet>1247</a>            .map(|tool| {
-<a href=#1248 id=1248 data-nosnippet>1248</a>                <span class="kw">let </span>tool = tool.function().ok_or_else(|| {
-<a href=#1249 id=1249 data-nosnippet>1249</a>                    TranslationError::LossyConversion(
-<a href=#1250 id=1250 data-nosnippet>1250</a>                        <span class="string">"MCP and provider tool encoding is not implemented"</span>.into(),
-<a href=#1251 id=1251 data-nosnippet>1251</a>                    )
-<a href=#1252 id=1252 data-nosnippet>1252</a>                })<span class="question-mark">?</span>;
-<a href=#1253 id=1253 data-nosnippet>1253</a>                <span class="kw">if </span>!names.insert(tool.name.as_str()) {
-<a href=#1254 id=1254 data-nosnippet>1254</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(TranslationError::InvalidValue {
-<a href=#1255 id=1255 data-nosnippet>1255</a>                        path: <span class="string">"$.tools"</span>.to_string(),
-<a href=#1256 id=1256 data-nosnippet>1256</a>                        message: <span class="macro">format!</span>(<span class="string">"duplicate tool name: {:?}"</span>, tool.name),
-<a href=#1257 id=1257 data-nosnippet>1257</a>                    });
-<a href=#1258 id=1258 data-nosnippet>1258</a>                }
-<a href=#1259 id=1259 data-nosnippet>1259</a>                <span class="kw">let </span><span class="kw-2">mut </span>function = <span class="macro">json!</span>({
-<a href=#1260 id=1260 data-nosnippet>1260</a>                    <span class="string">"name"</span>: tool.name,
-<a href=#1261 id=1261 data-nosnippet>1261</a>                    <span class="string">"description"</span>: tool.description.clone().unwrap_or_default(),
-<a href=#1262 id=1262 data-nosnippet>1262</a>                    <span class="string">"parameters"</span>: tool.parameters,
-<a href=#1263 id=1263 data-nosnippet>1263</a>                });
-<a href=#1264 id=1264 data-nosnippet>1264</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(strict) = tool.strict {
-<a href=#1265 id=1265 data-nosnippet>1265</a>                    function[<span class="string">"strict"</span>] = Value::Bool(strict);
-<a href=#1266 id=1266 data-nosnippet>1266</a>                }
-<a href=#1267 id=1267 data-nosnippet>1267</a>                <span class="prelude-val">Ok</span>(<span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"function"</span>, <span class="string">"function"</span>: function}))
-<a href=#1268 id=1268 data-nosnippet>1268</a>            })
-<a href=#1269 id=1269 data-nosnippet>1269</a>            .collect::&lt;<span class="prelude-ty">Result</span>&lt;<span class="kw">_</span>&gt;&gt;()<span class="question-mark">?</span>,
-<a href=#1270 id=1270 data-nosnippet>1270</a>    ))
-<a href=#1271 id=1271 data-nosnippet>1271</a>}
-<a href=#1272 id=1272 data-nosnippet>1272</a>
-<a href=#1273 id=1273 data-nosnippet>1273</a><span class="doccomment">/// Encodes normalized tool choice into OpenAI Chat JSON.
-<a href=#1274 id=1274 data-nosnippet>1274</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>encode_openai_tool_choice(choice: <span class="kw-2">&amp;</span>ToolChoice) -&gt; Value {
-<a href=#1275 id=1275 data-nosnippet>1275</a>    <span class="kw">match </span>choice {
-<a href=#1276 id=1276 data-nosnippet>1276</a>        ToolChoice::Auto =&gt; Value::String(<span class="string">"auto"</span>.to_string()),
-<a href=#1277 id=1277 data-nosnippet>1277</a>        ToolChoice::Required =&gt; Value::String(<span class="string">"required"</span>.to_string()),
-<a href=#1278 id=1278 data-nosnippet>1278</a>        ToolChoice::None =&gt; Value::String(<span class="string">"none"</span>.to_string()),
-<a href=#1279 id=1279 data-nosnippet>1279</a>        ToolChoice::Tool { name } =&gt; <span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"function"</span>, <span class="string">"function"</span>: {<span class="string">"name"</span>: name}}),
-<a href=#1280 id=1280 data-nosnippet>1280</a>        ToolChoice::Raw(value) =&gt; value.clone(),
-<a href=#1281 id=1281 data-nosnippet>1281</a>    }
-<a href=#1282 id=1282 data-nosnippet>1282</a>}
-<a href=#1283 id=1283 data-nosnippet>1283</a>
-<a href=#1284 id=1284 data-nosnippet>1284</a><span class="doccomment">/// Normalizes OpenAI usage fields.
-<a href=#1285 id=1285 data-nosnippet>1285</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>decode_openai_usage(value: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Value&gt;) -&gt; Usage {
-<a href=#1286 id=1286 data-nosnippet>1286</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(value) = value.and_then(Value::as_object) <span class="kw">else </span>{
-<a href=#1287 id=1287 data-nosnippet>1287</a>        <span class="kw">return </span>Usage::default();
-<a href=#1288 id=1288 data-nosnippet>1288</a>    };
-<a href=#1289 id=1289 data-nosnippet>1289</a>    <span class="kw">let </span>cached_input_tokens = value
-<a href=#1290 id=1290 data-nosnippet>1290</a>        .get(<span class="string">"prompt_tokens_details"</span>)
-<a href=#1291 id=1291 data-nosnippet>1291</a>        .and_then(|details| details.get(<span class="string">"cached_tokens"</span>))
-<a href=#1292 id=1292 data-nosnippet>1292</a>        .and_then(Value::as_u64);
-<a href=#1293 id=1293 data-nosnippet>1293</a>    <span class="kw">let </span>cache_creation_input_tokens = value
-<a href=#1294 id=1294 data-nosnippet>1294</a>        .get(<span class="string">"prompt_tokens_details"</span>)
-<a href=#1295 id=1295 data-nosnippet>1295</a>        .and_then(|details| {
-<a href=#1296 id=1296 data-nosnippet>1296</a>            details
-<a href=#1297 id=1297 data-nosnippet>1297</a>                .get(<span class="string">"cache_write_tokens"</span>)
-<a href=#1298 id=1298 data-nosnippet>1298</a>                .or_else(|| details.get(<span class="string">"cache_creation_tokens"</span>))
-<a href=#1299 id=1299 data-nosnippet>1299</a>        })
-<a href=#1300 id=1300 data-nosnippet>1300</a>        .and_then(Value::as_u64);
-<a href=#1301 id=1301 data-nosnippet>1301</a>    Usage {
-<a href=#1302 id=1302 data-nosnippet>1302</a>        provider_cost: <span class="kw">crate</span>::codecs::common::provider_cost(value),
-<a href=#1303 id=1303 data-nosnippet>1303</a>        input_tokens: value
-<a href=#1304 id=1304 data-nosnippet>1304</a>            .get(<span class="string">"prompt_tokens"</span>)
-<a href=#1305 id=1305 data-nosnippet>1305</a>            .and_then(Value::as_u64)
-<a href=#1306 id=1306 data-nosnippet>1306</a>            .map(|tokens| {
-<a href=#1307 id=1307 data-nosnippet>1307</a>                tokens
-<a href=#1308 id=1308 data-nosnippet>1308</a>                    .saturating_sub(cached_input_tokens.unwrap_or(<span class="number">0</span>))
-<a href=#1309 id=1309 data-nosnippet>1309</a>                    .saturating_sub(cache_creation_input_tokens.unwrap_or(<span class="number">0</span>))
-<a href=#1310 id=1310 data-nosnippet>1310</a>            }),
-<a href=#1311 id=1311 data-nosnippet>1311</a>        cache: <span class="kw">crate</span>::codecs::common::cache_usage_details(
-<a href=#1312 id=1312 data-nosnippet>1312</a>            value,
-<a href=#1313 id=1313 data-nosnippet>1313</a>            cached_input_tokens,
-<a href=#1314 id=1314 data-nosnippet>1314</a>            cache_creation_input_tokens,
-<a href=#1315 id=1315 data-nosnippet>1315</a>        ),
-<a href=#1316 id=1316 data-nosnippet>1316</a>        output_tokens: value.get(<span class="string">"completion_tokens"</span>).and_then(Value::as_u64),
-<a href=#1317 id=1317 data-nosnippet>1317</a>        total_tokens: value.get(<span class="string">"total_tokens"</span>).and_then(Value::as_u64),
-<a href=#1318 id=1318 data-nosnippet>1318</a>        reasoning_tokens: value
-<a href=#1319 id=1319 data-nosnippet>1319</a>            .get(<span class="string">"completion_tokens_details"</span>)
-<a href=#1320 id=1320 data-nosnippet>1320</a>            .and_then(|details| details.get(<span class="string">"reasoning_tokens"</span>))
-<a href=#1321 id=1321 data-nosnippet>1321</a>            .or_else(|| {
-<a href=#1322 id=1322 data-nosnippet>1322</a>                value
-<a href=#1323 id=1323 data-nosnippet>1323</a>                    .get(<span class="string">"output_tokens_details"</span>)
-<a href=#1324 id=1324 data-nosnippet>1324</a>                    .and_then(|details| details.get(<span class="string">"reasoning_tokens"</span>))
-<a href=#1325 id=1325 data-nosnippet>1325</a>            })
-<a href=#1326 id=1326 data-nosnippet>1326</a>            .and_then(Value::as_u64),
-<a href=#1327 id=1327 data-nosnippet>1327</a>    }
-<a href=#1328 id=1328 data-nosnippet>1328</a>}
-<a href=#1329 id=1329 data-nosnippet>1329</a>
-<a href=#1330 id=1330 data-nosnippet>1330</a><span class="doccomment">/// Encodes normalized usage into OpenAI Chat usage JSON.
-<a href=#1331 id=1331 data-nosnippet>1331</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>encode_openai_usage(usage: <span class="kw-2">&amp;</span>Usage) -&gt; Value {
-<a href=#1332 id=1332 data-nosnippet>1332</a>    <span class="kw">let </span>prompt_tokens = usage.input_tokens.unwrap_or(<span class="number">0</span>)
-<a href=#1333 id=1333 data-nosnippet>1333</a>        + usage.cached_input_tokens().unwrap_or(<span class="number">0</span>)
-<a href=#1334 id=1334 data-nosnippet>1334</a>        + usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>);
-<a href=#1335 id=1335 data-nosnippet>1335</a>    <span class="kw">let </span><span class="kw-2">mut </span>value = <span class="macro">json!</span>({
-<a href=#1336 id=1336 data-nosnippet>1336</a>        <span class="string">"prompt_tokens"</span>: prompt_tokens,
-<a href=#1337 id=1337 data-nosnippet>1337</a>        <span class="string">"completion_tokens"</span>: usage.output_tokens.unwrap_or(<span class="number">0</span>),
-<a href=#1338 id=1338 data-nosnippet>1338</a>        <span class="string">"total_tokens"</span>: usage
-<a href=#1339 id=1339 data-nosnippet>1339</a>            .total_tokens
-<a href=#1340 id=1340 data-nosnippet>1340</a>            .or_else(|| <span class="prelude-val">Some</span>(prompt_tokens + usage.output_tokens.unwrap_or(<span class="number">0</span>)))
-<a href=#1341 id=1341 data-nosnippet>1341</a>            .unwrap_or(<span class="number">0</span>),
-<a href=#1342 id=1342 data-nosnippet>1342</a>    });
-<a href=#1343 id=1343 data-nosnippet>1343</a>    <span class="kw">if </span>usage.cached_input_tokens().is_some() || usage.cache_creation_input_tokens().is_some() {
-<a href=#1344 id=1344 data-nosnippet>1344</a>        value[<span class="string">"prompt_tokens_details"</span>] = <span class="macro">json!</span>({
-<a href=#1345 id=1345 data-nosnippet>1345</a>            <span class="string">"cached_tokens"</span>: usage.cached_input_tokens().unwrap_or(<span class="number">0</span>),
-<a href=#1346 id=1346 data-nosnippet>1346</a>            <span class="string">"cache_write_tokens"</span>: usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>),
-<a href=#1347 id=1347 data-nosnippet>1347</a>        });
-<a href=#1348 id=1348 data-nosnippet>1348</a>    }
-<a href=#1349 id=1349 data-nosnippet>1349</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(reasoning_tokens) = usage.reasoning_tokens {
-<a href=#1350 id=1350 data-nosnippet>1350</a>        value[<span class="string">"completion_tokens_details"</span>] = <span class="macro">json!</span>({
-<a href=#1351 id=1351 data-nosnippet>1351</a>            <span class="string">"reasoning_tokens"</span>: reasoning_tokens,
-<a href=#1352 id=1352 data-nosnippet>1352</a>        });
-<a href=#1353 id=1353 data-nosnippet>1353</a>    }
-<a href=#1354 id=1354 data-nosnippet>1354</a>    <span class="kw">crate</span>::codecs::common::encode_usage_metadata(value, usage)
-<a href=#1355 id=1355 data-nosnippet>1355</a>}
-<a href=#1356 id=1356 data-nosnippet>1356</a>
-<a href=#1357 id=1357 data-nosnippet>1357</a><span class="doccomment">/// Maps OpenAI finish reasons to normalized stop reasons.
-<a href=#1358 id=1358 data-nosnippet>1358</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>map_openai_finish_reason(reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; StopReason {
-<a href=#1359 id=1359 data-nosnippet>1359</a>    <span class="kw">match </span>reason {
-<a href=#1360 id=1360 data-nosnippet>1360</a>        <span class="prelude-val">Some</span>(<span class="string">"length"</span>) =&gt; StopReason::MaxTokens,
-<a href=#1361 id=1361 data-nosnippet>1361</a>        <span class="prelude-val">Some</span>(<span class="string">"tool_calls"</span>) | <span class="prelude-val">Some</span>(<span class="string">"function_call"</span>) =&gt; StopReason::ToolUse,
-<a href=#1362 id=1362 data-nosnippet>1362</a>        <span class="prelude-val">Some</span>(<span class="string">"content_filter"</span>) =&gt; StopReason::ContentFilter,
-<a href=#1363 id=1363 data-nosnippet>1363</a>        <span class="prelude-val">Some</span>(<span class="string">"stop"</span>) | <span class="prelude-val">None </span>=&gt; StopReason::EndTurn,
-<a href=#1364 id=1364 data-nosnippet>1364</a>        <span class="kw">_ </span>=&gt; StopReason::Unknown,
-<a href=#1365 id=1365 data-nosnippet>1365</a>    }
-<a href=#1366 id=1366 data-nosnippet>1366</a>}
-<a href=#1367 id=1367 data-nosnippet>1367</a>
-<a href=#1368 id=1368 data-nosnippet>1368</a><span class="doccomment">/// Maps normalized stop reasons back to OpenAI's vocabulary.
-<a href=#1369 id=1369 data-nosnippet>1369</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>openai_finish_reason(reason: StopReason) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
-<a href=#1370 id=1370 data-nosnippet>1370</a>    <span class="kw">match </span>reason {
-<a href=#1371 id=1371 data-nosnippet>1371</a>        StopReason::MaxTokens =&gt; <span class="string">"length"</span>,
-<a href=#1372 id=1372 data-nosnippet>1372</a>        StopReason::ToolUse =&gt; <span class="string">"tool_calls"</span>,
-<a href=#1373 id=1373 data-nosnippet>1373</a>        StopReason::ContentFilter =&gt; <span class="string">"content_filter"</span>,
-<a href=#1374 id=1374 data-nosnippet>1374</a>        StopReason::EndTurn | StopReason::Unknown | StopReason::Error =&gt; <span class="string">"stop"</span>,
-<a href=#1375 id=1375 data-nosnippet>1375</a>    }
-<a href=#1376 id=1376 data-nosnippet>1376</a>}
+<a href=#1225 id=1225 data-nosnippet>1225</a>    <span class="prelude-val">Some</span>(image_part(WireFormat::OpenAiChat, <span class="kw-2">&amp;</span>url, detail.as_deref()))
+<a href=#1226 id=1226 data-nosnippet>1226</a>}
+<a href=#1227 id=1227 data-nosnippet>1227</a>
+<a href=#1228 id=1228 data-nosnippet>1228</a><span class="kw">fn </span>openai_file_part(source: <span class="kw-2">&amp;</span>FileSource) -&gt; <span class="prelude-ty">Option</span>&lt;Value&gt; {
+<a href=#1229 id=1229 data-nosnippet>1229</a>    <span class="kw">let </span><span class="kw-2">mut </span>part = <span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"file"</span>});
+<a href=#1230 id=1230 data-nosnippet>1230</a>    part[<span class="string">"file"</span>] = Value::Object(file_payload(source)<span class="question-mark">?</span>);
+<a href=#1231 id=1231 data-nosnippet>1231</a>    <span class="prelude-val">Some</span>(part)
+<a href=#1232 id=1232 data-nosnippet>1232</a>}
+<a href=#1233 id=1233 data-nosnippet>1233</a>
+<a href=#1234 id=1234 data-nosnippet>1234</a><span class="doccomment">/// Encodes normalized tool definitions into OpenAI tool JSON.
+<a href=#1235 id=1235 data-nosnippet>1235</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>encode_openai_tools(tools: <span class="kw-2">&amp;</span>[Tool]) -&gt; <span class="prelude-ty">Result</span>&lt;Value&gt; {
+<a href=#1236 id=1236 data-nosnippet>1236</a>    <span class="kw">let </span><span class="kw-2">mut </span>names = std::collections::HashSet::new();
+<a href=#1237 id=1237 data-nosnippet>1237</a>    <span class="prelude-val">Ok</span>(Value::Array(
+<a href=#1238 id=1238 data-nosnippet>1238</a>        tools
+<a href=#1239 id=1239 data-nosnippet>1239</a>            .iter()
+<a href=#1240 id=1240 data-nosnippet>1240</a>            .map(|tool| {
+<a href=#1241 id=1241 data-nosnippet>1241</a>                <span class="kw">let </span>tool = tool.function().ok_or_else(|| {
+<a href=#1242 id=1242 data-nosnippet>1242</a>                    TranslationError::LossyConversion(
+<a href=#1243 id=1243 data-nosnippet>1243</a>                        <span class="string">"MCP and provider tool encoding is not implemented"</span>.into(),
+<a href=#1244 id=1244 data-nosnippet>1244</a>                    )
+<a href=#1245 id=1245 data-nosnippet>1245</a>                })<span class="question-mark">?</span>;
+<a href=#1246 id=1246 data-nosnippet>1246</a>                <span class="kw">if </span>!names.insert(tool.name.as_str()) {
+<a href=#1247 id=1247 data-nosnippet>1247</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(TranslationError::InvalidValue {
+<a href=#1248 id=1248 data-nosnippet>1248</a>                        path: <span class="string">"$.tools"</span>.to_string(),
+<a href=#1249 id=1249 data-nosnippet>1249</a>                        message: <span class="macro">format!</span>(<span class="string">"duplicate tool name: {:?}"</span>, tool.name),
+<a href=#1250 id=1250 data-nosnippet>1250</a>                    });
+<a href=#1251 id=1251 data-nosnippet>1251</a>                }
+<a href=#1252 id=1252 data-nosnippet>1252</a>                <span class="kw">let </span><span class="kw-2">mut </span>function = <span class="macro">json!</span>({
+<a href=#1253 id=1253 data-nosnippet>1253</a>                    <span class="string">"name"</span>: tool.name,
+<a href=#1254 id=1254 data-nosnippet>1254</a>                    <span class="string">"description"</span>: tool.description.clone().unwrap_or_default(),
+<a href=#1255 id=1255 data-nosnippet>1255</a>                    <span class="string">"parameters"</span>: tool.parameters,
+<a href=#1256 id=1256 data-nosnippet>1256</a>                });
+<a href=#1257 id=1257 data-nosnippet>1257</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(strict) = tool.strict {
+<a href=#1258 id=1258 data-nosnippet>1258</a>                    function[<span class="string">"strict"</span>] = Value::Bool(strict);
+<a href=#1259 id=1259 data-nosnippet>1259</a>                }
+<a href=#1260 id=1260 data-nosnippet>1260</a>                <span class="prelude-val">Ok</span>(<span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"function"</span>, <span class="string">"function"</span>: function}))
+<a href=#1261 id=1261 data-nosnippet>1261</a>            })
+<a href=#1262 id=1262 data-nosnippet>1262</a>            .collect::&lt;<span class="prelude-ty">Result</span>&lt;<span class="kw">_</span>&gt;&gt;()<span class="question-mark">?</span>,
+<a href=#1263 id=1263 data-nosnippet>1263</a>    ))
+<a href=#1264 id=1264 data-nosnippet>1264</a>}
+<a href=#1265 id=1265 data-nosnippet>1265</a>
+<a href=#1266 id=1266 data-nosnippet>1266</a><span class="doccomment">/// Encodes normalized tool choice into OpenAI Chat JSON.
+<a href=#1267 id=1267 data-nosnippet>1267</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>encode_openai_tool_choice(choice: <span class="kw-2">&amp;</span>ToolChoice) -&gt; Value {
+<a href=#1268 id=1268 data-nosnippet>1268</a>    <span class="kw">match </span>choice {
+<a href=#1269 id=1269 data-nosnippet>1269</a>        ToolChoice::Auto =&gt; Value::String(<span class="string">"auto"</span>.to_string()),
+<a href=#1270 id=1270 data-nosnippet>1270</a>        ToolChoice::Required =&gt; Value::String(<span class="string">"required"</span>.to_string()),
+<a href=#1271 id=1271 data-nosnippet>1271</a>        ToolChoice::None =&gt; Value::String(<span class="string">"none"</span>.to_string()),
+<a href=#1272 id=1272 data-nosnippet>1272</a>        ToolChoice::Tool { name } =&gt; <span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"function"</span>, <span class="string">"function"</span>: {<span class="string">"name"</span>: name}}),
+<a href=#1273 id=1273 data-nosnippet>1273</a>        ToolChoice::Raw(value) =&gt; value.clone(),
+<a href=#1274 id=1274 data-nosnippet>1274</a>    }
+<a href=#1275 id=1275 data-nosnippet>1275</a>}
+<a href=#1276 id=1276 data-nosnippet>1276</a>
+<a href=#1277 id=1277 data-nosnippet>1277</a><span class="doccomment">/// Normalizes OpenAI usage fields.
+<a href=#1278 id=1278 data-nosnippet>1278</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>decode_openai_usage(value: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Value&gt;) -&gt; Usage {
+<a href=#1279 id=1279 data-nosnippet>1279</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(value) = value.and_then(Value::as_object) <span class="kw">else </span>{
+<a href=#1280 id=1280 data-nosnippet>1280</a>        <span class="kw">return </span>Usage::default();
+<a href=#1281 id=1281 data-nosnippet>1281</a>    };
+<a href=#1282 id=1282 data-nosnippet>1282</a>    <span class="kw">let </span>cached_input_tokens = value
+<a href=#1283 id=1283 data-nosnippet>1283</a>        .get(<span class="string">"prompt_tokens_details"</span>)
+<a href=#1284 id=1284 data-nosnippet>1284</a>        .and_then(|details| details.get(<span class="string">"cached_tokens"</span>))
+<a href=#1285 id=1285 data-nosnippet>1285</a>        .and_then(Value::as_u64);
+<a href=#1286 id=1286 data-nosnippet>1286</a>    <span class="kw">let </span>cache_creation_input_tokens = value
+<a href=#1287 id=1287 data-nosnippet>1287</a>        .get(<span class="string">"prompt_tokens_details"</span>)
+<a href=#1288 id=1288 data-nosnippet>1288</a>        .and_then(|details| {
+<a href=#1289 id=1289 data-nosnippet>1289</a>            details
+<a href=#1290 id=1290 data-nosnippet>1290</a>                .get(<span class="string">"cache_write_tokens"</span>)
+<a href=#1291 id=1291 data-nosnippet>1291</a>                .or_else(|| details.get(<span class="string">"cache_creation_tokens"</span>))
+<a href=#1292 id=1292 data-nosnippet>1292</a>        })
+<a href=#1293 id=1293 data-nosnippet>1293</a>        .and_then(Value::as_u64);
+<a href=#1294 id=1294 data-nosnippet>1294</a>    Usage {
+<a href=#1295 id=1295 data-nosnippet>1295</a>        provider_cost: <span class="kw">crate</span>::codecs::common::provider_cost(value),
+<a href=#1296 id=1296 data-nosnippet>1296</a>        input_tokens: value
+<a href=#1297 id=1297 data-nosnippet>1297</a>            .get(<span class="string">"prompt_tokens"</span>)
+<a href=#1298 id=1298 data-nosnippet>1298</a>            .and_then(Value::as_u64)
+<a href=#1299 id=1299 data-nosnippet>1299</a>            .map(|tokens| {
+<a href=#1300 id=1300 data-nosnippet>1300</a>                tokens
+<a href=#1301 id=1301 data-nosnippet>1301</a>                    .saturating_sub(cached_input_tokens.unwrap_or(<span class="number">0</span>))
+<a href=#1302 id=1302 data-nosnippet>1302</a>                    .saturating_sub(cache_creation_input_tokens.unwrap_or(<span class="number">0</span>))
+<a href=#1303 id=1303 data-nosnippet>1303</a>            }),
+<a href=#1304 id=1304 data-nosnippet>1304</a>        cache: <span class="kw">crate</span>::codecs::common::cache_usage_details(
+<a href=#1305 id=1305 data-nosnippet>1305</a>            value,
+<a href=#1306 id=1306 data-nosnippet>1306</a>            cached_input_tokens,
+<a href=#1307 id=1307 data-nosnippet>1307</a>            cache_creation_input_tokens,
+<a href=#1308 id=1308 data-nosnippet>1308</a>        ),
+<a href=#1309 id=1309 data-nosnippet>1309</a>        output_tokens: value.get(<span class="string">"completion_tokens"</span>).and_then(Value::as_u64),
+<a href=#1310 id=1310 data-nosnippet>1310</a>        total_tokens: value.get(<span class="string">"total_tokens"</span>).and_then(Value::as_u64),
+<a href=#1311 id=1311 data-nosnippet>1311</a>        reasoning_tokens: value
+<a href=#1312 id=1312 data-nosnippet>1312</a>            .get(<span class="string">"completion_tokens_details"</span>)
+<a href=#1313 id=1313 data-nosnippet>1313</a>            .and_then(|details| details.get(<span class="string">"reasoning_tokens"</span>))
+<a href=#1314 id=1314 data-nosnippet>1314</a>            .or_else(|| {
+<a href=#1315 id=1315 data-nosnippet>1315</a>                value
+<a href=#1316 id=1316 data-nosnippet>1316</a>                    .get(<span class="string">"output_tokens_details"</span>)
+<a href=#1317 id=1317 data-nosnippet>1317</a>                    .and_then(|details| details.get(<span class="string">"reasoning_tokens"</span>))
+<a href=#1318 id=1318 data-nosnippet>1318</a>            })
+<a href=#1319 id=1319 data-nosnippet>1319</a>            .and_then(Value::as_u64),
+<a href=#1320 id=1320 data-nosnippet>1320</a>    }
+<a href=#1321 id=1321 data-nosnippet>1321</a>}
+<a href=#1322 id=1322 data-nosnippet>1322</a>
+<a href=#1323 id=1323 data-nosnippet>1323</a><span class="doccomment">/// Encodes normalized usage into OpenAI Chat usage JSON.
+<a href=#1324 id=1324 data-nosnippet>1324</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>encode_openai_usage(usage: <span class="kw-2">&amp;</span>Usage) -&gt; Value {
+<a href=#1325 id=1325 data-nosnippet>1325</a>    <span class="kw">let </span>prompt_tokens = usage.input_tokens.unwrap_or(<span class="number">0</span>)
+<a href=#1326 id=1326 data-nosnippet>1326</a>        + usage.cached_input_tokens().unwrap_or(<span class="number">0</span>)
+<a href=#1327 id=1327 data-nosnippet>1327</a>        + usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>);
+<a href=#1328 id=1328 data-nosnippet>1328</a>    <span class="kw">let </span><span class="kw-2">mut </span>value = <span class="macro">json!</span>({
+<a href=#1329 id=1329 data-nosnippet>1329</a>        <span class="string">"prompt_tokens"</span>: prompt_tokens,
+<a href=#1330 id=1330 data-nosnippet>1330</a>        <span class="string">"completion_tokens"</span>: usage.output_tokens.unwrap_or(<span class="number">0</span>),
+<a href=#1331 id=1331 data-nosnippet>1331</a>        <span class="string">"total_tokens"</span>: usage
+<a href=#1332 id=1332 data-nosnippet>1332</a>            .total_tokens
+<a href=#1333 id=1333 data-nosnippet>1333</a>            .or_else(|| <span class="prelude-val">Some</span>(prompt_tokens + usage.output_tokens.unwrap_or(<span class="number">0</span>)))
+<a href=#1334 id=1334 data-nosnippet>1334</a>            .unwrap_or(<span class="number">0</span>),
+<a href=#1335 id=1335 data-nosnippet>1335</a>    });
+<a href=#1336 id=1336 data-nosnippet>1336</a>    <span class="kw">if </span>usage.cached_input_tokens().is_some() || usage.cache_creation_input_tokens().is_some() {
+<a href=#1337 id=1337 data-nosnippet>1337</a>        value[<span class="string">"prompt_tokens_details"</span>] = <span class="macro">json!</span>({
+<a href=#1338 id=1338 data-nosnippet>1338</a>            <span class="string">"cached_tokens"</span>: usage.cached_input_tokens().unwrap_or(<span class="number">0</span>),
+<a href=#1339 id=1339 data-nosnippet>1339</a>            <span class="string">"cache_write_tokens"</span>: usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>),
+<a href=#1340 id=1340 data-nosnippet>1340</a>        });
+<a href=#1341 id=1341 data-nosnippet>1341</a>    }
+<a href=#1342 id=1342 data-nosnippet>1342</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(reasoning_tokens) = usage.reasoning_tokens {
+<a href=#1343 id=1343 data-nosnippet>1343</a>        value[<span class="string">"completion_tokens_details"</span>] = <span class="macro">json!</span>({
+<a href=#1344 id=1344 data-nosnippet>1344</a>            <span class="string">"reasoning_tokens"</span>: reasoning_tokens,
+<a href=#1345 id=1345 data-nosnippet>1345</a>        });
+<a href=#1346 id=1346 data-nosnippet>1346</a>    }
+<a href=#1347 id=1347 data-nosnippet>1347</a>    <span class="kw">crate</span>::codecs::common::encode_usage_metadata(value, usage)
+<a href=#1348 id=1348 data-nosnippet>1348</a>}
+<a href=#1349 id=1349 data-nosnippet>1349</a>
+<a href=#1350 id=1350 data-nosnippet>1350</a><span class="doccomment">/// Maps OpenAI finish reasons to normalized stop reasons.
+<a href=#1351 id=1351 data-nosnippet>1351</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>map_openai_finish_reason(reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; StopReason {
+<a href=#1352 id=1352 data-nosnippet>1352</a>    <span class="kw">match </span>reason {
+<a href=#1353 id=1353 data-nosnippet>1353</a>        <span class="prelude-val">Some</span>(<span class="string">"length"</span>) =&gt; StopReason::MaxTokens,
+<a href=#1354 id=1354 data-nosnippet>1354</a>        <span class="prelude-val">Some</span>(<span class="string">"tool_calls"</span>) | <span class="prelude-val">Some</span>(<span class="string">"function_call"</span>) =&gt; StopReason::ToolUse,
+<a href=#1355 id=1355 data-nosnippet>1355</a>        <span class="prelude-val">Some</span>(<span class="string">"content_filter"</span>) =&gt; StopReason::ContentFilter,
+<a href=#1356 id=1356 data-nosnippet>1356</a>        <span class="prelude-val">Some</span>(<span class="string">"stop"</span>) | <span class="prelude-val">None </span>=&gt; StopReason::EndTurn,
+<a href=#1357 id=1357 data-nosnippet>1357</a>        <span class="kw">_ </span>=&gt; StopReason::Unknown,
+<a href=#1358 id=1358 data-nosnippet>1358</a>    }
+<a href=#1359 id=1359 data-nosnippet>1359</a>}
+<a href=#1360 id=1360 data-nosnippet>1360</a>
+<a href=#1361 id=1361 data-nosnippet>1361</a><span class="doccomment">/// Maps normalized stop reasons back to OpenAI's vocabulary.
+<a href=#1362 id=1362 data-nosnippet>1362</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>openai_finish_reason(reason: StopReason) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#1363 id=1363 data-nosnippet>1363</a>    <span class="kw">match </span>reason {
+<a href=#1364 id=1364 data-nosnippet>1364</a>        StopReason::MaxTokens =&gt; <span class="string">"length"</span>,
+<a href=#1365 id=1365 data-nosnippet>1365</a>        StopReason::ToolUse =&gt; <span class="string">"tool_calls"</span>,
+<a href=#1366 id=1366 data-nosnippet>1366</a>        StopReason::ContentFilter =&gt; <span class="string">"content_filter"</span>,
+<a href=#1367 id=1367 data-nosnippet>1367</a>        StopReason::EndTurn | StopReason::Unknown | StopReason::Error =&gt; <span class="string">"stop"</span>,
+<a href=#1368 id=1368 data-nosnippet>1368</a>    }
+<a href=#1369 id=1369 data-nosnippet>1369</a>}
 </code></pre></div></section></main></body></html>
