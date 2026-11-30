@@ -1024,7 +1024,7 @@ fn forward_metadata_headers(
         } else {
             is_allowed_metadata_header(name.as_str())
         };
-        if is_allowed && !is_non_forwardable_header(name.as_str(), headers) {
+        if is_allowed && is_forwardable_header(name.as_str(), headers) {
             forwarded.append(name, value.clone());
         }
     }
@@ -1434,11 +1434,11 @@ fn is_allowed_metadata_header(name: &str) -> bool {
         .any(|allowed| name.eq_ignore_ascii_case(allowed))
 }
 
-fn is_non_forwardable_header(name: &str, headers: &HeaderMap) -> bool {
-    NON_FORWARDABLE_HEADERS
+fn is_forwardable_header(name: &str, headers: &HeaderMap) -> bool {
+    !NON_FORWARDABLE_HEADERS
         .iter()
         .any(|blocked| name.eq_ignore_ascii_case(blocked))
-        || headers.get_all("connection").iter().any(|value| {
+        && !headers.get_all("connection").iter().any(|value| {
             value
                 .as_bytes()
                 .split(|byte| *byte == b',')
@@ -1459,7 +1459,7 @@ fn redact_forwarded_headers(
         return body;
     };
     for (name, value) in headers {
-        if is_non_forwardable_header(name.as_str(), headers) {
+        if !is_forwardable_header(name.as_str(), headers) {
             continue;
         }
         let Ok(value) = value.to_str() else {
