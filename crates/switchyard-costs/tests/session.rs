@@ -4,8 +4,8 @@
 use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
 use switchyard_costs::session::{
-    CostSource, Metadata, ModelCallEvent, RecordedCost, SessionCall, SessionState, ToolCall, Usage,
-    capture_ir_snapshot,
+    CostSource, Metadata, ModelCallEvent, RecordedCost, SessionCall, SessionState, ToolCall,
+    TrajectoryIr, Usage, capture_ir_snapshot,
 };
 use switchyard_protocol::{
     LlmResponse, Request, Response, slice_to_header_map, text_request, text_response,
@@ -21,21 +21,6 @@ fn observed(model: &str) -> ModelCallEvent {
             ..Usage::default()
         }),
     }
-}
-
-fn arrival_ir(after_model_call_index: usize) -> serde_json::Value {
-    json!({
-        "after_model_call_index": after_model_call_index,
-        "artifact_state": {
-            "coverage": "trace_observed", "filesystem_reconstructed": false,
-            "observed_targets": [], "verification_history": [], "changes": [],
-            "diff_observations": [], "edit_requests": [], "representation": "observed"
-        },
-        "execution_state": {
-            "issued_tool_calls": [], "result_updates": [], "latest_result_state": null,
-            "pending_tool_calls": [], "has_new_result": false
-        }
-    })
 }
 
 #[test]
@@ -66,16 +51,13 @@ fn each_external_call_appends_once_even_when_header_ids_repeat() {
         }),
         upstream_headers: Default::default(),
     };
-    let mut ir = arrival_ir(1);
-    ir["execution_state"]["pending_tool_calls"] = json!([{"tool_call_id": "t1",
-        "owner_model_call_index": 1, "operations": []}]);
     let mut first_call = SessionCall::new(observed("a"));
     assert_eq!(first_call.call_index(), None);
     first_call.request_metadata = request.metadata.clone();
     first_call.response_metadata = response.metadata;
     first_call.trajectory_ir = Some(capture_ir_snapshot(&request.llm_request, |messages| {
         assert_eq!(messages, request.llm_request.messages);
-        serde_json::from_value(ir.clone()).unwrap()
+        TrajectoryIr {}
     }));
     let first_call = state.append_call(first_call).unwrap();
     assert_eq!(first_call.call_index(), Some(0));
@@ -89,13 +71,6 @@ fn each_external_call_appends_once_even_when_header_ids_repeat() {
     outcome.is_success = false;
     let mut next_call = SessionCall::new(outcome);
     next_call.request_metadata = request.metadata;
-    next_call.trajectory_ir = Some(capture_ir_snapshot(&request.llm_request, |_| {
-        let mut ir = arrival_ir(2);
-        ir["execution_state"]["result_updates"] =
-            json!([{"tool_call_id": "t1", "owner_model_call_index": 1}]);
-        ir["execution_state"]["has_new_result"] = json!(true);
-        serde_json::from_value(ir).unwrap()
-    }));
     let second = state.append_call(next_call).unwrap();
     assert_eq!(second.call_index(), Some(1));
     assert!(second.response_metadata.is_none());
@@ -107,12 +82,11 @@ fn each_external_call_appends_once_even_when_header_ids_repeat() {
     assert_eq!(calls.len(), 2);
     let first = &calls[0];
     let second = &calls[1];
-    assert_eq!(serde_json::to_value(&first.trajectory_ir).unwrap(), ir);
-    let snapshot = second.trajectory_ir.as_ref().unwrap();
-    assert_eq!(snapshot.after_model_call_index, 2);
-    let execution = &snapshot.execution_state;
-    assert!(execution.pending_tool_calls.is_empty());
-    assert_eq!(execution.result_updates[0]["tool_call_id"], "t1");
+    assert_eq!(
+        serde_json::to_value(&first.trajectory_ir).unwrap(),
+        json!({})
+    );
+    assert!(second.trajectory_ir.is_none());
     assert_eq!(second.outcome.selected_model, "b");
     assert_eq!(
         second.outcome.usage.as_ref().unwrap().input_tokens,
