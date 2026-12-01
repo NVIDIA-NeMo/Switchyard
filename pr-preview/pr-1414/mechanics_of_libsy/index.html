@@ -392,6 +392,8 @@
       
         
       
+        
+      
     
     
     
@@ -825,6 +827,95 @@
     
   
     NeMo Relay
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+      
+        
+      
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_3_5" id="__nav_3_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model Providers
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_3_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Model Providers
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../recipes/oci_generative_ai/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OCI Generative AI
   
 
     
@@ -2904,7 +2995,7 @@ Only calls requested concurrently by the algorithm can overlap. The returned
 <code>outcome</code> is handled as shown in <a href="#stepdone"><code>Step::Done</code></a>.</p>
 <p>For a ready-made version, see
 <a href="https://nvidia-nemo.github.io/Switchyard/rust/switchyard_libsy/fn.drive.html"><code>libsy::drive</code></a>
-and its <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3d891a1a62238dbb6035288a93f22f7a18b15e15/crates/libsy/src/core/algorithm.rs#L593">reference execution loop</a>.</p>
+and its <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e68c50df52d4e8af968a928584606f958e07b628/crates/libsy/src/core/algorithm.rs#L593">reference execution loop</a>.</p>
 <p>If the algorithm stops waiting, <code>respond</code> drops that call's work future. The
 explicit drops stop the remaining handlers and abort the algorithm task. Returning
 an error or cancelling the enclosing future also drops these local values. Your

@@ -390,6 +390,8 @@
       
         
       
+        
+      
     
     
     
@@ -691,6 +693,95 @@
     
   
     NeMo Relay
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+      
+        
+      
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_3_5" id="__nav_3_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model Providers
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_3_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Model Providers
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../recipes/oci_generative_ai/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OCI Generative AI
   
 
     
@@ -2742,7 +2833,7 @@ it with <code>type = "llm_classifier"</code> and <code>mode = "capability"</code
 <a href="#custom-multi-target-routing">custom routing</a> across two or more targets, and
 <a href="#direct-selection">direct selection</a> by an external decision service.</p>
 <p>For a task-level decision-model example with detailed instructions, see the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3d891a1a62238dbb6035288a93f22f7a18b15e15/benchmark/routing-profiles/tb21-jev-opus-glm.toml">Jev routing profile</a>.</p>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e68c50df52d4e8af968a928584606f958e07b628/benchmark/routing-profiles/tb21-jev-opus-glm.toml">Jev routing profile</a>.</p>
 <h2 id="configure-a-classifier-route">Configure a classifier route<a class="headerlink" href="#configure-a-classifier-route" title="Permanent link">&para;</a></h2>
 <p>This example uses the packaged classifier prompt as intended: it estimates
 whether the weak target can complete the task, and keeps the first routing
@@ -2834,7 +2925,7 @@ for reasoning models. Other model/provider pairs may work with reasoning enabled
 or use a different control. Verify the judge response shape before deployment.
 If reasoning remains enabled, set <code>max_output_tokens</code> high enough for both the
 reasoning and final JSON. A truncated verdict has the same fail-open result. See
-the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3d891a1a62238dbb6035288a93f22f7a18b15e15/crates/switchyard-server/CONFIGURATION.md#add-an-llm-client-and-target">target-level <code>extra_body</code> reference</a>
+the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e68c50df52d4e8af968a928584606f958e07b628/crates/switchyard-server/CONFIGURATION.md#add-an-llm-client-and-target">target-level <code>extra_body</code> reference</a>
 for the server merge behavior.</p>
 <h2 id="tuning-options">Tuning options<a class="headerlink" href="#tuning-options" title="Permanent link">&para;</a></h2>
 <table>
@@ -2925,7 +3016,7 @@ configure its target:</p>
 </span></code></pre></div>
 <p>For a vision judge, the same table can resize images or extract video frames.
 Its <code>max_images</code> also counts the frames requested by <code>video_max_frames</code>. See the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3d891a1a62238dbb6035288a93f22f7a18b15e15/crates/libsy-llm-client/MEDIA.md">media settings</a> for a judge/answer example.</p>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e68c50df52d4e8af968a928584606f958e07b628/crates/libsy-llm-client/MEDIA.md">media settings</a> for a judge/answer example.</p>
 <p>Use <code>classify_trigger = "every_request"</code> for independent image requests. The
 optional message-hash affinity key uses only text, so identical questions about
 different images must not share that key.</p>
@@ -3010,7 +3101,7 @@ order and is not a completion destination.</p>
 that target's configured retries, a failure follows the route's <code>fail_open</code>
 policy; the host does not try the next judge. A custom host can implement ordered
 judge fallback when serving <code>CallModel</code>. This is separate from the answering-group
-fallback above. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3d891a1a62238dbb6035288a93f22f7a18b15e15/crates/libsy-llm-client/README.md#headers--auth">native execution policy</a>.</p>
+fallback above. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e68c50df52d4e8af968a928584606f958e07b628/crates/libsy-llm-client/README.md#headers--auth">native execution policy</a>.</p>
 <p><code>capable</code> and <code>efficient</code> are reserved names. Use them when you want a group to
 carry the tier meaning the stage and composite routers give it; otherwise any
 name works.</p>

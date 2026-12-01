@@ -542,7 +542,7 @@
 <a href=#542 id=542 data-nosnippet>542</a>                <span class="string">"video/webm"</span>,
 <a href=#543 id=543 data-nosnippet>543</a>            ),
 <a href=#544 id=544 data-nosnippet>544</a>            (
-<a href=#545 id=545 data-nosnippet>545</a>                <span class="macro">json!</span>({<span class="string">"type"</span>:<span class="string">"file"</span>,<span class="string">"file"</span>:{<span class="string">"file_id"</span>:<span class="string">"https://example.com/a.webm"</span>,<span class="string">"format"</span>:<span class="string">"video/webm"</span>}}),
+<a href=#545 id=545 data-nosnippet>545</a>                <span class="macro">json!</span>({<span class="string">"type"</span>:<span class="string">"file"</span>,<span class="string">"file"</span>:{<span class="string">"file_data"</span>:<span class="string">"https://example.com/a.webm"</span>,<span class="string">"format"</span>:<span class="string">"video/webm"</span>}}),
 <a href=#546 id=546 data-nosnippet>546</a>                <span class="string">"https://example.com/a.webm"</span>,
 <a href=#547 id=547 data-nosnippet>547</a>                <span class="string">"video/webm"</span>,
 <a href=#548 id=548 data-nosnippet>548</a>            ),
@@ -563,80 +563,81 @@
 <a href=#563 id=563 data-nosnippet>563</a>                .<span class="kw">await
 <a href=#564 id=564 data-nosnippet>564</a>                </span>.unwrap();
 <a href=#565 id=565 data-nosnippet>565</a>                <span class="kw">let </span>item = <span class="kw-2">&amp;</span>body[<span class="string">"messages"</span>][<span class="number">0</span>][<span class="string">"content"</span>][<span class="number">0</span>];
-<a href=#566 id=566 data-nosnippet>566</a>                <span class="kw">if </span>video == VideoMode::VideoUrl {
-<a href=#567 id=567 data-nosnippet>567</a>                    <span class="macro">assert_eq!</span>(item[<span class="string">"video_url"</span>][<span class="string">"url"</span>], url);
-<a href=#568 id=568 data-nosnippet>568</a>                } <span class="kw">else </span>{
-<a href=#569 id=569 data-nosnippet>569</a>                    <span class="kw">let </span>key = <span class="kw">if </span>url.starts_with(<span class="string">"data:"</span>) {
-<a href=#570 id=570 data-nosnippet>570</a>                        <span class="string">"file_data"
-<a href=#571 id=571 data-nosnippet>571</a>                    </span>} <span class="kw">else </span>{
-<a href=#572 id=572 data-nosnippet>572</a>                        <span class="string">"file_id"
-<a href=#573 id=573 data-nosnippet>573</a>                    </span>};
-<a href=#574 id=574 data-nosnippet>574</a>                    <span class="macro">assert_eq!</span>(item[<span class="string">"file"</span>][key], url);
-<a href=#575 id=575 data-nosnippet>575</a>                    <span class="macro">assert_eq!</span>(item[<span class="string">"file"</span>][<span class="string">"format"</span>], mime);
-<a href=#576 id=576 data-nosnippet>576</a>                }
-<a href=#577 id=577 data-nosnippet>577</a>                <span class="comment">// A block already in the target shape keeps its extra options.
-<a href=#578 id=578 data-nosnippet>578</a>                </span><span class="kw">if </span>item[<span class="string">"type"</span>] == block[<span class="string">"type"</span>] {
-<a href=#579 id=579 data-nosnippet>579</a>                    <span class="macro">assert_eq!</span>(body, original);
-<a href=#580 id=580 data-nosnippet>580</a>                }
-<a href=#581 id=581 data-nosnippet>581</a>            }
-<a href=#582 id=582 data-nosnippet>582</a>        }
-<a href=#583 id=583 data-nosnippet>583</a>    }
-<a href=#584 id=584 data-nosnippet>584</a>
-<a href=#585 id=585 data-nosnippet>585</a>    <span class="attr">#[tokio::test]
-<a href=#586 id=586 data-nosnippet>586</a>    </span><span class="kw">async fn </span>image_limit_counts_video_frames_before_fetching() {
-<a href=#587 id=587 data-nosnippet>587</a>        <span class="kw">let </span>original = <span class="macro">json!</span>({<span class="string">"messages"</span>:[{<span class="string">"role"</span>:<span class="string">"user"</span>,<span class="string">"content"</span>:[
-<a href=#588 id=588 data-nosnippet>588</a>            {<span class="string">"type"</span>:<span class="string">"image_url"</span>,<span class="string">"image_url"</span>:{<span class="string">"url"</span>:<span class="string">"https://127.0.0.1/image"</span>}},
-<a href=#589 id=589 data-nosnippet>589</a>            {<span class="string">"type"</span>:<span class="string">"video_url"</span>,<span class="string">"video_url"</span>:{<span class="string">"url"</span>:<span class="string">"https://127.0.0.1/video"</span>}}
-<a href=#590 id=590 data-nosnippet>590</a>        ]}]});
-<a href=#591 id=591 data-nosnippet>591</a>        <span class="kw">let </span><span class="kw-2">mut </span>body = original.clone();
-<a href=#592 id=592 data-nosnippet>592</a>        <span class="kw">let </span>result = processor(MediaConfig {
-<a href=#593 id=593 data-nosnippet>593</a>            max_images: <span class="prelude-val">Some</span>(<span class="number">3</span>),
-<a href=#594 id=594 data-nosnippet>594</a>            video: VideoMode::Frames,
-<a href=#595 id=595 data-nosnippet>595</a>            video_max_frames: <span class="number">3</span>,
-<a href=#596 id=596 data-nosnippet>596</a>            ..Default::default()
-<a href=#597 id=597 data-nosnippet>597</a>        })
-<a href=#598 id=598 data-nosnippet>598</a>        .prepare(<span class="kw-2">&amp;mut </span>body, WireFormat::OpenAiChat)
-<a href=#599 id=599 data-nosnippet>599</a>        .<span class="kw">await</span>;
-<a href=#600 id=600 data-nosnippet>600</a>        <span class="macro">assert!</span>(
-<a href=#601 id=601 data-nosnippet>601</a>            <span class="macro">matches!</span>(result, <span class="prelude-val">Err</span>(MediaError::Invalid(message)) <span class="kw">if </span>message.contains(<span class="string">"max_images"</span>))
-<a href=#602 id=602 data-nosnippet>602</a>        );
-<a href=#603 id=603 data-nosnippet>603</a>        <span class="macro">assert_eq!</span>(body, original);
-<a href=#604 id=604 data-nosnippet>604</a>    }
-<a href=#605 id=605 data-nosnippet>605</a>
-<a href=#606 id=606 data-nosnippet>606</a>    <span class="attr">#[tokio::test]
-<a href=#607 id=607 data-nosnippet>607</a>    </span><span class="kw">async fn </span>preparation_timeout_recovers_after_slots_are_released() {
-<a href=#608 id=608 data-nosnippet>608</a>        <span class="kw">let </span>slots = Arc::new(Semaphore::new(<span class="number">2</span>));
-<a href=#609 id=609 data-nosnippet>609</a>        <span class="kw">let </span>busy_target = MediaProcessor::new(MediaConfig::default(), slots.clone()).unwrap();
-<a href=#610 id=610 data-nosnippet>610</a>        <span class="kw">let </span>permits = busy_target
-<a href=#611 id=611 data-nosnippet>611</a>            .slots
-<a href=#612 id=612 data-nosnippet>612</a>            .clone()
-<a href=#613 id=613 data-nosnippet>613</a>            .acquire_many_owned(<span class="number">2</span>)
-<a href=#614 id=614 data-nosnippet>614</a>            .<span class="kw">await
-<a href=#615 id=615 data-nosnippet>615</a>            </span>.unwrap();
-<a href=#616 id=616 data-nosnippet>616</a>        <span class="kw">let </span><span class="kw-2">mut </span>waiting_target = MediaProcessor::new(
-<a href=#617 id=617 data-nosnippet>617</a>            MediaConfig {
-<a href=#618 id=618 data-nosnippet>618</a>                image_max_edge: <span class="prelude-val">Some</span>(<span class="number">20</span>),
-<a href=#619 id=619 data-nosnippet>619</a>                timeout_ms: <span class="number">5</span>,
-<a href=#620 id=620 data-nosnippet>620</a>                ..Default::default()
-<a href=#621 id=621 data-nosnippet>621</a>            },
-<a href=#622 id=622 data-nosnippet>622</a>            slots.clone(),
-<a href=#623 id=623 data-nosnippet>623</a>        )
-<a href=#624 id=624 data-nosnippet>624</a>        .unwrap();
-<a href=#625 id=625 data-nosnippet>625</a>        <span class="kw">let </span><span class="kw-2">mut </span>body = <span class="macro">json!</span>({<span class="string">"input"</span>:[{<span class="string">"role"</span>:<span class="string">"user"</span>,<span class="string">"content"</span>:[image_part(WireFormat::OpenAiResponses, <span class="kw-2">&amp;</span>still_image(), <span class="prelude-val">None</span>)]}]});
-<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span><span class="kw-2">mut </span>original = body.clone();
-<a href=#627 id=627 data-nosnippet>627</a>        <span class="kw">let </span>result = waiting_target
-<a href=#628 id=628 data-nosnippet>628</a>            .prepare(<span class="kw-2">&amp;mut </span>body, WireFormat::OpenAiResponses)
-<a href=#629 id=629 data-nosnippet>629</a>            .<span class="kw">await</span>;
-<a href=#630 id=630 data-nosnippet>630</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(result, <span class="prelude-val">Err</span>(MediaError::Timeout)));
-<a href=#631 id=631 data-nosnippet>631</a>        <span class="macro">assert_eq!</span>(slots.available_permits(), <span class="number">0</span>);
-<a href=#632 id=632 data-nosnippet>632</a>        drop(permits);
-<a href=#633 id=633 data-nosnippet>633</a>        <span class="comment">// A timed-out waiter must not consume a slot needed by the next request.
-<a href=#634 id=634 data-nosnippet>634</a>        </span>waiting_target.config.timeout_ms = <span class="number">5_000</span>;
-<a href=#635 id=635 data-nosnippet>635</a>        waiting_target
-<a href=#636 id=636 data-nosnippet>636</a>            .prepare(<span class="kw-2">&amp;mut </span>original, WireFormat::OpenAiResponses)
-<a href=#637 id=637 data-nosnippet>637</a>            .<span class="kw">await
-<a href=#638 id=638 data-nosnippet>638</a>            </span>.unwrap();
-<a href=#639 id=639 data-nosnippet>639</a>        <span class="macro">assert_eq!</span>(slots.available_permits(), <span class="number">2</span>);
-<a href=#640 id=640 data-nosnippet>640</a>    }
-<a href=#641 id=641 data-nosnippet>641</a>}
+<a href=#566 id=566 data-nosnippet>566</a>                <span class="comment">// A block already in the target shape keeps its extra options.
+<a href=#567 id=567 data-nosnippet>567</a>                </span><span class="kw">if </span>item[<span class="string">"type"</span>] == block[<span class="string">"type"</span>] {
+<a href=#568 id=568 data-nosnippet>568</a>                    <span class="macro">assert_eq!</span>(body, original);
+<a href=#569 id=569 data-nosnippet>569</a>                    <span class="kw">continue</span>;
+<a href=#570 id=570 data-nosnippet>570</a>                }
+<a href=#571 id=571 data-nosnippet>571</a>                <span class="kw">if </span>video == VideoMode::VideoUrl {
+<a href=#572 id=572 data-nosnippet>572</a>                    <span class="macro">assert_eq!</span>(item[<span class="string">"video_url"</span>][<span class="string">"url"</span>], url);
+<a href=#573 id=573 data-nosnippet>573</a>                } <span class="kw">else </span>{
+<a href=#574 id=574 data-nosnippet>574</a>                    <span class="kw">let </span>key = <span class="kw">if </span>url.starts_with(<span class="string">"data:"</span>) {
+<a href=#575 id=575 data-nosnippet>575</a>                        <span class="string">"file_data"
+<a href=#576 id=576 data-nosnippet>576</a>                    </span>} <span class="kw">else </span>{
+<a href=#577 id=577 data-nosnippet>577</a>                        <span class="string">"file_id"
+<a href=#578 id=578 data-nosnippet>578</a>                    </span>};
+<a href=#579 id=579 data-nosnippet>579</a>                    <span class="macro">assert_eq!</span>(item[<span class="string">"file"</span>][key], url);
+<a href=#580 id=580 data-nosnippet>580</a>                    <span class="macro">assert_eq!</span>(item[<span class="string">"file"</span>][<span class="string">"format"</span>], mime);
+<a href=#581 id=581 data-nosnippet>581</a>                }
+<a href=#582 id=582 data-nosnippet>582</a>            }
+<a href=#583 id=583 data-nosnippet>583</a>        }
+<a href=#584 id=584 data-nosnippet>584</a>    }
+<a href=#585 id=585 data-nosnippet>585</a>
+<a href=#586 id=586 data-nosnippet>586</a>    <span class="attr">#[tokio::test]
+<a href=#587 id=587 data-nosnippet>587</a>    </span><span class="kw">async fn </span>image_limit_counts_video_frames_before_fetching() {
+<a href=#588 id=588 data-nosnippet>588</a>        <span class="kw">let </span>original = <span class="macro">json!</span>({<span class="string">"messages"</span>:[{<span class="string">"role"</span>:<span class="string">"user"</span>,<span class="string">"content"</span>:[
+<a href=#589 id=589 data-nosnippet>589</a>            {<span class="string">"type"</span>:<span class="string">"image_url"</span>,<span class="string">"image_url"</span>:{<span class="string">"url"</span>:<span class="string">"https://127.0.0.1/image"</span>}},
+<a href=#590 id=590 data-nosnippet>590</a>            {<span class="string">"type"</span>:<span class="string">"video_url"</span>,<span class="string">"video_url"</span>:{<span class="string">"url"</span>:<span class="string">"https://127.0.0.1/video"</span>}}
+<a href=#591 id=591 data-nosnippet>591</a>        ]}]});
+<a href=#592 id=592 data-nosnippet>592</a>        <span class="kw">let </span><span class="kw-2">mut </span>body = original.clone();
+<a href=#593 id=593 data-nosnippet>593</a>        <span class="kw">let </span>result = processor(MediaConfig {
+<a href=#594 id=594 data-nosnippet>594</a>            max_images: <span class="prelude-val">Some</span>(<span class="number">3</span>),
+<a href=#595 id=595 data-nosnippet>595</a>            video: VideoMode::Frames,
+<a href=#596 id=596 data-nosnippet>596</a>            video_max_frames: <span class="number">3</span>,
+<a href=#597 id=597 data-nosnippet>597</a>            ..Default::default()
+<a href=#598 id=598 data-nosnippet>598</a>        })
+<a href=#599 id=599 data-nosnippet>599</a>        .prepare(<span class="kw-2">&amp;mut </span>body, WireFormat::OpenAiChat)
+<a href=#600 id=600 data-nosnippet>600</a>        .<span class="kw">await</span>;
+<a href=#601 id=601 data-nosnippet>601</a>        <span class="macro">assert!</span>(
+<a href=#602 id=602 data-nosnippet>602</a>            <span class="macro">matches!</span>(result, <span class="prelude-val">Err</span>(MediaError::Invalid(message)) <span class="kw">if </span>message.contains(<span class="string">"max_images"</span>))
+<a href=#603 id=603 data-nosnippet>603</a>        );
+<a href=#604 id=604 data-nosnippet>604</a>        <span class="macro">assert_eq!</span>(body, original);
+<a href=#605 id=605 data-nosnippet>605</a>    }
+<a href=#606 id=606 data-nosnippet>606</a>
+<a href=#607 id=607 data-nosnippet>607</a>    <span class="attr">#[tokio::test]
+<a href=#608 id=608 data-nosnippet>608</a>    </span><span class="kw">async fn </span>preparation_timeout_recovers_after_slots_are_released() {
+<a href=#609 id=609 data-nosnippet>609</a>        <span class="kw">let </span>slots = Arc::new(Semaphore::new(<span class="number">2</span>));
+<a href=#610 id=610 data-nosnippet>610</a>        <span class="kw">let </span>busy_target = MediaProcessor::new(MediaConfig::default(), slots.clone()).unwrap();
+<a href=#611 id=611 data-nosnippet>611</a>        <span class="kw">let </span>permits = busy_target
+<a href=#612 id=612 data-nosnippet>612</a>            .slots
+<a href=#613 id=613 data-nosnippet>613</a>            .clone()
+<a href=#614 id=614 data-nosnippet>614</a>            .acquire_many_owned(<span class="number">2</span>)
+<a href=#615 id=615 data-nosnippet>615</a>            .<span class="kw">await
+<a href=#616 id=616 data-nosnippet>616</a>            </span>.unwrap();
+<a href=#617 id=617 data-nosnippet>617</a>        <span class="kw">let </span><span class="kw-2">mut </span>waiting_target = MediaProcessor::new(
+<a href=#618 id=618 data-nosnippet>618</a>            MediaConfig {
+<a href=#619 id=619 data-nosnippet>619</a>                image_max_edge: <span class="prelude-val">Some</span>(<span class="number">20</span>),
+<a href=#620 id=620 data-nosnippet>620</a>                timeout_ms: <span class="number">5</span>,
+<a href=#621 id=621 data-nosnippet>621</a>                ..Default::default()
+<a href=#622 id=622 data-nosnippet>622</a>            },
+<a href=#623 id=623 data-nosnippet>623</a>            slots.clone(),
+<a href=#624 id=624 data-nosnippet>624</a>        )
+<a href=#625 id=625 data-nosnippet>625</a>        .unwrap();
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span><span class="kw-2">mut </span>body = <span class="macro">json!</span>({<span class="string">"input"</span>:[{<span class="string">"role"</span>:<span class="string">"user"</span>,<span class="string">"content"</span>:[image_part(WireFormat::OpenAiResponses, <span class="kw-2">&amp;</span>still_image(), <span class="prelude-val">None</span>)]}]});
+<a href=#627 id=627 data-nosnippet>627</a>        <span class="kw">let </span><span class="kw-2">mut </span>original = body.clone();
+<a href=#628 id=628 data-nosnippet>628</a>        <span class="kw">let </span>result = waiting_target
+<a href=#629 id=629 data-nosnippet>629</a>            .prepare(<span class="kw-2">&amp;mut </span>body, WireFormat::OpenAiResponses)
+<a href=#630 id=630 data-nosnippet>630</a>            .<span class="kw">await</span>;
+<a href=#631 id=631 data-nosnippet>631</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(result, <span class="prelude-val">Err</span>(MediaError::Timeout)));
+<a href=#632 id=632 data-nosnippet>632</a>        <span class="macro">assert_eq!</span>(slots.available_permits(), <span class="number">0</span>);
+<a href=#633 id=633 data-nosnippet>633</a>        drop(permits);
+<a href=#634 id=634 data-nosnippet>634</a>        <span class="comment">// A timed-out waiter must not consume a slot needed by the next request.
+<a href=#635 id=635 data-nosnippet>635</a>        </span>waiting_target.config.timeout_ms = <span class="number">5_000</span>;
+<a href=#636 id=636 data-nosnippet>636</a>        waiting_target
+<a href=#637 id=637 data-nosnippet>637</a>            .prepare(<span class="kw-2">&amp;mut </span>original, WireFormat::OpenAiResponses)
+<a href=#638 id=638 data-nosnippet>638</a>            .<span class="kw">await
+<a href=#639 id=639 data-nosnippet>639</a>            </span>.unwrap();
+<a href=#640 id=640 data-nosnippet>640</a>        <span class="macro">assert_eq!</span>(slots.available_permits(), <span class="number">2</span>);
+<a href=#641 id=641 data-nosnippet>641</a>    }
+<a href=#642 id=642 data-nosnippet>642</a>}
 </code></pre></div></section></main></body></html>

@@ -300,63 +300,85 @@
 <a href=#300 id=300 data-nosnippet>300</a>        .get(<span class="string">"file"</span>)
 <a href=#301 id=301 data-nosnippet>301</a>        .and_then(Value::as_object)
 <a href=#302 id=302 data-nosnippet>302</a>        .unwrap_or(block);
-<a href=#303 id=303 data-nosnippet>303</a>    <span class="kw">let </span>url = block
-<a href=#304 id=304 data-nosnippet>304</a>        .get(<span class="string">"video_url"</span>)
-<a href=#305 id=305 data-nosnippet>305</a>        .and_then(|value| {
-<a href=#306 id=306 data-nosnippet>306</a>            value
-<a href=#307 id=307 data-nosnippet>307</a>                .as_str()
-<a href=#308 id=308 data-nosnippet>308</a>                .or_else(|| value.get(<span class="string">"url"</span>).and_then(Value::as_str))
-<a href=#309 id=309 data-nosnippet>309</a>        })
-<a href=#310 id=310 data-nosnippet>310</a>        .or_else(|| payload.get(<span class="string">"file_data"</span>).and_then(Value::as_str))
-<a href=#311 id=311 data-nosnippet>311</a>        .or_else(|| payload.get(<span class="string">"file_id"</span>).and_then(Value::as_str));
-<a href=#312 id=312 data-nosnippet>312</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(url) = url {
-<a href=#313 id=313 data-nosnippet>313</a>        <span class="kw">return </span>MediaSource::Url {
-<a href=#314 id=314 data-nosnippet>314</a>            url: url.to_owned(),
-<a href=#315 id=315 data-nosnippet>315</a>            media_type: payload
-<a href=#316 id=316 data-nosnippet>316</a>                .get(<span class="string">"format"</span>)
-<a href=#317 id=317 data-nosnippet>317</a>                .or_else(|| block.get(<span class="string">"media_type"</span>))
-<a href=#318 id=318 data-nosnippet>318</a>                .and_then(Value::as_str)
-<a href=#319 id=319 data-nosnippet>319</a>                .map(str::to_owned),
-<a href=#320 id=320 data-nosnippet>320</a>        };
-<a href=#321 id=321 data-nosnippet>321</a>    }
-<a href=#322 id=322 data-nosnippet>322</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(video) = block.get(<span class="string">"video"</span>)
-<a href=#323 id=323 data-nosnippet>323</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(data) = video.get(<span class="string">"data"</span>).and_then(Value::as_str)
-<a href=#324 id=324 data-nosnippet>324</a>    {
-<a href=#325 id=325 data-nosnippet>325</a>        <span class="kw">return </span>MediaSource::Base64 {
-<a href=#326 id=326 data-nosnippet>326</a>            data: data.to_owned(),
-<a href=#327 id=327 data-nosnippet>327</a>            media_type: video
-<a href=#328 id=328 data-nosnippet>328</a>                .get(<span class="string">"media_type"</span>)
-<a href=#329 id=329 data-nosnippet>329</a>                .and_then(Value::as_str)
-<a href=#330 id=330 data-nosnippet>330</a>                .map(str::to_owned),
-<a href=#331 id=331 data-nosnippet>331</a>        };
-<a href=#332 id=332 data-nosnippet>332</a>    }
-<a href=#333 id=333 data-nosnippet>333</a>    MediaSource::Raw(Value::Object(block.clone()))
-<a href=#334 id=334 data-nosnippet>334</a>}
-<a href=#335 id=335 data-nosnippet>335</a>
-<a href=#336 id=336 data-nosnippet>336</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>video_part(source: <span class="kw-2">&amp;</span>MediaSource) -&gt; Value {
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="kw">match </span>source {
-<a href=#338 id=338 data-nosnippet>338</a>        <span class="comment">// TODO: Preserve explicit MIME types for Gemini file conversion when a URL has no extension.
-<a href=#339 id=339 data-nosnippet>339</a>        </span>MediaSource::Url { url, .. } =&gt; <span class="macro">json!</span>({<span class="string">"type"</span>:<span class="string">"video_url"</span>, <span class="string">"video_url"</span>:{<span class="string">"url"</span>:url}}),
-<a href=#340 id=340 data-nosnippet>340</a>        MediaSource::Base64 { media_type, data } =&gt; {
-<a href=#341 id=341 data-nosnippet>341</a>            <span class="macro">json!</span>({<span class="string">"type"</span>:<span class="string">"video_url"</span>, <span class="string">"video_url"</span>:{<span class="string">"url"</span>:<span class="macro">format!</span>(<span class="string">"data:{};base64,{data}"</span>, media_type.as_deref().unwrap_or(<span class="string">"video/mp4"</span>))}})
-<a href=#342 id=342 data-nosnippet>342</a>        }
-<a href=#343 id=343 data-nosnippet>343</a>        MediaSource::Raw(raw) =&gt; raw.clone(),
-<a href=#344 id=344 data-nosnippet>344</a>    }
-<a href=#345 id=345 data-nosnippet>345</a>}
-<a href=#346 id=346 data-nosnippet>346</a>
-<a href=#347 id=347 data-nosnippet>347</a><span class="comment">// Splits `data:&lt;media type&gt;[;&lt;parameter&gt;...];base64,&lt;payload&gt;`, the form OpenAI-compatible
-<a href=#348 id=348 data-nosnippet>348</a>// clients use for inline images. A percent-encoded payload has to be decoded before it is
-<a href=#349 id=349 data-nosnippet>349</a>// base64, and a data URI with no media type leaves Anthropic's `media_type` with nothing to
-<a href=#350 id=350 data-nosnippet>350</a>// carry, so both keep the handling they had before and are relayed as-is.
-<a href=#351 id=351 data-nosnippet>351</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>split_base64_data_uri(url: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;(<span class="kw-2">&amp;</span>str, <span class="kw-2">&amp;</span>str)&gt; {
-<a href=#352 id=352 data-nosnippet>352</a>    <span class="kw">let </span>(metadata, data) = url.strip_prefix(<span class="string">"data:"</span>)<span class="question-mark">?</span>.split_once(<span class="string">','</span>)<span class="question-mark">?</span>;
-<a href=#353 id=353 data-nosnippet>353</a>    <span class="kw">let </span>parameters = metadata.strip_suffix(<span class="string">";base64"</span>)<span class="question-mark">?</span>;
-<a href=#354 id=354 data-nosnippet>354</a>    <span class="kw">let </span>media_type = parameters
-<a href=#355 id=355 data-nosnippet>355</a>        .split_once(<span class="string">';'</span>)
-<a href=#356 id=356 data-nosnippet>356</a>        .map_or(parameters, |(media_type, <span class="kw">_</span>)| media_type);
-<a href=#357 id=357 data-nosnippet>357</a>    <span class="kw">if </span>media_type.is_empty() || data.contains(<span class="string">'%'</span>) {
-<a href=#358 id=358 data-nosnippet>358</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#359 id=359 data-nosnippet>359</a>    }
-<a href=#360 id=360 data-nosnippet>360</a>    <span class="prelude-val">Some</span>((media_type, data))
-<a href=#361 id=361 data-nosnippet>361</a>}
+<a href=#303 id=303 data-nosnippet>303</a>    <span class="kw">let </span>media_type = payload
+<a href=#304 id=304 data-nosnippet>304</a>        .get(<span class="string">"format"</span>)
+<a href=#305 id=305 data-nosnippet>305</a>        .or_else(|| block.get(<span class="string">"media_type"</span>))
+<a href=#306 id=306 data-nosnippet>306</a>        .and_then(Value::as_str)
+<a href=#307 id=307 data-nosnippet>307</a>        .map(str::to_owned);
+<a href=#308 id=308 data-nosnippet>308</a>    <span class="kw">let </span>file_data = payload.get(<span class="string">"file_data"</span>).and_then(Value::as_str);
+<a href=#309 id=309 data-nosnippet>309</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(data) = file_data
+<a href=#310 id=310 data-nosnippet>310</a>        &amp;&amp; !data.starts_with(<span class="string">"https://"</span>)
+<a href=#311 id=311 data-nosnippet>311</a>        &amp;&amp; !data.starts_with(<span class="string">"http://"</span>)
+<a href=#312 id=312 data-nosnippet>312</a>        &amp;&amp; !data.starts_with(<span class="string">"data:"</span>)
+<a href=#313 id=313 data-nosnippet>313</a>    {
+<a href=#314 id=314 data-nosnippet>314</a>        <span class="kw">return </span>MediaSource::Base64 {
+<a href=#315 id=315 data-nosnippet>315</a>            data: data.to_owned(),
+<a href=#316 id=316 data-nosnippet>316</a>            media_type,
+<a href=#317 id=317 data-nosnippet>317</a>        };
+<a href=#318 id=318 data-nosnippet>318</a>    }
+<a href=#319 id=319 data-nosnippet>319</a>    <span class="kw">let </span>url = block
+<a href=#320 id=320 data-nosnippet>320</a>        .get(<span class="string">"video_url"</span>)
+<a href=#321 id=321 data-nosnippet>321</a>        .and_then(|value| {
+<a href=#322 id=322 data-nosnippet>322</a>            value
+<a href=#323 id=323 data-nosnippet>323</a>                .as_str()
+<a href=#324 id=324 data-nosnippet>324</a>                .or_else(|| value.get(<span class="string">"url"</span>).and_then(Value::as_str))
+<a href=#325 id=325 data-nosnippet>325</a>        })
+<a href=#326 id=326 data-nosnippet>326</a>        .or(file_data);
+<a href=#327 id=327 data-nosnippet>327</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(url) = url {
+<a href=#328 id=328 data-nosnippet>328</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>((mime, data)) = split_base64_data_uri(url) {
+<a href=#329 id=329 data-nosnippet>329</a>            <span class="kw">return </span>MediaSource::Base64 {
+<a href=#330 id=330 data-nosnippet>330</a>                data: data.to_owned(),
+<a href=#331 id=331 data-nosnippet>331</a>                media_type: <span class="prelude-val">Some</span>(mime.to_owned()),
+<a href=#332 id=332 data-nosnippet>332</a>            };
+<a href=#333 id=333 data-nosnippet>333</a>        }
+<a href=#334 id=334 data-nosnippet>334</a>        <span class="kw">return </span>MediaSource::Url {
+<a href=#335 id=335 data-nosnippet>335</a>            url: url.to_owned(),
+<a href=#336 id=336 data-nosnippet>336</a>            media_type,
+<a href=#337 id=337 data-nosnippet>337</a>        };
+<a href=#338 id=338 data-nosnippet>338</a>    }
+<a href=#339 id=339 data-nosnippet>339</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(video) = block.get(<span class="string">"video"</span>)
+<a href=#340 id=340 data-nosnippet>340</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(data) = video.get(<span class="string">"data"</span>).and_then(Value::as_str)
+<a href=#341 id=341 data-nosnippet>341</a>    {
+<a href=#342 id=342 data-nosnippet>342</a>        <span class="kw">return </span>MediaSource::Base64 {
+<a href=#343 id=343 data-nosnippet>343</a>            data: data.to_owned(),
+<a href=#344 id=344 data-nosnippet>344</a>            media_type: video
+<a href=#345 id=345 data-nosnippet>345</a>                .get(<span class="string">"media_type"</span>)
+<a href=#346 id=346 data-nosnippet>346</a>                .and_then(Value::as_str)
+<a href=#347 id=347 data-nosnippet>347</a>                .map(str::to_owned),
+<a href=#348 id=348 data-nosnippet>348</a>        };
+<a href=#349 id=349 data-nosnippet>349</a>    }
+<a href=#350 id=350 data-nosnippet>350</a>    MediaSource::Raw(Value::Object(block.clone()))
+<a href=#351 id=351 data-nosnippet>351</a>}
+<a href=#352 id=352 data-nosnippet>352</a>
+<a href=#353 id=353 data-nosnippet>353</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>video_part(source: <span class="kw-2">&amp;</span>MediaSource) -&gt; Value {
+<a href=#354 id=354 data-nosnippet>354</a>    <span class="kw">match </span>source {
+<a href=#355 id=355 data-nosnippet>355</a>        MediaSource::Url { url, media_type } =&gt; {
+<a href=#356 id=356 data-nosnippet>356</a>            <span class="kw">let </span><span class="kw-2">mut </span>part = <span class="macro">json!</span>({<span class="string">"type"</span>:<span class="string">"video_url"</span>, <span class="string">"video_url"</span>:{<span class="string">"url"</span>:url}});
+<a href=#357 id=357 data-nosnippet>357</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(media_type) = media_type {
+<a href=#358 id=358 data-nosnippet>358</a>                part[<span class="string">"media_type"</span>] = <span class="macro">json!</span>(media_type);
+<a href=#359 id=359 data-nosnippet>359</a>            }
+<a href=#360 id=360 data-nosnippet>360</a>            part
+<a href=#361 id=361 data-nosnippet>361</a>        }
+<a href=#362 id=362 data-nosnippet>362</a>        MediaSource::Base64 { media_type, data } =&gt; {
+<a href=#363 id=363 data-nosnippet>363</a>            <span class="macro">json!</span>({<span class="string">"type"</span>:<span class="string">"video_url"</span>, <span class="string">"video_url"</span>:{<span class="string">"url"</span>:<span class="macro">format!</span>(<span class="string">"data:{};base64,{data}"</span>, media_type.as_deref().unwrap_or(<span class="string">"video/mp4"</span>))}})
+<a href=#364 id=364 data-nosnippet>364</a>        }
+<a href=#365 id=365 data-nosnippet>365</a>        MediaSource::Raw(raw) =&gt; raw.clone(),
+<a href=#366 id=366 data-nosnippet>366</a>    }
+<a href=#367 id=367 data-nosnippet>367</a>}
+<a href=#368 id=368 data-nosnippet>368</a>
+<a href=#369 id=369 data-nosnippet>369</a><span class="comment">// Splits `data:&lt;media type&gt;[;&lt;parameter&gt;...];base64,&lt;payload&gt;`, the form OpenAI-compatible
+<a href=#370 id=370 data-nosnippet>370</a>// clients use for inline images. A percent-encoded payload has to be decoded before it is
+<a href=#371 id=371 data-nosnippet>371</a>// base64, and a data URI with no media type leaves Anthropic's `media_type` with nothing to
+<a href=#372 id=372 data-nosnippet>372</a>// carry, so both keep the handling they had before and are relayed as-is.
+<a href=#373 id=373 data-nosnippet>373</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>split_base64_data_uri(url: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;(<span class="kw-2">&amp;</span>str, <span class="kw-2">&amp;</span>str)&gt; {
+<a href=#374 id=374 data-nosnippet>374</a>    <span class="kw">let </span>(metadata, data) = url.strip_prefix(<span class="string">"data:"</span>)<span class="question-mark">?</span>.split_once(<span class="string">','</span>)<span class="question-mark">?</span>;
+<a href=#375 id=375 data-nosnippet>375</a>    <span class="kw">let </span>parameters = metadata.strip_suffix(<span class="string">";base64"</span>)<span class="question-mark">?</span>;
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="kw">let </span>media_type = parameters
+<a href=#377 id=377 data-nosnippet>377</a>        .split_once(<span class="string">';'</span>)
+<a href=#378 id=378 data-nosnippet>378</a>        .map_or(parameters, |(media_type, <span class="kw">_</span>)| media_type);
+<a href=#379 id=379 data-nosnippet>379</a>    <span class="kw">if </span>media_type.is_empty() || data.contains(<span class="string">'%'</span>) {
+<a href=#380 id=380 data-nosnippet>380</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#381 id=381 data-nosnippet>381</a>    }
+<a href=#382 id=382 data-nosnippet>382</a>    <span class="prelude-val">Some</span>((media_type, data))
+<a href=#383 id=383 data-nosnippet>383</a>}
 </code></pre></div></section></main></body></html>
