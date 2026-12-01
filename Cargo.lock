@@ -2756,6 +2756,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "switchyard-observability",
  "switchyard-protocol",
  "tempfile",
  "toml",
@@ -2793,6 +2794,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shlex",
+ "switchyard-observability",
  "switchyard-protocol",
  "switchyard-translation",
  "thiserror 2.0.18",
@@ -2823,6 +2825,7 @@ dependencies = [
  "serde",
  "serde_json",
  "switchyard-libsy",
+ "switchyard-observability",
  "switchyard-protocol",
  "switchyard-translation",
  "thiserror 2.0.18",
@@ -2872,6 +2875,16 @@ dependencies = [
  "switchyard-runner",
  "switchyard-translation",
  "tokio",
+]
+
+[[package]]
+name = "switchyard-observability"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "switchyard-protocol",
+ "uuid",
 ]
 
 [[package]]

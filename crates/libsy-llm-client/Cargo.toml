@@ -26,6 +26,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 thiserror.workspace = true
 url = { version = "2", optional = true }
 switchyard-libsy.workspace = true
+switchyard-observability.workspace = true
 switchyard-protocol.workspace = true
 switchyard-translation.workspace = true
 reqwest.workspace = true
