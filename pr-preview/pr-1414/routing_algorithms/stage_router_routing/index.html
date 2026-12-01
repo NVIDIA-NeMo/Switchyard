@@ -3047,7 +3047,7 @@ These are the ones that matter when you choose a threshold:</p>
 the capable side stays below 0.46. An error in the window removes the
 clean-production bonus, so with a hard error the efficient side reaches at most
 0.24. The unit test <code>scorer_ceilings_match_the_documented_values</code> in
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/793450bd24f40d75368469931fee153f1473bc97/crates/libsy/src/algorithms/util/stage.rs"><code>crates/libsy/src/algorithms/util/stage.rs</code></a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3d891a1a62238dbb6035288a93f22f7a18b15e15/crates/libsy/src/algorithms/util/stage.rs"><code>crates/libsy/src/algorithms/util/stage.rs</code></a>
 pins these values, so a change to the scorer fails CI until this table is
 updated.</p>
 <h3 id="reachable-scores-per-picker">Reachable scores per picker<a class="headerlink" href="#reachable-scores-per-picker" title="Permanent link">&para;</a></h3>
@@ -3286,7 +3286,7 @@ required columns.</p>
 <tr>
 <td><code>classifier.judge_max_images</code></td>
 <td>unset</td>
-<td>Limits images sent to the judge. Unset keeps all images; <code>0</code> removes them; a positive limit rejects requests that exceed it. The answer request keeps its images.</td>
+<td>Limits images attached to the latest user instruction message. Unset keeps them; <code>0</code> omits them from the judge input; a positive limit rejects excess. Earlier messages, tool screenshots, and the answer request are unchanged.</td>
 </tr>
 <tr>
 <td><code>classifier.prompt</code></td>
