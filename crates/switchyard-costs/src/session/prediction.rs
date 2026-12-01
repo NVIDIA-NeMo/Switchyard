@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::SessionState;
+
 /// Work covered by a prediction from the current session boundary.
 /// Additional horizons can be added as prediction methods evolve.
 #[non_exhaustive]
@@ -41,4 +43,15 @@ pub struct CostPrediction {
     pub horizon: PredictionHorizon,
     pub health: Option<HealthLabel>,
     pub derived_complexity: Option<ComplexityLabel>,
+}
+
+impl SessionState {
+    /// Request prediction labels at the current session boundary.
+    pub fn predict_cost(&self, horizon: PredictionHorizon) -> CostPrediction {
+        CostPrediction {
+            horizon,
+            health: None,
+            derived_complexity: None,
+        }
+    }
 }
