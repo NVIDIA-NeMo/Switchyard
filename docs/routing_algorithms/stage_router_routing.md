@@ -271,6 +271,7 @@ required columns.
 | `classifier.classify_trigger` | `every_request` | Only the default is accepted. The judge runs on every ambiguous turn. |
 | `classifier.message_hash_fallback` | `false` | Rejected at load. The judge retains no verdict. |
 | `classifier.recent_turn_window` | unset | Trailing messages the judge sees after the opening task. A different unit from the route's `recent_turn_window`, which counts tool results. |
+| `classifier.judge_max_images` | unset | Limits images sent to the judge. Unset keeps all images; `0` removes them; a positive limit rejects requests that exceed it. The answer request keeps its images. |
 | `classifier.prompt` | packaged | Replaces the judge prompt. |
 | `classifier.response_format_type` | `json_schema` | `json_object` for providers without JSON Schema. |
 | `classifier.max_output_tokens` | `4096` | Token budget for the verdict. |
