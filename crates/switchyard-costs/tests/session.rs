@@ -4,15 +4,15 @@
 use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
 use switchyard_costs::session::{
-    CostSource, Metadata, ModelCallEvent, RecordedCost, SessionCall, SessionState, ToolCall,
+    CostSource, Metadata, ModelCallObservation, RecordedCost, SessionCall, SessionState, ToolCall,
     TrajectoryIr, Usage, capture_ir_snapshot,
 };
 use switchyard_protocol::{
     LlmResponse, Request, Response, slice_to_header_map, text_request, text_response,
 };
 
-fn observed(model: &str) -> ModelCallEvent {
-    ModelCallEvent {
+fn observed(model: &str) -> ModelCallObservation {
+    ModelCallObservation {
         selected_model: model.into(),
         is_success: true,
         duration: Duration::from_millis(12),

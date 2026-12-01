@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
-pub use switchyard_llm_client::ModelCallEvent;
+pub use switchyard_observability::ModelCallObservation;
 pub use switchyard_protocol::{
     InputCacheUsage, LlmRequest, Message, Metadata, ModelId, ToolCall, Usage,
 };
@@ -27,7 +27,7 @@ pub struct SessionCall {
     /// Metadata from the response, when available.
     pub response_metadata: Option<Metadata>,
     /// Final outcome, including terminal usage and elapsed time when available.
-    pub outcome: ModelCallEvent,
+    pub outcome: ModelCallObservation,
     /// Tool calls issued by the response. An empty list means zero observed.
     pub response_tool_calls: Option<Vec<ToolCall>>,
     /// Trajectory snapshot captured for this call, if available.
@@ -36,7 +36,7 @@ pub struct SessionCall {
 
 impl SessionCall {
     /// Build a call record from the outcome at completion.
-    pub fn new(outcome: ModelCallEvent) -> Self {
+    pub fn new(outcome: ModelCallObservation) -> Self {
         Self {
             call_index: None,
             request_metadata: None,

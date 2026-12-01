@@ -510,6 +510,7 @@ jobs:
 
           for crate in \
             switchyard-protocol \
+            switchyard-observability \
             switchyard-costs \
             switchyard-translation \
             switchyard-libsy \
@@ -549,6 +550,7 @@ jobs:
           }
 
           publish_crate switchyard-protocol
+          publish_crate switchyard-observability
           publish_crate switchyard-costs
           publish_crate switchyard-translation
           publish_crate switchyard-libsy
