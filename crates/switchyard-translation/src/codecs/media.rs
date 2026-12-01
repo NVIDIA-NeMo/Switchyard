@@ -300,6 +300,22 @@ pub fn decode_video_source(block: &Map<String, Value>) -> MediaSource {
         .get("file")
         .and_then(Value::as_object)
         .unwrap_or(block);
+    let media_type = payload
+        .get("format")
+        .or_else(|| block.get("media_type"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let file_data = payload.get("file_data").and_then(Value::as_str);
+    if let Some(data) = file_data
+        && !data.starts_with("https://")
+        && !data.starts_with("http://")
+        && !data.starts_with("data:")
+    {
+        return MediaSource::Base64 {
+            data: data.to_owned(),
+            media_type,
+        };
+    }
     let url = block
         .get("video_url")
         .and_then(|value| {
@@ -307,16 +323,17 @@ pub fn decode_video_source(block: &Map<String, Value>) -> MediaSource {
                 .as_str()
                 .or_else(|| value.get("url").and_then(Value::as_str))
         })
-        .or_else(|| payload.get("file_data").and_then(Value::as_str))
-        .or_else(|| payload.get("file_id").and_then(Value::as_str));
+        .or(file_data);
     if let Some(url) = url {
+        if let Some((mime, data)) = split_base64_data_uri(url) {
+            return MediaSource::Base64 {
+                data: data.to_owned(),
+                media_type: Some(mime.to_owned()),
+            };
+        }
         return MediaSource::Url {
             url: url.to_owned(),
-            media_type: payload
-                .get("format")
-                .or_else(|| block.get("media_type"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            media_type,
         };
     }
     if let Some(video) = block.get("video")
@@ -335,8 +352,13 @@ pub fn decode_video_source(block: &Map<String, Value>) -> MediaSource {
 
 pub(super) fn video_part(source: &MediaSource) -> Value {
     match source {
-        // TODO: Preserve explicit MIME types for Gemini file conversion when a URL has no extension.
-        MediaSource::Url { url, .. } => json!({"type":"video_url", "video_url":{"url":url}}),
+        MediaSource::Url { url, media_type } => {
+            let mut part = json!({"type":"video_url", "video_url":{"url":url}});
+            if let Some(media_type) = media_type {
+                part["media_type"] = json!(media_type);
+            }
+            part
+        }
         MediaSource::Base64 { media_type, data } => {
             json!({"type":"video_url", "video_url":{"url":format!("data:{};base64,{data}", media_type.as_deref().unwrap_or("video/mp4"))}})
         }

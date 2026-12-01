@@ -644,6 +644,7 @@ pub(crate) fn decode_openai_content(
                     Some("file")
                         if block
                             .get("file")
+                            .filter(|file| file.get("file_id").is_none())
                             .and_then(|file| file.get("format"))
                             .and_then(Value::as_str)
                             .is_some_and(|mime| mime.starts_with("video/")) =>
