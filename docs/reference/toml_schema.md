@@ -379,6 +379,7 @@ Runs one of four modes: `capability`, `escalation`, `custom`, or `direct`.
 | `classifier_target` | Capability, escalation | — | Target the judge is called through. Not a routing destination. Custom and direct modes use `models.judge`. |
 | `max_output_tokens` | No | `4096` | Maximum completion tokens for the judge verdict. Must be at least `1`. |
 | `judge_deadline_ms` | No | unset | Bounds the whole judge consultation in milliseconds, the model call and the response drain included. On expiry the judge is treated as unavailable and follows the route's `fail_open` setting. Must be at least `1`. Unset leaves the consultation unbounded. |
+| `judge_max_images` | No | unset | Capability and custom modes only. Limits images sent to the judge: `0` removes them; `N` rejects requests with more than `N`. See [Control images shown to the judge](../routing_algorithms/llm_classifier_routing.md#control-images-shown-to-the-judge). |
 | `response_format_type` | No | `json_schema` | Structured-output mode for capability and escalation judges. Use `json_object` when the provider does not support JSON Schema; Switchyard adds the schema to the prompt and validates the verdict locally. Custom mode always uses its configured JSON Schema. |
 
 Capability mode classifies before serving. See
