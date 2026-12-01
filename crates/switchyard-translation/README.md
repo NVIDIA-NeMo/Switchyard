@@ -6,6 +6,8 @@ request, response, and streaming formats.
 The crate translates through provider-neutral LLM types from `switchyard-protocol` and does not
 depend on provider SDKs, HTTP servers, Python, or FFI bindings.
 
+This is a translation tool, not a validation tool. It assumes each request or response conforms to its source API’s schema. Unless explicitly documented, the library makes no guarantees about how malformed payloads are handled.
+
 ## Translate a request
 
 ```rust
@@ -87,6 +89,12 @@ fn translate_response() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+To restore Responses tool namespaces and custom tool calls, use
+`translate_response_with_extensions(source, target, body, request_extensions, policy)`.
+Pass `&decoded_request.request.extensions` from the original request returned by
+`decode_request`. Empty extensions preserve the behavior of `translate_response`.
+Extensions apply after encoding, including when a same-format response is preserved.
 
 ## Translation policy
 

@@ -37,10 +37,12 @@ The axes are **corroborative**: the signed score is `tanh`-squashed to a
 confidence in `[0, 1]`. One maxed scoring dimension produces about `0.46`;
 corroborating evidence pushes confidence decisively past a `0.5` threshold.
 Repeated failures, critical-error severity, and context compaction are hard
-overrides to the capable tier. Active holds bypass signal extraction and scoring.
+overrides to the capable tier. Set `compaction_override = false` to disable the
+compaction override in either picker. Active holds bypass signal extraction and scoring.
 Severity and test results come from tool output that ran something. The contents
 returned by the built-in read and search tools do not count, unless the tool
-reports a failure.
+reports a failure. Reading a missing file does not add error severity, even
+when the tool marks the result as an error.
 
 `confidence_threshold` sets how sure that estimate must be before the router acts
 on the signal alone. Scores inside the ambiguous band go to the optional
@@ -125,10 +127,8 @@ Both pickers read the same signals; only the default tier differs.
 
 !!! warning "`capable_first` is experimental"
 
-    Every published threshold and routing result comes from `efficient_first`
-    runs. `capable_first` works and the server accepts it, but it has not been
-    benchmarked, so there are no calibrated thresholds for it and no measured
-    accuracy or cost figures to set expectations against. The server logs a
+    The [SWE-Atlas-QnA results](../benchmarks.md#swe-atlas-qna) report accuracy and cost
+    savings for `capable_first`. It has no calibrated threshold. The server logs a
     warning at startup when a route selects it. Use `efficient_first` unless you
     are running your own calibration. See
     [Reachable scores per picker](#reachable-scores-per-picker) for what a
@@ -250,7 +250,10 @@ required columns.
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
+| `capable_system_prompt` | unset | System prompt prepended for capable requests. |
+| `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | `3` | Trailing tool results the signals are computed over. |
+| `compaction_override` | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
 | `capable_hold_turns` | `2` | Requests kept on capable after switching to it; signal-driven capable decisions also start finite holds. `0` disables; `-1` pins after a switch. |
 | `efficient_hold_turns` | `0` | Requests kept on efficient after switching to it. `0` disables; `-1` pins after a switch. |
 | `tool_semantics.observe` | `[]` | Domain tool names that count as investigation. |
@@ -268,9 +271,11 @@ required columns.
 | `classifier.classify_trigger` | `every_request` | Only the default is accepted. The judge runs on every ambiguous turn. |
 | `classifier.message_hash_fallback` | `false` | Rejected at load. The judge retains no verdict. |
 | `classifier.recent_turn_window` | unset | Trailing messages the judge sees after the opening task. A different unit from the route's `recent_turn_window`, which counts tool results. |
+| `classifier.judge_max_images` | unset | Limits images attached to the latest user instruction message. Unset keeps them; `0` omits them from the judge input; a positive limit rejects excess. Earlier messages, tool screenshots, and the answer request are unchanged. |
 | `classifier.prompt` | packaged | Replaces the judge prompt. |
 | `classifier.response_format_type` | `json_schema` | `json_object` for providers without JSON Schema. |
 | `classifier.max_output_tokens` | `4096` | Token budget for the verdict. |
+| `classifier.judge_deadline_ms` | unset | Whole-consultation bound in milliseconds on the judge call, response drain included. On expiry the judge counts as failed and `classifier.fail_open` applies. Must be at least `1`. |
 | `subagents` | unset | Separate policy for delegated sub-agent work. |
 
 `classifier.response_schema`, `classifier.policy`, and any `classifier.mode`
@@ -317,6 +322,44 @@ switchyard-server --config routes.toml --port 4000
 ```
 
 This is the recommended default: routing on tool signals alone, no classifier.
+
+### Plan and execute
+
+To start with the capable model and keep using the efficient model after a
+switch, add this route to the [minimal configuration](#minimal-route):
+
+```toml
+[routes.plan_execute]
+id = "switchyard/plan-execute"
+type = "stage_router"
+capable_target = "capable"
+efficient_target = "efficient"
+picker = "capable_first"
+confidence_threshold = 0.0
+capable_hold_turns = 0
+efficient_hold_turns = -1
+capable_system_prompt = "Inspect the task and plan before modifying files."
+```
+
+With no tool history, Stage selects capable and adds the planning prompt.
+After successful writes, Stage can select efficient; critical failures can keep
+capable selected. A switch from capable to efficient starts a hold that keeps
+selecting efficient while the session state remains. Later tool errors do not
+end it. Only capable requests receive the planning prompt. See
+[How it works](#how-it-works) for scoring and hold behavior.
+
+Send requests to `switchyard/plan-execute` with the same
+`x-switchyard-session-id` from the first planning request onward. Include the
+full conversation, including the plan, tool calls, and results. For the Responses
+API, send that history in `input` and omit both `previous_response_id` and
+`conversation`. Known continuation IDs bypass Stage even with full input
+history. Send `x-switchyard-session-final: true` when the shared session ends to
+clear all of its agents' state.
+
+When migrating from the removed `plan_execute` type, use this recipe and replace
+`planning_prompt` with `capable_system_prompt`. Stage has no exact equivalent
+for the old judged handoff or reasoning-to-text conversion; keep the plan in
+ordinary conversation text so the executor receives it.
 
 ### Optional: custom tool semantics
 
@@ -451,3 +494,4 @@ the `stage router override` log line carries it for overrides:
 - [Mechanics of Libsy](../mechanics_of_libsy.md): the execution model and host responsibilities.
 - [TOML Schema](../reference/toml_schema.md#stage_router): the complete
   configuration reference.
+- [Tuning](../tuning/index.md): check your current route and compare candidate settings on your workload.

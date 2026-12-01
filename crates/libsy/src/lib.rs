@@ -10,7 +10,7 @@ pub use core::algorithm::{
     Step, StepStream, drive,
 };
 pub use core::classifier::{Classification, Classifier, Score};
-pub use core::outcome_metadata::OutcomeMetadata;
+pub use core::outcome_metadata::{JudgeDecision, OutcomeMetadata};
 pub use core::processor::{Event, Processor};
 pub use core::state::{State, StateValue};
 
@@ -19,15 +19,15 @@ pub use error::{DriverError, LibsyError, Result};
 
 mod algorithms;
 pub use algorithms::advisor_gate::{AdvisorGate, AdvisorGateConfig, GateTrigger};
-pub use algorithms::composite::{CompositeJudgeConfig, CompositeRouter, CompositeRouterConfig};
+pub use algorithms::composite::{CompositeJudgeConfig, CompositeRouter};
 pub use algorithms::infra::InfraPolicy;
 pub use algorithms::llm_class::{
-    CapabilityJudgeConfig, CustomClassifierConfig, CustomClassifierPolicy, DecisionJudgeConfig,
-    LlmCapabilityConfig, LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig,
+    CapabilityJudgeConfig, CustomClassifierConfig, CustomClassifierPolicy, DEFAULT_UNMATCHED_STEPS,
+    DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig, LlmCapabilityConfig,
+    LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig,
 };
 pub use algorithms::noop::Noop;
 pub use algorithms::passthrough::Passthrough;
-pub use algorithms::plan_execute::{PlanExecute, PlanExecuteConfig};
 pub use algorithms::rand::{Random, RandomClassifier};
 pub use algorithms::stage::{LlmFallback, StageRouter, StageRouterConfig};
 pub use algorithms::subagent::{SubagentRouter, SubagentRouterConfig};
@@ -36,7 +36,7 @@ pub use algorithms::util::classifier_contract::{
     ClassifierContractConfig, ClassifierResponseFormat,
 };
 pub use algorithms::util::escalation::{DeescalationConfig, EscalationJudgeConfig};
-pub use algorithms::util::prompts::append_note;
+pub use algorithms::util::prompts::prepend_system_prompt;
 pub use algorithms::util::subagent::{SubagentGate, SubagentOverride};
 pub use algorithms::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignals};
 pub use algorithms::vgr::{

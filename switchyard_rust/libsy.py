@@ -13,6 +13,8 @@ from switchyard_rust._native import load_native
 _EXPORTS = frozenset(
     {
         "Algorithm",
+        "AlgorithmFactory",
+        "ConfiguredAlgorithm",
         "ContextWindowExceededError",
         "CustomClassifierConfig",
         "DecisionCall",
@@ -77,6 +79,7 @@ if TYPE_CHECKING:
             session_affinity: bool = False,
             message_hash_fallback: bool = False,
             recent_turn_window: int | None = None,
+            judge_max_images: int | None = None,
             max_output_tokens: int = 4096,
         ) -> None: ...
 
@@ -177,6 +180,9 @@ if TYPE_CHECKING:
         def fallback_request(self) -> dict[str, object] | None: ...
 
         @property
+        def candidate_requests(self) -> dict[str, dict[str, object]]: ...
+
+        @property
         def response(self) -> LlmResponse.Agg | LlmResponse.Stream | None: ...
 
     class Step:
@@ -206,12 +212,17 @@ if TYPE_CHECKING:
         @staticmethod
         def decision(
             *,
-            cutoff: float,
-            candidates: Mapping[str, str],
-            evidence: object,
-            instructions: object | None = None,
+            cutoff: float | None = None,
+            instructions: str | None = None,
+            choices: Sequence[Mapping[str, str]] | None = None,
+            apply_cutoff_to: str | None = None,
         ) -> TaskClassifierConfig:
-            """Use relative advantage with the default routing and fallback settings."""
+            """Route capable when the ``apply_cutoff_to`` choice probability exceeds ``cutoff``.
+
+            Omitted values use the library defaults: cutoff ``0.6`` and the
+            ``capable`` and ``efficient`` choices. Each choice has an ``id`` and a
+            ``description``.
+            """
             ...
 
         def __init__(
@@ -222,7 +233,9 @@ if TYPE_CHECKING:
             session_affinity: bool = False,
             message_hash_fallback: bool = False,
             recent_turn_window: int | None = None,
+            judge_max_images: int | None = None,
             max_output_tokens: int = 4096,
+            judge_deadline_ms: int | None = None,
             prompt: str | None = None,
             response_format_type: Literal["json_schema", "json_object"] = "json_schema",
         ) -> None: ...
@@ -282,6 +295,56 @@ if TYPE_CHECKING:
             subagent_models: Mapping[str, Sequence[str]] | None = None,
             headers: Mapping[str, str] | None = None,
         ) -> AsyncIterator[Step.CallModel | Step.CallDecision | Step.Done]: ...
+
+    @final
+    class AlgorithmFactory:
+        """Build deployment algorithms without provider clients or credential access."""
+
+        @staticmethod
+        def from_toml(source: str) -> AlgorithmFactory:
+            """Parse a full deployment, raising ValueError for invalid configuration."""
+            ...
+
+        def build(self) -> dict[str, ConfiguredAlgorithm]:
+            """Build independent handles keyed by the public route IDs."""
+            ...
+
+        def build_configured(self) -> dict[str, ConfiguredAlgorithm]:
+            """Build handles that check target requirements before yielding host calls."""
+            ...
+
+    @final
+    class ConfiguredAlgorithm:
+        """LLM calls and outcomes use target names; the host resolves provider IDs and settings.
+
+        Decision calls use provider IDs.
+        """
+
+        def target_models(self) -> dict[str, dict[str, str]]:
+            """Map every possible target key to its ``client`` and provider ``id``.
+
+            Requires ``build_configured()``. This includes ineligible targets;
+            execute only candidates returned by a call or final outcome.
+            """
+            ...
+
+        def run_stream(
+            self,
+            request: Mapping[str, object],
+            *,
+            headers: Mapping[str, str] | None = None,
+            required_labels: Sequence[str] | None = None,
+            task_id: str | None = None,
+        ) -> AsyncIterator[Step.CallModel | Step.CallDecision | Step.Done]:
+            """Yield host calls; target requirements need a ``build_configured()`` handle.
+
+            Omitted labels mean no assessment; ``[]`` supplies no new requirements.
+            Reuse the handle for retained task requirements. The host authorizes
+            ``task_id``, which overrides a task ID from headers. Libsy's per-run
+            State is not carried forward. Answers and fallbacks must use the
+            returned candidates.
+            """
+            ...
 
     def noop() -> Algorithm: ...
 

@@ -28,13 +28,14 @@ pub struct ScoreValue(pub f64);
 #[serde(transparent)]
 pub struct ProviderConfidence(pub f64);
 
-/// Shared context evaluated against independent, named questions.
+/// Shared input evaluated against independent, named questions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionRequest {
     /// Optional until a target is selected.
     pub model: Option<ModelId>,
     /// Conversation, application state, or other material to evaluate.
-    pub context: Value,
+    /// Sent as `state` (System One) or `input` (OpenAI Decisions).
+    pub input: Value,
     /// Independent questions keyed by their IDs.
     pub questions: BTreeMap<String, DecisionQuestion>,
 }
@@ -75,8 +76,10 @@ pub enum DecisionKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChoiceOption {
     /// Stable identifier used by choice answers and distributions.
+    /// System One uses it as the `criteria` key; OpenAI Decisions uses `value`.
     pub id: String,
     /// Meaning of this option, when its ID alone is insufficient.
+    /// System One uses it as the `criteria` value; OpenAI Decisions uses `description`.
     pub description: Option<Value>,
 }
 
@@ -107,13 +110,15 @@ pub struct DecisionAnswer {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum DecisionValue {
+    /// The provider declined to answer this question.
+    Refusal,
     /// A Boolean judgment or probability, without an implicit threshold.
     Boolean(BooleanEstimate),
-    /// One selected option with an optional complete distribution.
+    /// One selected option with optional probabilities.
     Choice {
         /// Must name an option in the matching question.
         selected: String,
-        /// Maps every declared option ID to its probability when available.
+        /// Reported probabilities keyed by option ID.
         probabilities: Option<BTreeMap<String, Probability>>,
     },
     /// A fractional position in the matching request's rubric.

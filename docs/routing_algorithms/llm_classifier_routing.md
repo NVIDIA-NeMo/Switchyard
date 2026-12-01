@@ -4,10 +4,11 @@
 an efficient model can handle the task or a capable model is needed. Configure
 it with `type = "llm_classifier"` and `mode = "capability"`.
 
-The same classifier also supports [escalation](escalation_router_routing.md)
-and [custom routing](#custom-multi-target-routing) across two or more targets.
+The same classifier also supports [escalation](escalation_router_routing.md),
+[custom routing](#custom-multi-target-routing) across two or more targets, and
+[direct selection](#direct-selection) by an external decision service.
 
-For a task-level decision-model example with structured instructions, see the
+For a task-level decision-model example with detailed instructions, see the
 [Jev routing profile](../../benchmark/routing-profiles/tb21-jev-opus-glm.toml).
 
 ## Configure a classifier route
@@ -71,7 +72,8 @@ greater than or equal to the applicable threshold. Otherwise it routes to
 `strong_target`:
 
 - `supported` uses `base_threshold`.
-- `uncertain` and `unmatched` use `base_threshold + threshold_step`.
+- `uncertain` uses `base_threshold + threshold_step`.
+- `unmatched` uses `base_threshold + unmatched_steps * threshold_step` (`unmatched_steps` defaults to `1`).
 - `unsupported` uses `base_threshold + 2 * threshold_step`.
 
 An invalid, inconsistent, or unparseable verdict routes to
@@ -80,9 +82,11 @@ An invalid, inconsistent, or unparseable verdict routes to
 To stop waiting for a judge that accepts the request but never finishes its
 response, set `timeout_ms` on the judge's `[llm_clients]` entry
 (see the [TOML schema](../reference/toml_schema.md)); it covers the judge's
-retries and the complete verdict body. When the deadline expires, the Rust server returns
-`504` without calling `strong_target` or `weak_target`. Other HTTP client failures
-also stop routing after retries. The deadline applies to every call
+retries and the complete verdict body. With `fail_open = true` (the default),
+judge timeouts and other HTTP client failures after retries fall back to
+`strong_target`. With `fail_open = false`, these failures stop routing without
+calling `strong_target` or `weak_target`: the Rust server returns `504` for a
+timeout and propagates other HTTP client errors. The deadline applies to every call
 through that client. Give the judge its own entry if the answering models need a
 different deadline, even when they use the same provider. Without a deadline,
 the request can wait indefinitely for the judge.
@@ -122,12 +126,36 @@ for the server merge behavior.
 |---|---|---|
 | `base_threshold` | required | Lowest `p_solve` that routes a supported task to `weak_target`. Must be between `0` and `1`. |
 | `threshold_step` | `0.0` | Amount added for each boundary step. Must be finite and non-negative, and `base_threshold + 2 * threshold_step` must not exceed `1`. |
+| `unmatched_steps` | `1` | Boundary steps applied to an `unmatched` verdict. `0`, `1`, or `2`; `2` requires the same confidence as an `unsupported` verdict. |
 | `recent_turn_window` | unset | When unset, the judge sees the opening user task and the latest user message when they differ. When set to `N`, it sees the opening user task and the last `N` conversation messages after that task. `0` keeps only the opening task. Client system and developer instructions are not shown to the judge. |
+| `judge_max_images` | unset | Capability and custom modes only. Limits images attached to the latest user instruction message: `0` omits them from the judge input; `N` rejects requests with more than `N` in that message. See [Control images shown to the judge](#control-images-shown-to-the-judge). |
 | `classify_trigger` | `every_request` | When the judge runs. `every_request` judges every request, tool continuations included. `user_turn` judges each new user message and holds that target across the tool calls between. `new_session` judges once and reuses that target for the session. |
 | `message_hash_fallback` | `false` | When session metadata is absent, keys affinity from the first user-message text. Requires `classify_trigger = "new_session"` or `"user_turn"`. |
 | `prompt` | packaged capability prompt | Replaces the classifier's system prompt. The packaged verdict schema and routing policy remain active. |
 | `response_format_type` | `json_schema` | Structured-output mode for capability and escalation judges. Use `json_object` for providers without JSON Schema support. |
 | `max_output_tokens` | `4096` | Maximum completion tokens available to the classifier verdict. Must be at least `1`. |
+| `judge_deadline_ms` | unset | Bounds the whole judge consultation in milliseconds, the model call and the response drain included. On expiry the judge is treated as unavailable and follows `fail_open`: the route either falls back to the capable tier (default) or stops with a 504. Must be at least `1`. Unset leaves the consultation unbounded. |
+
+To compare candidate values on your workload, see [Tuning](../tuning/index.md).
+
+### Control images shown to the judge
+
+Capability and custom classifiers forward images from the selected messages.
+Set `judge_max_images` on the route to limit images attached to the latest user
+instruction message:
+
+- Unset: keep its images.
+- `0`: replace its images with text markers in the judge input.
+- A positive number: reject requests when that message exceeds the limit (HTTP 400), even when `fail_open` is enabled.
+
+Earlier messages and tool screenshots are unchanged and do not count toward the
+limit. Tool-result-only messages are not user instructions. The setting does not
+change which messages the judge sees or modify the answer request. It does not
+pick, resize, or reorder images. Escalation and direct modes reject this setting.
+
+Use `classify_trigger = "every_request"` for independent image requests. The
+optional message-hash affinity key uses only text, so identical questions about
+different images must not share that key.
 
 ### Override the classifier prompt
 
@@ -217,6 +245,12 @@ targets must also appear in `models.any`; one that does not is rejected when the
 configuration loads. `models.judge` supplies the judge call's own candidates in
 order and is not a completion destination.
 
+The native Rust host attempts only the first `models.judge` candidate. After
+that target's configured retries, a failure follows the route's `fail_open`
+policy; the host does not try the next judge. A custom host can implement ordered
+judge fallback when serving `CallModel`. This is separate from the answering-group
+fallback above. See the [native execution policy](../../crates/libsy-llm-client/README.md#headers--auth).
+
 `capable` and `efficient` are reserved names. Use them when you want a group to
 carry the tier meaning the stage and composite routers give it; otherwise any
 name works.
@@ -235,10 +269,57 @@ Without affinity, the runtime judges every request. By default, it sends the
 opening task and the latest user follow-up when they differ, excluding tool calls,
 tool results, and reasoning. It keeps ordinary user content from messages that
 also contain tool results. Set `recent_turn_window` when intervening conversation
-context affects the forecast.
+context affects the forecast. The window still excludes reasoning, and a turn that
+held only reasoning is left out.
 If a client sends only a follow-up fragment without the opening task, enable
 affinity or include the task history. Threshold tuning changes routing policy;
 it cannot recover missing task context.
+
+## Direct selection
+
+Direct mode asks a decision target to select one of the route's model groups,
+then serves the first model in that group. The decision service owns the
+routing policy.
+
+```toml
+[decision_clients.router]
+format = "openai_decisions"
+endpoint = "https://router.example.com/v1/decisions"
+api_key_env = "ROUTER_API_KEY"
+timeout_ms = 10000
+
+[decision_targets.router]
+id = "router-model"
+decision_client = "router"
+
+[routes.direct]
+id = "direct"
+type = "llm_classifier"
+mode = "direct"
+default_target = "balanced"
+
+[routes.direct.models]
+judge = ["router"]
+fast = ["fast"]
+balanced = ["balanced"]
+premium = ["premium"]
+any = ["balanced", "fast", "premium"]
+```
+
+Every non-empty group except `judge` and `any` is an option, and its name is the
+option ID, so name each group with an ID the decision service returns. Options
+are sent in group-name order. A route needs at least two options. `models.judge`
+must name a decision target.
+
+The request `input` holds the conversation messages. `recent_turn_window` sets
+how many trailing turns it carries after the opening task. The default is 10.
+
+Switchyard routes on the selected option and ignores the probabilities. When
+the decision call fails, times out, or returns a choice that is not an option,
+the route uses `default_target`. Set `fail_open = false` to stop the request
+instead. The decision client's `timeout_ms` sets how long the call may take.
+
+Direct mode is available only on standalone `llm_classifier` routes.
 
 ## When the judge runs
 
@@ -256,9 +337,22 @@ calls that follow:
 classify_trigger = "user_turn"
 ```
 
-Tool results are the agent continuing work the user already asked for, so they
-do not re-open the decision. A failed or unusable verdict keeps the current
-target. When no target has been selected yet, the next request is judged again.
+Tool results continue the current user turn and reuse its selected target.
+A new user message runs the judge again and applies the route's failure policy.
+`x-initiator` overrides message-based detection: `user` starts a new turn even
+for tool results; `agent` can reuse the prior target even for a user-role message.
+
+If a standalone `llm_classifier` route falls back after an unusable verdict or
+judge failure, the fallback replaces the previous selection and is retained for
+the new turn's continuations. This also applies when no target has been selected
+yet.
+
+For capability routes, the fallback is `strong_target`. With `fail_open = true`
+(the default), a judge client failure can therefore replace a previous
+`weak_target` selection. With `fail_open = false`, errors returned by the judge
+call stop the request. If a host delivers a judge stream that later fails while
+libsy reads it, the failure becomes an unusable verdict and can still select
+`strong_target`. Custom and direct routes use `default_target` when falling back.
 
 `new_session` judges once and reuses that target for the rest of the session,
 including `strong_target` when it was selected as the fallback for an unusable

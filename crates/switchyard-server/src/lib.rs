@@ -7,7 +7,6 @@ mod capabilities;
 pub mod config;
 mod metrics;
 mod observability;
-mod observed_translation;
 mod redaction;
 mod response;
 mod routing_log;
@@ -42,6 +41,7 @@ use libsy::{LibsyError, RoutingOutcome};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use switchyard_llm_client::observed_translation;
 use switchyard_llm_client::{AuxiliaryOperation, RunObservation, RunObserver};
 use switchyard_protocol::{LlmClientError, Metadata, ModelId, ProviderExtensions, Request, Usage};
 use switchyard_runner::{
@@ -73,10 +73,14 @@ const FORWARDED_UPSTREAM_HEADERS: &[&str] = &[
     "openai-processing-ms",
     // Anthropic spells its correlation id without the `x-` prefix.
     "request-id",
+    // Callers use these to decide when to retry an upstream error.
+    "retry-after",
+    "retry-after-ms",
     "traceparent",
     "tracestate",
     "x-litellm-response-cost",
     "x-request-id",
+    "x-should-retry",
 ];
 const FORWARDED_UPSTREAM_HEADER_PREFIXES: &[&str] =
     &["anthropic-ratelimit-", "x-ratelimit-", "x-upstream-"];
@@ -90,6 +94,23 @@ fn should_forward_upstream_header(name: &HeaderName) -> bool {
             .iter()
             .any(|prefix| name.starts_with(prefix))
 }
+
+// Copies allowed upstream headers without replacing headers this server already set.
+fn forward_upstream_headers(target: &mut HeaderMap, upstream: &HeaderMap) {
+    let connection_headers = connection_header_names(upstream);
+    for name in upstream.keys() {
+        if !should_forward_upstream_header(name)
+            || target.contains_key(name)
+            || connection_headers.contains(name)
+        {
+            continue;
+        }
+        for value in upstream.get_all(name) {
+            target.append(name.clone(), value.clone());
+        }
+    }
+}
+
 /// Non-standard status used only in logs and metrics for a request whose
 /// downstream client disconnected before any response was written.
 const CLIENT_CLOSED_REQUEST: u16 = 499;
@@ -140,6 +161,8 @@ struct DecisionResponse {
     selected: DecisionTargetResponse,
     fallbacks: Vec<DecisionTargetResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<libsy::OutcomeMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     response: Option<Value>,
 }
 
@@ -150,6 +173,8 @@ struct DecisionTargetResponse {
     model: ModelId,
     llm_client: DecisionLlmClientResponse,
     extra_body: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 /// Non-secret client settings needed to call a selected model.
@@ -189,11 +214,16 @@ impl SharedRoutingLog {
     fn append(
         &self,
         context: routing_log::RoutingLogContext,
+        target: &str,
         model: &str,
         tier: Option<&str>,
         usage: &Usage,
     ) {
-        if let Err(error) = self.writer.lock().append(context, model, tier, usage) {
+        if let Err(error) = self
+            .writer
+            .lock()
+            .append(context, target, model, tier, usage)
+        {
             tracing::warn!(path = %self.path.display(), %error, "routing log append failed");
         }
     }
@@ -203,6 +233,19 @@ impl SharedRoutingLog {
         session_id: &str,
     ) -> std::io::Result<Option<routing_log::SessionStatsSnapshot>> {
         routing_log::snapshot(&self.path, session_id)
+    }
+
+    fn append_outcome(
+        &self,
+        context: &routing_log::RoutingLogContext,
+        metadata: libsy::OutcomeMetadata,
+    ) {
+        if metadata.judgments.is_empty() {
+            return;
+        }
+        if let Err(error) = self.writer.lock().append_outcome(context, metadata) {
+            tracing::warn!(path = %self.path.display(), %error, "routing outcome append failed");
+        }
     }
 }
 
@@ -280,10 +323,12 @@ impl ServerState {
                 base_url: target.base_url,
             },
             extra_body: target.extra_body,
+            reasoning_effort: target.reasoning_effort,
         };
         Some(DecisionResponse {
             selected: convert(description.selected),
             fallbacks: description.fallbacks.into_iter().map(convert).collect(),
+            metadata: description.metadata,
             response,
         })
     }
@@ -448,9 +493,14 @@ const CLASSIFIER_TIER: &str = "classifier";
 fn stats_observer(
     stats: StatsAccumulator,
     classifier_log: Option<(SharedRoutingLog, routing_log::RoutingLogContext)>,
+    route: Route,
 ) -> RunObserver {
     Arc::new(move |observation| match observation {
-        RunObservation::Outcome(_) => {}
+        RunObservation::Outcome(metadata) => {
+            if let Some((log, context)) = classifier_log.as_ref() {
+                log.append_outcome(context, metadata);
+            }
+        }
         RunObservation::AnswerCall(call) => {
             let latency_ms = call.duration.as_secs_f64() * 1_000.0;
             if call.is_success {
@@ -458,8 +508,13 @@ fn stats_observer(
             } else {
                 if let Some((log, context)) = classifier_log.as_ref() {
                     log.append(
-                        context.clone(),
+                        context.clone().with_reasoning_effort(
+                            route
+                                .target(&call.selected_model)
+                                .and_then(|target| target.reasoning_effort.as_deref()),
+                        ),
                         &call.selected_model,
+                        route.provider_model(&call.selected_model),
                         None,
                         &Usage::default(),
                     );
@@ -470,9 +525,15 @@ fn stats_observer(
         RunObservation::LlmCall(call) | RunObservation::DecisionCall(call) => {
             let latency_ms = call.duration.as_secs_f64() * 1_000.0;
             if let Some((log, context)) = classifier_log.as_ref() {
+                let model = route.provider_model(&call.selected_model);
                 log.append(
-                    context.clone(),
+                    context.clone().with_reasoning_effort(
+                        route
+                            .target(&call.selected_model)
+                            .and_then(|target| target.reasoning_effort.as_deref()),
+                    ),
                     &call.selected_model,
+                    model,
                     Some(CLASSIFIER_TIER),
                     call.usage.as_ref().unwrap_or(&Usage::default()),
                 );
@@ -685,15 +746,18 @@ fn fallback_url(base_url: &str, path_and_query: &str) -> Result<reqwest::Url, St
     Ok(url)
 }
 
-fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
-    let connection_headers = headers
+fn connection_header_names(headers: &HeaderMap) -> Vec<HeaderName> {
+    headers
         .get_all(axum::http::header::CONNECTION)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
-        .collect::<Vec<_>>();
-    for name in connection_headers {
+        .collect()
+}
+
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    for name in connection_header_names(headers) {
         headers.remove(name);
     }
     for name in [
@@ -779,7 +843,10 @@ async fn decision_inner(
             match observed_translation::encode_response(
                 &aggregate,
                 input_format,
-                outcome.selected_model_id().ok().map(ModelId::as_str),
+                outcome
+                    .selected_model_id()
+                    .ok()
+                    .map(|model| route.provider_model(model).as_str()),
                 &ProviderExtensions::default(),
             ) {
                 Ok(response) => Some(response),
@@ -1003,8 +1070,9 @@ fn resolve_route(
     if let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) {
         metadata.remove(switchyard_translation::util::SWITCHYARD_METADATA_KEY);
     }
-    let llm_request = observed_translation::decode_request(wire_format, &body)
+    let mut llm_request = observed_translation::decode_request(&body, wire_format)
         .map_err(|error| invalid_body_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+    switchyard_translation::normalize_compaction(&mut llm_request, metadata.http_headers.as_ref());
     let requested_model = llm_request
         .model
         .clone()
@@ -1083,9 +1151,11 @@ async fn handle_llm_request(
     });
     // Only the Codex namespace mapping is needed downstream, not the whole request.
     let request_extensions = request.llm_request.extensions.clone();
+    let stats = state.stats.for_route(route.clone());
     let observer = stats_observer(
-        state.stats.clone(),
+        stats.clone(),
         state.routing_log.clone().zip(routing_log_context.clone()),
+        route.clone(),
     );
 
     let output = match route.execute(request, Some(observer)).await {
@@ -1098,7 +1168,7 @@ async fn handle_llm_request(
                     | LlmClientError::ResponseStateConflict,
             }) = &error
             {
-                state.stats.record_response_error(target);
+                stats.record_response_error(target);
             }
             return runner_error(error);
         }
@@ -1110,16 +1180,28 @@ async fn handle_llm_request(
     // The response carries the candidate that actually served it. Fall back to the routing
     // selection for algorithms that return a response without an offloaded model call.
     let served_model = response.served_model().cloned().or(Some(selected_model));
+    // Keep the provider identity separate from the selected target for reporting.
+    let provider_model = served_model
+        .as_ref()
+        .map(|model| route.provider_model(model).to_string());
     let mut response = if let Some(served_model) = served_model.as_ref() {
         let cache_eligible = cache_probe
             .as_ref()
-            .map(|probe| state.stats.prefix_eligibility(served_model, probe))
+            .map(|probe| stats.prefix_eligibility(served_model, probe))
             .unwrap_or(0.0);
+        let routing_log_context = routing_log_context.map(|context| {
+            context.with_reasoning_effort(
+                route
+                    .target(served_model)
+                    .and_then(|target| target.reasoning_effort.as_deref()),
+            )
+        });
         usage_metrics::observe(
             response,
             served_model.as_str(),
+            provider_model.as_deref().unwrap_or(served_model.as_str()),
             started.0,
-            state.stats,
+            stats,
             cache_eligible,
             state.routing_log.zip(routing_log_context),
         )
@@ -1128,7 +1210,7 @@ async fn handle_llm_request(
     };
 
     let upstream_headers = std::mem::take(&mut response.upstream_headers);
-    let response_model = served_model.as_ref().map(ToString::to_string);
+    let response_model = provider_model.clone();
     let mut response = match into_http_response(
         response,
         wire_format,
@@ -1141,15 +1223,9 @@ async fn handle_llm_request(
     };
     // Forward upstream headers before Switchyard writes its own so any header
     // this server emits always overrides an upstream echo of the same name.
-    let response_headers = response.headers_mut();
-    for (name, value) in upstream_headers.iter() {
-        if !should_forward_upstream_header(name) {
-            continue;
-        }
-        response_headers.append(name.clone(), value.clone());
-    }
-    if let Some(served_model) = served_model.as_ref() {
-        attach_routing_headers(&mut response, served_model.as_str());
+    forward_upstream_headers(response.headers_mut(), &upstream_headers);
+    if let Some(provider_model) = provider_model.as_ref() {
+        attach_routing_headers(&mut response, provider_model);
     }
     response
 }
@@ -1290,10 +1366,11 @@ fn sanitize_routing_header_value(value: &str) -> Option<String> {
 }
 
 fn algorithm_error(error: LibsyError) -> Response {
-    let LibsyError::ClientCall { source, .. } = &error else {
-        return server_error(error.to_string());
-    };
-    client_error(source)
+    match &error {
+        LibsyError::InvalidRequest { message } => invalid_request_error(message),
+        LibsyError::ClientCall { source, .. } => client_error(source),
+        _ => server_error(error.to_string()),
+    }
 }
 
 fn runner_error(error: RunnerError) -> Response {
@@ -1319,31 +1396,37 @@ fn client_error(error: &LlmClientError) -> Response {
             "response_state_conflict",
         ),
         LlmClientError::InvalidRequest { message }
-        | LlmClientError::RequestTranslation(message) => error_response(
-            StatusCode::BAD_REQUEST,
-            message,
-            "invalid_request_error",
-            "invalid_request_error",
-        ),
+        | LlmClientError::RequestTranslation(message) => invalid_request_error(message),
         LlmClientError::Configuration { message } => error_response(
             StatusCode::BAD_GATEWAY,
             message,
             "upstream_error",
             "upstream_configuration_error",
         ),
-        LlmClientError::ContextWindowExceeded { message, .. } => error_response(
-            StatusCode::BAD_REQUEST,
-            message,
-            "invalid_request_error",
-            "context_length_exceeded",
-        ),
+        LlmClientError::ContextWindowExceeded { message, .. } => {
+            let mut response = error_response(
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                "context_length_exceeded",
+            );
+            // The provider's message can quote request content; log only the error class.
+            response
+                .extensions_mut()
+                .insert(RequestLogError("context_length_exceeded".to_string()));
+            response
+        }
         LlmClientError::TemporarilyUnavailable => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             error.to_string(),
             "upstream_error",
             "temporarily_unavailable",
         ),
-        LlmClientError::UpstreamHttp { status, body } => upstream_error(*status, body),
+        LlmClientError::UpstreamHttp {
+            status,
+            body,
+            headers,
+        } => upstream_error(*status, body, headers),
         LlmClientError::Transport { source } | LlmClientError::InvalidResponse { source } => {
             error_response(
                 StatusCode::BAD_GATEWAY,
@@ -1370,7 +1453,7 @@ fn client_error(error: &LlmClientError) -> Response {
 }
 
 // Keep the provider's message and nonempty string code in our error JSON.
-fn upstream_error(status: StatusCode, body: &str) -> Response {
+fn upstream_error(status: StatusCode, body: &str, headers: &HeaderMap) -> Response {
     let parsed = serde_json::from_str::<Value>(body).unwrap_or_default();
     let error = &parsed["error"];
     let message = error["message"].as_str().unwrap_or(body);
@@ -1378,7 +1461,9 @@ fn upstream_error(status: StatusCode, body: &str) -> Response {
         .as_str()
         .filter(|code| !code.is_empty())
         .unwrap_or("upstream_error");
-    let mut response = error_response(status, message, "upstream_error", code);
+    let mut error = ApiError::new(status, message, "upstream_error", code);
+    error.upstream_headers = headers.clone();
+    let mut response = error.into_response(WireFormat::OpenAiChat);
     // Provider messages and codes can quote request content; log only fixed metadata.
     response
         .extensions_mut()
@@ -1393,6 +1478,8 @@ struct ApiError {
     message: String,
     error_type: &'static str,
     code: String,
+    // Unfiltered headers from an upstream HTTP error; the allowed ones are forwarded.
+    upstream_headers: HeaderMap,
 }
 
 impl ApiError {
@@ -1407,6 +1494,7 @@ impl ApiError {
             message: message.into(),
             error_type,
             code: code.into(),
+            upstream_headers: HeaderMap::new(),
         }
     }
 
@@ -1428,6 +1516,7 @@ impl ApiError {
             }),
         };
         let mut response = (self.status, Json(body)).into_response();
+        forward_upstream_headers(response.headers_mut(), &self.upstream_headers);
         response
             .extensions_mut()
             .insert(RequestLogError(self.message.clone()));
@@ -1476,6 +1565,15 @@ fn server_error(message: impl Into<String>) -> Response {
 
 fn invalid_body_error(status: StatusCode, message: impl Into<String>) -> Response {
     error_response(status, message, "invalid_request_error", "invalid_body")
+}
+
+fn invalid_request_error(message: impl Into<String>) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        message,
+        "invalid_request_error",
+        "invalid_request_error",
+    )
 }
 
 fn error_response(
@@ -1837,7 +1935,26 @@ targets = ["only"]
         headers.insert("x-switchyard-turn-id", "turn-1".parse()?);
         let metadata = metadata_from_headers(headers);
         let context = routing_log::RoutingLogContext::from_metadata(&metadata);
-        let observer = stats_observer(StatsAccumulator::default(), Some((log.clone(), context)));
+        let runner = Runner::from_toml(
+            r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://localhost:1/v1"
+[targets.judge]
+id = "judge-model"
+llm_client = "upstream"
+[routes.only]
+id = "route"
+type = "passthrough"
+target = "judge"
+"#,
+        )?;
+        let observer = stats_observer(
+            StatsAccumulator::default(),
+            Some((log.clone(), context)),
+            runner.route("route").expect("configured route").clone(),
+        );
 
         let call = |model: &str, answer: bool| {
             let observation = ModelCallObservation {
@@ -1856,8 +1973,27 @@ targets = ["only"]
                 RunObservation::LlmCall(observation)
             }
         };
-        observer(call("judge-model", false));
+        observer(call("judge", false));
         observer(call("routed-model", true));
+        observer(RunObservation::Outcome(libsy::OutcomeMetadata::new(
+            "stage".into(),
+            None,
+        )));
+        for (target, category) in [
+            ("strong", switchyard_protocol::Category::Capable),
+            ("weak", switchyard_protocol::Category::Efficient),
+        ] {
+            let mut outcome = libsy::OutcomeMetadata::new(
+                "composite".into(),
+                Some(serde_json::json!({"source": "stage"})),
+            );
+            outcome.judgments.push(libsy::JudgeDecision {
+                target: Some(target.into()),
+                category: Some(category.as_str().to_string()),
+                evidence: None,
+            });
+            observer(RunObservation::Outcome(outcome));
+        }
 
         let snapshot = log
             .snapshot_session("session-1")
@@ -1868,9 +2004,23 @@ targets = ["only"]
         assert_eq!(snapshot["models"]["judge-model"]["prompt_tokens"], 100);
         assert_eq!(snapshot["models"]["judge-model"]["completion_tokens"], 7);
         assert!(snapshot["models"].get("routed-model").is_none());
-        let record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&log.path)?)?;
+        assert_eq!(snapshot["total_calls"], 1);
+        assert_eq!(snapshot["outcomes"].as_array().expect("outcomes").len(), 2);
+        assert_eq!(snapshot["outcomes"][0]["judgments"][0]["target"], "strong");
+        assert_eq!(
+            snapshot["outcomes"][1]["judgments"][0]["category"],
+            "efficient"
+        );
+        assert_eq!(snapshot["outcomes"][1]["turn_id"], "turn-1");
+        assert!(log.snapshot_session("another-session")?.is_none());
+        let contents = std::fs::read_to_string(&log.path)?;
+        assert_eq!(contents.lines().count(), 3);
+        let record: serde_json::Value =
+            serde_json::from_str(contents.lines().next().expect("call record"))?;
         assert_eq!(record["session_id"], "session-1");
         assert_eq!(record["turn_id"], "turn-1");
+        assert_eq!(record["target"], "judge");
+        assert_eq!(record["model"], "judge-model");
         Ok(())
     }
 
@@ -2198,34 +2348,47 @@ targets = ["only"]
     // The provider's message can quote request content, so the request log
     // records only the error class while the client still sees the message.
     #[test]
-    fn upstream_error_redacts_request_log_error() {
+    fn provider_error_redacts_request_log_error() {
         const LEAKED: &str = "SECRET-quoted-request-content";
-        let error = LlmClientError::UpstreamHttp {
-            status: StatusCode::BAD_GATEWAY,
-            body: format!(
-                r#"{{"error":{{"message":"validation failed: {LEAKED}","code":"invalid_request_{LEAKED}"}}}}"#
+        for (error, log_class, api_code) in [
+            (
+                LlmClientError::UpstreamHttp {
+                    status: StatusCode::BAD_GATEWAY,
+                    body: format!(
+                        r#"{{"error":{{"message":"validation failed: {LEAKED}","code":"invalid_request_{LEAKED}"}}}}"#
+                    ),
+                    headers: Box::default(),
+                },
+                "upstream_error",
+                format!("invalid_request_{LEAKED}"),
             ),
-        };
-        for wire_format in [
-            WireFormat::OpenAiChat,
-            WireFormat::OpenAiResponses,
-            WireFormat::AnthropicMessages,
+            (
+                LlmClientError::ContextWindowExceeded {
+                    model: ModelId::from("strong"),
+                    message: format!("prompt too long: {LEAKED}"),
+                },
+                "context_length_exceeded",
+                "context_length_exceeded".to_string(),
+            ),
         ] {
-            let response = render_error_response(client_error(&error), wire_format);
-            let events = captured_events(|| request_log_context().emit(&response));
-            assert_eq!(events.len(), 1);
-            assert!(!events[0].message.contains(LEAKED), "{}", events[0].message);
-            assert!(
-                events[0].message.contains("upstream_error"),
-                "{}",
-                events[0].message
-            );
-            let api_error = response
-                .extensions()
-                .get::<ApiError>()
-                .expect("ApiError extension");
-            assert!(api_error.message.contains(LEAKED), "{}", api_error.message);
-            assert_eq!(api_error.code, format!("invalid_request_{LEAKED}"));
+            for wire_format in [
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                WireFormat::AnthropicMessages,
+            ] {
+                let response = render_error_response(client_error(&error), wire_format);
+                let events = captured_events(|| request_log_context().emit(&response));
+                assert_eq!(events.len(), 1);
+                let log = &events[0].message;
+                assert!(!log.contains(LEAKED), "{log}");
+                assert!(log.contains(log_class), "{log}");
+                let api_error = response
+                    .extensions()
+                    .get::<ApiError>()
+                    .expect("ApiError extension");
+                assert!(api_error.message.contains(LEAKED), "{}", api_error.message);
+                assert_eq!(api_error.code, api_code);
+            }
         }
     }
 
@@ -2234,7 +2397,10 @@ targets = ["only"]
     fn upstream_header_forwarding_covers_litellm_cost() {
         for name in [
             "baggage",
+            "retry-after",
+            "retry-after-ms",
             "x-litellm-response-cost",
+            "x-should-retry",
             "x-ratelimit-remaining",
             "x-upstream-retry",
         ] {

@@ -33,7 +33,7 @@ use crate::core::state::State;
 
 /// Upper bound on retained assignments, keeping the process-local map from growing
 /// without limit; the oldest entry is evicted once the bound is reached.
-const MAX_ASSIGNMENTS: usize = 4096;
+pub(crate) const MAX_ASSIGNMENTS: usize = 4096;
 
 /// How often the classifier re-decides a session's target.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -48,18 +48,39 @@ pub enum ClassifyTrigger {
     NewSession,
 }
 
-/// Anthropic carries tool results as a `Role::User` message, so role alone cannot tell a
-/// human turn from a tool continuation.
+/// Tool results and standalone Codex environment updates do not start a user turn.
 pub(crate) fn is_user_turn(message: &Message) -> bool {
     message.role == Role::User
-        && !message
-            .content
-            .iter()
-            .all(|block| matches!(block, ContentBlock::ToolResult(_)))
+        && message.content.iter().any(|block| {
+            !matches!(block, ContentBlock::ToolResult(_)) && !is_environment_context(block)
+        })
+}
+
+fn is_environment_context(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::Text { text } if text.trim()
+        .strip_prefix("<environment_context>")
+        .and_then(|context| context.split_once("</environment_context>"))
+        .is_some_and(|(_, rest)| rest.trim().is_empty()))
+}
+
+fn is_environment_update(message: &Message) -> bool {
+    message.role == Role::User
+        && !message.content.is_empty()
+        && message.content.iter().all(is_environment_context)
+}
+
+/// Inline instructions and standalone Codex environment updates sit between turns.
+/// Turn detection skips them when it looks for the previous message.
+pub(crate) fn is_turn_context(message: &Message) -> bool {
+    matches!(message.role, Role::System | Role::Developer) || is_environment_update(message)
 }
 
 pub(crate) fn has_new_user_turn(messages: &[Message]) -> bool {
-    messages.last().is_some_and(is_user_turn)
+    messages
+        .iter()
+        .rev()
+        .find(|message| !is_turn_context(message))
+        .is_some_and(is_user_turn)
 }
 
 /// Who started the request, `user` or `agent` (GitHub Copilot's convention).
@@ -89,7 +110,7 @@ pub(crate) fn initiated_by_user(request: &Request) -> Option<bool> {
 
 /// Whether `request` opens a user turn: the `x-initiator` header says so, or else
 /// its newest message is the user's.
-fn starts_user_turn(request: &Request) -> bool {
+pub(crate) fn starts_user_turn(request: &Request) -> bool {
     initiated_by_user(request).unwrap_or_else(|| has_new_user_turn(&request.llm_request.messages))
 }
 
@@ -214,7 +235,7 @@ impl Processor for AffinityRouter {
             let mut assignments = self.assignments.lock();
             let writable = self.release_on_user_turn || !assignments.contains_key(&key);
             if self.should_latch(selected_model_id) && writable {
-                evict_if_full(&mut assignments);
+                evict_if_full(&mut assignments, &key);
                 assignments.insert(key, (selected_model_id.clone(), category));
             } else if self.release_on_user_turn && starts_user_turn(request) {
                 // The new turn was decided for a model that is not retained, so the
@@ -303,9 +324,13 @@ impl Classifier for AffinityRouter {
     }
 }
 
-/// Evicts one arbitrary assignment when the map has reached [`MAX_ASSIGNMENTS`].
-pub(crate) fn evict_if_full<V>(retained: &mut HashMap<RoutingIdentity, V>) {
+/// Evicts one arbitrary assignment when a new identity needs room in a full map.
+pub(crate) fn evict_if_full<V>(
+    retained: &mut HashMap<RoutingIdentity, V>,
+    identity: &RoutingIdentity,
+) {
     if retained.len() >= MAX_ASSIGNMENTS
+        && !retained.contains_key(identity)
         && let Some(evicted) = retained.keys().next().cloned()
     {
         retained.remove(&evicted);
@@ -324,6 +349,44 @@ mod tests {
 
     /// Boxed, thread-safe error type keeping the test helpers ergonomic.
     type BoxErr = Box<dyn std::error::Error + Send + Sync>;
+
+    #[test]
+    fn environment_updates_preserve_real_user_content() {
+        let context =
+            "<environment_context><current_date>2026-10-31</current_date></environment_context>";
+        assert!(!is_user_turn(&Message::text(
+            Role::User,
+            format!(" {context}\n")
+        )));
+        assert!(is_user_turn(&Message::text(
+            Role::User,
+            format!("{context}\nfix the parser")
+        )));
+        assert!(is_user_turn(&Message::text(
+            Role::User,
+            format!("explain this: {context}")
+        )));
+        let mut mixed = Message::text(Role::User, context);
+        mixed.content.push(ContentBlock::Text {
+            text: "fix the parser".into(),
+        });
+        assert!(is_user_turn(&mixed));
+        for (role, expected) in [
+            (Role::User, true),
+            (Role::Assistant, false),
+            (Role::Tool, false),
+        ] {
+            assert_eq!(
+                has_new_user_turn(&[
+                    Message::text(role, "follow-up"),
+                    Message::text(Role::User, context),
+                    Message::text(Role::System, "System guidance"),
+                    Message::text(Role::Developer, "Developer guidance"),
+                ]),
+                expected
+            );
+        }
+    }
 
     fn fixed_model(target: &str) -> ModelId {
         ModelId::from(target)
@@ -618,9 +681,9 @@ mod tests {
             metadata: None,
         };
         let text_only = request(Message::text(Role::User, "Implement the parser."));
-        let text_with_reasoning = request(Message {
-            role: Role::User,
-            content: vec![
+        let text_with_reasoning = request(Message::new(
+            Role::User,
+            vec![
                 ContentBlock::Text {
                     text: "Implement the parser.".to_string(),
                 },
@@ -630,7 +693,7 @@ mod tests {
                     details: Vec::new(),
                 },
             ],
-        });
+        ));
 
         assert_eq!(
             first_user_message_hash(&text_only),
@@ -876,6 +939,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn updates_at_capacity_preserve_other_sessions() -> Result<(), BoxErr> {
+        let router = AffinityRouter::new().with_release_on_user_turn();
+        let mut state = State::default();
+        for index in 0..MAX_ASSIGNMENTS {
+            retain(
+                &router,
+                &mut state,
+                &mut request(session(&format!("session-{index}"), "agent-a")),
+                "model-a",
+            )
+            .await?;
+        }
+        let identities: Vec<_> = router.assignments.lock().keys().cloned().collect();
+        let [
+            RoutingIdentity::Session(other),
+            RoutingIdentity::Session(updated),
+            ..,
+        ] = identities.as_slice()
+        else {
+            return Err("expected root session identities".into());
+        };
+        // Update a different entry from the one capacity eviction would remove.
+        retain(
+            &router,
+            &mut state,
+            &mut request(session(updated, "agent-a")),
+            "model-b",
+        )
+        .await?;
+        assert_eq!(router.assignments.lock().len(), MAX_ASSIGNMENTS);
+        for (session_id, expected) in [(other, "model-a"), (updated, "model-b")] {
+            let mut continued = request(session(session_id, "agent-a"));
+            continued
+                .llm_request
+                .messages
+                .push(Message::text(Role::Tool, "ok"));
+            let retained = scores(&router, &mut state, &mut continued).await?;
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].target.as_str(), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn release_on_user_turn_drops_the_assignment_only_when_the_user_speaks()
     -> Result<(), BoxErr> {
         let router = AffinityRouter::new().with_release_on_user_turn();
@@ -885,14 +992,14 @@ mod tests {
 
         // A tool continuation holds the assignment, so no judge call.
         let mut continued = opening.clone();
-        continued.llm_request.messages.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult(ToolResult {
+        continued.llm_request.messages.push(Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: "call-1".to_string(),
                 content: Vec::new(),
                 is_error: None,
             })],
-        });
+        ));
         assert_eq!(
             scores(&router, &mut state, &mut continued)
                 .await?
@@ -931,14 +1038,14 @@ mod tests {
 
         // The new turn's tool continuation is not held on the earlier turn's model.
         let mut continued = spoke.clone();
-        continued.llm_request.messages.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult(ToolResult {
+        continued.llm_request.messages.push(Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: "call-1".to_string(),
                 content: Vec::new(),
                 is_error: None,
             })],
-        });
+        ));
         assert!(
             scores(&router, &mut state, &mut continued)
                 .await?

@@ -1,6 +1,6 @@
 # Decision Model-Related Protocols
 
-A decision model evaluates a context against named questions and returns typed
+A decision model evaluates an input against named questions and returns typed
 answers. An algorithm can use those answers to choose a model or decide what
 work to request next.
 
@@ -15,12 +15,12 @@ Switchyard supports it alongside OpenAI Decisions through the same protocol.
 
 !!! info "Question fields, answer types, and API mappings"
 
-    - **[Question reference](../reference/protocols/decision_questions.md):** shared context, question IDs, Boolean/choice/score questions, and provider request mappings.
+    - **[Question reference](../reference/protocols/decision_questions.md):** shared input, question IDs, Boolean/choice/score questions, and provider request mappings.
     - **[Answer reference](../reference/protocols/decision_answers.md):** probabilities, rubric scores, confidence, usage, provider response mappings, and errors.
 
 ## Describe the questions
 
-One request carries shared context and independent questions keyed by ID.
+One request carries shared input and independent questions keyed by ID.
 Each <a href="../../rust/switchyard_protocol/decision/struct.DecisionQuestion.html"><code>DecisionQuestion</code></a>
 defines what to evaluate and which answer kind to return. The response uses the
 same question IDs, so the algorithm can match each answer to its question.
@@ -35,7 +35,7 @@ use switchyard_protocol::{DecisionKind, DecisionQuestion, DecisionRequest};
 
 let request = DecisionRequest {
     model: Some("privacy-judge".into()),
-    context: json!({"task": "Summarize this customer's account history."}),
+    input: json!({"task": "Summarize this customer's account history."}),
     questions: BTreeMap::from([(
         "contains_private_data".into(),
         DecisionQuestion {
@@ -75,8 +75,9 @@ identical or providing an arbitrary JSON round-trip guarantee.
 
 Both adapters return probabilities for Boolean answers. A custom backend that
 returns only true or false can use <a href="../../rust/switchyard_protocol/decision/enum.BooleanEstimate.html#variant.Value"><code>BooleanEstimate::Value</code></a> without inventing
-certainty. Optional distributions remain `None` when absent. The OpenAI adapter
-reports refusals as errors because <a href="../../rust/switchyard_protocol/decision/enum.DecisionValue.html"><code>DecisionValue</code></a> has no refusal variant.
+certainty. Optional distributions remain `None` when absent. Both adapters return
+<a href="../../rust/switchyard_protocol/decision/enum.DecisionValue.html#variant.Refusal"><code>DecisionValue::Refusal</code></a>
+for a question the provider declines to answer. Other answers remain available.
 
 ## Own the conversion
 

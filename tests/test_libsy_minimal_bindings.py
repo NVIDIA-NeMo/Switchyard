@@ -94,6 +94,7 @@ async def run_algorithm(
                 await call.respond(serve(call))
             case Step.Done(outcome):
                 assert isinstance(outcome.metadata, OutcomeMetadata)
+                assert isinstance(outcome.candidate_requests, dict)
                 assert UUID(outcome.metadata.outcome_id).version == 7
                 if outcome.response is not None:
                     match outcome.response:
@@ -103,7 +104,10 @@ async def run_algorithm(
                             raise AssertionError("test helper expected an aggregate response")
                 candidates = outcome.selected_model_ids
                 for index, target in enumerate(candidates):
-                    candidate_request = {**outcome.request, "model": target}
+                    candidate_request = {
+                        **outcome.candidate_requests.get(target, outcome.request),
+                        "model": target,
+                    }
                     client = (clients or {})[target]
                     try:
                         response = await client.call(candidate_request)
@@ -403,6 +407,20 @@ async def test_noop_needs_no_client() -> None:
 
     assert selected_model == "auto"
     assert response["outputs"][0]["content"] == [{"type": "text", "text": "OK"}]
+
+
+@pytest.mark.parametrize(("method", "base"), [("model_dump", object), ("to_dict", dict)])
+def test_conversion_getter_error_propagates(method: str, base: type) -> None:
+    error = RuntimeError("conversion getter failed")
+
+    def fail(self: Any) -> Any:
+        raise error
+
+    request_type = type("Request", (base,), {method: property(fail)})
+    request = request_type(request_body()) if base is dict else request_type()
+    with pytest.raises(RuntimeError) as caught:
+        algorithms.noop().run_stream(request, {"any": ["fixture"]})
+    assert caught.value is error
 
 
 @pytest.mark.parametrize(

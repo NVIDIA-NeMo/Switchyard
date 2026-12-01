@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"runtime"
 	"slices"
 	"strings"
@@ -18,11 +19,12 @@ import (
 
 const stage = `"capable_target":"strong","efficient_target":"weak","confidence_threshold":0.5`
 const composite = `{"type":"composite","classifier":{"target":"judge","base_threshold":0.5,"classify_trigger":"user_turn","fail_open":false},"stage":{` + stage + `}}`
+const decision = `{"type":"composite","classifier":{"target":"judge","classify_trigger":"user_turn","fail_open":false,"decision":{"cutoff":0.5}},"stage":{` + stage + `}}`
 const judgeAnswer = `{"model":"provider-model","outputs":[{"role":"assistant","content":[{"type":"text","text":"{\"crux\":\"bounded task\",\"primary_rule\":\"SUP-1\",\"capability_boundary\":\"supported\",\"p_solve\":0.9}"}],"stop_reason":"end_turn"}]}`
 
 func newRouter(t *testing.T, algorithm string) *Router {
 	t.Helper()
-	router, err := New(json.RawMessage(`{"algorithm":` + algorithm + `,"targets":{"weak":"weak-model","strong":"strong-model","judge":"judge-model"}}`))
+	router, err := New(testConfig(algorithm))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +66,28 @@ func TestOutcomeFallbackRequest(t *testing.T) {
 				t.Fatalf("fallback request=%s, want %s", *outcome.FallbackRequest, request)
 			}
 		})
+	}
+}
+
+// Stage's fallback keeps its execution prompt instead of reusing the planning prompt.
+func TestCandidateRequestPreservesFallbackPrompt(t *testing.T) {
+	router := newRouter(t, `{"type":"stage_router","picker":"capable_first",`+stage+`,"capable_system_prompt":"Plan the change","efficient_system_prompt":"Execute the change"}`)
+	outcome, err := router.Route(context.Background(), input(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := EncodeRequest("openai_chat", outcome.CandidateRequests["weak-model"], "weak-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var encoded struct {
+		Messages []struct{ Role, Content string }
+	}
+	if err := json.Unmarshal(wire, &encoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded.Messages) == 0 || encoded.Messages[0].Role != "system" || encoded.Messages[0].Content != "Execute the change" {
+		t.Fatalf("fallback request=%s, want execution prompt", wire)
 	}
 }
 
@@ -142,12 +166,11 @@ func TestSelectionAndTranslation(t *testing.T) {
 
 // Both judge protocols use Go's client; missing clients and host failures remain errors.
 func TestCompositeHostCalls(t *testing.T) {
-	decision := `{"type":"composite","classifier":{"target":"judge","classify_trigger":"user_turn","fail_open":false,"decision":{"cutoff":0.5,"candidates":{"a":"strong","b":"weak"},"evidence":{}}},"stage":{` + stage + `}}`
 	for _, tc := range []struct {
 		name, algorithm, kind, selected, response, invalidResponse string
 	}{
 		{"model", composite, "call_model", "weak-model", judgeAnswer, `{"outputs":"wrong"}`},
-		{"decision", decision, "call_decision", "strong-model", `{"answers":{"route":{"value":{"type":"choice","data":{"selected":"advantage","probabilities":{"advantage":0.9,"no_advantage":0.1}}}}}}`, `{"answers":"wrong"}`},
+		{"decision", decision, "call_decision", "strong-model", `{"answers":{"route":{"value":{"type":"choice","data":{"selected":"capable","probabilities":{"capable":0.9,"efficient":0.1}}}}}}`, `{"answers":"wrong"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router := newRouter(t, tc.algorithm)
@@ -187,19 +210,47 @@ func TestCompositeHostCalls(t *testing.T) {
 
 // Host failures remain subject to the algorithm's configured recovery policy.
 func TestHostFailureUsesAlgorithmPolicy(t *testing.T) {
-	algorithm := strings.Replace(composite, `"fail_open":false`, `"fail_open":true`, 1)
-	router := newRouter(t, algorithm)
-	calls := 0
-	outcome, err := router.Route(context.Background(), input(), func(context.Context, Work) (Reply, error) {
-		calls++
-		return Reply{}, errors.New("judge unavailable")
-	})
-	if err != nil || calls != 1 || !slices.Equal(outcome.SelectedModelIDs, []string{"weak-model", "strong-model"}) {
-		t.Fatalf("calls=%d outcome=%+v err=%v", calls, outcome, err)
+	for _, algorithm := range []string{composite, decision} {
+		router := newRouter(t, strings.Replace(algorithm, `"fail_open":false`, `"fail_open":true`, 1))
+		calls := 0
+		outcome, err := router.Route(context.Background(), input(), func(context.Context, Work) (Reply, error) {
+			calls++
+			return Reply{}, errors.New("judge unavailable")
+		})
+		if err != nil || calls != 1 || !slices.Equal(outcome.SelectedModelIDs, []string{"weak-model", "strong-model"}) {
+			t.Fatalf("calls=%d outcome=%+v err=%v", calls, outcome, err)
+		}
 	}
 }
 
-// Cancellation releases native work even if a host ignores its context and replies later.
+// An aborted host call stops routing even when the algorithm recovers from host errors.
+func TestHostAbortStopsRouting(t *testing.T) {
+	if Abort(nil) != nil {
+		t.Fatal("nil error should stay nil")
+	}
+	errBudget := errors.New("budget exhausted")
+	refused := &fs.PathError{Op: "route", Path: "judge", Err: errBudget}
+	original := fmt.Errorf("judge call refused: %w", refused)
+	for _, algorithm := range []string{composite, decision} {
+		router := newRouter(t, strings.Replace(algorithm, `"fail_open":false`, `"fail_open":true`, 1))
+		calls := 0
+		var hostCtx context.Context
+		_, err := router.Route(context.Background(), input(), func(ctx context.Context, _ Work) (Reply, error) {
+			calls++
+			hostCtx = ctx
+			return Reply{}, Abort(original)
+		})
+		var typed *fs.PathError
+		if calls != 1 || err != original || !errors.Is(err, errBudget) || !errors.As(err, &typed) || typed != refused {
+			t.Fatalf("calls=%d err=%v", calls, err)
+		}
+		if hostCtx.Err() != context.Canceled {
+			t.Fatal("abort did not cancel host context")
+		}
+	}
+}
+
+// Cancellation releases routing work even if a host ignores its context and replies later.
 func TestCancellationAndLateHostReply(t *testing.T) {
 	router := newRouter(t, composite)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -234,7 +285,7 @@ func TestCancellationAndLateHostReply(t *testing.T) {
 		t.Fatal("cancellation waited for host code")
 	}
 	runtime.GC()
-	// Release after Route has freed its native run, then let the late Go reply drain.
+	// Release after Route has freed its run, then let the late Go reply drain.
 	releaseHost()
 	select {
 	case <-returned:
@@ -356,26 +407,29 @@ func TestReplyAttributionAndMetadata(t *testing.T) {
 	if _, err := delegated.Route(context.Background(), request, nil); err == nil {
 		t.Fatal("empty child pool selected a parent model")
 	}
-	plan := newRouter(t, `{"type":"plan_execute","capable_target":"strong","efficient_target":"weak"}`)
+	// Both agents need active holds so a final request tests cleanup of the sibling's hold.
+	plan := newRouter(t, `{"type":"stage_router","capable_target":"strong","efficient_target":"weak","picker":"capable_first","confidence_threshold":0,"efficient_hold_turns":-1}`)
 	for _, tc := range []struct {
 		agent                string
 		child, final, edited bool
 		expected             string
 	}{
+		{"a", true, false, false, "strong-model"},
 		{"a", true, false, true, "weak-model"},
 		{"b", true, false, false, "strong-model"},
+		{"b", true, false, true, "weak-model"},
 		{"root", false, false, false, "strong-model"},
 		{"a", true, true, false, "weak-model"},
-		{"a", true, false, false, "strong-model"},
+		{"b", true, false, false, "strong-model"},
 	} {
 		request := input()
 		request.Request = json.RawMessage(`{}`)
 		if tc.edited {
-			request.Request = json.RawMessage(`{"messages":[{"role":"assistant","content":[{"type":"tool_call","id":"edit","name":"apply_patch","arguments":{}}]}]}`)
+			request.Request = json.RawMessage(`{"messages":[{"role":"assistant","content":[{"type":"tool_call","id":"edit","name":"apply_patch","arguments":{}}]},{"role":"tool","content":[{"type":"tool_result","tool_call_id":"edit","content":[{"type":"text","text":"Applied patch"}],"is_error":false}]}]}`)
 		}
 		request.Metadata = &RequestMetadata{SessionID: "session", AgentID: tc.agent, IsSubagent: tc.child, SessionFinal: &tc.final}
 		outcome, err := plan.Route(context.Background(), request, nil)
-		if err != nil || len(outcome.SelectedModelIDs) != 1 || outcome.SelectedModelIDs[0] != tc.expected {
+		if err != nil || len(outcome.SelectedModelIDs) == 0 || outcome.SelectedModelIDs[0] != tc.expected {
 			t.Fatalf("agent=%s final=%v outcome=%+v err=%v", tc.agent, tc.final, outcome, err)
 		}
 	}

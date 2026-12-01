@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use serde::Deserialize;
 
+use super::affinity::has_new_user_turn;
 use super::prompts;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::Result;
@@ -528,8 +529,11 @@ pub struct StageClassifier {
     mode: PickerMode,
     confidence_threshold: f64,
     capable_first_threshold: f64,
+    compaction_override: bool,
     capable_hold_turns: i64,
     efficient_hold_turns: Option<i64>,
+    pub(crate) reset_on_user_turn: bool,
+    pub(crate) tier_targets: Option<[switchyard_protocol::ModelId; 2]>,
     signals: ToolSignalProcessor,
     handoff_notes: Option<HandoffNoteConfig>,
 }
@@ -542,8 +546,11 @@ impl StageClassifier {
             mode,
             confidence_threshold,
             capable_first_threshold: 0.0,
+            compaction_override: true,
             capable_hold_turns: 2,
             efficient_hold_turns: None,
+            reset_on_user_turn: false,
+            tier_targets: None,
             signals: ToolSignalProcessor::default(),
             handoff_notes: None,
         }
@@ -552,6 +559,12 @@ impl StageClassifier {
     /// Threshold used when an outer classifier selects capable-first.
     pub fn with_capable_first_threshold(mut self, threshold: f64) -> Self {
         self.capable_first_threshold = threshold;
+        self
+    }
+
+    /// Whether context compaction forces the capable tier. Enabled by default.
+    pub fn with_compaction_override(mut self, enabled: bool) -> Self {
+        self.compaction_override = enabled;
         self
     }
 
@@ -593,7 +606,7 @@ impl StageClassifier {
             return;
         };
         if let Some(note) = config.note_for(tier, source) {
-            prompts::append_note(request, note);
+            prompts::append_note(&mut request.llm_request, note);
         }
     }
 
@@ -646,6 +659,16 @@ impl StageClassifier {
 impl Processor for StageClassifier {
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
         if let Event::Request { request, driver } = event {
+            if let Some(pair) = &self.tier_targets {
+                driver.select_tier_targets(pair)?;
+            }
+            if self.reset_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
+                for key in [CAPABLE_HOLD_KEY, EFFICIENT_HOLD_KEY, PREVIOUS_TIER_KEY] {
+                    state.extra.remove(&Self::agent_key(request, key));
+                }
+                state.tool_signals = None;
+                return Ok(());
+            }
             let held = [CAPABLE_HOLD_KEY, EFFICIENT_HOLD_KEY].iter().any(|key| {
                 match state.extra.get(&Self::agent_key(request, key)) {
                     Some(StateValue::Bool(true)) => true,
@@ -655,6 +678,10 @@ impl Processor for StageClassifier {
             });
             if held {
                 state.tool_signals = None;
+                return Ok(());
+            }
+            if self.reset_on_user_turn {
+                state.tool_signals = Some(self.signals.for_user_turn(request));
                 return Ok(());
             }
             return self
@@ -724,7 +751,7 @@ impl Classifier for StageClassifier {
         ] {
             if Self::consume_hold(state, &Self::agent_key(request, key)) {
                 let target = driver.first_model_for(&category)?.clone();
-                record_routing_decision(source, &target);
+                record_routing_decision(source, driver.provider_model(&target));
                 driver.set_evidence(serde_json::json!({"source": source.as_str()}));
                 return Ok((
                     Classification::Scores(vec![Score {
@@ -736,11 +763,12 @@ impl Classifier for StageClassifier {
                 ));
             }
         }
-        let Some(signal) = state.tool_signals.clone() else {
+        let Some(mut signal) = state.tool_signals.clone() else {
             // No tool activity yet — nothing to score, so the signals have no
             // opinion, same as a below-threshold turn.
             return Ok((Self::abstain(), None));
         };
+        signal.compacted &= self.compaction_override;
         let (mode, threshold) = match fall_open_tier(state) {
             Some(Tier::Capable) => (PickerMode::CapableFirst, self.capable_first_threshold),
             Some(Tier::Efficient) => (PickerMode::EfficientFirst, self.confidence_threshold),
@@ -769,7 +797,7 @@ impl Classifier for StageClassifier {
                 {
                     Self::set_hold(state, &capable_hold_key, self.capable_hold_turns);
                 }
-                record_routing_decision(source, target);
+                record_routing_decision(source, driver.provider_model(target));
                 if source == DecisionSource::Override
                     && let Some(reason) = override_reason(&signal)
                 {
@@ -1483,7 +1511,7 @@ mod tests {
             .score(&mut state, &mut request, &driver)
             .await?;
 
-        assert_eq!(trailing_text(&request), Some(format!("hi|{ESCALATION}")));
+        assert_eq!(trailing_text(&request), Some(ESCALATION.to_string()));
         Ok(())
     }
 
@@ -1495,7 +1523,7 @@ mod tests {
 
         let mut first = request();
         classifier.score(&mut state, &mut first, &driver).await?;
-        assert_eq!(trailing_text(&first), Some(format!("hi|{ESCALATION}")));
+        assert_eq!(trailing_text(&first), Some(ESCALATION.to_string()));
 
         for _ in 0..2 {
             let mut held = request();
@@ -1521,7 +1549,7 @@ mod tests {
             .score(&mut state, &mut request, &driver)
             .await?;
 
-        assert_eq!(trailing_text(&request), Some(format!("hi|{DEESCALATION}")));
+        assert_eq!(trailing_text(&request), Some(DEESCALATION.to_string()));
         Ok(())
     }
 
