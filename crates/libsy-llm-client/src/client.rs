@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::ready;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -21,11 +22,13 @@ use switchyard_protocol::{
     ModelId, Request, Response, RoutedLlmClient,
 };
 use switchyard_translation::{TranslationError, WireFormat, decode_stream};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::backend::{Backend, openai_url};
 use crate::error::{LlmClientError, Result};
+use crate::media::{MediaConfig, MediaError, MediaProcessor};
 use crate::metrics;
 use crate::observed_translation;
 
@@ -64,6 +67,7 @@ pub struct ModelConfig {
     default_backend: Backend,
     other_backends: Option<Vec<Backend>>,
     responses_reasoning: crate::ResponsesReasoningPolicy,
+    media: Option<MediaConfig>,
 }
 
 impl ModelConfig {
@@ -79,7 +83,14 @@ impl ModelConfig {
             default_backend,
             other_backends,
             responses_reasoning: crate::ResponsesReasoningPolicy::default(),
+            media: None,
         }
+    }
+
+    /// Prepare outgoing media using settings specific to this model endpoint.
+    pub fn with_media(mut self, media: MediaConfig) -> Self {
+        self.media = Some(media);
+        self
     }
 
     /// Sets how Responses reasoning items are replayed to this target.
@@ -143,6 +154,7 @@ pub struct TranslatingLlmClient {
     client: reqwest::Client,
     forward_auth_client: reqwest::Client,
     is_rate_limit_cooldown_enabled: bool,
+    media_processors: HashMap<ModelId, MediaProcessor>,
     cooldown_epoch: Instant,
     // Milliseconds since cooldown_epoch. Each atomic is independent, so relaxed ordering suffices.
     unavailable_until: HashMap<ModelId, AtomicU64>,
@@ -152,6 +164,11 @@ impl TranslatingLlmClient {
     /// Builds a client over the given [`ModelConfig`]s, with a fresh shared HTTP
     /// client and the built-in translation codecs.
     pub fn new(model_configs: &[ModelConfig]) -> Result<Self> {
+        let media_error = |error: MediaError| LlmClientError::Configuration {
+            message: error.to_string(),
+        };
+        let slots = Arc::new(Semaphore::new(2));
+        let mut media_processors = HashMap::new();
         // Pre-populate so concurrent calls update only atomics and keep map access lock-free.
         let mut unavailable_until = HashMap::new();
         for config in model_configs {
@@ -159,6 +176,14 @@ impl TranslatingLlmClient {
                 .chain(config.other_backends.iter().flatten())
             {
                 backend.validate_configured_headers(&config.target_name)?;
+                if let Some(media) = &config.media {
+                    media.validate(backend.wire_format()).map_err(media_error)?;
+                }
+            }
+            if let Some(media) = &config.media {
+                let processor =
+                    MediaProcessor::new(media.clone(), slots.clone()).map_err(media_error)?;
+                media_processors.insert(config.target_name.clone(), processor);
             }
             unavailable_until.insert(config.target_name.clone(), AtomicU64::new(0));
         }
@@ -172,12 +197,13 @@ impl TranslatingLlmClient {
         // Forwarded credentials are sent only to the configured URL.
         let forward_auth_client =
             build_client(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))?;
-        let configs_by_target = model_configs
+        let configs_by_target: HashMap<_, _> = model_configs
             .iter()
             .map(|config| (config.target_name.clone(), config.clone()))
             .collect();
 
         Ok(Self {
+            media_processors,
             configs_by_target,
             client,
             forward_auth_client,
@@ -404,6 +430,24 @@ impl TranslatingLlmClient {
         }
         if matches!(backend, Backend::OpenAiChat(_)) {
             ensure_openai_stream_usage(&mut body);
+        }
+        // Work on the final owned wire body: preserve native controls and prepare once
+        // for all HTTP retries. The routing request remains available for other targets.
+        if let Some(processor) = self.media_processors.get(target_name) {
+            processor
+                .prepare(&mut body, wire_format)
+                .await
+                .map_err(|error| match error {
+                    MediaError::Timeout => LlmClientError::Timeout {
+                        source: Box::new(error),
+                    },
+                    MediaError::Fetch => LlmClientError::Transport {
+                        source: Box::new(error),
+                    },
+                    _ => LlmClientError::InvalidRequest {
+                        message: format!("media preparation: {error}"),
+                    },
+                })?;
         }
         let streaming = endpoint.allows_streaming()
             && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -1483,10 +1527,12 @@ mod tests {
 
     use serde_json::json;
     use switchyard_protocol::{completion_text, text_request};
+    use switchyard_translation::{decode_request, encode_request};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::VideoMode;
     use crate::backend::HttpBackendConfig;
 
     /// Decodes a wire body into a request, as a server endpoint does before calling the client.
@@ -1527,6 +1573,77 @@ mod tests {
             failure_cooldown: Duration::ZERO,
             timeout: None,
         }
+    }
+
+    #[tokio::test]
+    async fn target_media_prepares_preserved_body_without_mutating_answer_or_controls()
+    -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(chat_success_response())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let backend = Backend::OpenAiChat(config(&format!("{}/v1", server.uri())));
+        let client = TranslatingLlmClient::new(&[
+            ModelConfig::new("judge", backend.clone(), None)
+                .with_provider_model("shared-model")
+                .with_media(MediaConfig {
+                    max_images: Some(0),
+                    video: VideoMode::Omit,
+                    ..Default::default()
+                }),
+            ModelConfig::new("answer", backend, None)
+                .with_provider_model("shared-model")
+                .with_media(MediaConfig {
+                    video: VideoMode::File,
+                    ..Default::default()
+                }),
+        ])?;
+        let body = json!({"model":"route", "temperature":0.2, "custom_control":{"keep":true}, "messages":[{"role":"user","content":[
+            {"type":"text","text":"question"},
+            {"type":"image_url","image_url":{"url":"https://example.com/image.png","detail":"high"}},
+            {"type":"video_url","video_url":{"url":"https://example.com/clip.mp4"}}
+        ]}]});
+        let request = Request {
+            llm_request: decode_request(WireFormat::OpenAiChat, &body)?,
+            ..Default::default()
+        };
+        client
+            .call_rewrite_model(request.clone(), Some(&ModelId::from("judge")))
+            .await?;
+        client
+            .call_rewrite_model(request.clone(), Some(&ModelId::from("answer")))
+            .await?;
+        assert_eq!(
+            encode_request(&request.llm_request, WireFormat::OpenAiChat)?,
+            body
+        );
+        let received = server.received_requests().await.unwrap();
+        let judge: Value = serde_json::from_slice(&received[0].body)?;
+        let answer: Value = serde_json::from_slice(&received[1].body)?;
+        assert_eq!(
+            judge["messages"][0]["content"][1]["text"],
+            "[image omitted]"
+        );
+        assert_eq!(
+            judge["messages"][0]["content"][2]["text"],
+            "[video omitted]"
+        );
+        assert_eq!(
+            answer["messages"][0]["content"][1],
+            body["messages"][0]["content"][1]
+        );
+        assert_eq!(
+            answer["messages"][0]["content"][2]["file"]["file_id"],
+            "https://example.com/clip.mp4"
+        );
+        for prepared in [judge, answer] {
+            assert_eq!(prepared["model"], "shared-model");
+            assert_eq!(prepared["custom_control"], body["custom_control"]);
+            assert_eq!(prepared["temperature"], body["temperature"]);
+        }
+        Ok(())
     }
 
     #[test]
