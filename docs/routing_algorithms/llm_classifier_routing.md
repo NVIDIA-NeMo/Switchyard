@@ -153,6 +153,19 @@ limit. Tool-result-only messages are not user instructions. The setting does not
 change which messages the judge sees or modify the answer request. It does not
 pick, resize, or reorder images. Escalation and direct modes reject this setting.
 
+Video blocks are separate. For a text-only judge receiving image or video requests,
+configure its target:
+
+```toml
+[targets.judge.media]
+max_images = 0
+video = "omit"
+```
+
+For a vision judge, the same table can resize images or extract video frames.
+Its `max_images` also counts the frames requested by `video_max_frames`. See the
+[media settings](../../crates/libsy-llm-client/MEDIA.md) for a judge/answer example.
+
 Use `classify_trigger = "every_request"` for independent image requests. The
 optional message-hash affinity key uses only text, so identical questions about
 different images must not share that key.
