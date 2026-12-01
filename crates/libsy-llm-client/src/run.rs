@@ -2444,6 +2444,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "media")]
     #[tokio::test]
     async fn fallback_media_is_prepared_from_the_original_request() -> Result<()> {
         use crate::{MediaConfig, VideoMode};

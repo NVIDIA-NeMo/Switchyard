@@ -3095,7 +3095,15 @@ classify_trigger"#,
     fn target_media_config_is_validated_per_target() {
         let target = "[targets.strong]\nid = \"strong/model\"\nllm_client = \"responses\"";
         let valid = VALID_CONFIG.replace(target, &format!("{target}\nmedia = {{ video = \"frames\", video_max_frames = 2, frame_max_edge = 384 }}"));
-        assert!(runner_from_toml(&valid).is_ok());
+        if let Err(error) = runner_from_toml(&valid) {
+            assert!(!cfg!(feature = "media"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("require the `media` Cargo feature")
+            );
+            return;
+        }
         assert!(
             error_message(&valid.replace("video_max_frames = 2", "video_max_frames = 0"))
                 .contains("invalid media limits")

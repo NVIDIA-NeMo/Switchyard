@@ -12,7 +12,7 @@ HEVC, and AV1. Set `NVIDIA_API_KEY` for Inference Hub. From the repository root,
 start the server:
 
 ```bash
-cargo run -p switchyard-server --locked -- \
+cargo run -p switchyard-server --locked --features media -- \
   --config examples/media_routing/routes.toml --port 8080
 ```
 

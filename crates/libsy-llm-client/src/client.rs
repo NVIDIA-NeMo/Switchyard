@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::ready;
+#[cfg(feature = "media")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -22,13 +23,16 @@ use switchyard_protocol::{
     ModelId, Request, Response, RoutedLlmClient,
 };
 use switchyard_translation::{TranslationError, WireFormat, decode_stream};
+#[cfg(feature = "media")]
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::Instrument;
 
+use crate::MediaConfig;
 use crate::backend::{Backend, openai_url};
 use crate::error::{LlmClientError, Result};
-use crate::media::{MediaConfig, MediaError, MediaProcessor};
+#[cfg(feature = "media")]
+use crate::media::{MediaError, MediaProcessor};
 use crate::metrics;
 use crate::observed_translation;
 
@@ -88,6 +92,7 @@ impl ModelConfig {
     }
 
     /// Prepare outgoing media using settings specific to this model endpoint.
+    /// Client construction fails unless the `media` Cargo feature is enabled.
     pub fn with_media(mut self, media: MediaConfig) -> Self {
         self.media = Some(media);
         self
@@ -154,6 +159,7 @@ pub struct TranslatingLlmClient {
     client: reqwest::Client,
     forward_auth_client: reqwest::Client,
     is_rate_limit_cooldown_enabled: bool,
+    #[cfg(feature = "media")]
     media_processors: HashMap<ModelId, MediaProcessor>,
     cooldown_epoch: Instant,
     // Milliseconds since cooldown_epoch. Each atomic is independent, so relaxed ordering suffices.
@@ -164,22 +170,33 @@ impl TranslatingLlmClient {
     /// Builds a client over the given [`ModelConfig`]s, with a fresh shared HTTP
     /// client and the built-in translation codecs.
     pub fn new(model_configs: &[ModelConfig]) -> Result<Self> {
+        #[cfg(feature = "media")]
         let media_error = |error: MediaError| LlmClientError::Configuration {
             message: error.to_string(),
         };
+        #[cfg(feature = "media")]
         let slots = Arc::new(Semaphore::new(2));
+        #[cfg(feature = "media")]
         let mut media_processors = HashMap::new();
         // Pre-populate so concurrent calls update only atomics and keep map access lock-free.
         let mut unavailable_until = HashMap::new();
         for config in model_configs {
+            #[cfg(not(feature = "media"))]
+            if config.media.is_some() {
+                return Err(LlmClientError::Configuration {
+                    message: "target media settings require the `media` Cargo feature".into(),
+                });
+            }
             for backend in std::iter::once(&config.default_backend)
                 .chain(config.other_backends.iter().flatten())
             {
                 backend.validate_configured_headers(&config.target_name)?;
+                #[cfg(feature = "media")]
                 if let Some(media) = &config.media {
                     media.validate(backend.wire_format()).map_err(media_error)?;
                 }
             }
+            #[cfg(feature = "media")]
             if let Some(media) = &config.media {
                 let processor =
                     MediaProcessor::new(media.clone(), slots.clone()).map_err(media_error)?;
@@ -203,6 +220,7 @@ impl TranslatingLlmClient {
             .collect();
 
         Ok(Self {
+            #[cfg(feature = "media")]
             media_processors,
             configs_by_target,
             client,
@@ -433,6 +451,7 @@ impl TranslatingLlmClient {
         }
         // Work on the final owned wire body: preserve native controls and prepare once
         // for all HTTP retries. The routing request remains available for other targets.
+        #[cfg(feature = "media")]
         if let Some(processor) = self.media_processors.get(target_name) {
             processor
                 .prepare(&mut body, wire_format)
@@ -1527,11 +1546,13 @@ mod tests {
 
     use serde_json::json;
     use switchyard_protocol::{completion_text, text_request};
+    #[cfg(feature = "media")]
     use switchyard_translation::{decode_request, encode_request};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    #[cfg(feature = "media")]
     use crate::VideoMode;
     use crate::backend::HttpBackendConfig;
 
@@ -1575,6 +1596,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "media")]
     #[tokio::test]
     async fn target_media_prepares_preserved_body_without_mutating_answer_or_controls()
     -> std::result::Result<(), Box<dyn Error + Send + Sync>> {

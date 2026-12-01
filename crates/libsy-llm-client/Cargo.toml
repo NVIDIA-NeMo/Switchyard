@@ -16,12 +16,15 @@ documentation = "https://docs.rs/switchyard-llm-client"
 keywords = ["llm", "client", "openai", "anthropic"]
 publish = ["crates-io"]
 
+[features]
+media = ["dep:dynamo-multimodal", "dep:image", "dep:base64", "dep:url"]
+
 [dependencies]
-base64.workspace = true
-dynamo-multimodal = { version = "0.2.0", default-features = false, features = ["fetch", "video-decode"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+base64 = { workspace = true, optional = true }
+dynamo-multimodal = { version = "0.2.0", default-features = false, features = ["fetch", "video-decode"], optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
 thiserror.workspace = true
-url = "2"
+url = { version = "2", optional = true }
 switchyard-libsy.workspace = true
 switchyard-protocol.workspace = true
 switchyard-translation.workspace = true

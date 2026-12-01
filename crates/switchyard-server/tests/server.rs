@@ -3471,6 +3471,9 @@ async fn classifier_image_limits_preserve_answer_images() -> TestResult {
     ]);
     // Target media does not depend on the route mode, so one mode covers it.
     for (custom, target_media) in [(false, false), (true, false), (false, true)] {
+        if target_media && !cfg!(feature = "media") {
+            continue;
+        }
         for limit in [None, Some(0), Some(1)] {
             let mode = if custom {
                 r#"mode = "custom"

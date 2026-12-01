@@ -4,6 +4,23 @@ Configure `[targets.<name>.media]` to prepare images and videos for an endpoint.
 Each judge, answer, and fallback call is prepared separately from the original
 request. Without a media table, media is sent unchanged.
 
+## Build with media processing
+
+The `media` Cargo feature is off by default. Default builds do not include
+Dynamo or image/video decoders. They still forward images and native video
+through the translation layer. Configuring a target's `media` table without
+this feature returns a startup error.
+
+```bash
+cargo build -p switchyard-server --locked --features media
+```
+
+Rust applications enable `features = ["media"]` on `switchyard-llm-client`
+or `switchyard-runner`. For Python, build from source with
+`maturin build --features media`. For Docker, use
+`docker build --build-arg MEDIA=true -t switchyard-media .`.
+The default Docker build omits the extra media packages.
+
 ## Configure judge and answer inputs
 
 This example gives the judge one small video frame and the answer up to eight.
@@ -82,5 +99,5 @@ events between frames can be missed.
 
 Video decoding needs 64-bit Linux. H.264, HEVC, VP9, and AV1 decode on an NVIDIA
 GPU when the GPU and driver support them. VP8 and VP9 can also decode on the CPU
-with libvpx, which the server image includes. Other formats, or a missing
+with libvpx, which the media-enabled server image includes. Other formats, or a missing
 decoder, return an error. Building from source needs CMake and a C/C++ compiler.

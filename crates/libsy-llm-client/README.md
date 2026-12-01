@@ -19,7 +19,7 @@ retries plus ordered candidate fallback.
 It depends on `switchyard-libsy`, `switchyard-protocol`, and
 `switchyard-translation`; no server, no provider SDK.
 
-Per-target [media settings](MEDIA.md) use `dynamo-multimodal` to fetch media,
+With the opt-in `media` Cargo feature, per-target [media settings](MEDIA.md) use `dynamo-multimodal` to fetch media,
 resize images, and decode video frames. The client formats the result for each provider.
 
 ## Concepts
