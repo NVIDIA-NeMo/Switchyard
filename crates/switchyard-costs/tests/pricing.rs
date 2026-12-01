@@ -17,6 +17,34 @@ cache_write_1h = 2
 "#;
 
 #[test]
+fn input_quotes_price_the_cache_split_and_preserve_unknowns() -> TestResult {
+    let pricing = Pricing::parse(
+        br#"{
+        "a":{"input":4,"output":90,"cache_read":1,"cache_write":7},
+        "b":{"input":2,"output":60,"cache_read":0,"cache_write":5}
+    }"#,
+    )?;
+    assert_eq!(pricing.estimate_input_cost("a", 0, 0), Some(0.0));
+    assert_eq!(pricing.estimate_input_cost("a", 1_000_000, 0), Some(4.0));
+    assert_eq!(
+        pricing.estimate_input_cost("a", 1_000_000, 1_000_000),
+        Some(1.0)
+    );
+    assert_eq!(
+        pricing.estimate_input_cost("a", 1_000_000, 750_000),
+        Some(1.75)
+    );
+    assert_eq!(
+        pricing.estimate_input_cost("b", 1_000_000, 1_000_000),
+        Some(0.0)
+    );
+    assert_eq!(pricing.estimate_input_cost("b", 1_000_000, 0), Some(2.0));
+    assert_eq!(pricing.estimate_input_cost("a", 10, 11), None);
+    assert_eq!(pricing.estimate_input_cost("unknown", 100, 0), None);
+    Ok(())
+}
+
+#[test]
 fn grouped_and_keyed_files_price_the_same_usage() -> TestResult {
     let dir = tempfile::tempdir()?;
     let usage = Usage {

@@ -128,6 +128,7 @@ pub enum CompositeJudgeConfig {
 /// Runs a stage router with a tier the judge picks.
 pub struct CompositeRouter {
     route: FallThrough,
+    cache_aware: bool,
 }
 
 impl CompositeRouter {
@@ -147,6 +148,7 @@ impl CompositeRouter {
         }
         let setter = Self::tier_setter(judge)?;
         let reset_on_user_turn = setter.trigger == ClassifyTrigger::UserTurn;
+        let cache_aware = profile_0.cache_weight > 0.0 || profile_1.cache_weight > 0.0;
         let profiles = StageProfiles([
             build_stage_route(profile_0, reset_on_user_turn)?,
             build_stage_route(profile_1, reset_on_user_turn)?,
@@ -155,7 +157,7 @@ impl CompositeRouter {
             .with_name(COMPOSITE)
             .with_processor(Arc::new(setter))
             .with_classifier(Arc::new(profiles));
-        Ok(Self { route })
+        Ok(Self { route, cache_aware })
     }
 
     fn tier_setter(judge: CompositeJudgeConfig) -> Result<TierSetter> {
@@ -214,6 +216,7 @@ impl Classifier for StageProfiles {
         };
         // Each profile retains its own holds, including in caller-carried state.
         let mut profile_state = State {
+            session: std::mem::take(&mut state.session),
             extra: state
                 .extra
                 .iter()
@@ -232,6 +235,7 @@ impl Classifier for StageProfiles {
                 .into_iter()
                 .map(|(key, value)| (format!("{prefix}{key}"), value)),
         );
+        state.session = profile_state.session;
         state.tool_signals = profile_state.tool_signals;
         state.target_prompts = profile_state.target_prompts;
         let (score, response) = result?;
@@ -243,6 +247,14 @@ impl Classifier for StageProfiles {
 impl Algorithm for CompositeRouter {
     fn name(&self) -> &str {
         COMPOSITE
+    }
+
+    fn tracks_calls(&self, _request: &Request) -> bool {
+        self.cache_aware
+    }
+
+    async fn observe_call(&self, session_id: &str, call: &switchyard_costs::session::SessionCall) {
+        self.route.record_call(session_id, call).await;
     }
 
     async fn route(

@@ -17,6 +17,8 @@
 //! `(-1, +1)`; `confidence` is the magnitude. The `confidence_threshold` dials
 //! how much corroboration a decisive escalation needs (see [`score_signal`]).
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use serde::Deserialize;
@@ -166,6 +168,8 @@ pub enum DecisionSource {
     EfficientHold,
     /// Scorer crossed `confidence_threshold`.
     Dimensions,
+    /// Reusing the previous model's cache kept an ordinary switch below threshold.
+    CacheStay,
     /// Scorer was not confident, so the signals did not decide this turn.
     Ambiguous,
     /// An LLM classifier behind the signals decided the turn.
@@ -182,6 +186,7 @@ impl DecisionSource {
             Self::CapableHold => "capable_hold",
             Self::EfficientHold => "efficient_hold",
             Self::Dimensions => "dimensions",
+            Self::CacheStay => "cache_stay",
             Self::Ambiguous => "ambiguous",
             Self::LlmClassifier => "llm-classifier",
             Self::FallOpen => "fall_open",
@@ -526,6 +531,7 @@ impl HandoffNoteConfig {
 /// With [`with_handoff_notes`](Self::with_handoff_notes) it also splices a note
 /// into the request explaining why the signals sent the turn where they did.
 pub struct StageClassifier {
+    cache_policy: Option<(f64, Arc<switchyard_costs::Pricing>)>,
     mode: PickerMode,
     confidence_threshold: f64,
     capable_first_threshold: f64,
@@ -543,6 +549,7 @@ impl StageClassifier {
     /// default tier (`mode`) and `confidence_threshold`.
     pub fn new(mode: PickerMode, confidence_threshold: f64) -> Self {
         Self {
+            cache_policy: None,
             mode,
             confidence_threshold,
             capable_first_threshold: 0.0,
@@ -554,6 +561,13 @@ impl StageClassifier {
             signals: ToolSignalProcessor::default(),
             handoff_notes: None,
         }
+    }
+
+    pub(crate) fn with_cache_weight(mut self, weight: f64) -> Result<Self> {
+        let pricing = switchyard_costs::Pricing::bundled()
+            .map_err(|message| crate::LibsyError::AlgorithmError { message })?;
+        self.cache_policy = Some((weight, Arc::new(pricing)));
+        Ok(self)
     }
 
     /// Threshold used when an outer classifier selects capable-first.
@@ -783,11 +797,77 @@ impl Classifier for StageClassifier {
                 probability,
                 confidence,
             } => {
-                let category = match tier {
+                let mut category = match tier {
                     Tier::Capable => Category::Capable,
                     Tier::Efficient => Category::Efficient,
                 };
-                let target = driver.first_model_for(&category)?;
+                let mut target = driver.first_model_for(&category)?;
+                let mut source = source;
+                let mut confidence = confidence;
+                let mut cache_evidence = None;
+                if source == DecisionSource::Dimensions
+                    && let Some((weight, bundled)) = &self.cache_policy
+                    && let Some(raw) = confidence
+                {
+                    let other_category = if tier == Tier::Capable {
+                        Category::Efficient
+                    } else {
+                        Category::Capable
+                    };
+                    let meta = request.metadata.as_ref();
+                    let agent = meta.and_then(|m| m.agent_id.as_deref());
+                    if let Some(session) = &mut state.session {
+                        session.pricing = driver.pricing().unwrap_or_else(|| Arc::clone(bundled));
+                    }
+                    let proposed = driver.provider_model(target);
+                    if let Some((previous, saved)) = driver
+                        .models_for(&other_category)
+                        .iter()
+                        .find_map(|previous| {
+                            let session = state.session.as_ref()?;
+                            let stay = driver.provider_model(previous);
+                            if session.last_model(agent) != Some(stay) || stay == proposed {
+                                return None;
+                            }
+                            let stay_cost = session.estimated_input_cost(agent, stay, 1)?;
+                            let switch_cost = session.estimated_input_cost(agent, proposed, 1)?;
+                            let saved = (switch_cost > stay_cost)
+                                .then(|| (switch_cost - stay_cost) / switch_cost)?;
+                            Some((previous, saved))
+                        })
+                    {
+                        let adjusted = (raw - weight * saved).max(0.0);
+                        cache_evidence = Some(serde_json::json!({
+                            "proposed_model": proposed,
+                            "previous_model": driver.provider_model(previous),
+                            "confidence": raw,
+                            "adjusted_switch_confidence": adjusted,
+                            "fraction_saved": saved,
+                            "threshold": threshold,
+                        }));
+                        if adjusted <= threshold {
+                            category = other_category;
+                            target = previous;
+                            source = DecisionSource::CacheStay;
+                            confidence = Some(0.0);
+                        } else {
+                            confidence = Some(adjusted);
+                        }
+                        tracing::info!(
+                            source = source.as_str(),
+                            session_id = meta.and_then(|m| m.session_id.as_deref()),
+                            turn_id = meta.and_then(|m| m.turn_id.as_deref()),
+                            agent_id = agent,
+                            previous_model = %driver.provider_model(previous),
+                            proposed_model = %proposed,
+                            confidence = raw,
+                            adjusted_switch_confidence = adjusted,
+                            fraction_saved = saved,
+                            threshold,
+                            "stage cache switch"
+                        );
+                    }
+                }
                 if tier == Tier::Capable
                     && self.capable_hold_turns > 0
                     && matches!(
@@ -811,8 +891,10 @@ impl Classifier for StageClassifier {
                 // Only a resolved turn routes on this classifier's target, so it
                 // is the only branch whose tier the signals actually chose — an
                 // ambiguous turn is decided further down the cascade.
-                self.apply_handoff_note(request, tier, source);
-                let evidence = match (source, confidence) {
+                if source != DecisionSource::CacheStay {
+                    self.apply_handoff_note(request, tier, source);
+                }
+                let mut evidence = match (source, confidence) {
                     (DecisionSource::Dimensions, Some(confidence)) => serde_json::json!({
                         "source": source.as_str(),
                         "confidence": confidence,
@@ -820,6 +902,9 @@ impl Classifier for StageClassifier {
                     }),
                     _ => serde_json::json!({"source": source.as_str()}),
                 };
+                if let Some(cache) = cache_evidence {
+                    evidence["cache"] = cache;
+                }
                 driver.set_evidence(evidence);
                 // Prefer pick_tier's own confidence (e.g. 1.0 for an Override)
                 // over re-deriving it from the neutral 0.5 placeholder.
@@ -1173,6 +1258,61 @@ mod tests {
             tool_signals: Some(signal),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn cache_weight_changes_only_discretionary_switches_in_both_directions() -> Result<()> {
+        let pricing = switchyard_costs::Pricing::parse(br#"{"prices":[{"models":["weak","strong"],"input":10,"cache_read":0,"output":20,"cache_write":10}]}"#).unwrap();
+        let driver = driver();
+        let upgrade = ToolSignals {
+            severity: HARD_SEVERITY as f32,
+            turn_depth: 1,
+            ..Default::default()
+        };
+        let downgrade = ToolSignals {
+            recent_write_count: 1,
+            recent_read_count: 2,
+            turn_depth: 1,
+            ..Default::default()
+        };
+        for (signal, model, other) in [(upgrade, "strong", "weak"), (downgrade, "weak", "strong")] {
+            let threshold = score_signal(&signal).confidence - 0.05;
+            let mut classifier = StageClassifier::new(PickerMode::EfficientFirst, threshold)
+                .with_capable_hold_turns(0);
+            let mut request = Request::default();
+            let mut state = state_with(signal);
+            state.session = Some(switchyard_costs::session::SessionState::new("s", vec![]));
+            for (name, cached) in [(model, 0), (other, 50)] {
+                let usage = switchyard_protocol::Usage {
+                    input_tokens: Some(100 - cached),
+                    cache: switchyard_protocol::Usage::cache_details(Some(cached), None),
+                    ..Default::default()
+                };
+                state
+                    .session
+                    .as_mut()
+                    .unwrap()
+                    .append_call(switchyard_costs::session::SessionCall::new(
+                        switchyard_observability::ModelCallObservation {
+                            selected_model: name.into(),
+                            is_success: true,
+                            duration: std::time::Duration::ZERO,
+                            usage: Some(usage),
+                        },
+                    ))
+                    .unwrap();
+            }
+            for (weight, expected) in [(0.0, model), (0.02, model), (0.20, other)] {
+                classifier.cache_policy =
+                    (weight > 0.0).then(|| (weight, Arc::new(pricing.clone())));
+                let (choices, _) = classifier.score(&mut state, &mut request, &driver).await?;
+                assert_eq!(choices.argmax(false)?.unwrap().target.as_str(), expected);
+            }
+            state.tool_signals.as_mut().unwrap().repeated_failure = true;
+            let (choices, _) = classifier.score(&mut state, &mut request, &driver).await?;
+            assert_eq!(choices.argmax(false)?.unwrap().target.as_str(), "strong");
+        }
+        Ok(())
     }
 
     #[tokio::test]

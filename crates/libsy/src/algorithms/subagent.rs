@@ -116,6 +116,18 @@ impl Algorithm for SubagentRouter {
         self.parent.name()
     }
 
+    fn tracks_calls(&self, request: &Request) -> bool {
+        !request
+            .metadata
+            .as_ref()
+            .is_some_and(Metadata::is_subagent_work)
+            && self.parent.tracks_calls(request)
+    }
+
+    async fn observe_call(&self, session_id: &str, call: &switchyard_costs::session::SessionCall) {
+        self.parent.observe_call(session_id, call).await;
+    }
+
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         if request
             .metadata

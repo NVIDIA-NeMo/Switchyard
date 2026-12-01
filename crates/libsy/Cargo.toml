@@ -33,6 +33,7 @@ rand.workspace = true
 regex.workspace = true
 shlex = "2"
 switchyard-observability.workspace = true
+switchyard-costs.workspace = true
 switchyard-protocol.workspace = true
 thiserror.workspace = true
 tokio-stream = "0.1"

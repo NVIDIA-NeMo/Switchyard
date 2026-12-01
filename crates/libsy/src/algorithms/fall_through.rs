@@ -137,6 +137,16 @@ impl FallThrough {
         let (score, served, prompts) = match session_state {
             Some(state) => {
                 let mut state = state.lock().await;
+                state.session.get_or_insert_with(|| {
+                    switchyard_costs::session::SessionState::new(
+                        session_id(&request).expect("retained state has a session ID"),
+                        driver
+                            .models_for(&Category::Any)
+                            .iter()
+                            .map(|model| driver.provider_model(model).clone())
+                            .collect(),
+                    )
+                });
                 let (score, served) = self.route(&mut state, &driver, &mut request).await?;
                 (score, served, std::mem::take(&mut state.target_prompts))
             }
@@ -194,6 +204,29 @@ impl FallThrough {
     fn remove_session(&self, session: &str) {
         if let Some(states) = &self.session_states {
             states.lock().remove(session);
+        }
+    }
+
+    fn existing_session(&self, session_id: &str) -> Option<Arc<AsyncMutex<State>>> {
+        self.session_states
+            .as_ref()?
+            .lock()
+            .get(session_id)
+            .map(|entry| Arc::clone(&entry.state))
+    }
+
+    pub(crate) async fn record_call(
+        &self,
+        session_id: &str,
+        call: &switchyard_costs::session::SessionCall,
+    ) {
+        if let Some(state) = self.existing_session(session_id) {
+            let mut state = state.lock().await;
+            if let Some(session) = &mut state.session {
+                session
+                    .append_call(call.clone())
+                    .expect("call belongs to this session");
+            }
         }
     }
 
@@ -313,14 +346,7 @@ impl Algorithm for FallThrough {
     }
 
     async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
-        let Some(states) = &self.session_states else {
-            return;
-        };
-        let Some(state) = states
-            .lock()
-            .get(session_id)
-            .map(|session| Arc::clone(&session.state))
-        else {
+        let Some(state) = self.existing_session(session_id) else {
             return;
         };
         let mut state = state.lock().await;

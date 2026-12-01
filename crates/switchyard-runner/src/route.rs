@@ -135,6 +135,10 @@ pub(crate) struct ExecutionLane {
 }
 
 impl ExecutionLane {
+    pub(crate) fn inherit_pricing(&mut self, parent: &Self) {
+        Arc::make_mut(&mut self.models).share_pricing_from(&parent.models);
+    }
+
     pub(crate) fn new(
         algorithm: Arc<dyn Algorithm>,
         clients: ClientRouter,
@@ -176,6 +180,10 @@ pub struct RunOutput {
 }
 
 impl Route {
+    pub(crate) fn set_pricing(&self, pricing: Arc<switchyard_costs::Pricing>) {
+        self.standard.models.set_pricing(pricing);
+    }
+
     /// Creates a fully configured execution route.
     #[allow(clippy::too_many_arguments)]
     pub fn new(

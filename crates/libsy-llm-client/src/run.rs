@@ -19,13 +19,14 @@
 //! targets it retains the canonical history needed to materialize the continuation.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use switchyard_costs::session::SessionCall;
 use switchyard_libsy::{
     Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
     RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
@@ -36,7 +37,7 @@ use switchyard_protocol::{
     ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient, RoutedLlmClient,
     RoutingFallbackReason, Usage, WireFormat,
 };
-use switchyard_translation::prepare_request_for_target;
+use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
 
 use crate::{metrics, observability};
 
@@ -123,17 +124,109 @@ pub async fn run(
         observer(RunObservation::RoutingOverhead(overhead));
     }
     let mut response = result?;
-    if algorithm.tracks_answers()
-        && let Some(session) = session_id(&outcome.request)
+    if let Some(session) = outcome
+        .request
+        .metadata
+        .as_ref()
+        .and_then(|m| m.session_id.as_deref())
+        .filter(|s| !s.is_empty())
     {
-        response = report_answer(algorithm, session, response).await;
+        if algorithm.tracks_calls(&outcome.request) {
+            let model = clients
+                .provider_model(response.served_model().unwrap_or(&selected_model_id))
+                .clone();
+            let mut call = SessionCall::new(ModelCallObservation {
+                selected_model: model,
+                is_success: true,
+                duration: std::time::Duration::ZERO,
+                usage: None,
+            });
+            call.request_metadata = outcome.request.metadata.clone();
+            call.response_metadata = response.metadata.clone();
+            response = report_call(
+                Arc::clone(&algorithm),
+                session.to_owned(),
+                call,
+                run_started,
+                response,
+            )
+            .await;
+        }
+        if algorithm.tracks_answers() {
+            response = report_answer(algorithm, session.to_owned(), response).await;
+        }
     }
     Ok((selected_model_id, response))
 }
 
-fn session_id(request: &Request) -> Option<String> {
-    let session = request.metadata.as_ref()?.session_id.as_deref()?;
-    (!session.is_empty()).then(|| session.to_string())
+/// Streams may report usage after the finish reason. Only a completed solver response counts.
+async fn report_call(
+    algorithm: Arc<dyn Algorithm>,
+    session: String,
+    mut call: SessionCall,
+    started: Instant,
+    mut response: Response,
+) -> Response {
+    match response.llm_response {
+        LlmResponse::Agg(ref answer) => {
+            call.outcome.usage = Some(answer.usage.clone());
+            call.outcome.duration = started.elapsed();
+            call.response_tool_calls = Some(
+                answer
+                    .outputs
+                    .iter()
+                    .flat_map(|output| &output.content)
+                    .filter_map(|block| match block {
+                        switchyard_protocol::ContentBlock::ToolCall(call) => Some(call.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+            algorithm.observe_call(&session, &call).await;
+        }
+        LlmResponse::Stream(mut upstream) => {
+            response.llm_response = LlmResponse::Stream(Box::pin(async_stream::stream! {
+                static CODECS: LazyLock<StreamCodecRegistry> = LazyLock::new(StreamCodecRegistry::with_builtins);
+                let mut usage = None;
+                let mut stopped = false;
+                let mut failed = false;
+                let mut reported = false;
+                while let Some(item) = upstream.next().await {
+                    match &item {
+                        Ok(event) => for chunk in event.normalized() {
+                            match chunk {
+                                LlmResponseChunk::Usage(value) => usage = Some(value.clone()),
+                                LlmResponseChunk::MessageStop { .. } => stopped = true,
+                                LlmResponseChunk::StreamError { .. } | LlmResponseChunk::DecodeError { .. } => failed = true,
+                                _ => {}
+                            }
+                        },
+                        Err(_) => failed = true,
+                    }
+                    // Native clients can drop the stream on its terminal event. Chat's
+                    // finish reason can precede usage or an error, so wait for its EOF.
+                    if stopped && !failed && !reported && let Ok(event) = &item
+                        && let Some(frame) = event.preservation()
+                        && CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
+                            codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
+                        })
+                    {
+                        call.outcome.usage = usage.clone();
+                        call.outcome.duration = started.elapsed();
+                        algorithm.observe_call(&session, &call).await;
+                        reported = true;
+                    }
+                    yield item;
+                }
+                if stopped && !failed && !reported {
+                    call.outcome.usage = usage;
+                    call.outcome.duration = started.elapsed();
+                    algorithm.observe_call(&session, &call).await;
+                }
+            }));
+        }
+    }
+    response
 }
 
 /// Reports the served answer to the algorithm; a stream reports it before its final chunk
@@ -1681,6 +1774,202 @@ mod tests {
             RunObservation::RoutingOverhead(_)
         ));
         assert_eq!(observations.len(), 3);
+        Ok(())
+    }
+
+    fn feedback_call(model: &str) -> SessionCall {
+        let mut call = SessionCall::new(ModelCallObservation {
+            selected_model: model.into(),
+            is_success: true,
+            duration: std::time::Duration::ZERO,
+            usage: None,
+        });
+        call.request_metadata = Some(switchyard_protocol::Metadata {
+            session_id: Some("chat".into()),
+            agent_id: Some("agent".into()),
+            ..Default::default()
+        });
+        call
+    }
+
+    #[derive(Default)]
+    struct UsageRecorder(Mutex<Vec<(ModelId, Option<u64>)>>);
+
+    #[async_trait]
+    impl Algorithm for UsageRecorder {
+        fn name(&self) -> &str {
+            "usage_test"
+        }
+
+        async fn route(
+            self: Arc<Self>,
+            driver: Driver,
+            request: Request,
+        ) -> Result<RoutingOutcome> {
+            Arc::new(CandidateAlgorithm {}).route(driver, request).await
+        }
+
+        fn tracks_calls(&self, _: &Request) -> bool {
+            true
+        }
+
+        async fn observe_call(&self, session: &str, call: &SessionCall) {
+            assert_eq!(session, "chat");
+            assert_eq!(
+                call.request_metadata
+                    .as_ref()
+                    .and_then(|m| m.agent_id.as_deref()),
+                Some("agent")
+            );
+            self.0.lock().push((
+                call.outcome.selected_model.clone(),
+                call.outcome
+                    .usage
+                    .as_ref()
+                    .and_then(Usage::cached_input_tokens),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_feedback_uses_the_served_model_and_trailing_stream_usage()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let recorder = Arc::new(UsageRecorder::default());
+        let client = Arc::new(CandidateClient {
+            calls: Mutex::default(),
+            requests: Mutex::default(),
+            first: FirstOutcome::ContextWindow,
+        });
+        let mut req = request();
+        req.metadata = Some(switchyard_protocol::Metadata {
+            session_id: Some("chat".into()),
+            agent_id: Some("agent".into()),
+            ..Default::default()
+        });
+        run(
+            recorder.clone(),
+            ClientRouter::single(client),
+            req,
+            to_category_map(&["weak", "strong"]),
+            None,
+        )
+        .await?;
+        assert_eq!(&*recorder.0.lock(), &[("strong".into(), None)]);
+
+        let mut usage = Usage::default();
+        usage.set_cached_input_tokens(73);
+        for failed in [false, true] {
+            let mut chunks = vec![
+                LlmResponseChunk::MessageStop {
+                    reason: Some("stop".into()),
+                },
+                LlmResponseChunk::Usage(usage.clone()),
+            ];
+            if failed {
+                chunks.push(LlmResponseChunk::StreamError {
+                    message: "interrupted".into(),
+                });
+            }
+            let response = report_call(
+                recorder.clone(),
+                "chat".into(),
+                feedback_call("weak"),
+                Instant::now(),
+                stream_response(chunks),
+            )
+            .await;
+            let LlmResponse::Stream(stream) = response.llm_response else {
+                panic!("expected stream")
+            };
+            let _ = stream.try_collect::<Vec<_>>().await?;
+        }
+        assert_eq!(
+            &*recorder.0.lock(),
+            &[("strong".into(), None), ("weak".into(), Some(73))]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usage_feedback_is_available_when_the_client_sees_the_native_terminal()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use switchyard_translation::TranslationEngine;
+
+        for (format, frames) in [
+            (
+                WireFormat::OpenAiResponses,
+                vec![json!({
+                    "type": "response.completed", "response": {"usage": {
+                        "input_tokens": 100, "input_tokens_details": {"cached_tokens": 73}
+                    }}
+                })],
+            ),
+            (
+                WireFormat::AnthropicMessages,
+                vec![
+                    json!({"type":"message_start", "message":{"usage": {
+                        "input_tokens": 27, "cache_read_input_tokens": 73
+                    }}}),
+                    json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"}, "usage":{"output_tokens":3}}),
+                    json!({"type":"message_stop"}),
+                ],
+            ),
+            (
+                WireFormat::OpenAiChat,
+                vec![
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    json!({"choices":[], "usage": {"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":73}}}),
+                ],
+            ),
+        ] {
+            let mut bytes = String::new();
+            for frame in &frames {
+                bytes.push_str(&format!("data: {frame}\n\n"));
+            }
+            bytes.push_str("data: [DONE]\n\n");
+            let upstream = TranslationEngine::default()
+                .decode_stream(format, stream::iter([Ok(bytes.into_bytes())]))?;
+            let upstream = if format == WireFormat::OpenAiChat {
+                upstream
+            } else {
+                upstream.chain(stream::pending()).boxed()
+            };
+            let recorder = Arc::new(UsageRecorder::default());
+            let response = report_call(
+                recorder.clone(),
+                "chat".into(),
+                feedback_call("weak"),
+                Instant::now(),
+                Response {
+                    llm_response: LlmResponse::Stream(upstream),
+                    metadata: None,
+                    upstream_headers: Default::default(),
+                },
+            )
+            .await;
+            let LlmResponse::Stream(mut stream) = response.llm_response else {
+                panic!("expected stream")
+            };
+            for _ in 1..frames.len() {
+                assert!(stream.try_next().await?.is_some());
+                assert!(recorder.0.lock().is_empty());
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), stream.try_next())
+                    .await??
+                    .is_some()
+            );
+            if format == WireFormat::OpenAiChat {
+                // Chat clients receive [DONE] after the encoder consumes EOF.
+                assert!(stream.try_next().await?.is_none());
+            }
+            drop(stream);
+            assert_eq!(
+                &*recorder.0.lock(),
+                &[("weak".into(), Some(73))],
+                "{format}"
+            );
+        }
         Ok(())
     }
 

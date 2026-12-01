@@ -3,9 +3,10 @@
 
 //! Cost queries over a host-owned session history.
 
+mod cache;
 mod prediction;
 
-use std::{fmt, ops::RangeInclusive};
+use std::{fmt, ops::RangeInclusive, sync::Arc};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
@@ -13,6 +14,7 @@ pub use switchyard_observability::ModelCallObservation;
 pub use switchyard_protocol::{InputCacheUsage, Metadata, ModelId, ToolCall, Usage};
 
 /// A completed harness call and the evidence retained for it.
+#[derive(Clone)]
 pub struct SessionCall {
     // Assigned by the session on append, in completion order.
     call_index: Option<usize>,
@@ -58,20 +60,24 @@ impl SessionCall {
 
 /// The model pool is the ordered list declared by the host at session creation.
 /// Each observed call retains the model actually selected.
+#[derive(Clone)]
 pub struct SessionState {
     session_id: String,
     /// Models offered to the router.
     pub model_pool: Vec<ModelId>,
     calls: Vec<SessionCall>,
+    /// Token rates used for this session’s cost estimates.
+    pub pricing: Arc<Pricing>,
 }
 
 impl SessionState {
-    /// Start a history owned by the host.
+    /// Start a history owned by the host with an empty pricing catalog.
     pub fn new(session_id: impl Into<String>, model_pool: Vec<ModelId>) -> Self {
         Self {
             session_id: session_id.into(),
             model_pool,
             calls: Vec::new(),
+            pricing: Arc::default(),
         }
     }
 
@@ -140,3 +146,14 @@ impl fmt::Display for SessionMismatch {
     }
 }
 impl std::error::Error for SessionMismatch {}
+
+impl fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionState")
+            .field("session_id", &self.session_id)
+            .field("model_pool", &self.model_pool)
+            .field("call_count", &self.calls.len())
+            .field("pricing", &self.pricing)
+            .finish_non_exhaustive()
+    }
+}

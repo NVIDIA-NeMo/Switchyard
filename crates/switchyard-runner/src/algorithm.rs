@@ -665,6 +665,7 @@ pub struct StageTierConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StageSettingsConfig {
+    pub cache_weight: Option<f64>,
     #[serde(alias = "efficient_first_threshold")]
     pub confidence_threshold: Option<f64>,
     pub recent_turn_window: Option<usize>,
@@ -692,6 +693,10 @@ impl StageSettingsConfig {
     fn stage_config(&self, shared: &Self, mode: PickerMode, threshold: f64) -> StageRouterConfig {
         let mut config =
             StageRouterConfig::new(mode, self.confidence_threshold.unwrap_or(threshold));
+        config.cache_weight = self
+            .cache_weight
+            .or(shared.cache_weight)
+            .unwrap_or_default();
         config.recent_window = self.recent_turn_window.or(shared.recent_turn_window);
         config.compaction_override = self
             .compaction_override
