@@ -2756,7 +2756,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "switchyard-llm-client",
  "switchyard-protocol",
  "tempfile",
  "toml",
