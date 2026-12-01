@@ -172,30 +172,3 @@ fn prediction_schema_reserves_binary_labels_for_both_horizons() {
         assert_eq!(serde_json::to_value(parsed).unwrap(), labels);
     }
 }
-
-#[test]
-fn phase_snapshots_group_only_rows_in_the_requested_history() {
-    let mut state = SessionState::new("s", vec!["a".into()]);
-    for labels in [
-        json!({"phase":"edit","stage":"other"}),
-        json!({}),
-        json!({"stage":"edit"}),
-        json!({}),
-    ] {
-        let mut call = SessionCall::new(observed("a"));
-        call.request_metadata = Some(Metadata {
-            extra_metadata: Some(serde_json::from_value(labels).unwrap()),
-            ..Metadata::default()
-        });
-        state.append_call(call).unwrap();
-    }
-    let phases = state.snapshot_by_phase(0..=2).unwrap();
-    let edits = &phases[&Some("edit")];
-    assert_eq!(
-        (edits.len(), edits[0].call_index(), edits[1].call_index()),
-        (2, Some(0), Some(2))
-    );
-    assert_eq!(phases[&None][0].call_index(), Some(1));
-    assert_eq!(state.snapshot_by_phase(0..=3).unwrap()[&None].len(), 2);
-    assert!(state.snapshot_by_phase(0..=4).is_none());
-}

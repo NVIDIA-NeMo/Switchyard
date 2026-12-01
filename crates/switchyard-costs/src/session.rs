@@ -5,7 +5,7 @@
 
 mod prediction;
 
-use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
+use std::{fmt, ops::RangeInclusive};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
@@ -118,28 +118,6 @@ impl SessionState {
             return None;
         }
         self.calls().get(range)
-    }
-
-    /// Group the range by phase, falling back to stage. Unlabeled calls share the None group.
-    pub fn snapshot_by_phase(
-        &self,
-        range: RangeInclusive<usize>,
-    ) -> Option<BTreeMap<Option<&str>, Vec<&SessionCall>>> {
-        let mut phases = BTreeMap::<_, Vec<_>>::new();
-        for call in self.snapshot(range)? {
-            let phase = call
-                .request_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.extra_metadata.as_ref())
-                .and_then(|fields| {
-                    fields
-                        .get("phase")
-                        .or_else(|| fields.get("stage"))
-                        .map(String::as_str)
-                });
-            phases.entry(phase).or_default().push(call);
-        }
-        Some(phases)
     }
 }
 
