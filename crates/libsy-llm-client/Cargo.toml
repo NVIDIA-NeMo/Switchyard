@@ -25,6 +25,8 @@ dynamo-multimodal = { version = "0.2.0", default-features = false, features = ["
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
 thiserror.workspace = true
 url = { version = "2", optional = true }
+async-stream.workspace = true
+switchyard-costs.workspace = true
 switchyard-libsy.workspace = true
 switchyard-observability.workspace = true
 switchyard-protocol.workspace = true

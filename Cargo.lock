@@ -2794,6 +2794,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shlex",
+ "switchyard-costs",
  "switchyard-observability",
  "switchyard-protocol",
  "switchyard-translation",
@@ -2810,6 +2811,7 @@ dependencies = [
 name = "switchyard-llm-client"
 version = "0.4.0"
 dependencies = [
+ "async-stream",
  "async-trait",
  "base64",
  "dynamo-multimodal",
@@ -2824,6 +2826,7 @@ dependencies = [
  "reqwest 0.13.4",
  "serde",
  "serde_json",
+ "switchyard-costs",
  "switchyard-libsy",
  "switchyard-observability",
  "switchyard-protocol",
@@ -2956,6 +2959,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum_macros",
+ "switchyard-costs",
  "switchyard-libsy",
  "switchyard-llm-client",
  "switchyard-protocol",

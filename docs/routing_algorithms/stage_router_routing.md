@@ -249,6 +249,7 @@ required columns.
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
+| `cache_weight` | `0.0` | On a scored switch, subtract this weight times the estimated fraction of input cost saved by staying. Range `0` to `1`. Missing usage or prices leave the decision unchanged. Overrides and holds take precedence. |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
@@ -471,6 +472,7 @@ the `stage router override` log line carries it for overrides:
 | `override` | A repeated failure, critical-error severity, or context-compaction marker forced the capable tier. Structured logs set `override_reason` to `repeated_failure`, `critical_error`, or `compaction`. |
 | `capable_hold` | A hold or pin kept this turn on capable. Any switch to capable can start it; signal-driven capable decisions also start finite holds. |
 | `efficient_hold` | A configured hold or pin kept this turn on the efficient tier. |
+| `cache_stay` | Estimated input savings kept a scored switch below the confidence threshold. |
 | `dimensions` | The signed score fell outside the ambiguous band and selected a tier. |
 | `ambiguous` | The signed score stayed inside the band. This label never reaches `/v1/stats` or the logs: the turn continues to the classifier or the picker default, and that later source is recorded. |
 | `llm-classifier` | The signals were ambiguous and the classifier returned a usable verdict. |

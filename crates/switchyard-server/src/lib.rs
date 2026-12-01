@@ -293,13 +293,15 @@ impl ServerState {
         Ok(self)
     }
 
-    /// This method loads rates in USD per million tokens for saved routing records.
+    /// Uses the same model prices for routing decisions and saved call costs.
     pub fn with_pricing_file(self, path: impl AsRef<std::path::Path>) -> ServerResult<Self> {
         let prices = switchyard_costs::Pricing::load(path.as_ref()).map_err(ServerError::new)?;
         let log = self
             .routing_log
             .as_ref()
             .ok_or_else(|| ServerError::new("pricing requires a routing log"))?;
+        let prices = Arc::new(prices);
+        self.runner.set_pricing(Arc::clone(&prices));
         log.writer.lock().pricing = prices;
         Ok(self)
     }

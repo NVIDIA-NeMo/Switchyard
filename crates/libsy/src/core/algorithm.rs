@@ -11,8 +11,9 @@ use std::{
 
 use async_trait::async_trait;
 use futures::{FutureExt, Stream, StreamExt};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
+use switchyard_costs::Pricing;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
@@ -53,6 +54,7 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
+    pricing: Arc<RwLock<Option<Arc<Pricing>>>>,
 }
 
 impl RuntimeModels {
@@ -63,6 +65,7 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
+            pricing: Arc::default(),
         }
     }
 
@@ -70,6 +73,16 @@ impl RuntimeModels {
     pub fn with_provider_models(mut self, models: HashMap<ModelId, ModelId>) -> Self {
         self.provider_models = models;
         self
+    }
+
+    /// Installs the deployment's price catalog for all drivers using these targets.
+    pub fn set_pricing(&self, pricing: Arc<Pricing>) {
+        *self.pricing.write() = Some(pricing);
+    }
+
+    /// Filtered target groups use the same price catalog as the parent route.
+    pub fn share_pricing_from(&mut self, parent: &Self) {
+        self.pricing = Arc::clone(&parent.pricing);
     }
 
     /// Returns the provider model for a routing key, or the key for direct library callers.
@@ -616,6 +629,11 @@ impl Driver {
         self.models.provider_model(target)
     }
 
+    /// The deployment's price catalog, when the host supplied one.
+    pub fn pricing(&self) -> Option<Arc<Pricing>> {
+        self.models.pricing.read().clone()
+    }
+
     /// Narrows stage selection and completion fallbacks for the rest of this request.
     pub(crate) fn select_tier_targets(&self, targets: &[ModelId; 2]) -> Result<()> {
         for target in targets {
@@ -920,6 +938,19 @@ pub trait Algorithm: Send + Sync + 'static {
     /// Select a route, requesting external work through [`Driver`] as needed.
     /// [`run_stream`](Self::run_stream) runs this method and exposes its work to the host.
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome>;
+
+    /// Whether to report completed solver calls for this request.
+    fn tracks_calls(&self, _request: &Request) -> bool {
+        false
+    }
+
+    /// Records the completed call, including the actual serving model and final usage.
+    async fn observe_call(
+        &self,
+        _session_id: &str,
+        _call: &switchyard_costs::session::SessionCall,
+    ) {
+    }
 
     /// Whether the host should summarize served answers for [`Self::observe_answer`].
     fn tracks_answers(&self) -> bool {

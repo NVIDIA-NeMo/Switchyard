@@ -479,6 +479,7 @@ the signals work and for tuning.
 | `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. `efficient_first_threshold` is accepted as an alias. |
 | `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
+| `cache_weight` | No | `0.0` | On a scored switch, subtract this weight times the estimated fraction of input cost saved by staying. Range `[0, 1]`. Stage uses input and cached token counts from up to eight recent answers per model and agent. For the current model, it prefers consecutive-call observations once two are available. Missing usage or prices leave the decision unchanged. Overrides and holds take precedence. |
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `compaction_override` | No | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |

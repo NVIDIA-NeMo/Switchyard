@@ -235,6 +235,17 @@ impl Pricing {
             source: CostSource::Estimated,
         })
     }
+
+    /// Quotes input in USD. Cache hits pay the read rate and all other tokens pay the input rate.
+    pub fn estimate_input_cost(&self, model: &str, total: u64, cached: u64) -> Option<f64> {
+        let usage = Usage {
+            input_tokens: Some(total.checked_sub(cached)?),
+            output_tokens: Some(0),
+            cache: Usage::cache_details(Some(cached), None),
+            ..Usage::default()
+        };
+        self.estimate(model, &usage).map(|cost| cost.usd)
+    }
 }
 
 /// The known subtotal remains visible when any call has unknown cost.
