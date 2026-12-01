@@ -219,6 +219,35 @@ requests. Open the workflow's **Deploy PR preview** summary to find its preview
 URL. The preview includes generated Rust crate documentation. The **docs-site**
 build artifact contains the same site and Rustdoc output for one day.
 
+### Fern documentation
+
+Edit the Markdown in `docs/` and the sidebar in `mkdocs.yml`. The Fern build
+uses these sources and the site configuration in `fern/`. From the repository
+root, run the following commands with uv, Node.js 24, and npm installed.
+
+```bash
+make -C docs fern-check
+make -C docs fern-preview
+```
+
+Open the URL printed by Fern. After editing a source page, rerun
+`make -C docs fern-prepare` in another terminal to refresh the preview.
+The generated project lives in `build/fern-docs/`. Sign in with your own Fern
+account to see the NVIDIA theme locally or share a hosted preview. To create
+a hosted preview, run these commands from the repository root.
+
+```bash
+make -C docs fern-prepare
+cd build/fern-docs
+npm exec --yes --ignore-scripts --package=fern-api@latest -- fern login
+npm exec --yes --ignore-scripts --package=fern-api@latest -- fern generate --docs --preview
+```
+
+The **Fern documentation** workflow validates pull requests without a Fern
+token. It publishes the site on stable release tags such as `v1.2.3` and on
+manual dispatch from `main`, using the organization secret `DOCS_FERN_TOKEN`.
+The Documentation workflow publishes the generated Rust API to GitHub Pages.
+
 ## Questions?
 
 - **Setup issues?** See [Development](DEVELOPMENT.md)
