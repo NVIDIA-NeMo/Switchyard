@@ -3322,7 +3322,7 @@ counts. Plain <code>decide</code> and <code>execute</code> retain task routing. 
 </span></code></pre></div>
 <p>All keys are required. Limits must be positive. Missing or stale observations retain
 the task decision. See the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/752ea424e2b4b5478a4903591ecaab01f941efd2/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/1ebf19e740ca23d01cde9f2985a0070f03bedef4/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
 for collection and capacity safeguards.</p>
 <h3 id="noop"><code>noop</code><a class="headerlink" href="#noop" title="Permanent link">&para;</a></h3>
 <p>Returns a buffered assistant response containing <code>OK</code> without calling an
@@ -4030,6 +4030,12 @@ so it is consulted on every ambiguous turn and never retains a verdict.</p>
 <td>LLM judges default to task messages. Decision judges default to 10 recent messages plus the opening task. An explicit value counts trailing messages, while the route window counts tool results.</td>
 </tr>
 <tr>
+<td><code>classifier.judge_max_images</code></td>
+<td style="text-align: center;">No</td>
+<td>unset</td>
+<td>Limits images sent to the judge. Unset keeps all images; <code>0</code> removes them; a positive limit rejects requests that exceed it. The answer request keeps its images.</td>
+</tr>
+<tr>
 <td><code>classifier.prompt</code></td>
 <td style="text-align: center;">No</td>
 <td>packaged prompt</td>
@@ -4196,6 +4202,12 @@ confidence threshold. Tool signals still drive escalation and recovery. See
 <td style="text-align: center;">No</td>
 <td>unset</td>
 <td>LLM judges default to task messages. Decision judges default to 10 recent messages plus the opening task. An explicit value sets the trailing message window.</td>
+</tr>
+<tr>
+<td><code>classifier.judge_max_images</code></td>
+<td style="text-align: center;">No</td>
+<td>unset</td>
+<td>Limits images sent to the judge. Unset keeps all images; <code>0</code> removes them; a positive limit rejects requests that exceed it. The answer request keeps its images.</td>
 </tr>
 <tr>
 <td><code>classifier.prompt</code></td>
@@ -4535,7 +4547,7 @@ verification policy, tool turns, handoff behavior, and serving modes.</p>
 </tbody>
 </table>
 <p>Start with the <a href="../../routing_algorithms/vgr_routing/#configure-a-route">route configuration</a>
-or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/752ea424e2b4b5478a4903591ecaab01f941efd2/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
+or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/1ebf19e740ca23d01cde9f2985a0070f03bedef4/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
 <h2 id="validation-errors">Validation Errors<a class="headerlink" href="#validation-errors" title="Permanent link">&para;</a></h2>
 <p><code>--dry-run</code> prefixes configuration failures with
 <code>invalid server config &lt;path&gt;:</code>. Within that wrapper, TOML deserialization
