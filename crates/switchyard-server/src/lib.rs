@@ -1403,12 +1403,19 @@ fn client_error(error: &LlmClientError) -> Response {
             "upstream_error",
             "upstream_configuration_error",
         ),
-        LlmClientError::ContextWindowExceeded { message, .. } => error_response(
-            StatusCode::BAD_REQUEST,
-            message,
-            "invalid_request_error",
-            "context_length_exceeded",
-        ),
+        LlmClientError::ContextWindowExceeded { message, .. } => {
+            let mut response = error_response(
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                "context_length_exceeded",
+            );
+            // The provider's message can quote request content; log only the error class.
+            response
+                .extensions_mut()
+                .insert(RequestLogError("context_length_exceeded".to_string()));
+            response
+        }
         LlmClientError::TemporarilyUnavailable => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             error.to_string(),
@@ -2341,35 +2348,47 @@ target = "judge"
     // The provider's message can quote request content, so the request log
     // records only the error class while the client still sees the message.
     #[test]
-    fn upstream_error_redacts_request_log_error() {
+    fn provider_error_redacts_request_log_error() {
         const LEAKED: &str = "SECRET-quoted-request-content";
-        let error = LlmClientError::UpstreamHttp {
-            status: StatusCode::BAD_GATEWAY,
-            body: format!(
-                r#"{{"error":{{"message":"validation failed: {LEAKED}","code":"invalid_request_{LEAKED}"}}}}"#
+        for (error, log_class, api_code) in [
+            (
+                LlmClientError::UpstreamHttp {
+                    status: StatusCode::BAD_GATEWAY,
+                    body: format!(
+                        r#"{{"error":{{"message":"validation failed: {LEAKED}","code":"invalid_request_{LEAKED}"}}}}"#
+                    ),
+                    headers: Box::default(),
+                },
+                "upstream_error",
+                format!("invalid_request_{LEAKED}"),
             ),
-            headers: Box::default(),
-        };
-        for wire_format in [
-            WireFormat::OpenAiChat,
-            WireFormat::OpenAiResponses,
-            WireFormat::AnthropicMessages,
+            (
+                LlmClientError::ContextWindowExceeded {
+                    model: ModelId::from("strong"),
+                    message: format!("prompt too long: {LEAKED}"),
+                },
+                "context_length_exceeded",
+                "context_length_exceeded".to_string(),
+            ),
         ] {
-            let response = render_error_response(client_error(&error), wire_format);
-            let events = captured_events(|| request_log_context().emit(&response));
-            assert_eq!(events.len(), 1);
-            assert!(!events[0].message.contains(LEAKED), "{}", events[0].message);
-            assert!(
-                events[0].message.contains("upstream_error"),
-                "{}",
-                events[0].message
-            );
-            let api_error = response
-                .extensions()
-                .get::<ApiError>()
-                .expect("ApiError extension");
-            assert!(api_error.message.contains(LEAKED), "{}", api_error.message);
-            assert_eq!(api_error.code, format!("invalid_request_{LEAKED}"));
+            for wire_format in [
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                WireFormat::AnthropicMessages,
+            ] {
+                let response = render_error_response(client_error(&error), wire_format);
+                let events = captured_events(|| request_log_context().emit(&response));
+                assert_eq!(events.len(), 1);
+                let log = &events[0].message;
+                assert!(!log.contains(LEAKED), "{log}");
+                assert!(log.contains(log_class), "{log}");
+                let api_error = response
+                    .extensions()
+                    .get::<ApiError>()
+                    .expect("ApiError extension");
+                assert!(api_error.message.contains(LEAKED), "{}", api_error.message);
+                assert_eq!(api_error.code, api_code);
+            }
         }
     }
 
