@@ -4,19 +4,13 @@
 //! Cost queries over a host-owned session history.
 
 mod prediction;
-mod trajectory;
 
 use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
 pub use switchyard_observability::ModelCallObservation;
-pub use switchyard_protocol::{
-    InputCacheUsage, LlmRequest, Message, Metadata, ModelId, ToolCall, Usage,
-};
-pub use trajectory::{
-    TrajectoryArtifactState, TrajectoryExecutionState, TrajectoryIr, capture_ir_snapshot,
-};
+pub use switchyard_protocol::{InputCacheUsage, Metadata, ModelId, ToolCall, Usage};
 
 /// A completed harness call and the evidence retained for it.
 pub struct SessionCall {
@@ -30,8 +24,6 @@ pub struct SessionCall {
     pub outcome: ModelCallObservation,
     /// Tool calls issued by the response. An empty list means zero observed.
     pub response_tool_calls: Option<Vec<ToolCall>>,
-    /// Trajectory snapshot captured for this call, if available.
-    pub trajectory_ir: Option<TrajectoryIr>,
 }
 
 impl SessionCall {
@@ -43,7 +35,6 @@ impl SessionCall {
             response_metadata: None,
             outcome,
             response_tool_calls: None,
-            trajectory_ir: None,
         }
     }
 

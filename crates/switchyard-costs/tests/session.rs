@@ -5,7 +5,7 @@ use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
 use switchyard_costs::session::{
     CostSource, Metadata, ModelCallObservation, RecordedCost, SessionCall, SessionState, ToolCall,
-    TrajectoryIr, Usage, capture_ir_snapshot,
+    Usage,
 };
 use switchyard_protocol::{
     LlmResponse, Request, Response, slice_to_header_map, text_request, text_response,
@@ -55,10 +55,6 @@ fn each_external_call_appends_once_even_when_header_ids_repeat() {
     assert_eq!(first_call.call_index(), None);
     first_call.request_metadata = request.metadata.clone();
     first_call.response_metadata = response.metadata;
-    first_call.trajectory_ir = Some(capture_ir_snapshot(&request.llm_request, |messages| {
-        assert_eq!(messages, request.llm_request.messages);
-        TrajectoryIr {}
-    }));
     let first_call = state.append_call(first_call).unwrap();
     assert_eq!(first_call.call_index(), Some(0));
     assert_eq!(
@@ -80,13 +76,7 @@ fn each_external_call_appends_once_even_when_header_ids_repeat() {
     assert_eq!(state.model_pool, pool);
     let calls = state.snapshot(0..=1).unwrap();
     assert_eq!(calls.len(), 2);
-    let first = &calls[0];
     let second = &calls[1];
-    assert_eq!(
-        serde_json::to_value(&first.trajectory_ir).unwrap(),
-        json!({})
-    );
-    assert!(second.trajectory_ir.is_none());
     assert_eq!(second.outcome.selected_model, "b");
     assert_eq!(
         second.outcome.usage.as_ref().unwrap().input_tokens,
