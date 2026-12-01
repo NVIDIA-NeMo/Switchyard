@@ -7,7 +7,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use switchyard_libsy::OutcomeMetadata;
-pub use switchyard_protocol::ModelCallObservation;
+use switchyard_protocol::{ModelId, Usage};
+
+/// A model call outcome observed by the client or finalized by the host.
+/// For a live stream, the client can report a successful dispatch before the stream ends.
+#[derive(Clone, Debug)]
+pub struct ModelCallEvent {
+    /// Model selected for the completed call.
+    pub selected_model: ModelId,
+    /// Whether the call succeeded at the observation point.
+    pub is_success: bool,
+    /// Elapsed time through the observation point.
+    pub duration: Duration,
+    /// Normalized usage available at the observation point.
+    pub usage: Option<Usage>,
+}
+
+/// Compatibility name for the client call event.
+pub use ModelCallEvent as ModelCallObservation;
 
 /// Events emitted inline while [`crate::run()`] serves a routing request.
 #[derive(Clone, Debug)]
@@ -15,12 +32,12 @@ pub enum RunObservation {
     /// Metadata attached to the completed routing outcome.
     Outcome(OutcomeMetadata),
     /// A completed model call requested by the algorithm for routing work.
-    LlmCall(ModelCallObservation),
+    LlmCall(ModelCallEvent),
     /// A completed decision call requested by the algorithm for routing work.
-    DecisionCall(ModelCallObservation),
+    DecisionCall(ModelCallEvent),
     /// An answer attempt made from the routing outcome. A streaming attempt is
     /// reported when the client returns the stream. Terminal usage arrives in the stream.
-    AnswerCall(ModelCallObservation),
+    AnswerCall(ModelCallEvent),
     /// Routing time recorded by the `switchyard.routing_overhead_ms` metric.
     RoutingOverhead(Duration),
 }

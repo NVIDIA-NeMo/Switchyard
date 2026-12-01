@@ -40,7 +40,7 @@ pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
 pub use media_config::{MediaConfig, VideoMode};
-pub use observation::{ModelCallObservation, RunObservation, RunObserver};
+pub use observation::{ModelCallEvent, ModelCallObservation, RunObservation, RunObserver};
 pub use openai_decisions::OpenAiDecisionClient;
 pub use payload_capture::with_payload_capture;
 pub use responses_reasoning::ResponsesReasoningPolicy;
