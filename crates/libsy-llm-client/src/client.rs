@@ -170,21 +170,28 @@ impl TranslatingLlmClient {
     /// Builds a client over the given [`ModelConfig`]s, with a fresh shared HTTP
     /// client and the built-in translation codecs.
     pub fn new(model_configs: &[ModelConfig]) -> Result<Self> {
-        #[cfg(feature = "media")]
-        let media_error = |error: MediaError| LlmClientError::Configuration {
-            message: error.to_string(),
-        };
+        let configs_by_target: HashMap<_, _> = model_configs
+            .iter()
+            .map(|config| (config.target_name.clone(), config.clone()))
+            .collect();
         #[cfg(feature = "media")]
         let slots = Arc::new(Semaphore::new(2));
         #[cfg(feature = "media")]
         let mut media_processors = HashMap::new();
         // Pre-populate so concurrent calls update only atomics and keep map access lock-free.
         let mut unavailable_until = HashMap::new();
-        for config in model_configs {
+        for config in configs_by_target.values() {
+            #[cfg(feature = "media")]
+            let media_error = |error: MediaError| LlmClientError::Configuration {
+                message: format!("target {}: {error}", config.target_name),
+            };
             #[cfg(not(feature = "media"))]
             if config.media.is_some() {
                 return Err(LlmClientError::Configuration {
-                    message: "target media settings require the `media` Cargo feature".into(),
+                    message: format!(
+                        "target {} media settings require the `media` Cargo feature",
+                        config.target_name
+                    ),
                 });
             }
             for backend in std::iter::once(&config.default_backend)
@@ -214,10 +221,6 @@ impl TranslatingLlmClient {
         // Forwarded credentials are sent only to the configured URL.
         let forward_auth_client =
             build_client(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))?;
-        let configs_by_target: HashMap<_, _> = model_configs
-            .iter()
-            .map(|config| (config.target_name.clone(), config.clone()))
-            .collect();
 
         Ok(Self {
             #[cfg(feature = "media")]
@@ -1608,6 +1611,7 @@ mod tests {
             .await;
         let backend = Backend::OpenAiChat(config(&format!("{}/v1", server.uri())));
         let client = TranslatingLlmClient::new(&[
+            ModelConfig::new("judge", backend.clone(), None),
             ModelConfig::new("judge", backend.clone(), None)
                 .with_provider_model("shared-model")
                 .with_media(MediaConfig {
@@ -1615,12 +1619,14 @@ mod tests {
                     video: VideoMode::Omit,
                     ..Default::default()
                 }),
-            ModelConfig::new("answer", backend, None)
+            ModelConfig::new("answer", backend.clone(), None)
                 .with_provider_model("shared-model")
                 .with_media(MediaConfig {
-                    video: VideoMode::File,
+                    max_images: Some(0),
+                    video: VideoMode::Omit,
                     ..Default::default()
                 }),
+            ModelConfig::new("answer", backend, None).with_provider_model("shared-model"),
         ])?;
         let body = json!({"model":"route", "temperature":0.2, "custom_control":{"keep":true}, "messages":[{"role":"user","content":[
             {"type":"text","text":"question"},
@@ -1657,8 +1663,8 @@ mod tests {
             body["messages"][0]["content"][1]
         );
         assert_eq!(
-            answer["messages"][0]["content"][2]["file"]["file_id"],
-            "https://example.com/clip.mp4"
+            answer["messages"][0]["content"][2],
+            body["messages"][0]["content"][2]
         );
         for prepared in [judge, answer] {
             assert_eq!(prepared["model"], "shared-model");

@@ -4,7 +4,6 @@
 //! Bounded image preparation and Dynamo video frame decoding.
 
 use std::io::Cursor;
-use std::sync::Arc;
 
 use dynamo_multimodal::image::{
     decode::{DecodeLimits, decode_rgb_exif_transposed},
@@ -18,7 +17,7 @@ use dynamo_multimodal::{
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage, metadata::Orientation,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::{MediaError, Result};
 
@@ -30,9 +29,9 @@ type EncodedFrames = Vec<(f64, Vec<u8>)>;
 pub(crate) async fn resize(
     bytes: Vec<u8>,
     edge: u32,
-    slots: Arc<Semaphore>,
+    permit: OwnedSemaphorePermit,
 ) -> Result<(&'static str, Vec<u8>)> {
-    run_blocking(slots, move || {
+    run_blocking(permit, move || {
         // ImageReader limits adapted from Dynamo (Apache-2.0):
         // https://github.com/ai-dynamo/dynamo/blob/c3deae7507717409d4d1ff0d6f7e575180bd03d7/lib/llm/src/preprocessor/media/decoders/image/backends/image_reader.rs
         let mut reader = ImageReader::new(Cursor::new(&bytes))
@@ -120,23 +119,19 @@ pub(crate) async fn frames(
     bytes: Vec<u8>,
     count: usize,
     edge: u32,
-    slots: Arc<Semaphore>,
+    permit: OwnedSemaphorePermit,
     remaining_bytes: usize,
 ) -> Result<EncodedFrames> {
-    run_blocking(slots, move || {
+    run_blocking(permit, move || {
         decode_video_frames(&bytes, count, edge, remaining_bytes)
     })
     .await
 }
 
 async fn run_blocking<T: Send + 'static>(
-    slots: Arc<Semaphore>,
+    permit: OwnedSemaphorePermit,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let permit = slots
-        .acquire_owned()
-        .await
-        .map_err(|_| MediaError::Invalid("media worker closed"))?;
     tokio::task::spawn_blocking(move || {
         // Keep the permit in the worker even if the caller cancels its wait.
         let _permit = permit;
@@ -211,6 +206,10 @@ fn sample_indices(total: u64, count: usize) -> Vec<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::Semaphore;
+
     use super::*;
 
     #[test]
@@ -235,7 +234,13 @@ mod tests {
             let mut input = Cursor::new(Vec::new());
             image.write_to(&mut input, format).unwrap();
             let original = input.into_inner();
-            let (_, output) = resize(original.clone(), 20, slots.clone()).await.unwrap();
+            let (_, output) = resize(
+                original.clone(),
+                20,
+                slots.clone().acquire_owned().await.unwrap(),
+            )
+            .await
+            .unwrap();
             let resized = image::load_from_memory(&output).unwrap();
             assert_eq!((resized.width(), resized.height()), expected);
             let pixel = resized.to_rgb8().get_pixel(0, 0).0;
@@ -261,7 +266,9 @@ mod tests {
                 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
             ],
         );
-        let (_, bytes) = resize(jpeg, 40, slots).await.unwrap();
+        let (_, bytes) = resize(jpeg, 40, slots.acquire_owned().await.unwrap())
+            .await
+            .unwrap();
         let rotated = image::load_from_memory(&bytes).unwrap();
         assert_eq!((rotated.width(), rotated.height()), (20, 40));
     }

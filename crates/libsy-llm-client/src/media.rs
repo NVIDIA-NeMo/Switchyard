@@ -67,9 +67,6 @@ pub(crate) enum MediaError {
 /// Result of media preparation.
 type Result<T> = std::result::Result<T, MediaError>;
 
-// Top-level arrays that hold message content in each wire format.
-const BODY_KEYS: [&str; 3] = ["input", "messages", "system"];
-
 /// Per-target media preparation with a client-wide decoding limit.
 pub(crate) struct MediaProcessor {
     config: MediaConfig,
@@ -82,8 +79,13 @@ impl MediaProcessor {
     /// Only message content is traversed. Tools, JSON arguments, and other controls are retained.
     pub(crate) async fn prepare(&self, body: &mut Value, format: WireFormat) -> Result<()> {
         let config = &self.config;
+        let body_keys: &[&str] = match format {
+            WireFormat::OpenAiChat => &["messages"],
+            WireFormat::OpenAiResponses => &["input"],
+            WireFormat::AnthropicMessages => &["messages", "system"],
+        };
         if let Some(limit) = config.max_images.filter(|limit| *limit > 0) {
-            let count: usize = BODY_KEYS
+            let count: usize = body_keys
                 .iter()
                 .filter_map(|key| body.get(key).and_then(Value::as_array))
                 .flatten()
@@ -100,7 +102,7 @@ impl MediaProcessor {
                 blocks: 64,
                 bytes: config.max_output_bytes,
             };
-            for key in BODY_KEYS {
+            for &key in body_keys {
                 if let Some(Value::Array(items)) = body.get_mut(key) {
                     self.prepare_items(items, format, &mut budget).await?;
                 }
@@ -127,12 +129,17 @@ impl MediaProcessor {
                         continue;
                     }
                     if let Some(edge) = config.image_max_edge {
+                        let permit = self
+                            .slots
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| MediaError::Invalid("media worker closed"))?;
                         let source = image_url(&item)
                             .ok_or(MediaError::Invalid("image source cannot be resized"))?;
                         budget.consume_block()?;
                         let bytes = self.load(source).await?;
-                        let (mime, encoded) =
-                            decode::resize(bytes, edge, self.slots.clone()).await?;
+                        let (mime, encoded) = decode::resize(bytes, edge, permit).await?;
                         budget.consume_bytes(encoded.len())?;
                         // Retain detail/cache hints and other fields on existing image blocks.
                         replace_image_source(&mut item, &data_uri(mime, &encoded))?;
@@ -143,11 +150,17 @@ impl MediaProcessor {
                         VideoMode::Omit => item = text_part(format, "[video omitted]"),
                         VideoMode::VideoUrl | VideoMode::File => {
                             budget.consume_block()?;
+                            if (config.video == VideoMode::VideoUrl && item["type"] == "video_url")
+                                || (config.video == VideoMode::File && item["type"] == "file")
+                            {
+                                output.push(item);
+                                continue;
+                            }
                             let (url, mime) = video_source(&item)
                                 .ok_or(MediaError::Invalid("unrecognized video source"))?;
-                            if config.video == VideoMode::VideoUrl && item["type"] != "video_url" {
+                            if config.video == VideoMode::VideoUrl {
                                 item = json!({"type":"video_url", "video_url":{"url":url}});
-                            } else if config.video == VideoMode::File && item["type"] != "file" {
+                            } else {
                                 let key = if url.starts_with("data:") {
                                     "file_data"
                                 } else {
@@ -162,6 +175,12 @@ impl MediaProcessor {
                                 continue;
                             }
                             budget.consume_block()?;
+                            let permit = self
+                                .slots
+                                .clone()
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| MediaError::Invalid("media worker closed"))?;
                             let (url, _) = video_source(&item)
                                 .ok_or(MediaError::Invalid("unrecognized video source"))?;
                             let bytes = self.load(url).await?;
@@ -169,7 +188,7 @@ impl MediaProcessor {
                                 bytes,
                                 config.video_max_frames,
                                 config.frame_max_edge,
-                                self.slots.clone(),
+                                permit,
                                 budget.bytes,
                             )
                             .await?;
@@ -354,9 +373,16 @@ mod tests {
             };
             let mut body = json!({key:[{"role":"user","content":[image]}],"tools":[{"input_schema":{"example":{"type":"image_url","image_url":{"url":"https://private.invalid"}}}}],"temperature":0.3,"custom_provider_control":true});
             body[key][0]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
+            let extension = if format == WireFormat::OpenAiResponses {
+                "messages"
+            } else {
+                "input"
+            };
+            body[extension] = body[key].clone();
             let original = body.clone();
             processor(MediaConfig {
                 image_max_edge: Some(20),
+                max_images: Some(1),
                 ..Default::default()
             })
             .prepare(&mut body, format)
@@ -369,6 +395,7 @@ mod tests {
             assert_eq!((resized.width(), resized.height()), (20, 10));
             assert_eq!(resized.to_rgba8().get_pixel(0, 0)[3], 128);
             assert_eq!(body["tools"], original["tools"]);
+            assert_eq!(body[extension], original[extension]);
             assert_eq!(item["cache_control"], json!({"type":"ephemeral"}));
             assert_eq!(body["custom_provider_control"], true);
             assert_eq!(body["temperature"], 0.3);
@@ -390,10 +417,12 @@ mod tests {
 
     #[tokio::test]
     async fn image_limit_is_shared_across_messages_and_nested_tool_results() {
-        let original = json!({"messages":[
+        let mut original = json!({"messages":[
             {"role":"user","content":[{"type":"image_url","image_url":{"url":"https://invalid/old"}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image_url","image_url":{"url":"https://invalid/new"}}]}]}
         ]});
+        original["input"] = original["messages"].clone();
+        original["system"] = original["messages"].clone();
         for limit in [None, Some(0), Some(1), Some(2)] {
             let mut body = original.clone();
             let result = processor(MediaConfig {
@@ -402,6 +431,8 @@ mod tests {
             })
             .prepare(&mut body, WireFormat::OpenAiChat)
             .await;
+            assert_eq!(body["input"], original["input"]);
+            assert_eq!(body["system"], original["system"]);
             if limit == Some(1) {
                 assert!(
                     matches!(result, Err(MediaError::Invalid(message)) if message.contains("max_images"))
@@ -523,7 +554,37 @@ mod tests {
                     };
                     assert_eq!(item["file"][key], url);
                     assert_eq!(item["file"]["format"], mime);
+                    let prepared = body.clone();
+                    processor(MediaConfig {
+                        video,
+                        ..Default::default()
+                    })
+                    .prepare(&mut body, WireFormat::OpenAiChat)
+                    .await
+                    .unwrap();
+                    assert_eq!(body, prepared);
                 }
+            }
+        }
+        let original = json!({"messages":[{"role":"user","content":[
+            {"type":"file","file":{"file_id":"file-123","format":"video/mp4"}}
+        ]}]});
+        for video in [VideoMode::File, VideoMode::Frames] {
+            let mut body = original.clone();
+            let result = processor(MediaConfig {
+                video,
+                ..Default::default()
+            })
+            .prepare(&mut body, WireFormat::OpenAiChat)
+            .await;
+            if video == VideoMode::File {
+                result.unwrap();
+                assert_eq!(body, original);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(MediaError::Invalid("unrecognized video source"))
+                ));
             }
         }
     }
@@ -562,6 +623,7 @@ mod tests {
         let mut waiting_target = MediaProcessor::new(
             MediaConfig {
                 image_max_edge: Some(20),
+                video: VideoMode::Frames,
                 timeout_ms: 5,
                 ..Default::default()
             },
@@ -570,10 +632,18 @@ mod tests {
         .unwrap();
         let mut body = json!({"input":[{"role":"user","content":[image_part(WireFormat::OpenAiResponses, &still_image(), None)]}]});
         let mut original = body.clone();
-        let result = waiting_target
-            .prepare(&mut body, WireFormat::OpenAiResponses)
-            .await;
-        assert!(matches!(result, Err(MediaError::Timeout)));
+        // Source validation must wait for capacity, for both images and video.
+        for block in [
+            image_part(WireFormat::OpenAiResponses, "data:image/png;base64,!", None),
+            json!({"type":"input_video","video_url":"data:video/mp4;base64,!"}),
+        ] {
+            body["input"][0]["content"][0] = block;
+            let result = waiting_target
+                .prepare(&mut body, WireFormat::OpenAiResponses)
+                .await;
+            assert!(matches!(result, Err(MediaError::Timeout)));
+            body = original.clone();
+        }
         assert_eq!(slots.available_permits(), 0);
         drop(permits);
         // A timed-out waiter must not consume a slot needed by the next request.

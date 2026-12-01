@@ -83,14 +83,16 @@ events between frames can be missed.
 
 ## Sources and limits
 
-- Sources must be public HTTP(S) URLs or base64 data URIs. Local paths and
-  provider file IDs are rejected. Private addresses are rejected too, even when
-  reached through DNS or a redirect. Downloads do not send your API keys or use
-  proxy settings from the environment.
+- For resizing and frame extraction, sources must be public HTTP(S) URLs or
+  base64 data URIs. Local paths, provider file IDs, and private addresses are
+  rejected, including private addresses reached through DNS or a redirect.
+  Downloads do not send your API keys or use proxy settings from the environment.
+  Native forwarding does not fetch media or apply these fetch checks.
 - Still images can be PNG, JPEG, or WebP. Resizing turns photos upright using
   their EXIF data, keeps transparency, and keeps fields such as `detail`.
-- Each call can process up to 64 sources. After a timeout, a decode that already
-  started keeps running and can delay later requests.
+- Each call can process up to 64 sources. Two shared worker slots per client
+  limit loading and decoding together. After a timeout, a decode that already
+  started keeps its slot until it finishes and can delay later requests.
 - The server limits each JSON body to 32 MiB by default, including base64 data.
   Raise it with `--max-request-body-bytes`; see the
   [CLI reference](../../docs/cli_reference.md).
