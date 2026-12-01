@@ -3,7 +3,7 @@
 
 [package]
 name = "switchyard-nemo-relay-plugin"
-version.workspace = true
+version = "0.4.1-rc.1"
 description = "Switchyard-owned HTTP routing plugin for NeMo Relay"
 authors.workspace = true
 edition.workspace = true
