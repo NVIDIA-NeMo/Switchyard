@@ -11,7 +11,7 @@
 <a href=#11 id=11 data-nosnippet>11</a><span class="kw">use </span>serde::{Deserialize, Serialize};
 <a href=#12 id=12 data-nosnippet>12</a><span class="kw">use </span>serde_json::{Map, Value};
 <a href=#13 id=13 data-nosnippet>13</a>
-<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use crate</span>::{ModelInfraSignals, ToolCall, Usage};
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use crate</span>::{ModelInfraSignals, Usage};
 <a href=#15 id=15 data-nosnippet>15</a>
 <a href=#16 id=16 data-nosnippet>16</a><span class="doccomment">/// The harness driving a session.
 <a href=#17 id=17 data-nosnippet>17</a></span><span class="attr">#[derive(Clone, Debug, Eq, PartialEq)]
@@ -208,143 +208,121 @@
 <a href=#208 id=208 data-nosnippet>208</a>    </span>}
 <a href=#209 id=209 data-nosnippet>209</a>}
 <a href=#210 id=210 data-nosnippet>210</a>
-<a href=#211 id=211 data-nosnippet>211</a><span class="doccomment">/// The client's completed call and any additional evidence supplied by the host.
-<a href=#212 id=212 data-nosnippet>212</a></span><span class="kw">pub struct </span>CallObservation {
-<a href=#213 id=213 data-nosnippet>213</a>    <span class="doccomment">/// Outcome reported by the model client.
-<a href=#214 id=214 data-nosnippet>214</a>    </span><span class="kw">pub </span>outcome: ModelCallObservation,
-<a href=#215 id=215 data-nosnippet>215</a>    <span class="doccomment">/// Tool calls issued by the response. An empty list means zero observed.
-<a href=#216 id=216 data-nosnippet>216</a>    </span><span class="kw">pub </span>response_tool_calls: <span class="prelude-ty">Option</span>&lt;Vec&lt;ToolCall&gt;&gt;,
-<a href=#217 id=217 data-nosnippet>217</a>    <span class="doccomment">/// Serving-pool measurements sampled for the selected model.
-<a href=#218 id=218 data-nosnippet>218</a>    </span><span class="kw">pub </span>deployment_metrics: <span class="prelude-ty">Option</span>&lt;CallDeploymentMetrics&gt;,
-<a href=#219 id=219 data-nosnippet>219</a>    <span class="doccomment">/// Most recent snapshot captured for this call, if available.
-<a href=#220 id=220 data-nosnippet>220</a>    </span><span class="kw">pub </span>trajectory_ir: <span class="prelude-ty">Option</span>&lt;TrajectoryIr&gt;,
-<a href=#221 id=221 data-nosnippet>221</a>}
-<a href=#222 id=222 data-nosnippet>222</a>
-<a href=#223 id=223 data-nosnippet>223</a><span class="kw">impl </span>From&lt;ModelCallObservation&gt; <span class="kw">for </span>CallObservation {
-<a href=#224 id=224 data-nosnippet>224</a>    <span class="kw">fn </span>from(outcome: ModelCallObservation) -&gt; <span class="self">Self </span>{
-<a href=#225 id=225 data-nosnippet>225</a>        <span class="self">Self </span>{
-<a href=#226 id=226 data-nosnippet>226</a>            outcome,
-<a href=#227 id=227 data-nosnippet>227</a>            response_tool_calls: <span class="prelude-val">None</span>,
-<a href=#228 id=228 data-nosnippet>228</a>            deployment_metrics: <span class="prelude-val">None</span>,
-<a href=#229 id=229 data-nosnippet>229</a>            trajectory_ir: <span class="prelude-val">None</span>,
-<a href=#230 id=230 data-nosnippet>230</a>        }
-<a href=#231 id=231 data-nosnippet>231</a>    }
-<a href=#232 id=232 data-nosnippet>232</a>}
-<a href=#233 id=233 data-nosnippet>233</a>
-<a href=#234 id=234 data-nosnippet>234</a><span class="doccomment">/// One completed model call observed while serving an algorithm run.
-<a href=#235 id=235 data-nosnippet>235</a></span><span class="attr">#[derive(Clone, Debug)]
-<a href=#236 id=236 data-nosnippet>236</a></span><span class="kw">pub struct </span>ModelCallObservation {
-<a href=#237 id=237 data-nosnippet>237</a>    <span class="doccomment">/// Model selected for the completed call.
-<a href=#238 id=238 data-nosnippet>238</a>    </span><span class="kw">pub </span>selected_model: ModelId,
-<a href=#239 id=239 data-nosnippet>239</a>    <span class="doccomment">/// Whether the call completed successfully.
-<a href=#240 id=240 data-nosnippet>240</a>    </span><span class="kw">pub </span>is_success: bool,
-<a href=#241 id=241 data-nosnippet>241</a>    <span class="doccomment">/// Time spent waiting for the model call to resolve.
-<a href=#242 id=242 data-nosnippet>242</a>    </span><span class="kw">pub </span>duration: Duration,
-<a href=#243 id=243 data-nosnippet>243</a>    <span class="doccomment">/// Normalized usage for a buffered successful response.
-<a href=#244 id=244 data-nosnippet>244</a>    </span><span class="kw">pub </span>usage: <span class="prelude-ty">Option</span>&lt;Usage&gt;,
-<a href=#245 id=245 data-nosnippet>245</a>}
-<a href=#246 id=246 data-nosnippet>246</a>
-<a href=#247 id=247 data-nosnippet>247</a><span class="doccomment">/// Serving-pool measurements for the selected model at the call boundary.
-<a href=#248 id=248 data-nosnippet>248</a></span><span class="attr">#[derive(Clone, Debug, Default)]
-<a href=#249 id=249 data-nosnippet>249</a></span><span class="kw">pub struct </span>CallDeploymentMetrics {
-<a href=#250 id=250 data-nosnippet>250</a>    <span class="doccomment">/// Scheduler queue depths, running requests, and host-local in-flight count.
-<a href=#251 id=251 data-nosnippet>251</a>    </span><span class="kw">pub </span>scheduler: <span class="prelude-ty">Option</span>&lt;ModelInfraSignals&gt;,
-<a href=#252 id=252 data-nosnippet>252</a>    <span class="doccomment">/// Fraction of GPU time busy, from 0 to 1.
-<a href=#253 id=253 data-nosnippet>253</a>    </span><span class="kw">pub </span>gpu_utilization: <span class="prelude-ty">Option</span>&lt;f64&gt;,
-<a href=#254 id=254 data-nosnippet>254</a>    <span class="doccomment">/// Fraction of KV-cache capacity occupied, from 0 to 1.
-<a href=#255 id=255 data-nosnippet>255</a>    </span><span class="kw">pub </span>kv_cache_utilization: <span class="prelude-ty">Option</span>&lt;f64&gt;,
-<a href=#256 id=256 data-nosnippet>256</a>}
-<a href=#257 id=257 data-nosnippet>257</a>
-<a href=#258 id=258 data-nosnippet>258</a><span class="doccomment">/// State observed by the per-model-call trajectory producer at the call boundary.
-<a href=#259 id=259 data-nosnippet>259</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-<a href=#260 id=260 data-nosnippet>260</a>#[serde(deny_unknown_fields)]
-<a href=#261 id=261 data-nosnippet>261</a></span><span class="kw">pub struct </span>TrajectoryIr {
-<a href=#262 id=262 data-nosnippet>262</a>    <span class="doccomment">/// Number of model calls in the captured history. Zero is the initial state.
-<a href=#263 id=263 data-nosnippet>263</a>    </span><span class="kw">pub </span>after_model_call_index: usize,
-<a href=#264 id=264 data-nosnippet>264</a>    <span class="doccomment">/// Accumulated artifact evidence.
-<a href=#265 id=265 data-nosnippet>265</a>    </span><span class="kw">pub </span>artifact_state: TrajectoryArtifactState,
-<a href=#266 id=266 data-nosnippet>266</a>    <span class="doccomment">/// Tool activity through the observed message cutoff.
-<a href=#267 id=267 data-nosnippet>267</a>    </span><span class="kw">pub </span>execution_state: TrajectoryExecutionState,
-<a href=#268 id=268 data-nosnippet>268</a>}
-<a href=#269 id=269 data-nosnippet>269</a>
-<a href=#270 id=270 data-nosnippet>270</a><span class="doccomment">/// Artifact evidence accumulated through the snapshot cutoff. Individual records and
-<a href=#271 id=271 data-nosnippet>271</a>/// additional artifact fields retain the producer's schema.
+<a href=#211 id=211 data-nosnippet>211</a><span class="doccomment">/// A model call outcome observed by the client or finalized by the host.
+<a href=#212 id=212 data-nosnippet>212</a>/// For a live stream, the client can report a successful dispatch before the stream ends.
+<a href=#213 id=213 data-nosnippet>213</a></span><span class="attr">#[derive(Clone, Debug)]
+<a href=#214 id=214 data-nosnippet>214</a></span><span class="kw">pub struct </span>ModelCallObservation {
+<a href=#215 id=215 data-nosnippet>215</a>    <span class="doccomment">/// Model selected for the completed call.
+<a href=#216 id=216 data-nosnippet>216</a>    </span><span class="kw">pub </span>selected_model: ModelId,
+<a href=#217 id=217 data-nosnippet>217</a>    <span class="doccomment">/// Whether the call succeeded at the observation point.
+<a href=#218 id=218 data-nosnippet>218</a>    </span><span class="kw">pub </span>is_success: bool,
+<a href=#219 id=219 data-nosnippet>219</a>    <span class="doccomment">/// Elapsed time through the observation point.
+<a href=#220 id=220 data-nosnippet>220</a>    </span><span class="kw">pub </span>duration: Duration,
+<a href=#221 id=221 data-nosnippet>221</a>    <span class="doccomment">/// Normalized usage available at the observation point.
+<a href=#222 id=222 data-nosnippet>222</a>    </span><span class="kw">pub </span>usage: <span class="prelude-ty">Option</span>&lt;Usage&gt;,
+<a href=#223 id=223 data-nosnippet>223</a>}
+<a href=#224 id=224 data-nosnippet>224</a>
+<a href=#225 id=225 data-nosnippet>225</a><span class="doccomment">/// Serving-pool measurements for the selected model at the call boundary.
+<a href=#226 id=226 data-nosnippet>226</a></span><span class="attr">#[derive(Clone, Debug, Default)]
+<a href=#227 id=227 data-nosnippet>227</a></span><span class="kw">pub struct </span>CallDeploymentMetrics {
+<a href=#228 id=228 data-nosnippet>228</a>    <span class="doccomment">/// Scheduler queue depths, running requests, and host-local in-flight count.
+<a href=#229 id=229 data-nosnippet>229</a>    </span><span class="kw">pub </span>scheduler: <span class="prelude-ty">Option</span>&lt;ModelInfraSignals&gt;,
+<a href=#230 id=230 data-nosnippet>230</a>    <span class="doccomment">/// Fraction of GPU time busy, from 0 to 1.
+<a href=#231 id=231 data-nosnippet>231</a>    </span><span class="kw">pub </span>gpu_utilization: <span class="prelude-ty">Option</span>&lt;f64&gt;,
+<a href=#232 id=232 data-nosnippet>232</a>    <span class="doccomment">/// Fraction of KV-cache capacity occupied, from 0 to 1.
+<a href=#233 id=233 data-nosnippet>233</a>    </span><span class="kw">pub </span>kv_cache_utilization: <span class="prelude-ty">Option</span>&lt;f64&gt;,
+<a href=#234 id=234 data-nosnippet>234</a>}
+<a href=#235 id=235 data-nosnippet>235</a>
+<a href=#236 id=236 data-nosnippet>236</a><span class="doccomment">/// State observed by the per-model-call trajectory producer at the call boundary.
+<a href=#237 id=237 data-nosnippet>237</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+<a href=#238 id=238 data-nosnippet>238</a>#[serde(deny_unknown_fields)]
+<a href=#239 id=239 data-nosnippet>239</a></span><span class="kw">pub struct </span>TrajectoryIr {
+<a href=#240 id=240 data-nosnippet>240</a>    <span class="doccomment">/// Number of model calls in the captured history. Zero is the initial state.
+<a href=#241 id=241 data-nosnippet>241</a>    </span><span class="kw">pub </span>after_model_call_index: usize,
+<a href=#242 id=242 data-nosnippet>242</a>    <span class="doccomment">/// Accumulated artifact evidence.
+<a href=#243 id=243 data-nosnippet>243</a>    </span><span class="kw">pub </span>artifact_state: TrajectoryArtifactState,
+<a href=#244 id=244 data-nosnippet>244</a>    <span class="doccomment">/// Tool activity through the observed message cutoff.
+<a href=#245 id=245 data-nosnippet>245</a>    </span><span class="kw">pub </span>execution_state: TrajectoryExecutionState,
+<a href=#246 id=246 data-nosnippet>246</a>}
+<a href=#247 id=247 data-nosnippet>247</a>
+<a href=#248 id=248 data-nosnippet>248</a><span class="doccomment">/// Artifact evidence accumulated through the snapshot cutoff. Individual records and
+<a href=#249 id=249 data-nosnippet>249</a>/// additional artifact fields retain the producer's schema.
+<a href=#250 id=250 data-nosnippet>250</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+<a href=#251 id=251 data-nosnippet>251</a></span><span class="kw">pub struct </span>TrajectoryArtifactState {
+<a href=#252 id=252 data-nosnippet>252</a>    <span class="doccomment">/// Coverage reported by the trajectory producer.
+<a href=#253 id=253 data-nosnippet>253</a>    </span><span class="kw">pub </span>coverage: String,
+<a href=#254 id=254 data-nosnippet>254</a>    <span class="doccomment">/// Whether the producer reconstructed the filesystem.
+<a href=#255 id=255 data-nosnippet>255</a>    </span><span class="kw">pub </span>filesystem_reconstructed: bool,
+<a href=#256 id=256 data-nosnippet>256</a>    <span class="doccomment">/// Files or other targets observed in the trace.
+<a href=#257 id=257 data-nosnippet>257</a>    </span><span class="kw">pub </span>observed_targets: Vec&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#258 id=258 data-nosnippet>258</a>    <span class="doccomment">/// Observed verification attempts.
+<a href=#259 id=259 data-nosnippet>259</a>    </span><span class="kw">pub </span>verification_history: Vec&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#260 id=260 data-nosnippet>260</a>    <span class="doccomment">/// Observed artifact changes.
+<a href=#261 id=261 data-nosnippet>261</a>    </span><span class="kw">pub </span>changes: Vec&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#262 id=262 data-nosnippet>262</a>    <span class="doccomment">/// Evidence extracted from diffs.
+<a href=#263 id=263 data-nosnippet>263</a>    </span><span class="kw">pub </span>diff_observations: Vec&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#264 id=264 data-nosnippet>264</a>    <span class="doccomment">/// Edits requested by the agent.
+<a href=#265 id=265 data-nosnippet>265</a>    </span><span class="kw">pub </span>edit_requests: Vec&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#266 id=266 data-nosnippet>266</a>    <span class="doccomment">/// Additional fields supplied by the trajectory producer.
+<a href=#267 id=267 data-nosnippet>267</a>    </span><span class="attr">#[serde(flatten)]
+<a href=#268 id=268 data-nosnippet>268</a>    </span><span class="kw">pub </span>additional: Map&lt;String, Value&gt;,
+<a href=#269 id=269 data-nosnippet>269</a>}
+<a href=#270 id=270 data-nosnippet>270</a>
+<a href=#271 id=271 data-nosnippet>271</a><span class="doccomment">/// Tool activity visible at the snapshot boundary.
 <a href=#272 id=272 data-nosnippet>272</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-<a href=#273 id=273 data-nosnippet>273</a></span><span class="kw">pub struct </span>TrajectoryArtifactState {
-<a href=#274 id=274 data-nosnippet>274</a>    <span class="doccomment">/// Coverage reported by the trajectory producer.
-<a href=#275 id=275 data-nosnippet>275</a>    </span><span class="kw">pub </span>coverage: String,
-<a href=#276 id=276 data-nosnippet>276</a>    <span class="doccomment">/// Whether the producer reconstructed the filesystem.
-<a href=#277 id=277 data-nosnippet>277</a>    </span><span class="kw">pub </span>filesystem_reconstructed: bool,
-<a href=#278 id=278 data-nosnippet>278</a>    <span class="doccomment">/// Files or other targets observed in the trace.
-<a href=#279 id=279 data-nosnippet>279</a>    </span><span class="kw">pub </span>observed_targets: Vec&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#280 id=280 data-nosnippet>280</a>    <span class="doccomment">/// Observed verification attempts.
-<a href=#281 id=281 data-nosnippet>281</a>    </span><span class="kw">pub </span>verification_history: Vec&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#282 id=282 data-nosnippet>282</a>    <span class="doccomment">/// Observed artifact changes.
-<a href=#283 id=283 data-nosnippet>283</a>    </span><span class="kw">pub </span>changes: Vec&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#284 id=284 data-nosnippet>284</a>    <span class="doccomment">/// Evidence extracted from diffs.
-<a href=#285 id=285 data-nosnippet>285</a>    </span><span class="kw">pub </span>diff_observations: Vec&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#286 id=286 data-nosnippet>286</a>    <span class="doccomment">/// Edits requested by the agent.
-<a href=#287 id=287 data-nosnippet>287</a>    </span><span class="kw">pub </span>edit_requests: Vec&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#288 id=288 data-nosnippet>288</a>    <span class="doccomment">/// Additional fields supplied by the trajectory producer.
-<a href=#289 id=289 data-nosnippet>289</a>    </span><span class="attr">#[serde(flatten)]
-<a href=#290 id=290 data-nosnippet>290</a>    </span><span class="kw">pub </span>additional: Map&lt;String, Value&gt;,
-<a href=#291 id=291 data-nosnippet>291</a>}
+<a href=#273 id=273 data-nosnippet>273</a></span><span class="kw">pub struct </span>TrajectoryExecutionState {
+<a href=#274 id=274 data-nosnippet>274</a>    <span class="doccomment">/// Calls issued in the observed interval.
+<a href=#275 id=275 data-nosnippet>275</a>    </span><span class="kw">pub </span>issued_tool_calls: Vec&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#276 id=276 data-nosnippet>276</a>    <span class="doccomment">/// Tool results received in the interval.
+<a href=#277 id=277 data-nosnippet>277</a>    </span><span class="kw">pub </span>result_updates: Vec&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#278 id=278 data-nosnippet>278</a>    <span class="doccomment">/// Most recent observed tool result.
+<a href=#279 id=279 data-nosnippet>279</a>    </span><span class="kw">pub </span>latest_result_state: <span class="prelude-ty">Option</span>&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#280 id=280 data-nosnippet>280</a>    <span class="doccomment">/// Issued calls still awaiting results.
+<a href=#281 id=281 data-nosnippet>281</a>    </span><span class="kw">pub </span>pending_tool_calls: Vec&lt;Map&lt;String, Value&gt;&gt;,
+<a href=#282 id=282 data-nosnippet>282</a>    <span class="doccomment">/// Whether this interval includes a new tool result.
+<a href=#283 id=283 data-nosnippet>283</a>    </span><span class="kw">pub </span>has_new_result: bool,
+<a href=#284 id=284 data-nosnippet>284</a>    <span class="doccomment">/// Additional fields supplied by the trajectory producer.
+<a href=#285 id=285 data-nosnippet>285</a>    </span><span class="attr">#[serde(flatten)]
+<a href=#286 id=286 data-nosnippet>286</a>    </span><span class="kw">pub </span>additional: Map&lt;String, Value&gt;,
+<a href=#287 id=287 data-nosnippet>287</a>}
+<a href=#288 id=288 data-nosnippet>288</a>
+<a href=#289 id=289 data-nosnippet>289</a><span class="attr">#[cfg(test)]
+<a href=#290 id=290 data-nosnippet>290</a></span><span class="kw">mod </span>tests {
+<a href=#291 id=291 data-nosnippet>291</a>    <span class="kw">use </span>std::collections::HashMap;
 <a href=#292 id=292 data-nosnippet>292</a>
-<a href=#293 id=293 data-nosnippet>293</a><span class="doccomment">/// Tool activity visible at the snapshot boundary.
-<a href=#294 id=294 data-nosnippet>294</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-<a href=#295 id=295 data-nosnippet>295</a></span><span class="kw">pub struct </span>TrajectoryExecutionState {
-<a href=#296 id=296 data-nosnippet>296</a>    <span class="doccomment">/// Calls issued in the observed interval.
-<a href=#297 id=297 data-nosnippet>297</a>    </span><span class="kw">pub </span>issued_tool_calls: Vec&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#298 id=298 data-nosnippet>298</a>    <span class="doccomment">/// Tool results received in the interval.
-<a href=#299 id=299 data-nosnippet>299</a>    </span><span class="kw">pub </span>result_updates: Vec&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#300 id=300 data-nosnippet>300</a>    <span class="doccomment">/// Most recent observed tool result.
-<a href=#301 id=301 data-nosnippet>301</a>    </span><span class="kw">pub </span>latest_result_state: <span class="prelude-ty">Option</span>&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#302 id=302 data-nosnippet>302</a>    <span class="doccomment">/// Issued calls still awaiting results.
-<a href=#303 id=303 data-nosnippet>303</a>    </span><span class="kw">pub </span>pending_tool_calls: Vec&lt;Map&lt;String, Value&gt;&gt;,
-<a href=#304 id=304 data-nosnippet>304</a>    <span class="doccomment">/// Whether this interval includes a new tool result.
-<a href=#305 id=305 data-nosnippet>305</a>    </span><span class="kw">pub </span>has_new_result: bool,
-<a href=#306 id=306 data-nosnippet>306</a>    <span class="doccomment">/// Additional fields supplied by the trajectory producer.
-<a href=#307 id=307 data-nosnippet>307</a>    </span><span class="attr">#[serde(flatten)]
-<a href=#308 id=308 data-nosnippet>308</a>    </span><span class="kw">pub </span>additional: Map&lt;String, Value&gt;,
-<a href=#309 id=309 data-nosnippet>309</a>}
+<a href=#293 id=293 data-nosnippet>293</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#294 id=294 data-nosnippet>294</a>
+<a href=#295 id=295 data-nosnippet>295</a>    <span class="attr">#[test]
+<a href=#296 id=296 data-nosnippet>296</a>    </span><span class="kw">fn </span>it_behaves_like_the_string_it_wraps() {
+<a href=#297 id=297 data-nosnippet>297</a>        <span class="kw">let </span>id = ModelId::new(<span class="string">"openai/gpt-oss-20b"</span>);
+<a href=#298 id=298 data-nosnippet>298</a>
+<a href=#299 id=299 data-nosnippet>299</a>        <span class="macro">assert_eq!</span>(id.to_string(), <span class="string">"openai/gpt-oss-20b"</span>);
+<a href=#300 id=300 data-nosnippet>300</a>        <span class="macro">assert_eq!</span>(id, <span class="string">"openai/gpt-oss-20b"</span>);
+<a href=#301 id=301 data-nosnippet>301</a>        <span class="macro">assert_eq!</span>(<span class="string">"openai/gpt-oss-20b"</span>, id);
+<a href=#302 id=302 data-nosnippet>302</a>        <span class="macro">assert!</span>(id.starts_with(<span class="string">"openai/"</span>));
+<a href=#303 id=303 data-nosnippet>303</a>        <span class="macro">assert_eq!</span>(takes_str(<span class="kw-2">&amp;</span>id), <span class="string">"openai/gpt-oss-20b"</span>);
+<a href=#304 id=304 data-nosnippet>304</a>    }
+<a href=#305 id=305 data-nosnippet>305</a>
+<a href=#306 id=306 data-nosnippet>306</a>    <span class="doccomment">/// Deref coercion means an `&amp;ModelId` reaches a `&amp;str` parameter unchanged.
+<a href=#307 id=307 data-nosnippet>307</a>    </span><span class="kw">fn </span>takes_str(model: <span class="kw-2">&amp;</span>str) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#308 id=308 data-nosnippet>308</a>        model
+<a href=#309 id=309 data-nosnippet>309</a>    }
 <a href=#310 id=310 data-nosnippet>310</a>
-<a href=#311 id=311 data-nosnippet>311</a><span class="attr">#[cfg(test)]
-<a href=#312 id=312 data-nosnippet>312</a></span><span class="kw">mod </span>tests {
-<a href=#313 id=313 data-nosnippet>313</a>    <span class="kw">use </span>std::collections::HashMap;
+<a href=#311 id=311 data-nosnippet>311</a>    <span class="attr">#[test]
+<a href=#312 id=312 data-nosnippet>312</a>    </span><span class="kw">fn </span>a_map_of_ids_is_queryable_by_str() {
+<a href=#313 id=313 data-nosnippet>313</a>        <span class="kw">let </span>by_model = HashMap::from([(ModelId::new(<span class="string">"aws/anthropic/claude-opus-4-5"</span>), <span class="number">1</span>)]);
 <a href=#314 id=314 data-nosnippet>314</a>
-<a href=#315 id=315 data-nosnippet>315</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#316 id=316 data-nosnippet>316</a>
-<a href=#317 id=317 data-nosnippet>317</a>    <span class="attr">#[test]
-<a href=#318 id=318 data-nosnippet>318</a>    </span><span class="kw">fn </span>it_behaves_like_the_string_it_wraps() {
-<a href=#319 id=319 data-nosnippet>319</a>        <span class="kw">let </span>id = ModelId::new(<span class="string">"openai/gpt-oss-20b"</span>);
-<a href=#320 id=320 data-nosnippet>320</a>
-<a href=#321 id=321 data-nosnippet>321</a>        <span class="macro">assert_eq!</span>(id.to_string(), <span class="string">"openai/gpt-oss-20b"</span>);
-<a href=#322 id=322 data-nosnippet>322</a>        <span class="macro">assert_eq!</span>(id, <span class="string">"openai/gpt-oss-20b"</span>);
-<a href=#323 id=323 data-nosnippet>323</a>        <span class="macro">assert_eq!</span>(<span class="string">"openai/gpt-oss-20b"</span>, id);
-<a href=#324 id=324 data-nosnippet>324</a>        <span class="macro">assert!</span>(id.starts_with(<span class="string">"openai/"</span>));
-<a href=#325 id=325 data-nosnippet>325</a>        <span class="macro">assert_eq!</span>(takes_str(<span class="kw-2">&amp;</span>id), <span class="string">"openai/gpt-oss-20b"</span>);
+<a href=#315 id=315 data-nosnippet>315</a>        <span class="macro">assert_eq!</span>(by_model.get(<span class="string">"aws/anthropic/claude-opus-4-5"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
+<a href=#316 id=316 data-nosnippet>316</a>    }
+<a href=#317 id=317 data-nosnippet>317</a>
+<a href=#318 id=318 data-nosnippet>318</a>    <span class="attr">#[test]
+<a href=#319 id=319 data-nosnippet>319</a>    </span><span class="kw">fn </span>it_serializes_as_a_bare_string() -&gt; serde_json::Result&lt;()&gt; {
+<a href=#320 id=320 data-nosnippet>320</a>        <span class="kw">let </span>id = ModelId::new(<span class="string">"openai/gpt-oss-20b"</span>);
+<a href=#321 id=321 data-nosnippet>321</a>
+<a href=#322 id=322 data-nosnippet>322</a>        <span class="kw">let </span>json = serde_json::to_string(<span class="kw-2">&amp;</span>id)<span class="question-mark">?</span>;
+<a href=#323 id=323 data-nosnippet>323</a>        <span class="macro">assert_eq!</span>(json, <span class="string">"\"openai/gpt-oss-20b\""</span>);
+<a href=#324 id=324 data-nosnippet>324</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;ModelId&gt;(<span class="kw-2">&amp;</span>json)<span class="question-mark">?</span>, id);
+<a href=#325 id=325 data-nosnippet>325</a>        <span class="prelude-val">Ok</span>(())
 <a href=#326 id=326 data-nosnippet>326</a>    }
-<a href=#327 id=327 data-nosnippet>327</a>
-<a href=#328 id=328 data-nosnippet>328</a>    <span class="doccomment">/// Deref coercion means an `&amp;ModelId` reaches a `&amp;str` parameter unchanged.
-<a href=#329 id=329 data-nosnippet>329</a>    </span><span class="kw">fn </span>takes_str(model: <span class="kw-2">&amp;</span>str) -&gt; <span class="kw-2">&amp;</span>str {
-<a href=#330 id=330 data-nosnippet>330</a>        model
-<a href=#331 id=331 data-nosnippet>331</a>    }
-<a href=#332 id=332 data-nosnippet>332</a>
-<a href=#333 id=333 data-nosnippet>333</a>    <span class="attr">#[test]
-<a href=#334 id=334 data-nosnippet>334</a>    </span><span class="kw">fn </span>a_map_of_ids_is_queryable_by_str() {
-<a href=#335 id=335 data-nosnippet>335</a>        <span class="kw">let </span>by_model = HashMap::from([(ModelId::new(<span class="string">"aws/anthropic/claude-opus-4-5"</span>), <span class="number">1</span>)]);
-<a href=#336 id=336 data-nosnippet>336</a>
-<a href=#337 id=337 data-nosnippet>337</a>        <span class="macro">assert_eq!</span>(by_model.get(<span class="string">"aws/anthropic/claude-opus-4-5"</span>), <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span><span class="number">1</span>));
-<a href=#338 id=338 data-nosnippet>338</a>    }
-<a href=#339 id=339 data-nosnippet>339</a>
-<a href=#340 id=340 data-nosnippet>340</a>    <span class="attr">#[test]
-<a href=#341 id=341 data-nosnippet>341</a>    </span><span class="kw">fn </span>it_serializes_as_a_bare_string() -&gt; serde_json::Result&lt;()&gt; {
-<a href=#342 id=342 data-nosnippet>342</a>        <span class="kw">let </span>id = ModelId::new(<span class="string">"openai/gpt-oss-20b"</span>);
-<a href=#343 id=343 data-nosnippet>343</a>
-<a href=#344 id=344 data-nosnippet>344</a>        <span class="kw">let </span>json = serde_json::to_string(<span class="kw-2">&amp;</span>id)<span class="question-mark">?</span>;
-<a href=#345 id=345 data-nosnippet>345</a>        <span class="macro">assert_eq!</span>(json, <span class="string">"\"openai/gpt-oss-20b\""</span>);
-<a href=#346 id=346 data-nosnippet>346</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;ModelId&gt;(<span class="kw-2">&amp;</span>json)<span class="question-mark">?</span>, id);
-<a href=#347 id=347 data-nosnippet>347</a>        <span class="prelude-val">Ok</span>(())
-<a href=#348 id=348 data-nosnippet>348</a>    }
-<a href=#349 id=349 data-nosnippet>349</a>}
+<a href=#327 id=327 data-nosnippet>327</a>}
 </code></pre></div></section></main></body></html>

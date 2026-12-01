@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["SessionMismatch","SessionRow","SessionState"]};
+window.SIDEBAR_ITEMS = {"struct":["SessionCall","SessionMismatch","SessionState"]};

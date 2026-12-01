@@ -18,16 +18,17 @@
 <a href=#18 id=18 data-nosnippet>18</a>    </span>LlmCall(ModelCallObservation),
 <a href=#19 id=19 data-nosnippet>19</a>    <span class="doccomment">/// A completed decision call requested by the algorithm for routing work.
 <a href=#20 id=20 data-nosnippet>20</a>    </span>DecisionCall(ModelCallObservation),
-<a href=#21 id=21 data-nosnippet>21</a>    <span class="doccomment">/// A completed terminal model call made from the routing outcome.
-<a href=#22 id=22 data-nosnippet>22</a>    </span>AnswerCall(ModelCallObservation),
-<a href=#23 id=23 data-nosnippet>23</a>    <span class="doccomment">/// Routing time recorded by the `switchyard.routing_overhead_ms` metric.
-<a href=#24 id=24 data-nosnippet>24</a>    </span>RoutingOverhead(Duration),
-<a href=#25 id=25 data-nosnippet>25</a>}
-<a href=#26 id=26 data-nosnippet>26</a>
-<a href=#27 id=27 data-nosnippet>27</a><span class="doccomment">/// Request-scoped callback for algorithm-run observations.
-<a href=#28 id=28 data-nosnippet>28</a>///
-<a href=#29 id=29 data-nosnippet>29</a>/// The runner invokes this callback inline while resolving observations. Several
-<a href=#30 id=30 data-nosnippet>30</a>/// runs may invoke the same observer concurrently, so implementations must be
-<a href=#31 id=31 data-nosnippet>31</a>/// thread-safe, fast, and non-blocking.
-<a href=#32 id=32 data-nosnippet>32</a></span><span class="kw">pub type </span>RunObserver = Arc&lt;<span class="kw">dyn </span>Fn(RunObservation) + Send + Sync&gt;;
+<a href=#21 id=21 data-nosnippet>21</a>    <span class="doccomment">/// An answer attempt made from the routing outcome. A streaming attempt is
+<a href=#22 id=22 data-nosnippet>22</a>    /// reported when the client returns the stream. Terminal usage arrives in the stream.
+<a href=#23 id=23 data-nosnippet>23</a>    </span>AnswerCall(ModelCallObservation),
+<a href=#24 id=24 data-nosnippet>24</a>    <span class="doccomment">/// Routing time recorded by the `switchyard.routing_overhead_ms` metric.
+<a href=#25 id=25 data-nosnippet>25</a>    </span>RoutingOverhead(Duration),
+<a href=#26 id=26 data-nosnippet>26</a>}
+<a href=#27 id=27 data-nosnippet>27</a>
+<a href=#28 id=28 data-nosnippet>28</a><span class="doccomment">/// Request-scoped callback for algorithm-run observations.
+<a href=#29 id=29 data-nosnippet>29</a>///
+<a href=#30 id=30 data-nosnippet>30</a>/// The runner invokes this callback inline while resolving observations. Several
+<a href=#31 id=31 data-nosnippet>31</a>/// runs may invoke the same observer concurrently, so implementations must be
+<a href=#32 id=32 data-nosnippet>32</a>/// thread-safe, fast, and non-blocking.
+<a href=#33 id=33 data-nosnippet>33</a></span><span class="kw">pub type </span>RunObserver = Arc&lt;<span class="kw">dyn </span>Fn(RunObservation) + Send + Sync&gt;;
 </code></pre></div></section></main></body></html>
