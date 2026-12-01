@@ -14,24 +14,29 @@ pub struct StageCacheHistory(HashMap<String, AgentHistory>);
 
 #[derive(Clone, Debug, Default)]
 struct AgentHistory {
-    served: ModelId,
+    served: Option<ModelId>,
     models: HashMap<ModelId, VecDeque<InputTokens>>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct InputTokens {
     total: u64,
     cached: u64,
+    continued: bool,
 }
 
 impl InputTokens {
-    fn from_usage(usage: &Usage) -> Option<Self> {
+    fn from_usage(usage: &Usage, continued: bool) -> Option<Self> {
         let cached = usage.cached_input_tokens()?;
         let total = usage
             .input_tokens?
             .checked_add(cached)?
             .checked_add(usage.cache_creation_input_tokens().unwrap_or(0))?;
-        (total > 0).then_some(Self { total, cached })
+        (total > 0).then_some(Self {
+            total,
+            cached,
+            continued,
+        })
     }
 }
 
@@ -41,8 +46,9 @@ impl StageCacheHistory {
             .0
             .entry(agent.unwrap_or_default().to_owned())
             .or_default();
-        history.served.clone_from(model);
-        if let Some(tokens) = usage.and_then(InputTokens::from_usage) {
+        let continued = history.served.as_ref() == Some(model);
+        history.served = Some(model.clone());
+        if let Some(tokens) = usage.and_then(|usage| InputTokens::from_usage(usage, continued)) {
             let window = history.models.entry(model.clone()).or_default();
             if window.len() == RECENT_TURNS {
                 window.pop_front();
@@ -62,23 +68,23 @@ impl StageCacheHistory {
         pricing: &Pricing,
     ) -> Option<f64> {
         let history = self.0.get(agent.unwrap_or_default())?;
-        if history.served != *stay || stay == switch {
+        if history.served.as_ref() != Some(stay) || stay == switch {
             return None;
         }
         let unit_cost = |model: &ModelId| {
-            let tokens = history.models.get(model)?.iter().try_fold(
-                InputTokens::default(),
-                |sum, turn| {
-                    Some(InputTokens {
-                        total: sum.total.checked_add(turn.total)?,
-                        cached: sum.cached.checked_add(turn.cached)?,
-                    })
-                },
-            )?;
-            Some(
-                pricing.estimate_input_cost(model.as_str(), tokens.total, tokens.cached)?
-                    / tokens.total as f64,
-            )
+            let window = history.models.get(model)?;
+            let continuations_only =
+                model == stay && window.iter().filter(|t| t.continued).count() >= 2;
+            let (total, cached) = window
+                .iter()
+                .filter(|turn| !continuations_only || turn.continued)
+                .try_fold((0_u64, 0_u64), |(total, cached), turn| {
+                    Some((
+                        total.checked_add(turn.total)?,
+                        cached.checked_add(turn.cached)?,
+                    ))
+                })?;
+            Some(pricing.estimate_input_cost(model.as_str(), total, cached)? / total as f64)
         };
         let stay_cost = unit_cost(stay)?;
         let switch_cost = unit_cost(switch)?;
@@ -89,6 +95,47 @@ impl StageCacheHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stay_uses_two_recent_continuations_and_return_uses_the_full_window() {
+        let a = ModelId::from("a");
+        let b = ModelId::from("b");
+        let prices = Pricing::parse(br#"{"prices":[{"models":["a","b"],"input":1,"cache_read":0,"output":1,"cache_write":1}]}"#).unwrap();
+        let mut history = StageCacheHistory::default();
+        let record = |history: &mut StageCacheHistory, model: &ModelId, regular, cached| {
+            history.record(
+                None,
+                model,
+                Some(&Usage {
+                    input_tokens: Some(regular),
+                    cache: Usage::cache_details(Some(cached), None),
+                    ..Default::default()
+                }),
+            );
+        };
+        let saved =
+            |history: &StageCacheHistory| history.fraction_saved(None, &a, &b, &prices).unwrap();
+        record(&mut history, &b, 100, 0);
+        record(&mut history, &b, 0, 100);
+        record(&mut history, &b, 0, 100);
+        record(&mut history, &a, 60, 40);
+        record(&mut history, &a, 0, 100);
+        assert!((saved(&history) - 0.1).abs() < 1e-10);
+
+        record(&mut history, &a, 60, 140);
+        assert!((saved(&history) - 0.4).abs() < 1e-10);
+        record(&mut history, &b, 100, 0);
+        record(&mut history, &a, 100, 0);
+        assert!((saved(&history) - 0.6).abs() < 1e-10);
+
+        for _ in 0..RECENT_TURNS {
+            record(&mut history, &b, 100, 0);
+            record(&mut history, &a, 50, 50);
+        }
+        assert!((saved(&history) - 0.5).abs() < 1e-10);
+        history.record(None, &a, None);
+        assert!(history.fraction_saved(None, &a, &b, &prices).is_none());
+    }
 
     #[test]
     fn prices_recent_input_per_model_and_agent_and_requires_reported_usage() {
