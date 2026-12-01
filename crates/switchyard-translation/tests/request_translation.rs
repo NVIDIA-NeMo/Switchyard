@@ -538,6 +538,9 @@ fn native_abuse_identity_is_preserved_but_not_mapped() -> TestResult {
                 None,
             ] {
                 let mut body = match source {
+                    WireFormat::AmazonConverse => {
+                        unreachable!("TODO: add a Converse identity fixture")
+                    }
                     WireFormat::OpenAiChat => json!({
                         "messages": [{"role": "user", "content": "hi"}]
                     }),

@@ -295,12 +295,14 @@ fn format_key(format: WireFormat) -> &'static str {
         WireFormat::OpenAiChat => "openai_chat",
         WireFormat::AnthropicMessages => "anthropic_messages",
         WireFormat::OpenAiResponses => "openai_responses",
+        WireFormat::AmazonConverse => "amazon_converse",
     }
 }
 
 // Builds an intentionally broad request fixture for a provider format.
 fn request_fixture(format: WireFormat) -> Value {
     match format {
+        WireFormat::AmazonConverse => unreachable!("TODO: add a Converse request fixture"),
         WireFormat::OpenAiChat => json!({
             "model": "gpt-5.2",
             "messages": [
@@ -556,6 +558,7 @@ fn request_fixture(format: WireFormat) -> Value {
 // Builds an intentionally broad response fixture for a provider format.
 fn response_fixture(format: WireFormat) -> Value {
     match format {
+        WireFormat::AmazonConverse => unreachable!("TODO: add a Converse response fixture"),
         WireFormat::OpenAiChat => json!({
             "id": "chatcmpl_adversarial",
             "object": "chat.completion",

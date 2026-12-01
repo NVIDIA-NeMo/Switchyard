@@ -87,7 +87,7 @@ fn openai_target_prompt_preserves_native_request_fields() -> TestResult {
             WireFormat::OpenAiResponses => {
                 expected["instructions"] = json!("target prompt\n\ncaller prompt");
             }
-            WireFormat::AnthropicMessages => unreachable!(),
+            _ => unreachable!("TODO: add the expected target prompt for {format}"),
         }
 
         let mut request = engine.decode_request(format, &body, &policy)?.request;
@@ -189,7 +189,7 @@ fn anthropic_target_prompt_preserves_native_request_fields() -> TestResult {
                     "messages": [{"role": "user", "content": "hi"}]
                 }),
                 WireFormat::OpenAiResponses => json!({"model": "route", "input": "hi"}),
-                WireFormat::AnthropicMessages => unreachable!(),
+                _ => unreachable!("TODO: add a request fixture for {source}"),
             };
             if has_fields {
                 for (key, value) in fields.as_object().ok_or("expected fields object")? {
