@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
     Category, ChoiceOption, DecisionKind, DecisionQuestion, DecisionRequest, DecisionResponse,
-    DecisionValue, Message, ModelId, Request, Response, Role,
+    DecisionValue, Message, ModelId, Request, Response,
 };
 
 use crate::algorithms::llm_class::TaskInput;
@@ -163,7 +163,6 @@ impl DecisionJudgeConfig {
 pub(super) struct DecisionClassifier {
     config: DecisionJudgeConfig,
     input: TaskInput,
-    omit_inline_instructions: bool,
     fail_open: bool,
     question: DecisionQuestion,
 }
@@ -176,6 +175,7 @@ impl DecisionClassifier {
         omit_inline_instructions: bool,
     ) -> Result<Self> {
         input.recent_turn_window.get_or_insert(DEFAULT_TURN_WINDOW);
+        input.omit_inline_instructions = omit_inline_instructions;
         let question = choice_question(
             config
                 .instructions
@@ -186,7 +186,6 @@ impl DecisionClassifier {
         Ok(Self {
             config,
             input,
-            omit_inline_instructions,
             fail_open,
             question,
         })
@@ -240,10 +239,7 @@ impl Classifier for DecisionClassifier {
         let judge = driver.first_model_for(&Category::Judge)?;
         let capable = driver.first_model_for(&Category::Capable)?;
         let efficient = driver.first_model_for(&Category::Efficient)?;
-        let mut messages = self.input.messages(request);
-        if self.omit_inline_instructions {
-            messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
-        }
+        let messages = self.input.messages(request);
         let decision = route_request(&messages, &self.question)?;
         let score = match self.try_score(decision, driver, judge).await {
             Ok(score) => score,
@@ -329,6 +325,7 @@ impl DirectClassifier {
             input: TaskInput {
                 recent_turn_window: Some(config.recent_turn_window.unwrap_or(DEFAULT_TURN_WINDOW)),
                 judge_max_images: None,
+                omit_inline_instructions: false,
             },
             config,
             question,

@@ -183,14 +183,19 @@ fn task_messages(messages: &[Message]) -> Vec<&Message> {
 struct TaskInput {
     recent_turn_window: Option<usize>,
     judge_max_images: Option<usize>,
+    omit_inline_instructions: bool,
 }
 
 impl TaskInput {
     fn selected_messages<'a>(&self, request: &'a Request) -> Vec<&'a Message> {
-        match self.recent_turn_window {
+        let mut messages = match self.recent_turn_window {
             Some(window) => trim_messages(&request.llm_request.messages, window),
             None => task_messages(&request.llm_request.messages),
+        };
+        if self.omit_inline_instructions {
+            messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
         }
+        messages
     }
 
     fn includes(&self, block: &ContentBlock) -> bool {
@@ -814,6 +819,7 @@ impl LlmTaskClassifier {
         let input = TaskInput {
             recent_turn_window: config.recent_turn_window,
             judge_max_images: config.judge_max_images,
+            omit_inline_instructions: false,
         };
         let classifier: Arc<dyn Classifier> = match config.judge {
             CapabilityJudgeConfig::Llm(judge) => Arc::new(
@@ -890,6 +896,7 @@ impl LlmTaskClassifier {
                 TaskInput {
                     recent_turn_window: config.recent_turn_window,
                     judge_max_images: config.judge_max_images,
+                    omit_inline_instructions: false,
                 },
                 contract,
                 JsonSchemaDecoder::new(),
@@ -1045,6 +1052,7 @@ mod tests {
         let mut input = TaskInput {
             recent_turn_window: None,
             judge_max_images: Some(1),
+            omit_inline_instructions: false,
         };
         input.validate_request(&request)?;
         input.recent_turn_window = Some(10);
@@ -2248,6 +2256,7 @@ mod tests {
             TaskInput {
                 recent_turn_window,
                 judge_max_images: None,
+                omit_inline_instructions: false,
             },
             LlmTaskClassifier::load_capability_contract(&ClassifierContractConfig::default())?,
             SerdeDecoder::new(),
@@ -2345,6 +2354,7 @@ mod tests {
         let input = TaskInput {
             recent_turn_window: None,
             judge_max_images: None,
+            omit_inline_instructions: false,
         };
         let mut request = Request {
             llm_request: LlmRequest {
@@ -2524,6 +2534,7 @@ mod tests {
         let built = TaskInput {
             recent_turn_window: Some(10),
             judge_max_images: None,
+            omit_inline_instructions: false,
         }
         .build_messages(&State::default(), &request);
 
@@ -2572,6 +2583,7 @@ mod tests {
 
         let built = TaskInput {
             judge_max_images: None,
+            omit_inline_instructions: false,
             recent_turn_window: Some(8),
         }
         .build_messages(&State::default(), &request);
@@ -2737,6 +2749,7 @@ mod tests {
             TaskInput {
                 recent_turn_window: None,
                 judge_max_images: None,
+                omit_inline_instructions: false,
             },
             contract,
             SerdeDecoder::new(),
