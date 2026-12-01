@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use switchyard_protocol::{Category, ContentBlock, Message, Role, ToolResult};
+use switchyard_protocol::{Category, ContentBlock, Message, Role};
 
 mod decision;
 pub use decision::{DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig};
@@ -179,6 +179,12 @@ fn task_messages(messages: &[Message]) -> Vec<&Message> {
         .collect()
 }
 
+fn latest_task_message(messages: &[Message]) -> Option<&Message> {
+    messages
+        .iter()
+        .rfind(|message| is_user_turn(message) && message.content.iter().any(is_task_content))
+}
+
 /// Selects the task messages shown to capability and custom-schema classifiers.
 struct TaskInput {
     recent_turn_window: Option<usize>,
@@ -208,6 +214,7 @@ impl TaskInput {
 
     /// Selects conversation content without adding judge instructions.
     fn messages(&self, request: &Request) -> Vec<Message> {
+        let latest = latest_task_message(&request.llm_request.messages);
         self.selected_messages(request)
             .into_iter()
             .filter_map(|message| {
@@ -216,8 +223,13 @@ impl TaskInput {
                     .iter()
                     .filter(|block| self.includes(block))
                     .map(|block| {
-                        if self.judge_max_images == Some(0) {
-                            without_judge_images(block)
+                        if self.judge_max_images == Some(0)
+                            && latest.is_some_and(|latest| std::ptr::eq(latest, message))
+                            && matches!(block, ContentBlock::Image { .. })
+                        {
+                            ContentBlock::Text {
+                                text: "[image omitted]".into(),
+                            }
                         } else {
                             block.clone()
                         }
@@ -236,17 +248,18 @@ impl TaskInput {
 impl ClassifierInput for TaskInput {
     fn validate_request(&self, request: &Request) -> Result<()> {
         if let Some(limit) = self.judge_max_images.filter(|limit| *limit > 0) {
-            let count: usize = self
+            let latest = latest_task_message(&request.llm_request.messages);
+            let count = self
                 .selected_messages(request)
-                .iter()
+                .into_iter()
+                .filter(|message| latest.is_some_and(|latest| std::ptr::eq(latest, *message)))
                 .flat_map(|message| &message.content)
-                .filter(|block| self.includes(block))
-                .map(judge_image_count)
-                .sum();
+                .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                .count();
             if count > limit {
                 return Err(LibsyError::InvalidRequest {
                     message: format!(
-                        "judge input contains {count} images, exceeding judge_max_images = {limit}; sample images before routing"
+                        "latest user instruction message contains {count} images, exceeding judge_max_images = {limit}; sample images before routing"
                     ),
                 });
             }
@@ -266,29 +279,6 @@ impl ClassifierInput for TaskInput {
             ));
         }
         messages
-    }
-}
-
-fn judge_image_count(block: &ContentBlock) -> usize {
-    match block {
-        ContentBlock::Image { .. } => 1,
-        ContentBlock::ToolResult(result) => result.content.iter().map(judge_image_count).sum(),
-        _ => 0,
-    }
-}
-
-/// Omits images without copying their payloads, including within tool results.
-fn without_judge_images(block: &ContentBlock) -> ContentBlock {
-    match block {
-        ContentBlock::Image { .. } => ContentBlock::Text {
-            text: "[image omitted]".to_string(),
-        },
-        ContentBlock::ToolResult(result) => ContentBlock::ToolResult(ToolResult {
-            tool_call_id: result.tool_call_id.clone(),
-            content: result.content.iter().map(without_judge_images).collect(),
-            is_error: result.is_error,
-        }),
-        _ => block.clone(),
     }
 }
 
@@ -389,8 +379,9 @@ pub struct TaskClassifierConfig {
     /// `None` judges the opening task and latest user follow-up. `Some(n)` also
     /// includes the surrounding conversation using the last `n` turns.
     pub recent_turn_window: Option<usize>,
-    /// Maximum images allowed in the judge's selected messages; excess images cause an error.
-    /// `None` is unlimited; `Some(0)` omits images. The answer request is unchanged.
+    /// Maximum images attached to the latest user instruction message; excess causes an error.
+    /// `None` is unlimited; `Some(0)` omits those images from the judge input.
+    /// Earlier messages, tool results, and the answer request are unchanged.
     pub judge_max_images: Option<usize>,
 }
 
@@ -625,8 +616,9 @@ pub struct CustomClassifierConfig {
     pub message_hash_fallback: bool,
     /// Trailing conversation turns shown to the classifier judge.
     pub recent_turn_window: Option<usize>,
-    /// Maximum images allowed in the judge's selected messages; excess images cause an error.
-    /// `None` is unlimited; `Some(0)` omits images. The answer request is unchanged.
+    /// Maximum images attached to the latest user instruction message; excess causes an error.
+    /// `None` is unlimited; `Some(0)` omits those images from the judge input.
+    /// Earlier messages, tool results, and the answer request are unchanged.
     pub judge_max_images: Option<usize>,
     /// Maximum completion tokens available to the classifier verdict.
     pub max_output_tokens: u64,
@@ -1029,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn judge_image_limit_counts_only_selected_tool_images() -> Result<()> {
+    fn judge_image_limit_applies_only_to_latest_user_instructions() -> Result<()> {
         let image = ContentBlock::Image {
             source: ImageSource::Url {
                 url: "https://example.test/image.png".into(),
@@ -1044,11 +1036,24 @@ mod tests {
                 image.clone(),
                 ContentBlock::ToolResult(ToolResult {
                     tool_call_id: "screenshot".into(),
-                    content: vec![image],
+                    content: vec![image.clone()],
                     is_error: None,
                 }),
             ],
         }];
+        request
+            .llm_request
+            .messages
+            .insert(0, Message::new(Role::User, vec![image.clone(); 2]));
+        request.llm_request.messages.push(Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult(ToolResult {
+                tool_call_id: "later-screenshot".into(),
+                content: vec![image.clone()],
+                is_error: None,
+            })],
+        ));
+        let original_messages = request.llm_request.messages.clone();
         let mut input = TaskInput {
             recent_turn_window: None,
             judge_max_images: Some(1),
@@ -1056,20 +1061,26 @@ mod tests {
         };
         input.validate_request(&request)?;
         input.recent_turn_window = Some(10);
+        input.validate_request(&request)?;
+        request.llm_request.messages[1].content.push(image.clone());
         assert!(matches!(
             input.validate_request(&request),
             Err(LibsyError::InvalidRequest { .. })
         ));
+        request.llm_request.messages[1].content.pop();
         input.judge_max_images = Some(0);
         let messages = input.messages(&request);
         let omitted = ContentBlock::Text {
             text: "[image omitted]".into(),
         };
-        assert_eq!(messages[0].content[0], omitted);
-        let ContentBlock::ToolResult(result) = &messages[0].content[1] else {
+        assert_eq!(messages[0], original_messages[0]);
+        assert_eq!(messages[2], original_messages[2]);
+        assert_eq!(messages[1].content[0], omitted);
+        let ContentBlock::ToolResult(result) = &messages[1].content[1] else {
             panic!("expected tool result");
         };
-        assert_eq!(result.content, vec![omitted]);
+        assert_eq!(result.content, vec![image]);
+        assert_eq!(request.llm_request.messages, original_messages);
         Ok(())
     }
 

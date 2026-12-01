@@ -314,7 +314,7 @@ pub struct LlmClassifierRouteConfig {
     /// How many trailing turns the judge sees. Unset shows it the opening task
     /// and the latest user follow-up only.
     pub recent_turn_window: Option<usize>,
-    /// Judge image cap; unset is unlimited, zero omits images, positive limits reject excess.
+    /// Image cap for the latest user instruction message; zero omits its images from the judge.
     #[serde(default)]
     pub judge_max_images: Option<usize>,
     /// Replaces the packaged judge prompt. Required in custom mode.
@@ -628,7 +628,7 @@ pub struct StageClassifierConfig {
     /// and the latest user follow-up only.
     #[serde(default)]
     pub recent_turn_window: Option<usize>,
-    /// Judge image cap; unset is unlimited, zero omits images, positive limits reject excess.
+    /// Image cap for the latest user instruction message; zero omits its images from the judge.
     #[serde(default)]
     pub judge_max_images: Option<usize>,
     /// Replaces the packaged judge prompt.
@@ -880,6 +880,7 @@ impl StageClassifierConfig {
         config.classify_trigger = self.classify_trigger;
         config.message_hash_fallback = self.message_hash_fallback;
         config.recent_turn_window = self.recent_turn_window;
+        config.judge_max_images = self.judge_max_images;
         config.max_output_tokens = self.max_output_tokens;
         Ok(config)
     }
