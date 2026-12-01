@@ -8,7 +8,7 @@ ARG MEDIA=false
 
 RUN if [ "$MEDIA" = true ]; then \
       apt-get update \
-      && apt-get install --no-install-recommends -y cmake \
+      && apt-get install --no-install-recommends -y cmake nasm \
       && rm -rf /var/lib/apt/lists/*; \
     fi
 
