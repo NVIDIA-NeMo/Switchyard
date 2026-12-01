@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use switchyard_costs::Pricing;
 use switchyard_protocol::{ModelId, Usage};
@@ -15,6 +15,7 @@ pub struct StageCacheHistory(HashMap<String, AgentHistory>);
 #[derive(Clone, Debug, Default)]
 struct AgentHistory {
     served: Option<ModelId>,
+    deferred_first: HashSet<ModelId>,
     models: HashMap<ModelId, VecDeque<InputTokens>>,
 }
 
@@ -23,6 +24,12 @@ struct InputTokens {
     total: u64,
     cached: u64,
     continued: bool,
+}
+
+pub(crate) struct DollarSavings {
+    pub usd: f64,
+    pub first_use: bool,
+    pub defer: bool,
 }
 
 impl InputTokens {
@@ -48,6 +55,7 @@ impl StageCacheHistory {
             .or_default();
         let continued = history.served.as_ref() == Some(model);
         history.served = Some(model.clone());
+        history.deferred_first.remove(model);
         if let Some(tokens) = usage.and_then(|usage| InputTokens::from_usage(usage, continued)) {
             let window = history.models.entry(model.clone()).or_default();
             if window.len() == RECENT_TURNS {
@@ -55,7 +63,7 @@ impl StageCacheHistory {
             }
             window.push_back(tokens);
         } else {
-            history.models.remove(model);
+            history.models.entry(model.clone()).or_default().clear();
         }
     }
 
@@ -71,24 +79,61 @@ impl StageCacheHistory {
         if history.served.as_ref() != Some(stay) || stay == switch {
             return None;
         }
-        let unit_cost = |model: &ModelId| {
-            let window = history.models.get(model)?;
-            let continuations_only =
-                model == stay && window.iter().filter(|t| t.continued).count() >= 2;
-            let (total, cached) = window
-                .iter()
-                .filter(|turn| !continuations_only || turn.continued)
-                .try_fold((0_u64, 0_u64), |(total, cached), turn| {
-                    Some((
-                        total.checked_add(turn.total)?,
-                        cached.checked_add(turn.cached)?,
-                    ))
-                })?;
-            Some(pricing.estimate_input_cost(model.as_str(), total, cached)? / total as f64)
-        };
-        let stay_cost = unit_cost(stay)?;
-        let switch_cost = unit_cost(switch)?;
+        let stay_cost = history.unit_cost(stay, true, pricing)?;
+        let switch_cost = history.unit_cost(switch, false, pricing)?;
         (switch_cost > stay_cost).then(|| (switch_cost - stay_cost) / switch_cost)
+    }
+
+    /// Prices the previous completed prompt at each model's expected input rate.
+    pub(crate) fn dollar_savings(
+        &mut self,
+        agent: Option<&str>,
+        stay: &ModelId,
+        switch: &ModelId,
+        pricing: &Pricing,
+        minimum: f64,
+    ) -> Option<DollarSavings> {
+        let history = self.0.get_mut(agent.unwrap_or_default())?;
+        if history.served.as_ref() != Some(stay) || stay == switch {
+            return None;
+        }
+        let tokens = history.models.get(stay)?.back()?.total;
+        let stay_cost = history.unit_cost(stay, true, pricing)?;
+        let first_use = !history.models.contains_key(switch);
+        let switch_cost = if first_use {
+            pricing.estimate_input_cost(switch.as_str(), 1, 0)?
+        } else {
+            history.unit_cost(switch, false, pricing)?
+        };
+        let savings = ((switch_cost - stay_cost) * tokens as f64).max(0.0);
+        let defer = savings > 0.0
+            && savings >= minimum
+            && (!first_use || history.deferred_first.insert(switch.clone()));
+        Some(DollarSavings {
+            usd: savings,
+            first_use,
+            defer,
+        })
+    }
+}
+
+impl AgentHistory {
+    fn unit_cost(&self, model: &ModelId, stay: bool, pricing: &Pricing) -> Option<f64> {
+        let window = self.models.get(model)?;
+        let continuations_only = stay && window.iter().filter(|turn| turn.continued).count() >= 2;
+        let (total, cached) = window
+            .iter()
+            .filter(|turn| !continuations_only || turn.continued)
+            .try_fold((0_u64, 0_u64), |(total, cached), turn| {
+                Some((
+                    total.checked_add(turn.total)?,
+                    cached.checked_add(turn.cached)?,
+                ))
+            })?;
+        if total == 0 {
+            return None;
+        }
+        Some(pricing.estimate_input_cost(model.as_str(), total, cached)? / total as f64)
     }
 }
 
@@ -135,6 +180,55 @@ mod tests {
         assert!((saved(&history) - 0.5).abs() < 1e-10);
         history.record(None, &a, None);
         assert!(history.fraction_saved(None, &a, &b, &prices).is_none());
+    }
+
+    #[test]
+    fn dollar_rule_prices_last_completed_prompt_and_distinguishes_missing_from_cold() {
+        let a = ModelId::from("a");
+        let b = ModelId::from("b");
+        let rates = Pricing::parse(br#"{"prices":[{"models":["a","b"],"input":10,"cache_read":0,"cache_write":20,"output":50}]}"#).unwrap();
+        let usage = |uncached, cached, writes| Usage {
+            input_tokens: Some(uncached),
+            cache: Usage::cache_details(Some(cached), Some(writes)),
+            ..Usage::default()
+        };
+        let mut history = StageCacheHistory::default();
+        history.record(None, &a, Some(&usage(1_000, 0, 0)));
+        history.record(None, &a, Some(&usage(1_000, 20_000, 4_000)));
+        let quote = history.dollar_savings(None, &a, &b, &rates, 1.0).unwrap();
+        let expected = 25_000.0 * (20_000.0 / 26_000.0) * 10.0 / 1_000_000.0;
+        assert!((quote.usd - expected).abs() < 1e-12);
+        assert!(quote.first_use && !quote.defer);
+        assert!(
+            history
+                .dollar_savings(Some("other"), &a, &b, &rates, 0.0)
+                .is_none()
+        );
+        assert!(
+            history
+                .dollar_savings(None, &a, &b, &Pricing::default(), 0.0)
+                .is_none()
+        );
+        assert!(
+            history
+                .dollar_savings(None, &a, &b, &rates, 0.1)
+                .unwrap()
+                .defer
+        );
+        assert!(
+            !history
+                .dollar_savings(None, &a, &b, &rates, 0.1)
+                .unwrap()
+                .defer
+        );
+        history.record(None, &b, None);
+        history.record(None, &a, Some(&usage(1_000, 20_000, 4_000)));
+        assert!(history.dollar_savings(None, &a, &b, &rates, 0.1).is_none());
+        history.record(None, &b, Some(&usage(0, 25_000, 0)));
+        history.record(None, &a, Some(&usage(1_000, 20_000, 4_000)));
+        let quote = history.dollar_savings(None, &a, &b, &rates, 0.0).unwrap();
+        assert!(!quote.first_use && !quote.defer);
+        assert_eq!(quote.usd, 0.0);
     }
 
     #[test]

@@ -522,6 +522,12 @@ impl HandoffNoteConfig {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CacheRule {
+    Fraction(f64),
+    MinimumUsd(f64),
+}
+
 /// Signal-only stage-router classifier: scores each turn onto the capable/efficient
 /// tiers from tool-result signals, via the configured picker mode and the
 /// confidence the scorer must reach before it acts on the signal alone.
@@ -529,7 +535,7 @@ impl HandoffNoteConfig {
 /// With [`with_handoff_notes`](Self::with_handoff_notes) it also splices a note
 /// into the request explaining why the signals sent the turn where they did.
 pub struct StageClassifier {
-    cache_policy: Option<(f64, switchyard_costs::Pricing)>,
+    cache_policy: Option<(CacheRule, switchyard_costs::Pricing)>,
     mode: PickerMode,
     confidence_threshold: f64,
     capable_first_threshold: f64,
@@ -561,10 +567,10 @@ impl StageClassifier {
         }
     }
 
-    pub(crate) fn with_cache_weight(mut self, weight: f64) -> Result<Self> {
+    pub(crate) fn with_cache_rule(mut self, rule: CacheRule) -> Result<Self> {
         let pricing = switchyard_costs::Pricing::bundled()
             .map_err(|message| crate::LibsyError::AlgorithmError { message })?;
-        self.cache_policy = Some((weight, pricing));
+        self.cache_policy = Some((rule, pricing));
         Ok(self)
     }
 
@@ -804,8 +810,10 @@ impl Classifier for StageClassifier {
                 let mut confidence = confidence;
                 let mut cache_evidence = None;
                 if source == DecisionSource::Dimensions
-                    && let Some((weight, bundled)) = &self.cache_policy
+                    && let Some((rule, bundled)) = &self.cache_policy
                     && let Some(raw) = confidence
+                    && (matches!(rule, CacheRule::Fraction(_))
+                        || (tier == Tier::Capable && raw < 0.75))
                 {
                     let other_category = if tier == Tier::Capable {
                         Category::Efficient
@@ -816,29 +824,45 @@ impl Classifier for StageClassifier {
                     let agent = meta.and_then(|m| m.agent_id.as_deref());
                     let prices = driver.pricing();
                     let proposed = driver.provider_model(target);
-                    if let Some((previous, saved)) = driver
+                    let pricing = prices.as_deref().unwrap_or(bundled);
+                    if let Some((previous, adjusted, keep_previous, mut detail)) = driver
                         .models_for(&other_category)
                         .iter()
                         .find_map(|previous| {
-                            let saved = state.stage_cache.fraction_saved(
-                                agent,
-                                driver.provider_model(previous),
-                                proposed,
-                                prices.as_deref().unwrap_or(bundled),
-                            )?;
-                            Some((previous, saved))
+                            let stay = driver.provider_model(previous);
+                            match rule {
+                                CacheRule::Fraction(weight) => {
+                                    let saved = state
+                                        .stage_cache
+                                        .fraction_saved(agent, stay, proposed, pricing)?;
+                                    let adjusted = (raw - weight * saved).max(0.0);
+                                    let detail = serde_json::json!({
+                                        "fraction_saved": saved,
+                                        "adjusted_switch_confidence": adjusted,
+                                    });
+                                    Some((previous, adjusted, adjusted <= threshold, detail))
+                                }
+                                CacheRule::MinimumUsd(minimum) => {
+                                    let saved = state
+                                        .stage_cache
+                                        .dollar_savings(agent, stay, proposed, pricing, *minimum)?;
+                                    let detail = serde_json::json!({
+                                        "savings_usd": saved.usd,
+                                        "minimum_usd": minimum,
+                                        "first_use": saved.first_use,
+                                        "deferred": saved.defer,
+                                    });
+                                    Some((previous, raw, saved.defer, detail))
+                                }
+                            }
                         })
                     {
-                        let adjusted = (raw - weight * saved).max(0.0);
-                        cache_evidence = Some(serde_json::json!({
-                            "proposed_model": proposed,
-                            "previous_model": driver.provider_model(previous),
-                            "confidence": raw,
-                            "adjusted_switch_confidence": adjusted,
-                            "fraction_saved": saved,
-                            "threshold": threshold,
-                        }));
-                        if adjusted <= threshold {
+                        detail["proposed_model"] = serde_json::json!(proposed);
+                        detail["previous_model"] =
+                            serde_json::json!(driver.provider_model(previous));
+                        detail["confidence"] = raw.into();
+                        detail["threshold"] = threshold.into();
+                        if keep_previous {
                             category = other_category;
                             target = previous;
                             source = DecisionSource::CacheStay;
@@ -854,11 +878,16 @@ impl Classifier for StageClassifier {
                             previous_model = %driver.provider_model(previous),
                             proposed_model = %proposed,
                             confidence = raw,
-                            adjusted_switch_confidence = adjusted,
-                            fraction_saved = saved,
+                            adjusted_switch_confidence = detail["adjusted_switch_confidence"].as_f64(),
+                            fraction_saved = detail["fraction_saved"].as_f64(),
+                            savings_usd = detail["savings_usd"].as_f64(),
+                            minimum_usd = detail["minimum_usd"].as_f64(),
+                            first_use = detail["first_use"].as_bool(),
+                            deferred = detail["deferred"].as_bool(),
                             threshold,
                             "stage cache switch"
                         );
+                        cache_evidence = Some(detail);
                     }
                 }
                 if tier == Tier::Capable
@@ -1254,6 +1283,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_dollar_rule_defers_one_weak_first_escalation_and_preserves_strong_signals()
+    -> Result<()> {
+        let prices = switchyard_costs::Pricing::parse(br#"{"prices":[{"models":["weak","strong"],"input":10,"cache_read":0,"output":20,"cache_write":10}]}"#).unwrap();
+        let mut classifier =
+            StageClassifier::new(PickerMode::EfficientFirst, 0.5).with_capable_hold_turns(0);
+        classifier.cache_policy = Some((CacheRule::MinimumUsd(0.2471505145849912), prices));
+        let driver = driver();
+        let mut state = state_with(ToolSignals {
+            severity: 0.3,
+            turn_depth: STALL_MIN_TURN_DEPTH,
+            ..Default::default()
+        });
+        let usage = switchyard_protocol::Usage {
+            input_tokens: Some(0),
+            cache: switchyard_protocol::Usage::cache_details(Some(30_000), None),
+            ..Default::default()
+        };
+        state
+            .stage_cache
+            .record(None, &ModelId::from("weak"), Some(&usage));
+        for (severity, failed, expected) in [
+            (0.7, false, "strong"),
+            (0.3, true, "strong"),
+            (0.3, false, "weak"),
+            (0.3, false, "strong"),
+        ] {
+            let signal = state.tool_signals.as_mut().unwrap();
+            signal.severity = severity;
+            signal.repeated_failure = failed;
+            let (scores, _) = classifier
+                .score(&mut state, &mut Request::default(), &driver)
+                .await?;
+            assert_eq!(scores.argmax(false)?.unwrap().target.as_str(), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cache_weight_changes_only_discretionary_switches_in_both_directions() -> Result<()> {
         let pricing = switchyard_costs::Pricing::parse(br#"{"prices":[{"models":["weak","strong"],"input":10,"cache_read":0,"output":20,"cache_write":10}]}"#).unwrap();
         let driver = driver();
@@ -1285,7 +1352,8 @@ mod tests {
                     .record(None, &ModelId::from(name), Some(&usage));
             }
             for (weight, expected) in [(0.0, model), (0.02, model), (0.20, other)] {
-                classifier.cache_policy = (weight > 0.0).then(|| (weight, pricing.clone()));
+                classifier.cache_policy =
+                    (weight > 0.0).then(|| (CacheRule::Fraction(weight), pricing.clone()));
                 let (choices, _) = classifier.score(&mut state, &mut request, &driver).await?;
                 assert_eq!(choices.argmax(false)?.unwrap().target.as_str(), expected);
             }

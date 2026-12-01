@@ -657,6 +657,7 @@ pub struct StageTierConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct StageSettingsConfig {
     pub cache_weight: Option<f64>,
+    pub cache_min_savings_usd: Option<f64>,
     #[serde(alias = "efficient_first_threshold")]
     pub confidence_threshold: Option<f64>,
     pub recent_turn_window: Option<usize>,
@@ -688,6 +689,7 @@ impl StageSettingsConfig {
             .cache_weight
             .or(shared.cache_weight)
             .unwrap_or_default();
+        config.cache_min_savings_usd = self.cache_min_savings_usd.or(shared.cache_min_savings_usd);
         config.recent_window = self.recent_turn_window.or(shared.recent_turn_window);
         config.compaction_override = self
             .compaction_override
@@ -2346,6 +2348,7 @@ mod tests {
 capable_target = "strong"
 efficient_target = "weak"
 efficient_first_threshold = 0.7
+cache_min_savings_usd = 0.2471505145849912
 capable_first_threshold = 0.2
 recent_turn_window = 5
 compaction_override = false
@@ -2357,6 +2360,7 @@ capable_system_prompt = "Shared plan"
         .unwrap();
         let shared = stage.profile_config(&StageProfileConfig::default(), PickerMode::CapableFirst);
         assert_eq!(shared.confidence_threshold, 0.2);
+        assert_eq!(shared.cache_min_savings_usd, Some(0.2471505145849912));
         assert_eq!(shared.recent_window, Some(5));
         assert!(!shared.compaction_override);
         assert_eq!(shared.capable_hold_turns, 4);
@@ -2371,6 +2375,7 @@ capable_system_prompt = "Shared plan"
         let profile: StageProfileConfig = toml::from_str(
             r#"
 confidence_threshold = 0.0
+cache_min_savings_usd = 0.3
 recent_turn_window = 2
 compaction_override = true
 capable_hold_turns = 0
@@ -2381,6 +2386,7 @@ capable_system_prompt = ""
         .unwrap();
         let config = stage.profile_config(&profile, PickerMode::CapableFirst);
         assert_eq!(config.confidence_threshold, 0.0);
+        assert_eq!(config.cache_min_savings_usd, Some(0.3));
         assert_eq!(config.recent_window, Some(2));
         assert!(config.compaction_override);
         assert_eq!(config.capable_hold_turns, 0);

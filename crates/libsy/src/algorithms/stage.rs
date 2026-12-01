@@ -21,8 +21,8 @@ use super::fall_through::FallThrough;
 use super::llm_class::{LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig};
 use super::util::affinity::{ClassifyTrigger, has_new_user_turn};
 use super::util::stage::{
-    DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, Tier, fall_open_tier,
-    record_routing_decision,
+    CacheRule, DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, Tier,
+    fall_open_tier, record_routing_decision,
 };
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
 use crate::core::algorithm::{Algorithm, Driver};
@@ -159,6 +159,8 @@ pub struct StageRouterConfig {
     pub confidence_threshold: f64,
     /// Maximum discount applied to a switch score when staying saves input cost, in `[0, 1]`.
     pub cache_weight: f64,
+    /// Replaces fractional weighting with a minimum input saving for weak escalations.
+    pub cache_min_savings_usd: Option<f64>,
     /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
     pub capable_first_threshold: f64,
     /// Trailing tool results the signals are computed over. `None` uses
@@ -188,6 +190,10 @@ pub struct StageRouterConfig {
 }
 
 impl StageRouterConfig {
+    pub(crate) fn tracks_cache_usage(&self) -> bool {
+        self.cache_min_savings_usd.is_some() || self.cache_weight > 0.0
+    }
+
     /// The signal-only configuration: no notes, no per-tier prompts, no judge.
     /// Set the optional fields to add them.
     pub fn new(mode: PickerMode, confidence_threshold: f64) -> Self {
@@ -196,6 +202,7 @@ impl StageRouterConfig {
             tier_targets: None,
             confidence_threshold,
             cache_weight: 0.0,
+            cache_min_savings_usd: None,
             capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
@@ -228,7 +235,7 @@ impl StageRouter {
     /// turn, so `classify_trigger` and `message_hash_fallback` would do nothing.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
         Ok(Self {
-            cache_aware: config.cache_weight > 0.0,
+            cache_aware: config.tracks_cache_usage(),
             route: build_stage_route(config, false)?,
         })
     }
@@ -315,8 +322,17 @@ pub(crate) fn build_stage_route(
         .with_capable_first_threshold(config.capable_first_threshold)
         .with_compaction_override(config.compaction_override)
         .with_capable_hold_turns(config.capable_hold_turns);
-    if config.cache_weight > 0.0 {
-        classifier = classifier.with_cache_weight(config.cache_weight)?;
+    if let Some(minimum) = config.cache_min_savings_usd {
+        if !minimum.is_finite() || minimum < 0.0 {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "cache_min_savings_usd must be finite and nonnegative, got {minimum}"
+                ),
+            });
+        }
+        classifier = classifier.with_cache_rule(CacheRule::MinimumUsd(minimum))?;
+    } else if config.cache_weight > 0.0 {
+        classifier = classifier.with_cache_rule(CacheRule::Fraction(config.cache_weight))?;
     }
     classifier.reset_on_user_turn = reset_on_user_turn;
     classifier.tier_targets = config.tier_targets;
@@ -475,6 +491,19 @@ mod tests {
             ),
         ]
         .into()
+    }
+
+    #[test]
+    fn cache_dollar_threshold_alone_enables_usage_feedback() -> Result<()> {
+        for minimum in [f64::NAN, f64::INFINITY, -0.01] {
+            let mut settings = config();
+            settings.cache_min_savings_usd = Some(minimum);
+            assert!(StageRouter::new(settings).is_err());
+        }
+        let mut settings = config();
+        settings.cache_min_savings_usd = Some(0.25);
+        assert!(StageRouter::new(settings)?.tracks_usage(&Request::default()));
+        Ok(())
     }
 
     #[tokio::test]

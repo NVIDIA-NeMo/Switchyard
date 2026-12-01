@@ -148,7 +148,7 @@ impl CompositeRouter {
         }
         let setter = Self::tier_setter(judge)?;
         let reset_on_user_turn = setter.trigger == ClassifyTrigger::UserTurn;
-        let cache_aware = profile_0.cache_weight > 0.0 || profile_1.cache_weight > 0.0;
+        let cache_aware = profile_0.tracks_cache_usage() || profile_1.tracks_cache_usage();
         let profiles = StageProfiles([
             build_stage_route(profile_0, reset_on_user_turn)?,
             build_stage_route(profile_1, reset_on_user_turn)?,
