@@ -1149,6 +1149,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#cache-aware-switches" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cache-aware switches
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#route-configuration" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2805,6 +2816,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#cache-aware-switches" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cache-aware switches
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#route-configuration" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3138,7 +3160,7 @@ These are the ones that matter when you choose a threshold:</p>
 the capable side stays below 0.46. An error in the window removes the
 clean-production bonus, so with a hard error the efficient side reaches at most
 0.24. The unit test <code>scorer_ceilings_match_the_documented_values</code> in
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/437d2e55d1d76413624094513dd441ae680ea144/crates/libsy/src/algorithms/util/stage.rs"><code>crates/libsy/src/algorithms/util/stage.rs</code></a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e43a580a0f4312252153c64757818e3997db9de6/crates/libsy/src/algorithms/util/stage.rs"><code>crates/libsy/src/algorithms/util/stage.rs</code></a>
 pins these values, so a change to the scorer fails CI until this table is
 updated.</p>
 <h3 id="reachable-scores-per-picker">Reachable scores per picker<a class="headerlink" href="#reachable-scores-per-picker" title="Permanent link">&para;</a></h3>
@@ -3229,6 +3251,33 @@ above it. Without a classifier, those regions map to signal-selected efficient,
 default-efficient, and signal-selected capable decisions. Choose the threshold
 that gives the routing split you want, then validate it on the same sample before
 running the full task set.</p>
+<h2 id="cache-aware-switches">Cache-aware switches<a class="headerlink" href="#cache-aware-switches" title="Permanent link">&para;</a></h2>
+<p>The model with the lower price for new input is not always cheaper for the next call.
+For example, during a long coding session, staying on the current model may let the
+provider charge most of the conversation at its cache-read rate. Conversely, if the
+other model's ordinary input is cheaper even than a cache read on the current model,
+losing a cache hit is not a reason to stay.
+The comparison includes ordinary price differences: it can favor staying even
+if both providers report zero cache reads.</p>
+<p>Set <code>cache_weight</code> on a Stage route to a value between <code>0</code> and <code>1</code>. The default,
+<code>0</code>, leaves routing unchanged. With a positive weight, Stage first scores the tool
+signals as usual. Only when that score selects a different tier does Stage compare
+the estimated input cost of the two models. If staying is cheaper, it subtracts
+<code>cache_weight × (switch_cost − stay_cost) / switch_cost</code> from the switch confidence.
+At or below the existing confidence threshold, it stays and reports <code>cache_stay</code>.
+Otherwise the switch proceeds. This rule does not change holds, hard recovery
+overrides, classifier verdicts, picker defaults, or backend fallback.</p>
+<p>Use a stable session ID and distinct IDs for distinct sessions. Stage tracks up
+to eight completed answers per provider model ID for each agent in the session.
+Two deployments with the same model ID share those observations, even if their
+caches are separate. For the current model Stage uses only
+consecutive-model calls if at least two such observations are in the window;
+otherwise it uses all available observations. For the proposed model it uses the
+whole window. Stage weights the cache-read share by token count and prices the
+remaining input at the ordinary rate. This estimates the cost of the same prompt
+on either model; it does not predict output, separate cache-write fees, or how
+much of the prefix the provider still has. Missing usage or prices for either model
+leave the decision unchanged. A reported cache-read count of zero is valid evidence.</p>
 <h2 id="route-configuration">Route configuration<a class="headerlink" href="#route-configuration" title="Permanent link">&para;</a></h2>
 <h3 id="knob-reference">Knob reference<a class="headerlink" href="#knob-reference" title="Permanent link">&para;</a></h3>
 <p>Every key a <code>stage_router</code> route accepts. The <code>handoff_notes</code> and <code>classifier</code>
@@ -3263,6 +3312,11 @@ required columns.</p>
 <td><code>confidence_threshold</code></td>
 <td>required</td>
 <td>Corroboration a decisive pick needs, <code>0</code> to <code>1</code>. Alias <code>efficient_first_threshold</code>.</td>
+</tr>
+<tr>
+<td><code>cache_weight</code></td>
+<td><code>0.0</code></td>
+<td>Lets expected input savings discourage a scored switch. See <a href="#cache-aware-switches">Cache-aware switches</a>.</td>
 </tr>
 <tr>
 <td><code>capable_first_threshold</code></td>
@@ -3373,6 +3427,11 @@ required columns.</p>
 <td><code>classifier.recent_turn_window</code></td>
 <td>unset</td>
 <td>Trailing messages the judge sees after the opening task. A different unit from the route's <code>recent_turn_window</code>, which counts tool results.</td>
+</tr>
+<tr>
+<td><code>classifier.judge_max_images</code></td>
+<td>unset</td>
+<td>Limits images attached to the latest user instruction message. Unset keeps them; <code>0</code> omits them from the judge input; a positive limit rejects excess. Earlier messages, tool screenshots, and the answer request are unchanged.</td>
 </tr>
 <tr>
 <td><code>classifier.prompt</code></td>
@@ -3584,6 +3643,10 @@ the <code>stage router override</code> log line carries it for overrides:</p>
 <tr>
 <td><code>dimensions</code></td>
 <td>The signed score fell outside the ambiguous band and selected a tier.</td>
+</tr>
+<tr>
+<td><code>cache_stay</code></td>
+<td>The score selected a different tier, but the estimated input savings kept the request on the model that last served this agent.</td>
 </tr>
 <tr>
 <td><code>ambiguous</code></td>
