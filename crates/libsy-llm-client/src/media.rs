@@ -542,7 +542,7 @@ mod tests {
                 "video/webm",
             ),
             (
-                json!({"type":"file","file":{"file_id":"https://example.com/a.webm","format":"video/webm"}}),
+                json!({"type":"file","file":{"file_data":"https://example.com/a.webm","format":"video/webm"}}),
                 "https://example.com/a.webm",
                 "video/webm",
             ),
@@ -563,6 +563,11 @@ mod tests {
                 .await
                 .unwrap();
                 let item = &body["messages"][0]["content"][0];
+                // A block already in the target shape keeps its extra options.
+                if item["type"] == block["type"] {
+                    assert_eq!(body, original);
+                    continue;
+                }
                 if video == VideoMode::VideoUrl {
                     assert_eq!(item["video_url"]["url"], url);
                 } else {
@@ -573,10 +578,6 @@ mod tests {
                     };
                     assert_eq!(item["file"][key], url);
                     assert_eq!(item["file"]["format"], mime);
-                }
-                // A block already in the target shape keeps its extra options.
-                if item["type"] == block["type"] {
-                    assert_eq!(body, original);
                 }
             }
         }
