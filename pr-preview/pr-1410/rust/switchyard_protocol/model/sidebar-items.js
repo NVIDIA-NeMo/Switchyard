@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["CallDeploymentMetrics","CallObservation","Harness","HarnessCapabilities","Model","ModelCallEvent","ModelCallObservation","ModelCapabilities","ModelId","TrajectoryArtifactState","TrajectoryExecutionState","TrajectoryIr"]};
+window.SIDEBAR_ITEMS = {"struct":["CallDeploymentMetrics","CallObservation","Harness","HarnessCapabilities","Model","ModelCallObservation","ModelCapabilities","ModelId","TrajectoryArtifactState","TrajectoryExecutionState","TrajectoryIr"]};
