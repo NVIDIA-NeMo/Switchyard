@@ -343,6 +343,6 @@ after a stream has started does not count another attempt.
 [`Backend`]: src/backend.rs
 [`HttpBackendConfig`]: src/backend.rs
 [`ModelConfig`]: src/client.rs
-[`ModelId`]: ../protocol/src/model_id.rs
+[`ModelId`]: ../protocol/src/model.rs
 [`TranslatingLlmClient::call_rewrite_model`]: src/client.rs
 [`LlmClientError`]: ../protocol/src/client.rs
