@@ -1,0 +1,134 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/libsy/src/algorithms/util/cache_history.rs`."><title>cache_history.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-1e18a8e7.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="switchyard_libsy" data-themes="" data-resource-suffix="" data-rustdoc-version="1.102.0-nightly (137d1d494 2026-11-22)" data-channel="nightly" data-search-js="search-085293d4.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../../static.files/src-script-813739b1.js"></script><script defer src="../../../../src-files.js"></script><script defer src="../../../../static.files/main-419f3a3f.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">switchyard_libsy/algorithms/util/</div>cache_history.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="comment">// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved.
+<a href=#2 id=2 data-nosnippet>2</a>// SPDX-License-Identifier: Apache-2.0
+<a href=#3 id=3 data-nosnippet>3</a>
+<a href=#4 id=4 data-nosnippet>4</a></span><span class="kw">use </span>std::collections::{HashMap, VecDeque};
+<a href=#5 id=5 data-nosnippet>5</a>
+<a href=#6 id=6 data-nosnippet>6</a><span class="kw">use </span>switchyard_costs::Pricing;
+<a href=#7 id=7 data-nosnippet>7</a><span class="kw">use </span>switchyard_protocol::{ModelId, Usage};
+<a href=#8 id=8 data-nosnippet>8</a>
+<a href=#9 id=9 data-nosnippet>9</a><span class="kw">const </span>RECENT_TURNS: usize = <span class="number">8</span>;
+<a href=#10 id=10 data-nosnippet>10</a>
+<a href=#11 id=11 data-nosnippet>11</a><span class="doccomment">/// Per-agent input usage observed inside one Stage session.
+<a href=#12 id=12 data-nosnippet>12</a></span><span class="attr">#[derive(Clone, Debug, Default)]
+<a href=#13 id=13 data-nosnippet>13</a></span><span class="kw">pub struct </span>StageCacheHistory(HashMap&lt;String, AgentHistory&gt;);
+<a href=#14 id=14 data-nosnippet>14</a>
+<a href=#15 id=15 data-nosnippet>15</a><span class="attr">#[derive(Clone, Debug, Default)]
+<a href=#16 id=16 data-nosnippet>16</a></span><span class="kw">struct </span>AgentHistory {
+<a href=#17 id=17 data-nosnippet>17</a>    served: ModelId,
+<a href=#18 id=18 data-nosnippet>18</a>    models: HashMap&lt;ModelId, VecDeque&lt;InputTokens&gt;&gt;,
+<a href=#19 id=19 data-nosnippet>19</a>}
+<a href=#20 id=20 data-nosnippet>20</a>
+<a href=#21 id=21 data-nosnippet>21</a><span class="attr">#[derive(Clone, Copy, Debug, Default)]
+<a href=#22 id=22 data-nosnippet>22</a></span><span class="kw">struct </span>InputTokens {
+<a href=#23 id=23 data-nosnippet>23</a>    total: u64,
+<a href=#24 id=24 data-nosnippet>24</a>    cached: u64,
+<a href=#25 id=25 data-nosnippet>25</a>}
+<a href=#26 id=26 data-nosnippet>26</a>
+<a href=#27 id=27 data-nosnippet>27</a><span class="kw">impl </span>InputTokens {
+<a href=#28 id=28 data-nosnippet>28</a>    <span class="kw">fn </span>from_usage(usage: <span class="kw-2">&amp;</span>Usage) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#29 id=29 data-nosnippet>29</a>        <span class="kw">let </span>cached = usage.cached_input_tokens()<span class="question-mark">?</span>;
+<a href=#30 id=30 data-nosnippet>30</a>        <span class="kw">let </span>total = usage
+<a href=#31 id=31 data-nosnippet>31</a>            .input_tokens<span class="question-mark">?
+<a href=#32 id=32 data-nosnippet>32</a>            </span>.checked_add(cached)<span class="question-mark">?
+<a href=#33 id=33 data-nosnippet>33</a>            </span>.checked_add(usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>))<span class="question-mark">?</span>;
+<a href=#34 id=34 data-nosnippet>34</a>        (total &gt; <span class="number">0</span>).then_some(<span class="self">Self </span>{ total, cached })
+<a href=#35 id=35 data-nosnippet>35</a>    }
+<a href=#36 id=36 data-nosnippet>36</a>}
+<a href=#37 id=37 data-nosnippet>37</a>
+<a href=#38 id=38 data-nosnippet>38</a><span class="kw">impl </span>StageCacheHistory {
+<a href=#39 id=39 data-nosnippet>39</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>record(<span class="kw-2">&amp;mut </span><span class="self">self</span>, agent: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;, model: <span class="kw-2">&amp;</span>ModelId, usage: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Usage&gt;) {
+<a href=#40 id=40 data-nosnippet>40</a>        <span class="kw">let </span>history = <span class="self">self
+<a href=#41 id=41 data-nosnippet>41</a>            </span>.<span class="number">0
+<a href=#42 id=42 data-nosnippet>42</a>            </span>.entry(agent.unwrap_or_default().to_owned())
+<a href=#43 id=43 data-nosnippet>43</a>            .or_default();
+<a href=#44 id=44 data-nosnippet>44</a>        history.served.clone_from(model);
+<a href=#45 id=45 data-nosnippet>45</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(tokens) = usage.and_then(InputTokens::from_usage) {
+<a href=#46 id=46 data-nosnippet>46</a>            <span class="kw">let </span>window = history.models.entry(model.clone()).or_default();
+<a href=#47 id=47 data-nosnippet>47</a>            <span class="kw">if </span>window.len() == RECENT_TURNS {
+<a href=#48 id=48 data-nosnippet>48</a>                window.pop_front();
+<a href=#49 id=49 data-nosnippet>49</a>            }
+<a href=#50 id=50 data-nosnippet>50</a>            window.push_back(tokens);
+<a href=#51 id=51 data-nosnippet>51</a>        } <span class="kw">else </span>{
+<a href=#52 id=52 data-nosnippet>52</a>            history.models.remove(model);
+<a href=#53 id=53 data-nosnippet>53</a>        }
+<a href=#54 id=54 data-nosnippet>54</a>    }
+<a href=#55 id=55 data-nosnippet>55</a>
+<a href=#56 id=56 data-nosnippet>56</a>    <span class="doccomment">/// Compares both models for the same next prompt, so its token count cancels.
+<a href=#57 id=57 data-nosnippet>57</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>fraction_saved(
+<a href=#58 id=58 data-nosnippet>58</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#59 id=59 data-nosnippet>59</a>        agent: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#60 id=60 data-nosnippet>60</a>        stay: <span class="kw-2">&amp;</span>ModelId,
+<a href=#61 id=61 data-nosnippet>61</a>        switch: <span class="kw-2">&amp;</span>ModelId,
+<a href=#62 id=62 data-nosnippet>62</a>        pricing: <span class="kw-2">&amp;</span>Pricing,
+<a href=#63 id=63 data-nosnippet>63</a>    ) -&gt; <span class="prelude-ty">Option</span>&lt;f64&gt; {
+<a href=#64 id=64 data-nosnippet>64</a>        <span class="kw">let </span>history = <span class="self">self</span>.<span class="number">0</span>.get(agent.unwrap_or_default())<span class="question-mark">?</span>;
+<a href=#65 id=65 data-nosnippet>65</a>        <span class="kw">if </span>history.served != <span class="kw-2">*</span>stay || stay == switch {
+<a href=#66 id=66 data-nosnippet>66</a>            <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#67 id=67 data-nosnippet>67</a>        }
+<a href=#68 id=68 data-nosnippet>68</a>        <span class="kw">let </span>unit_cost = |model: <span class="kw-2">&amp;</span>ModelId| {
+<a href=#69 id=69 data-nosnippet>69</a>            <span class="kw">let </span>tokens = history.models.get(model)<span class="question-mark">?</span>.iter().try_fold(
+<a href=#70 id=70 data-nosnippet>70</a>                InputTokens::default(),
+<a href=#71 id=71 data-nosnippet>71</a>                |sum, turn| {
+<a href=#72 id=72 data-nosnippet>72</a>                    <span class="prelude-val">Some</span>(InputTokens {
+<a href=#73 id=73 data-nosnippet>73</a>                        total: sum.total.checked_add(turn.total)<span class="question-mark">?</span>,
+<a href=#74 id=74 data-nosnippet>74</a>                        cached: sum.cached.checked_add(turn.cached)<span class="question-mark">?</span>,
+<a href=#75 id=75 data-nosnippet>75</a>                    })
+<a href=#76 id=76 data-nosnippet>76</a>                },
+<a href=#77 id=77 data-nosnippet>77</a>            )<span class="question-mark">?</span>;
+<a href=#78 id=78 data-nosnippet>78</a>            <span class="prelude-val">Some</span>(
+<a href=#79 id=79 data-nosnippet>79</a>                pricing.estimate_input_cost(model.as_str(), tokens.total, tokens.cached)<span class="question-mark">?
+<a href=#80 id=80 data-nosnippet>80</a>                    </span>/ tokens.total <span class="kw">as </span>f64,
+<a href=#81 id=81 data-nosnippet>81</a>            )
+<a href=#82 id=82 data-nosnippet>82</a>        };
+<a href=#83 id=83 data-nosnippet>83</a>        <span class="kw">let </span>stay_cost = unit_cost(stay)<span class="question-mark">?</span>;
+<a href=#84 id=84 data-nosnippet>84</a>        <span class="kw">let </span>switch_cost = unit_cost(switch)<span class="question-mark">?</span>;
+<a href=#85 id=85 data-nosnippet>85</a>        (switch_cost &gt; stay_cost).then(|| (switch_cost - stay_cost) / switch_cost)
+<a href=#86 id=86 data-nosnippet>86</a>    }
+<a href=#87 id=87 data-nosnippet>87</a>}
+<a href=#88 id=88 data-nosnippet>88</a>
+<a href=#89 id=89 data-nosnippet>89</a><span class="attr">#[cfg(test)]
+<a href=#90 id=90 data-nosnippet>90</a></span><span class="kw">mod </span>tests {
+<a href=#91 id=91 data-nosnippet>91</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#92 id=92 data-nosnippet>92</a>
+<a href=#93 id=93 data-nosnippet>93</a>    <span class="attr">#[test]
+<a href=#94 id=94 data-nosnippet>94</a>    </span><span class="kw">fn </span>prices_recent_input_per_model_and_agent_and_requires_reported_usage() {
+<a href=#95 id=95 data-nosnippet>95</a>        <span class="kw">let </span>a = ModelId::from(<span class="string">"a"</span>);
+<a href=#96 id=96 data-nosnippet>96</a>        <span class="kw">let </span>b = ModelId::from(<span class="string">"b"</span>);
+<a href=#97 id=97 data-nosnippet>97</a>        <span class="kw">let </span>prices = Pricing::parse(<span class="string">br#"{"prices":[{"models":["a","b"],"input":10,"cache_read":0,"output":50,"cache_write":20}]}"#</span>).unwrap();
+<a href=#98 id=98 data-nosnippet>98</a>        <span class="kw">let </span><span class="kw-2">mut </span>history = StageCacheHistory::default();
+<a href=#99 id=99 data-nosnippet>99</a>        <span class="kw">let </span>usage = |input, cached, writes| Usage {
+<a href=#100 id=100 data-nosnippet>100</a>            input_tokens: <span class="prelude-val">Some</span>(input),
+<a href=#101 id=101 data-nosnippet>101</a>            cache: Usage::cache_details(cached, writes),
+<a href=#102 id=102 data-nosnippet>102</a>            ..Usage::default()
+<a href=#103 id=103 data-nosnippet>103</a>        };
+<a href=#104 id=104 data-nosnippet>104</a>        <span class="comment">// Both models must have observations, and a reported zero is usable.
+<a href=#105 id=105 data-nosnippet>105</a>        </span>history.record(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>b, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>usage(<span class="number">500</span>, <span class="prelude-val">Some</span>(<span class="number">0</span>), <span class="prelude-val">None</span>)));
+<a href=#106 id=106 data-nosnippet>106</a>        <span class="macro">assert!</span>(history.fraction_saved(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>b, <span class="kw-2">&amp;</span>a, <span class="kw-2">&amp;</span>prices).is_none());
+<a href=#107 id=107 data-nosnippet>107</a>        history.record(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>usage(<span class="number">0</span>, <span class="prelude-val">Some</span>(<span class="number">200</span>), <span class="prelude-val">Some</span>(<span class="number">100</span>))));
+<a href=#108 id=108 data-nosnippet>108</a>        history.record(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>usage(<span class="number">100</span>, <span class="prelude-val">Some</span>(<span class="number">0</span>), <span class="prelude-val">None</span>)));
+<a href=#109 id=109 data-nosnippet>109</a>        <span class="kw">let </span>saved = history.fraction_saved(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="kw-2">&amp;</span>b, <span class="kw-2">&amp;</span>prices).unwrap();
+<a href=#110 id=110 data-nosnippet>110</a>        <span class="macro">assert!</span>((saved - <span class="number">0.5</span>).abs() &lt; <span class="number">1e-10</span>);
+<a href=#111 id=111 data-nosnippet>111</a>        <span class="macro">assert!</span>(
+<a href=#112 id=112 data-nosnippet>112</a>            history
+<a href=#113 id=113 data-nosnippet>113</a>                .fraction_saved(<span class="prelude-val">Some</span>(<span class="string">"child"</span>), <span class="kw-2">&amp;</span>a, <span class="kw-2">&amp;</span>b, <span class="kw-2">&amp;</span>prices)
+<a href=#114 id=114 data-nosnippet>114</a>                .is_none()
+<a href=#115 id=115 data-nosnippet>115</a>        );
+<a href=#116 id=116 data-nosnippet>116</a>        <span class="macro">assert!</span>(history.fraction_saved(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>b, <span class="kw-2">&amp;</span>a, <span class="kw-2">&amp;</span>prices).is_none());
+<a href=#117 id=117 data-nosnippet>117</a>        <span class="macro">assert!</span>(
+<a href=#118 id=118 data-nosnippet>118</a>            history
+<a href=#119 id=119 data-nosnippet>119</a>                .fraction_saved(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="kw-2">&amp;</span>b, <span class="kw-2">&amp;</span>Pricing::default())
+<a href=#120 id=120 data-nosnippet>120</a>                .is_none()
+<a href=#121 id=121 data-nosnippet>121</a>        );
+<a href=#122 id=122 data-nosnippet>122</a>
+<a href=#123 id=123 data-nosnippet>123</a>        <span class="kw">for _ in </span><span class="number">0</span>..RECENT_TURNS {
+<a href=#124 id=124 data-nosnippet>124</a>            history.record(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>usage(<span class="number">2</span>, <span class="prelude-val">Some</span>(<span class="number">0</span>), <span class="prelude-val">None</span>)));
+<a href=#125 id=125 data-nosnippet>125</a>        }
+<a href=#126 id=126 data-nosnippet>126</a>        <span class="macro">assert!</span>(history.fraction_saved(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="kw-2">&amp;</span>b, <span class="kw-2">&amp;</span>prices).is_none());
+<a href=#127 id=127 data-nosnippet>127</a>        history.record(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>usage(<span class="number">0</span>, <span class="prelude-val">Some</span>(<span class="number">1_000</span>), <span class="prelude-val">None</span>)));
+<a href=#128 id=128 data-nosnippet>128</a>        <span class="macro">assert!</span>(history.fraction_saved(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="kw-2">&amp;</span>b, <span class="kw-2">&amp;</span>prices).is_some());
+<a href=#129 id=129 data-nosnippet>129</a>        history.record(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>b, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>usage(<span class="number">10</span>, <span class="prelude-val">None</span>, <span class="prelude-val">None</span>)));
+<a href=#130 id=130 data-nosnippet>130</a>        history.record(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>usage(<span class="number">0</span>, <span class="prelude-val">Some</span>(<span class="number">1_000</span>), <span class="prelude-val">None</span>)));
+<a href=#131 id=131 data-nosnippet>131</a>        <span class="macro">assert!</span>(history.fraction_saved(<span class="prelude-val">None</span>, <span class="kw-2">&amp;</span>a, <span class="kw-2">&amp;</span>b, <span class="kw-2">&amp;</span>prices).is_none());
+<a href=#132 id=132 data-nosnippet>132</a>    }
+<a href=#133 id=133 data-nosnippet>133</a>}
+</code></pre></div></section></main></body></html>
