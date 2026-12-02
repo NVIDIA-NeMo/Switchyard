@@ -11,9 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use futures::{FutureExt, Stream, StreamExt};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use serde_json::Value;
-use switchyard_costs::Pricing;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
@@ -26,8 +25,8 @@ use tracing::Instrument;
 /// [`switchyard_protocol::LlmResponse`] carries either a live
 /// [`switchyard_protocol::LlmResponseStream`] or the terminal aggregate.
 use switchyard_protocol::{
-    AggLlmResponse, Category, ContentBlock, DecisionRequest, DecisionResponse, ModelId, Request,
-    Response, StopReason,
+    AggLlmResponse, Category, ContentBlock, DecisionRequest, DecisionResponse, LlmRequest, ModelId,
+    Request, Response, StopReason,
 };
 
 use crate::{DriverError, LibsyError, Result, State, observability};
@@ -54,7 +53,7 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
-    pricing: Arc<RwLock<Option<Arc<Pricing>>>>,
+    effort_overrides: HashMap<ModelId, String>,
 }
 
 impl RuntimeModels {
@@ -65,7 +64,7 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
-            pricing: Arc::default(),
+            effort_overrides: HashMap::new(),
         }
     }
 
@@ -75,14 +74,19 @@ impl RuntimeModels {
         self
     }
 
-    /// Installs the deployment's price catalog for all drivers using these targets.
-    pub fn set_pricing(&self, pricing: Arc<Pricing>) {
-        *self.pricing.write() = Some(pricing);
+    /// Supplies the reasoning effort that the host forces on requests to a target.
+    pub fn with_effort_overrides(mut self, efforts: HashMap<ModelId, String>) -> Self {
+        self.effort_overrides = efforts;
+        self
     }
 
-    /// Filtered target groups use the same price catalog as the parent route.
-    pub fn share_pricing_from(&mut self, parent: &Self) {
-        self.pricing = Arc::clone(&parent.pricing);
+    /// Returns the reasoning effort that a request reaches `target` with: the
+    /// effort that the host forces on the target, or else the caller's.
+    pub fn effort<'a>(&'a self, target: &ModelId, request: &'a LlmRequest) -> Option<&'a str> {
+        let forced = self.effort_overrides.get(target);
+        forced
+            .or(request.reasoning.effort.as_ref())
+            .map(String::as_str)
     }
 
     /// Returns the provider model for a routing key, or the key for direct library callers.
@@ -507,6 +511,14 @@ impl Driver {
         }
     }
 
+    /// Adds one field to the current run's evidence, which keeps the fields that an
+    /// earlier component recorded.
+    pub(crate) fn add_evidence(&self, key: &str, value: Value) {
+        if let Some(Value::Object(fields)) = &mut self.evidence.lock().outcome {
+            fields.insert(key.to_owned(), value);
+        }
+    }
+
     pub(crate) fn record_judgment(&self, selected: Option<crate::Score>, evidence: Option<Value>) {
         let (target, category) = selected
             .map(|score| (Some(score.target), score.category))
@@ -629,9 +641,9 @@ impl Driver {
         self.models.provider_model(target)
     }
 
-    /// The deployment's price catalog, when the host supplied one.
-    pub fn pricing(&self) -> Option<Arc<Pricing>> {
-        self.models.pricing.read().clone()
+    /// The reasoning effort that a request reaches `target` with.
+    pub fn effort<'a>(&'a self, target: &ModelId, request: &'a LlmRequest) -> Option<&'a str> {
+        self.models.effort(target, request)
     }
 
     /// Narrows stage selection and completion fallbacks for the rest of this request.
@@ -945,11 +957,7 @@ pub trait Algorithm: Send + Sync + 'static {
     }
 
     /// Records the completed call, including the actual serving model and final usage.
-    async fn observe_call(
-        &self,
-        _session_id: &str,
-        _call: &switchyard_costs::session::SessionCall,
-    ) {
+    async fn observe_call(&self, _session_id: &str, _call: switchyard_costs::session::SessionCall) {
     }
 
     /// Whether the host should summarize served answers for [`Self::observe_answer`].

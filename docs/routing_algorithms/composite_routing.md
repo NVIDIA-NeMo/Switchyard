@@ -70,7 +70,9 @@ signals and known summary wrappers, then sets `is_compaction` in the IR. Stage r
 nor a second `classifier`. The outer classifier supplies the default tier.
 `confidence_threshold` remains an alias for `efficient_first_threshold`.
 Custom `tool_semantics` remain stage-local and have the same additive behavior as
-on a standalone stage route.
+on a standalone stage route. `cache_aware` turns on the same
+[prefill check](stage_router_routing.md#cache-aware-switches) as on a standalone
+stage route, for the profiles that set it or inherit it.
 
 ### Independent stage profiles
 

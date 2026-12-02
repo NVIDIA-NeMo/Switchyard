@@ -124,7 +124,7 @@ impl Algorithm for SubagentRouter {
             && self.parent.tracks_calls(request)
     }
 
-    async fn observe_call(&self, session_id: &str, call: &switchyard_costs::session::SessionCall) {
+    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
         self.parent.observe_call(session_id, call).await;
     }
 

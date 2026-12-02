@@ -310,23 +310,20 @@ impl ServerState {
         Ok(self)
     }
 
-    /// Uses the same model prices for routing decisions and saved call costs.
+    /// This method loads rates in USD per million tokens for saved routing records.
     pub fn with_pricing_file(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
         let path = path.into();
-        self.load_pricing(&path, &self.deployment().runner)?;
+        self.load_pricing(&path)?;
         self.pricing_path = Some(path);
         Ok(self)
     }
 
-    /// Gives `runner` and the routing log the prices in the file at `path`.
-    fn load_pricing(&self, path: &Path, runner: &Runner) -> ServerResult<()> {
+    fn load_pricing(&self, path: &Path) -> ServerResult<()> {
         let prices = switchyard_costs::Pricing::load(path).map_err(ServerError::new)?;
         let log = self
             .routing_log
             .as_ref()
             .ok_or_else(|| ServerError::new("pricing requires a routing log"))?;
-        let prices = Arc::new(prices);
-        runner.set_pricing(Arc::clone(&prices));
         log.writer.lock().pricing = prices;
         Ok(())
     }
@@ -337,9 +334,7 @@ impl ServerState {
     pub fn reload(&self) -> ServerResult<()> {
         let runner = self.config_path.as_deref().map(Runner::load).transpose()?;
         if let Some(path) = &self.pricing_path {
-            // A runner built from the config file starts with the bundled prices.
-            let active = self.deployment();
-            self.load_pricing(path, runner.as_ref().unwrap_or(&active.runner))?;
+            self.load_pricing(path)?;
         }
         if let Some(runner) = runner {
             self.stats

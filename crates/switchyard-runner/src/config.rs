@@ -242,7 +242,22 @@ fn check_random_targets(
     Ok(())
 }
 
-// Routing uses target names; telemetry uses provider IDs.
+/// Routing uses target names. Telemetry uses provider IDs, and a target can force
+/// its reasoning effort on every request.
+fn with_target_settings<'t>(
+    models: RuntimeModels,
+    targets: impl Iterator<Item = (ModelId, &'t TargetConfig)> + Clone,
+) -> RuntimeModels {
+    let provider_models = targets
+        .clone()
+        .map(|(name, target)| (name, target.id.clone()));
+    let forced =
+        |(name, target): (ModelId, &TargetConfig)| Some((name, target.reasoning_effort.clone()?));
+    models
+        .with_provider_models(provider_models.collect())
+        .with_effort_overrides(targets.filter_map(forced).collect())
+}
+
 fn build_resolved_algorithm<'a>(
     route_name: &str,
     algorithm: &AlgorithmSpec,
@@ -257,11 +272,10 @@ fn build_resolved_algorithm<'a>(
     let (algorithm, models) = algorithm
         .build_with_runtime_models(route_name, &model_ids)
         .map_err(|error| RunnerError::configuration_source(error.to_string(), error))?;
-    let provider_models = targets
+    let targets = targets
         .values()
-        .map(|target| (ModelId::from(target.name), target.config.id.clone()))
-        .collect();
-    Ok((algorithm, models.with_provider_models(provider_models)))
+        .map(|target| (ModelId::from(target.name), target.config));
+    Ok((algorithm, with_target_settings(models, targets)))
 }
 
 pub(crate) type TargetBindings = Vec<(String, String)>;
@@ -317,7 +331,7 @@ impl EligibleLanes {
             &self.decision_clients,
         )?;
         // Construction is synchronous; no model I/O or await occurs under this lock.
-        let (mut lane, _) = self.deployment.build_lane(
+        let (lane, _) = self.deployment.build_lane(
             &self.route_name,
             &algorithm,
             &targets,
@@ -325,7 +339,6 @@ impl EligibleLanes {
             &self.clients,
             None,
         )?;
-        lane.inherit_pricing(standard);
         let lane = Arc::new(lane);
         lanes.insert(key, Arc::clone(&lane));
         Ok(lane)
@@ -787,16 +800,10 @@ impl DeploymentConfig {
                 .algorithm
                 .build_with_runtime_models(route_name, &targets)
                 .map_err(|error| RunnerError::configuration_source(error.to_string(), error))?;
-            let models = models.with_provider_models(
-                config
-                    .callable_target_names()
-                    .into_iter()
-                    .filter_map(|name| {
-                        self.targets
-                            .get(name)
-                            .map(|target| (ModelId::from(name), target.id.clone()))
-                    })
-                    .collect(),
+            let names = config.callable_target_names().into_iter();
+            let models = with_target_settings(
+                models,
+                names.filter_map(|name| Some((ModelId::from(name), self.targets.get(name)?))),
             );
             if let Some(infra) = &config.infra {
                 if !matches!(&config.algorithm, AlgorithmSpec::LlmClassifier { config }

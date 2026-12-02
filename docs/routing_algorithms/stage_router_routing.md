@@ -234,6 +234,85 @@ default-efficient, and signal-selected capable decisions. Choose the threshold
 that gives the routing split you want, then validate it on the same sample before
 running the full task set.
 
+## Cache-aware switches
+
+A model can reuse the part of a prompt that it has already processed. It reports
+those tokens as cache reads. The rest is the prefill: the prompt tokens that the
+model has to process again. When Stage moves an agent to the other model, that
+model often holds little of the conversation, so the move makes it process most
+of a long prompt again.
+
+Set `cache_aware = true` on a Stage route to check for that. Without the key,
+Stage routes as before. Stage picks a model first. The check leaves a hard
+recovery override and a hold alone. For every other pick, it compares the prefill
+of the agent's next call on the model that serves the agent with the prefill on a
+destination:
+
+```text
+overhead = (uncached(destination) − uncached(current)) / input(destination)
+```
+
+| Stage's pick | Destination | Result |
+|---|---|---|
+| Moves the agent to another model | The pick | The agent stays when the overhead is more than 10%. Stage reports `cache_stay`. |
+| Keeps the agent, and the pick is the picker's default | The other tier | The agent moves when the overhead is less than -10%, which means that the move saves that much. Stage reports `cache_switch`. |
+| Keeps the agent for another reason, such as a score or a judge's verdict | None | The pick stands. |
+
+At exactly 10% the pick stands. The share scales with the size of the request, so
+the route sets no threshold. For example, the next prompt has 100,000 tokens on
+the destination, a stay leaves 10,000 tokens uncached and a move leaves 35,000.
+The move adds 25,000 tokens, which is 25% of the destination's prompt, so the
+agent stays.
+
+Stage predicts both calls from the completed calls of the session:
+
+1. Prompt tokens. Each model counts tokens in its own way. Stage takes the model's
+   median number of tokens per byte of prompt and multiplies it by the size of the
+   next prompt.
+2. Reply tokens. Stage takes the median reply of the model's calls. When at least
+   three of them used the reasoning effort of the next call, it uses only those.
+   Stage reports the reply size but does not use it for the decision.
+3. Reused tokens. Stage takes the share of the prompt that the model read from its
+   cache on the agent's earlier calls of the same kind, and applies it to the next
+   prompt. For the current model, those are the calls that stayed on it. For the
+   destination, those are the calls that returned to it after another model had
+   served the agent. Stage reads the eight most recent of them.
+4. Uncached tokens. These are the prompt tokens less the reused tokens.
+
+Stage follows its own pick whenever it cannot predict both calls. A prediction
+needs three completed calls of the model with a recorded prompt size and an output
+count, two earlier stays on the current model, and two earlier returns to the
+destination. So the first moves to a model always go through.
+
+Stage adds both predictions and the overhead to the decision's evidence under
+`cache`. It also logs them as `stage cache check`: at info level when the check
+changes the pick, and at debug level when it does not.
+
+The check has these limits:
+
+- Use a stable session ID and distinct IDs for distinct sessions. Stage reads only
+  the calls of the current session, so each session starts with no history.
+- The history lives in the memory of one Switchyard process, with the session's
+  other routing state. It is gone after the session's final request, after an
+  hour without a request, after a config reload, and after a restart. Each
+  replica sees only the calls that it served.
+- A session keeps one record for every completed call: the session ID, the agent
+  ID, the model, the usage, and the prompt size and reasoning effort. It keeps no
+  prompt text and no request headers. The number of records has no limit.
+- A call without reported usage is not a sample.
+- The check compares tokens, not cost. A token counts the same on both models.
+- Stage sizes both calls from the request that it routes. A target's own
+  `system_prompt`, a tier prompt and a handoff note join the request later, so the
+  prediction leaves them out.
+- Stage has no clock. A provider drops its cache after a time without use, and
+  Stage assumes the reuse that earlier calls of the same kind measured.
+- While one model keeps the agent, the conversation grows, and the other model
+  has cached none of the growth. Stage applies the reuse that earlier returns
+  measured, whatever the length of the stay.
+- Switchyard records a call when it makes the model call itself, as the server
+  does. A host that makes the calls through `run_stream`, such as the Python
+  bindings, records none, so the check has no effect there.
+
 ## Route configuration
 
 ### Knob reference
@@ -249,7 +328,7 @@ required columns.
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
-| `cache_weight` | `0.0` | On a scored switch, subtract this weight times the estimated fraction of input cost saved by staying. Range `0` to `1`. Missing usage or prices leave the decision unchanged. Overrides and holds take precedence. |
+| `cache_aware` | `false` | Checks each pick that is not a hard override or a hold against the prefill of the agent's next call. See [Cache-aware switches](#cache-aware-switches). |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
@@ -472,7 +551,8 @@ the `stage router override` log line carries it for overrides:
 | `override` | A repeated failure, critical-error severity, or context-compaction marker forced the capable tier. Structured logs set `override_reason` to `repeated_failure`, `critical_error`, or `compaction`. |
 | `capable_hold` | A hold or pin kept this turn on capable. Any switch to capable can start it; signal-driven capable decisions also start finite holds. |
 | `efficient_hold` | A configured hold or pin kept this turn on the efficient tier. |
-| `cache_stay` | Estimated input savings kept a scored switch below the confidence threshold. |
+| `cache_stay` | The pick would move the agent, and the move would add more than 10% of the destination's prompt as uncached tokens. Needs `cache_aware`. |
+| `cache_switch` | The picker's default would keep the agent, and a move to the other tier saves more than 10% of the destination's prompt in uncached tokens. Needs `cache_aware`. |
 | `dimensions` | The signed score fell outside the ambiguous band and selected a tier. |
 | `ambiguous` | The signed score stayed inside the band. This label never reaches `/v1/stats` or the logs: the turn continues to the classifier or the picker default, and that later source is recorded. |
 | `llm-classifier` | The signals were ambiguous and the classifier returned a usable verdict. |

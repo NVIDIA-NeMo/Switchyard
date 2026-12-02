@@ -148,7 +148,7 @@ impl CompositeRouter {
         }
         let setter = Self::tier_setter(judge)?;
         let reset_on_user_turn = setter.trigger == ClassifyTrigger::UserTurn;
-        let cache_aware = profile_0.cache_weight > 0.0 || profile_1.cache_weight > 0.0;
+        let cache_aware = profile_0.cache_aware || profile_1.cache_aware;
         let profiles = StageProfiles([
             build_stage_route(profile_0, reset_on_user_turn)?,
             build_stage_route(profile_1, reset_on_user_turn)?,
@@ -253,7 +253,7 @@ impl Algorithm for CompositeRouter {
         self.cache_aware
     }
 
-    async fn observe_call(&self, session_id: &str, call: &switchyard_costs::session::SessionCall) {
+    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
         self.route.record_call(session_id, call).await;
     }
 

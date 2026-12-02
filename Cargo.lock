@@ -2959,7 +2959,6 @@ dependencies = [
  "serde",
  "serde_json",
  "strum_macros",
- "switchyard-costs",
  "switchyard-libsy",
  "switchyard-llm-client",
  "switchyard-protocol",

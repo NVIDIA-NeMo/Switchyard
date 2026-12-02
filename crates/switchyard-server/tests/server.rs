@@ -2683,6 +2683,143 @@ confidence_threshold = 0.5
     Ok(())
 }
 
+/// The stub reports 7 input tokens read from cache on every answer: 7 of 10 on a
+/// buffered answer, and 7 of 12 on a stream. A call on a model whose earlier calls
+/// were buffered then has 10 prompt tokens and 3 of them uncached, and a call on a
+/// model whose earlier calls were streams has 12 and 5. A move from the first to
+/// the second adds 2 of 12 tokens as prefill, and the opposite move saves 2 of 10.
+#[tokio::test]
+async fn stage_checks_the_prefill_of_a_move_before_it_follows_its_pick() -> TestResult {
+    const PLANNER: &str = "cache/planner";
+    const EDITOR: &str = "cache/editor";
+    const START: &[(&str, &str)] = &[];
+    // A crash is a hard override to Planner.
+    const CRASH: &[(&str, &str)] = &[("Bash", "fatal runtime error: out of memory")];
+    // The score of a write picks Editor.
+    const WRITE: &[(&str, &str)] = &[
+        ("read_file", "contents"),
+        ("read_file", "contents"),
+        ("write_file", "file written"),
+    ];
+    // A clean result gives no signal, so the route picks its default, Editor.
+    const CLEAN: &[(&str, &str)] = &[("Bash", "ok")];
+
+    let upstream = MockUpstream::start().await?;
+    let mut config = format!(
+        r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "{}"
+[targets]
+planner = {{ id = "{PLANNER}", llm_client = "local" }}
+editor = {{ id = "{EDITOR}", llm_client = "local" }}
+judge = {{ id = "cache/judge", llm_client = "local" }}
+
+# The stub gives the judge no verdict, so the composite route keeps its
+# efficient-first profile, which sets `cache_aware` in the shared Stage settings.
+[routes.both]
+id = "both"
+type = "composite"
+classifier = {{ target = "judge", base_threshold = 0.5, classify_trigger = "user_turn" }}
+[routes.both.stage]
+capable_target = "planner"
+efficient_target = "editor"
+confidence_threshold = 0.5
+capable_hold_turns = 0
+cache_aware = true
+"#,
+        upstream.base_url,
+    );
+    for (route, cache_aware) in [("off", ""), ("on", "cache_aware = true")] {
+        config.push_str(&format!(
+            r#"
+[routes.{route}]
+id = "{route}"
+type = "stage_router"
+capable_target = "planner"
+efficient_target = "editor"
+picker = "efficient_first"
+confidence_threshold = 0.5
+capable_hold_turns = 0
+{cache_aware}
+"#
+        ));
+    }
+    let app = build_switchyard_router(load_test_config(&config)?);
+
+    // Each step gives the latest tool results, whether the answer streams, and the
+    // model that serves the request. Planner answers buffered and keeps the agent
+    // for two requests at a time. Editor answers on a stream.
+    let writes = |last_writes| {
+        let crash = (CRASH, false, PLANNER);
+        let write = (WRITE, true, EDITOR);
+        let visits = [crash, crash, write, crash, crash, write, crash];
+        // Planner has now stayed twice and Editor has returned twice, so the check
+        // can predict both calls from here.
+        [vec![(START, false, EDITOR)], visits.into(), last_writes].concat()
+    };
+    // Here Editor keeps the agent for two requests at a time, and Planner answers
+    // one crash between them. After Planner's second return the check can predict
+    // both calls. The default pick then goes to Editor once more, which is a
+    // return, and the next default pick would keep the agent on Editor.
+    let clean = (CLEAN, true, EDITOR);
+    let crash = (CRASH, false, PLANNER);
+    let defaults = vec![
+        (START, true, EDITOR),
+        crash,
+        clean,
+        clean,
+        crash,
+        clean,
+        clean,
+        crash,
+        clean,
+        (CLEAN, true, PLANNER),
+    ];
+    let conversations = [
+        // Without `cache_aware`, each write goes back to Editor.
+        ("off", "plain", writes(vec![(WRITE, true, EDITOR); 2])),
+        // With it, Planner keeps both writes: a move to Editor adds 17% of the prompt.
+        ("on", "held", writes(vec![(WRITE, true, PLANNER); 2])),
+        // A composite route passes the history to its Stage profile.
+        ("both", "composite", writes(vec![(WRITE, true, PLANNER); 2])),
+        // The last default pick moves the agent to Planner, which saves 20%.
+        ("on", "moved", defaults),
+    ];
+    // The long task text makes every prompt almost the same size in bytes.
+    let task = format!("fix the build {}", "x".repeat(20_000));
+    for (route, session, steps) in conversations {
+        for (step, (tools, stream, model)) in steps.into_iter().enumerate() {
+            let mut messages = vec![json!({"role":"user","content":task})];
+            for (index, (name, result)) in tools.iter().enumerate() {
+                let id = format!("call-{index}");
+                messages.push(json!({"role":"assistant","tool_calls":[{"id":id,
+                    "type":"function","function":{"name":name,"arguments":"{}"}}]}));
+                messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+            }
+            let response = send_with_headers(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                Some(json!({"model":route,"messages":messages,"stream":stream})),
+                &[("x-switchyard-session-id", session)],
+            )
+            .await?;
+            assert_eq!(response.status, StatusCode::OK);
+            let selected = response.headers["x-model-router-selected-model"].to_str()?;
+            assert_eq!(selected, model, "{route} {session} step {step}");
+        }
+    }
+
+    // Every test in this process adds to these counts, so this test reads only its own models.
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    let decisions = &stats["algorithm_stats"]["stage_router"]["routing_decisions"];
+    assert_eq!(decisions["cache_stay"]["targets"][PLANNER], 4);
+    assert_eq!(decisions["cache_switch"]["targets"][PLANNER], 1);
+    Ok(())
+}
+
 /// Anthropic failure flags must affect routing before translating to Responses.
 #[tokio::test]
 async fn stage_route_honors_anthropic_tool_result_errors() -> TestResult {

@@ -137,16 +137,6 @@ impl FallThrough {
         let (score, served, prompts) = match session_state {
             Some(state) => {
                 let mut state = state.lock().await;
-                state.session.get_or_insert_with(|| {
-                    switchyard_costs::session::SessionState::new(
-                        session_id(&request).expect("retained state has a session ID"),
-                        driver
-                            .models_for(&Category::Any)
-                            .iter()
-                            .map(|model| driver.provider_model(model).clone())
-                            .collect(),
-                    )
-                });
                 let (score, served) = self.route(&mut state, &driver, &mut request).await?;
                 (score, served, std::mem::take(&mut state.target_prompts))
             }
@@ -215,18 +205,22 @@ impl FallThrough {
             .map(|entry| Arc::clone(&entry.state))
     }
 
+    /// Appends a completed call to the history of its session. Only a route that
+    /// asks for call reports gets a history.
     pub(crate) async fn record_call(
         &self,
         session_id: &str,
-        call: &switchyard_costs::session::SessionCall,
+        call: switchyard_costs::session::SessionCall,
     ) {
-        if let Some(state) = self.existing_session(session_id) {
-            let mut state = state.lock().await;
-            if let Some(session) = &mut state.session {
-                session
-                    .append_call(call.clone())
-                    .expect("call belongs to this session");
-            }
+        let Some(state) = self.existing_session(session_id) else {
+            return;
+        };
+        let mut state = state.lock().await;
+        let session = state.session.get_or_insert_with(|| {
+            switchyard_costs::session::SessionState::new(session_id, Vec::new())
+        });
+        if let Err(error) = session.append_call(call) {
+            tracing::warn!(session_id, %error, "dropped a completed call");
         }
     }
 

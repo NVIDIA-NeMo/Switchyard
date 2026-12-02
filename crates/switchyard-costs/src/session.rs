@@ -6,9 +6,10 @@
 mod cache;
 mod prediction;
 
-use std::{fmt, ops::RangeInclusive, sync::Arc};
+use std::{fmt, ops::RangeInclusive};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
+pub use cache::{PrefillPrediction, prompt_bytes};
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
 pub use switchyard_observability::ModelCallObservation;
 pub use switchyard_protocol::{InputCacheUsage, Metadata, ModelId, ToolCall, Usage};
@@ -66,18 +67,15 @@ pub struct SessionState {
     /// Models offered to the router.
     pub model_pool: Vec<ModelId>,
     calls: Vec<SessionCall>,
-    /// Token rates used for this session’s cost estimates.
-    pub pricing: Arc<Pricing>,
 }
 
 impl SessionState {
-    /// Start a history owned by the host with an empty pricing catalog.
+    /// Start a history owned by the host.
     pub fn new(session_id: impl Into<String>, model_pool: Vec<ModelId>) -> Self {
         Self {
             session_id: session_id.into(),
             model_pool,
             calls: Vec::new(),
-            pricing: Arc::default(),
         }
     }
 
@@ -153,7 +151,6 @@ impl fmt::Debug for SessionState {
             .field("session_id", &self.session_id)
             .field("model_pool", &self.model_pool)
             .field("call_count", &self.calls.len())
-            .field("pricing", &self.pricing)
             .finish_non_exhaustive()
     }
 }

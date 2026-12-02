@@ -1,169 +1,200 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use switchyard_costs::session::{
-    Metadata, ModelCallObservation, Pricing, SessionCall, SessionState, Usage,
+    Metadata, ModelCallObservation, PrefillPrediction, SessionCall, SessionState, Usage,
 };
 
-fn session() -> SessionState {
-    let mut state = SessionState::new("s", vec!["a".into(), "b".into()]);
-    state.pricing = Arc::new(Pricing::parse(br#"{"prices":[{"models":["a","b"],"input":10,"cache_read":0,"output":50,"cache_write":20}]}"#).unwrap());
-    state
+const K: u64 = 1_000;
+
+/// One completed call. `bytes` is the recorded size of the prompt, `tokens` is
+/// the prompt in thousands of tokens, and `read` is the part of it that the model
+/// read from its cache. `None` for `read` is usage without a read count.
+#[derive(Clone, Copy)]
+struct Call {
+    agent: Option<&'static str>,
+    target: &'static str,
+    bytes: u64,
+    tokens: u64,
+    read: Option<u64>,
+    output: u64,
+    effort: Option<&'static str>,
+    failed: bool,
 }
 
-fn record(state: &mut SessionState, agent: Option<&str>, model: &str, usage: Option<Usage>) {
-    let mut call = SessionCall::new(ModelCallObservation {
-        selected_model: model.into(),
-        is_success: true,
-        duration: Duration::from_millis(12),
-        usage,
-    });
-    call.request_metadata = Some(Metadata {
-        agent_id: agent.map(str::to_owned),
-        ..Default::default()
-    });
-    state.append_call(call).unwrap();
+/// A call by the root agent with a prompt of `kilobytes` thousand bytes.
+fn call(target: &'static str, kilobytes: u64, tokens: u64, read: u64, output: u64) -> Call {
+    Call {
+        agent: None,
+        target,
+        bytes: kilobytes * K,
+        tokens,
+        read: Some(read),
+        output,
+        effort: Some("low"),
+        failed: false,
+    }
 }
 
-fn usage(regular: u64, cached: Option<u64>, writes: Option<u64>) -> Option<Usage> {
-    Some(Usage {
-        input_tokens: Some(regular),
-        cache: Usage::cache_details(cached, writes),
-        ..Default::default()
+fn session(calls: &[Call]) -> SessionState {
+    let mut session = SessionState::new("s", vec![]);
+    for call in calls {
+        // Half of what the model did not read is a cache write, and half is plain input.
+        let read = call.read.map(|read| read * K);
+        let fresh = call.tokens * K - read.unwrap_or(0);
+        let usage = Usage {
+            input_tokens: Some(fresh / 2),
+            output_tokens: Some(call.output),
+            cache: Usage::cache_details(read, Some(fresh - fresh / 2)),
+            ..Default::default()
+        };
+        let mut record = SessionCall::new(ModelCallObservation {
+            selected_model: "provider-model".into(),
+            is_success: !call.failed,
+            duration: Duration::ZERO,
+            usage: Some(usage),
+        });
+        record.request_metadata = Some(Metadata {
+            agent_id: call.agent.map(str::to_owned),
+            ..Default::default()
+        });
+        record.response_metadata = Some(Metadata {
+            served_model: Some(call.target.into()),
+            ..Default::default()
+        });
+        record.record_sent_request(call.bytes, call.effort);
+        session.append_call(record).unwrap();
+    }
+    session
+}
+
+/// A prediction of `input` prompt tokens, of which the model reads `reused` from
+/// its cache.
+fn next(input: u64, output: u64, reused: u64) -> Option<PrefillPrediction> {
+    Some(PrefillPrediction {
+        input,
+        uncached: input - reused,
+        output,
     })
 }
 
-fn close(actual: Option<f64>, expected: f64) {
-    assert!(
-        (actual.unwrap() - expected).abs() < 1e-10,
-        "{actual:?} != {expected}"
-    );
-}
+/// One agent moves between two models. `weak` counts one token for every four
+/// bytes and `strong` counts one for every two. Each model reads most of the
+/// prompt from its cache while it keeps the agent. After the other model has
+/// served the agent, `weak` still reads most of it and `strong` reads little.
+#[test]
+fn a_trajectory_predicts_the_next_call_on_each_model() {
+    let high = |call: Call| Call {
+        effort: Some("high"),
+        ..call
+    };
+    let trajectory = [
+        call("weak", 40, 10, 0, 400),           // 1: the first use of weak
+        call("weak", 44, 11, 10, 500),          // 2: a stay
+        call("weak", 48, 12, 11, 600),          // 3: a stay
+        high(call("strong", 52, 26, 0, 2000)),  // 4: the first use of strong
+        high(call("strong", 56, 28, 26, 3000)), // 5: a stay
+        call("weak", 60, 15, 12, 500),          // 6: a return
+        call("weak", 64, 16, 15, 700),          // 7: a stay
+        high(call("strong", 68, 34, 0, 2500)),  // 8: a return
+        call("strong", 72, 36, 34, 1000),       // 9: a stay
+        call("weak", 76, 19, 16, 500),          // 10: a return
+        high(call("strong", 80, 40, 9, 2600)),  // 11: a return
+        call("weak", 84, 21, 19, 450),          // 12: a return
+    ];
+    // Each row is the prediction after that many calls, for a prompt four thousand
+    // bytes longer than the last one.
+    let predict = |calls: usize, target: &str, effort| {
+        let bytes = (40 + 4 * calls as u64) * K;
+        session(&trajectory[..calls]).predict_prefill(None, &target.into(), bytes, effort)
+    };
+    let low = Some("low");
 
-fn fraction_saved(state: &SessionState) -> Option<f64> {
-    let stay = state.estimated_input_cost(None, &"a".into(), 100)?;
-    let switch = state.estimated_input_cost(None, &"b".into(), 100)?;
-    Some((switch - stay) / switch)
+    // Two calls give too few prompt sizes for weak.
+    assert_eq!(predict(2, "weak", low), None);
+    // Three calls give its token count per byte, and two of them were stays, which
+    // read 21,000 of 23,000 tokens.
+    assert_eq!(predict(3, "weak", low), next(13_000, 500, 11_870));
+    // No call of strong yet, then too few.
+    assert_eq!(predict(3, "strong", low), None);
+    assert_eq!(predict(5, "strong", low), None);
+    // Strong has four calls, and only one of them was a return.
+    assert_eq!(predict(10, "strong", low), None);
+    // After call 11 strong serves the agent, so its next call is a stay: its stays
+    // read 60,000 of 64,000 tokens. A return to weak reads 28,000 of 34,000.
+    assert_eq!(
+        predict(11, "strong", Some("high")),
+        next(42_000, 2_550, 39_375)
+    );
+    assert_eq!(predict(11, "weak", low), next(21_000, 500, 17_294));
+    // After call 12 weak serves the agent. Its three stays read 36,000 of 39,000
+    // tokens. The two returns to strong read 9,000 of 74,000.
+    let (stay, switch) = (predict(12, "weak", low), predict(12, "strong", low));
+    assert_eq!(stay, next(22_000, 500, 20_308));
+    // Strong ran once with low effort, so the reply size comes from all its calls.
+    assert_eq!(switch, next(44_000, 2_500, 5_351));
+    let uncached = |call: Option<PrefillPrediction>| call.map(|call| call.uncached);
+    assert_eq!(
+        (uncached(stay), uncached(switch)),
+        (Some(1_692), Some(38_649))
+    );
+    // It ran four times with high effort, so those replies give the size.
+    assert_eq!(
+        predict(12, "strong", Some("high")).map(|call| call.output),
+        Some(2_550)
+    );
+    assert_eq!(session(&trajectory).last_model(None), Some(&"weak".into()));
 }
 
 #[test]
-fn continuation_estimates_match_the_reference_policy() {
-    let mut state = session();
-    for (model, regular, cached) in [
-        ("b", 100, 0),
-        ("b", 0, 100),
-        ("b", 0, 100),
-        ("a", 60, 40),
-        ("a", 0, 100),
-    ] {
-        record(&mut state, None, model, usage(regular, Some(cached), None));
-    }
-    close(fraction_saved(&state), 0.1);
-    record(&mut state, None, "a", usage(60, Some(140), None));
-    close(fraction_saved(&state), 0.4);
-    // The next prompt size scales the estimate, including fractional token counts.
-    close(
-        state.estimated_cached_input_tokens(None, &"a".into(), 200),
-        160.0,
-    );
-    close(
-        state.estimated_cached_input_tokens(None, &"a".into(), 1),
-        0.8,
-    );
-    record(&mut state, None, "b", usage(100, Some(0), None));
-    record(&mut state, None, "a", usage(100, Some(0), None));
-    close(fraction_saved(&state), 0.6);
-    for _ in 0..8 {
-        record(&mut state, None, "b", usage(100, Some(0), None));
-        record(&mut state, None, "a", usage(50, Some(50), None));
-    }
-    close(fraction_saved(&state), 0.5);
-    assert_eq!(state.last_model(None), Some(&"a".into()));
-    record(&mut state, None, "a", None);
-    assert!(
-        state
-            .estimated_cached_input_tokens(None, &"a".into(), 100)
-            .is_none()
-    );
-    assert!(state.estimated_input_cost(None, &"a".into(), 100).is_none());
-}
+fn only_reported_usage_of_the_same_agent_counts_as_reuse() {
+    let stays = [
+        call("weak", 40, 10, 0, 500),
+        call("weak", 40, 10, 9, 500),
+        call("weak", 40, 10, 9, 500),
+    ];
+    let predict = |calls: &[Call], agent| {
+        session(calls).predict_prefill(agent, &"weak".into(), 40 * K, Some("low"))
+    };
+    assert_eq!(predict(&stays, None), next(10_000, 500, 9_000));
+    let with = |extra: Call| [&stays[..], &[extra]].concat();
+    let stay = call("weak", 40, 10, 0, 500);
 
-#[test]
-fn estimates_preserve_unknown_usage_and_isolate_agents_and_models() {
-    let mut state = session();
-    assert!(state.last_model(None).is_none());
-    assert!(state.estimated_input_cost(None, &"a".into(), 100).is_none());
-    record(&mut state, None, "b", usage(500, Some(0), None));
-    record(&mut state, None, "a", usage(0, Some(200), Some(100)));
-    record(&mut state, None, "a", usage(100, Some(0), None));
-    close(fraction_saved(&state), 0.5);
-    close(
-        state.estimated_cached_input_tokens(None, &"b".into(), 100),
-        0.0,
-    );
-    assert!(
-        state
-            .estimated_input_cost(Some("child"), &"a".into(), 100)
-            .is_none()
-    );
-    record(&mut state, Some("child"), "b", usage(0, Some(100), None));
-    assert_eq!(state.last_model(Some("child")), Some(&"b".into()));
-    assert_eq!(state.last_model(None), Some(&"a".into()));
-    close(fraction_saved(&state), 0.5);
-    close(
-        state.estimated_cached_input_tokens(Some("child"), &"b".into(), 100),
-        100.0,
-    );
-    // Missing cache counts invalidate just this agent's evidence for this model.
-    record(&mut state, None, "b", usage(10, None, None));
-    assert!(state.estimated_input_cost(None, &"b".into(), 100).is_none());
-    close(
-        state.estimated_cached_input_tokens(Some("child"), &"b".into(), 100),
-        100.0,
-    );
-    state.pricing = Arc::default();
-    assert!(state.estimated_input_cost(None, &"a".into(), 100).is_none());
-    close(
-        state.estimated_cached_input_tokens(None, &"a".into(), 100),
-        50.0,
-    );
-}
+    // A reported zero is a stay that read nothing: 18,000 of 30,000.
+    assert_eq!(predict(&with(stay), None), next(10_000, 500, 6_000));
+    // Usage without a read count is not a reuse sample.
+    let unreported = Call { read: None, ..stay };
+    assert_eq!(predict(&with(unreported), None), next(10_000, 500, 9_000));
+    // A failed call is not a sample, and it is not the agent's latest call.
+    let failed = Call {
+        failed: true,
+        target: "strong",
+        ..stay
+    };
+    assert_eq!(predict(&with(failed), None), next(10_000, 500, 9_000));
+    // Another agent's calls give prompt sizes for the model, but not its reuse.
+    let child = Call {
+        agent: Some("child"),
+        ..stay
+    };
+    assert_eq!(predict(&with(child), None), next(10_000, 500, 9_000));
+    assert_eq!(predict(&with(child), Some("child")), None);
+    // A call with a recorded prompt size of zero gives a reply size and a reuse
+    // sample only. Two sized calls after three such calls are too few. With a
+    // third, the first sized call is a stay that read nothing: 36,000 of 50,000.
+    let unsized_calls = stays.map(|call| Call { bytes: 0, ..call });
+    let sized = |calls: usize| [&unsized_calls[..], &stays[..calls]].concat();
+    assert_eq!(predict(&sized(2), None), None);
+    assert_eq!(predict(&sized(3), None), next(10_000, 500, 7_200));
 
-#[test]
-fn invalid_input_and_failed_calls_clear_earlier_cache_evidence() {
-    let mut state = session();
-    for invalid in [
-        usage(0, Some(0), None),
-        usage(u64::MAX, Some(1), None),
-        usage(1, Some(1), Some(u64::MAX)),
-        Some(Usage {
-            cache: Usage::cache_details(Some(10), None),
-            ..Default::default()
-        }),
-    ] {
-        record(&mut state, None, "a", usage(10, Some(90), None));
-        record(&mut state, None, "a", invalid);
-        assert!(
-            state
-                .estimated_cached_input_tokens(None, &"a".into(), 100)
-                .is_none()
-        );
-    }
-    record(&mut state, None, "a", usage(10, Some(90), None));
-    let mut call = SessionCall::new(ModelCallObservation {
-        selected_model: "a".into(),
-        is_success: false,
-        duration: Duration::ZERO,
-        usage: usage(10, Some(90), None),
-    });
-    call.request_metadata = Some(Metadata::default());
-    state.append_call(call).unwrap();
-    assert!(
-        state
-            .estimated_cached_input_tokens(None, &"a".into(), 100)
-            .is_none()
+    // Only the eight most recent stays count: these read all of the prompt, after
+    // three that read none of it.
+    let cold = [call("weak", 40, 10, 0, 500); 4];
+    let warm = [call("weak", 40, 10, 10, 500); 8];
+    assert_eq!(
+        predict(&[&cold[..], &warm[..]].concat(), None),
+        next(10_000, 500, 10_000)
     );
-    assert!(!state.calls().last().unwrap().outcome.is_success);
 }

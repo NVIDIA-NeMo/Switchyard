@@ -17,14 +17,13 @@
 //! `(-1, +1)`; `confidence` is the magnitude. The `confidence_threshold` dials
 //! how much corroboration a decisive escalation needs (see [`score_signal`]).
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use serde::Deserialize;
 
 use super::affinity::has_new_user_turn;
 use super::prompts;
+use super::stage_cache;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::Result;
 use crate::core::algorithm::Driver;
@@ -168,8 +167,10 @@ pub enum DecisionSource {
     EfficientHold,
     /// Scorer crossed `confidence_threshold`.
     Dimensions,
-    /// Reusing the previous model's cache kept an ordinary switch below threshold.
+    /// The pick would move the agent, and the move adds too much prefill.
     CacheStay,
+    /// The default pick would keep the agent, and a move saves enough prefill.
+    CacheSwitch,
     /// Scorer was not confident, so the signals did not decide this turn.
     Ambiguous,
     /// An LLM classifier behind the signals decided the turn.
@@ -187,6 +188,7 @@ impl DecisionSource {
             Self::EfficientHold => "efficient_hold",
             Self::Dimensions => "dimensions",
             Self::CacheStay => "cache_stay",
+            Self::CacheSwitch => "cache_switch",
             Self::Ambiguous => "ambiguous",
             Self::LlmClassifier => "llm-classifier",
             Self::FallOpen => "fall_open",
@@ -531,7 +533,8 @@ impl HandoffNoteConfig {
 /// With [`with_handoff_notes`](Self::with_handoff_notes) it also splices a note
 /// into the request explaining why the signals sent the turn where they did.
 pub struct StageClassifier {
-    cache_policy: Option<(f64, Arc<switchyard_costs::Pricing>)>,
+    /// Whether a scored pick goes through the prefill check in `stage_cache`.
+    pub(crate) cache_aware: bool,
     mode: PickerMode,
     confidence_threshold: f64,
     capable_first_threshold: f64,
@@ -549,7 +552,7 @@ impl StageClassifier {
     /// default tier (`mode`) and `confidence_threshold`.
     pub fn new(mode: PickerMode, confidence_threshold: f64) -> Self {
         Self {
-            cache_policy: None,
+            cache_aware: false,
             mode,
             confidence_threshold,
             capable_first_threshold: 0.0,
@@ -561,13 +564,6 @@ impl StageClassifier {
             signals: ToolSignalProcessor::default(),
             handoff_notes: None,
         }
-    }
-
-    pub(crate) fn with_cache_weight(mut self, weight: f64) -> Result<Self> {
-        let pricing = switchyard_costs::Pricing::bundled()
-            .map_err(|message| crate::LibsyError::AlgorithmError { message })?;
-        self.cache_policy = Some((weight, Arc::new(pricing)));
-        Ok(self)
     }
 
     /// Threshold used when an outer classifier selects capable-first.
@@ -803,69 +799,14 @@ impl Classifier for StageClassifier {
                 };
                 let mut target = driver.first_model_for(&category)?;
                 let mut source = source;
-                let mut confidence = confidence;
                 let mut cache_evidence = None;
-                if source == DecisionSource::Dimensions
-                    && let Some((weight, bundled)) = &self.cache_policy
-                    && let Some(raw) = confidence
+                if self.cache_aware
+                    && let Some(checked) =
+                        stage_cache::check(state, request, driver, target, source)
                 {
-                    let other_category = if tier == Tier::Capable {
-                        Category::Efficient
-                    } else {
-                        Category::Capable
-                    };
-                    let meta = request.metadata.as_ref();
-                    let agent = meta.and_then(|m| m.agent_id.as_deref());
-                    if let Some(session) = &mut state.session {
-                        session.pricing = driver.pricing().unwrap_or_else(|| Arc::clone(bundled));
-                    }
-                    let proposed = driver.provider_model(target);
-                    if let Some((previous, saved)) = driver
-                        .models_for(&other_category)
-                        .iter()
-                        .find_map(|previous| {
-                            let session = state.session.as_ref()?;
-                            let stay = driver.provider_model(previous);
-                            if session.last_model(agent) != Some(stay) || stay == proposed {
-                                return None;
-                            }
-                            let stay_cost = session.estimated_input_cost(agent, stay, 1)?;
-                            let switch_cost = session.estimated_input_cost(agent, proposed, 1)?;
-                            let saved = (switch_cost > stay_cost)
-                                .then(|| (switch_cost - stay_cost) / switch_cost)?;
-                            Some((previous, saved))
-                        })
-                    {
-                        let adjusted = (raw - weight * saved).max(0.0);
-                        cache_evidence = Some(serde_json::json!({
-                            "proposed_model": proposed,
-                            "previous_model": driver.provider_model(previous),
-                            "confidence": raw,
-                            "adjusted_switch_confidence": adjusted,
-                            "fraction_saved": saved,
-                            "threshold": threshold,
-                        }));
-                        if adjusted <= threshold {
-                            category = other_category;
-                            target = previous;
-                            source = DecisionSource::CacheStay;
-                            confidence = Some(0.0);
-                        } else {
-                            confidence = Some(adjusted);
-                        }
-                        tracing::info!(
-                            source = source.as_str(),
-                            session_id = meta.and_then(|m| m.session_id.as_deref()),
-                            turn_id = meta.and_then(|m| m.turn_id.as_deref()),
-                            agent_id = agent,
-                            previous_model = %driver.provider_model(previous),
-                            proposed_model = %proposed,
-                            confidence = raw,
-                            adjusted_switch_confidence = adjusted,
-                            fraction_saved = saved,
-                            threshold,
-                            "stage cache switch"
-                        );
+                    cache_evidence = Some(checked.evidence);
+                    if let Some(change) = checked.change {
+                        (category, target, source) = change;
                     }
                 }
                 if tier == Tier::Capable
@@ -895,11 +836,13 @@ impl Classifier for StageClassifier {
                     self.apply_handoff_note(request, tier, source);
                 }
                 let mut evidence = match (source, confidence) {
-                    (DecisionSource::Dimensions, Some(confidence)) => serde_json::json!({
-                        "source": source.as_str(),
-                        "confidence": confidence,
-                        "threshold": threshold,
-                    }),
+                    (DecisionSource::Dimensions | DecisionSource::CacheStay, Some(confidence)) => {
+                        serde_json::json!({
+                            "source": source.as_str(),
+                            "confidence": confidence,
+                            "threshold": threshold,
+                        })
+                    }
                     _ => serde_json::json!({"source": source.as_str()}),
                 };
                 if let Some(cache) = cache_evidence {
@@ -1260,57 +1203,98 @@ mod tests {
         }
     }
 
+    /// The agent is on the efficient model. A scored switch to the capable model
+    /// stays when it adds more than a tenth of the prompt as prefill. Every prompt
+    /// has 20,000 tokens, so the tenth is 2,000.
     #[tokio::test]
-    async fn cache_weight_changes_only_discretionary_switches_in_both_directions() -> Result<()> {
-        let pricing = switchyard_costs::Pricing::parse(br#"{"prices":[{"models":["weak","strong"],"input":10,"cache_read":0,"output":20,"cache_write":10}]}"#).unwrap();
+    async fn a_scored_switch_stays_when_it_adds_too_much_prefill() -> Result<()> {
+        use switchyard_costs::session::{SessionCall, SessionState, prompt_bytes};
         let driver = driver();
-        let upgrade = ToolSignals {
-            severity: HARD_SEVERITY as f32,
-            turn_depth: 1,
+        let mut request = Request {
+            llm_request: text_request(None, "fix the build"),
             ..Default::default()
         };
-        let downgrade = ToolSignals {
-            recent_write_count: 1,
-            recent_read_count: 2,
-            turn_depth: 1,
-            ..Default::default()
-        };
-        for (signal, model, other) in [(upgrade, "strong", "weak"), (downgrade, "weak", "strong")] {
-            let threshold = score_signal(&signal).confidence - 0.05;
-            let mut classifier = StageClassifier::new(PickerMode::EfficientFirst, threshold)
-                .with_capable_hold_turns(0);
-            let mut request = Request::default();
-            let mut state = state_with(signal);
-            state.session = Some(switchyard_costs::session::SessionState::new("s", vec![]));
-            for (name, cached) in [(model, 0), (other, 50)] {
+        // Every recorded prompt has the size of this request.
+        let bytes = prompt_bytes(&request.llm_request);
+        // The efficient model read `stayed` of its 20,000 prompt tokens each time it
+        // kept the agent. Each return to the capable model read `returned` of the
+        // `prompt` tokens that the capable model counts.
+        let session = |prompt: u64, (stayed, returned): (u64, u64), calls: usize| {
+            let (stay, visit) = (("weak", stayed), ("strong", returned));
+            let history = [
+                ("strong", 0),
+                ("weak", 0),
+                stay,
+                visit,
+                stay,
+                stay,
+                visit,
+                stay,
+                stay,
+                ("retired", 0),
+            ];
+            let mut session = SessionState::new("s", vec![]);
+            for (target, read) in &history[..calls] {
+                let tokens = if *target == "strong" { prompt } else { 20_000 };
                 let usage = switchyard_protocol::Usage {
-                    input_tokens: Some(100 - cached),
-                    cache: switchyard_protocol::Usage::cache_details(Some(cached), None),
+                    input_tokens: Some(tokens - read),
+                    output_tokens: Some(500),
+                    cache: switchyard_protocol::Usage::cache_details(Some(*read), None),
                     ..Default::default()
                 };
-                state
-                    .session
-                    .as_mut()
-                    .unwrap()
-                    .append_call(switchyard_costs::session::SessionCall::new(
-                        switchyard_observability::ModelCallObservation {
-                            selected_model: name.into(),
-                            is_success: true,
-                            duration: std::time::Duration::ZERO,
-                            usage: Some(usage),
-                        },
-                    ))
-                    .unwrap();
+                let mut call = SessionCall::new(switchyard_observability::ModelCallObservation {
+                    selected_model: (*target).into(),
+                    is_success: true,
+                    duration: std::time::Duration::ZERO,
+                    usage: Some(usage),
+                });
+                call.request_metadata = Some(Metadata::default());
+                call.record_sent_request(bytes, None);
+                session.append_call(call).unwrap();
             }
-            for (weight, expected) in [(0.0, model), (0.02, model), (0.20, other)] {
-                classifier.cache_policy =
-                    (weight > 0.0).then(|| (weight, Arc::new(pricing.clone())));
-                let (choices, _) = classifier.score(&mut state, &mut request, &driver).await?;
-                assert_eq!(choices.argmax(false)?.unwrap().target.as_str(), expected);
-            }
-            state.tool_signals.as_mut().unwrap().repeated_failure = true;
+            session
+        };
+        // An error with a stall scores toward the capable model: 0.61 for a soft
+        // error and 0.76 for a hard one. A critical error is a hard override.
+        let stall = |severity: f64| ToolSignals {
+            severity: severity as f32,
+            turn_depth: STALL_MIN_TURN_DEPTH,
+            ..Default::default()
+        };
+        // A write scores toward the efficient model, which already serves the agent.
+        let write = ToolSignals {
+            recent_write_count: 1,
+            ..Default::default()
+        };
+        for (signal, prompt, reads, calls, expected) in [
+            // A stay leaves 1,000 tokens uncached and the switch leaves 3,001.
+            (stall(0.3), 20_000, (19_000, 16_999), 9, "weak"),
+            // The switch adds exactly a tenth, so Stage follows its score.
+            (stall(0.3), 20_000, (19_000, 17_000), 9, "strong"),
+            // The share is of the capable model's prompt, which has 40,000 tokens
+            // here: the switch adds 3,000, which is 7.5%.
+            (stall(0.3), 40_000, (19_000, 36_000), 9, "strong"),
+            // A more confident score goes through the same check.
+            (stall(HARD_SEVERITY), 20_000, (19_000, 16_999), 9, "weak"),
+            // A hard override escalates.
+            (stall(1.0), 20_000, (19_000, 2_000), 9, "strong"),
+            // After six calls the capable model has returned once, so its reuse is
+            // unknown and Stage follows its score.
+            (stall(0.3), 20_000, (19_000, 2_000), 6, "strong"),
+            // The tenth call came from a model that the route no longer has.
+            (stall(0.3), 20_000, (19_000, 2_000), 10, "strong"),
+            // A move to the capable model would save 85% of the prompt. The score
+            // keeps the agent, and a score is not a default, so it stands.
+            (write, 20_000, (2_000, 19_000), 9, "weak"),
+        ] {
+            let mut classifier =
+                StageClassifier::new(PickerMode::EfficientFirst, 0.5).with_capable_hold_turns(0);
+            classifier.cache_aware = true;
+            let mut state = state_with(signal);
+            state.session = Some(session(prompt, reads, calls));
             let (choices, _) = classifier.score(&mut state, &mut request, &driver).await?;
-            assert_eq!(choices.argmax(false)?.unwrap().target.as_str(), "strong");
+            let target = choices.argmax(false)?.unwrap().target;
+            assert_eq!(target.as_str(), expected, "{reads:?} {calls}");
         }
         Ok(())
     }

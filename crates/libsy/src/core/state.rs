@@ -29,7 +29,7 @@ pub struct State {
     /// so routers must treat absence as "no signal yet".
     #[serde(skip)]
     pub tool_signals: Option<ToolSignals>,
-    /// Completed solver calls and pricing for this session.
+    /// Completed solver calls of this session.
     #[serde(skip)]
     pub session: Option<switchyard_costs::session::SessionState>,
     /// Per-model prompts for this routing outcome, cleared after routing.

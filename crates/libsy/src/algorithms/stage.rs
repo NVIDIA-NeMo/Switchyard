@@ -24,6 +24,7 @@ use super::util::stage::{
     DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, Tier, fall_open_tier,
     record_routing_decision,
 };
+use super::util::stage_cache;
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
 use crate::core::algorithm::{Algorithm, Driver};
 use crate::core::classifier::{Classification, Classifier, Score};
@@ -77,6 +78,8 @@ struct SourceStamp {
     source: DecisionSource,
     judge: Option<switchyard_protocol::ModelId>,
     skip_user_turn: bool,
+    /// Whether the pick of `inner` goes through the prefill check in `stage_cache`.
+    cache_aware: bool,
 }
 
 #[async_trait]
@@ -95,13 +98,27 @@ impl Classifier for SourceStamp {
             .as_ref()
             .map(|judge| driver.for_judge(judge.clone()));
         let driver = scoped.as_ref().unwrap_or(driver);
-        let (classification, served) = self.inner.score(state, request, driver).await?;
+        let (mut classification, served) = self.inner.score(state, request, driver).await?;
         // An abstaining classifier passes the turn on, so it is not its to claim.
-        if let Some(winner) = classification.argmax(false)? {
-            record_routing_decision(self.source, driver.provider_model(&winner.target));
-            driver.set_evidence_if_empty(serde_json::json!({
-                "source": self.source.as_str(),
-            }));
+        if let Some(mut winner) = classification.argmax(false)? {
+            let mut source = self.source;
+            driver.set_evidence_if_empty(serde_json::json!({ "source": source.as_str() }));
+            // A response that the classifier has already served stays with its model.
+            if self.cache_aware
+                && served.is_none()
+                && let Some(checked) =
+                    stage_cache::check(state, request, driver, &winner.target, source)
+            {
+                driver.add_evidence("cache", checked.evidence);
+                if let Some((category, target, changed)) = checked.change {
+                    source = changed;
+                    driver.add_evidence("source", source.as_str().into());
+                    winner.target = target.clone();
+                    winner.category = Some(category);
+                    classification = Classification::Scores(vec![winner.clone()]);
+                }
+            }
+            record_routing_decision(source, driver.provider_model(&winner.target));
         }
         Ok((classification, served))
     }
@@ -157,8 +174,11 @@ pub struct StageRouterConfig {
     pub mode: PickerMode,
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
     pub confidence_threshold: f64,
-    /// Maximum discount applied to a switch score when staying saves input cost, in `[0, 1]`.
-    pub cache_weight: f64,
+    /// Checks each pick that is not a hard override or a hold against the prefill
+    /// of the agent's next call on both models, as `util/stage_cache.rs` describes.
+    /// Stage then keeps the agent when a move adds too much prefill, and moves the
+    /// agent off a default pick when the move saves enough. Defaults to `false`.
+    pub cache_aware: bool,
     /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
     pub capable_first_threshold: f64,
     /// Trailing tool results the signals are computed over. `None` uses
@@ -195,7 +215,7 @@ impl StageRouterConfig {
             mode,
             tier_targets: None,
             confidence_threshold,
-            cache_weight: 0.0,
+            cache_aware: false,
             capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
@@ -228,7 +248,7 @@ impl StageRouter {
     /// turn, so `classify_trigger` and `message_hash_fallback` would do nothing.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
         Ok(Self {
-            cache_aware: config.cache_weight > 0.0,
+            cache_aware: config.cache_aware,
             route: build_stage_route(config, false)?,
         })
     }
@@ -244,7 +264,7 @@ impl Algorithm for StageRouter {
         self.cache_aware
     }
 
-    async fn observe_call(&self, session_id: &str, call: &switchyard_costs::session::SessionCall) {
+    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
         self.route.record_call(session_id, call).await;
     }
 
@@ -276,7 +296,6 @@ pub(crate) fn build_stage_route(
     }
     for (name, threshold) in [
         ("confidence_threshold", config.confidence_threshold),
-        ("cache_weight", config.cache_weight),
         ("capable_first_threshold", config.capable_first_threshold),
     ] {
         if !(0.0..=1.0).contains(&threshold) {
@@ -307,9 +326,7 @@ pub(crate) fn build_stage_route(
         .with_capable_first_threshold(config.capable_first_threshold)
         .with_compaction_override(config.compaction_override)
         .with_capable_hold_turns(config.capable_hold_turns);
-    if config.cache_weight > 0.0 {
-        classifier = classifier.with_cache_weight(config.cache_weight)?;
-    }
+    classifier.cache_aware = config.cache_aware;
     classifier.reset_on_user_turn = reset_on_user_turn;
     classifier.tier_targets = config.tier_targets;
     if let Some(turns) = config.efficient_hold_turns {
@@ -335,6 +352,7 @@ pub(crate) fn build_stage_route(
             source: DecisionSource::LlmClassifier,
             judge: fallback.target,
             skip_user_turn: reset_on_user_turn,
+            cache_aware: config.cache_aware,
         }));
     }
     // Nothing behind this, so no turn is left unrouted.
@@ -343,6 +361,7 @@ pub(crate) fn build_stage_route(
         source: DecisionSource::FallOpen,
         judge: None,
         skip_user_turn: false,
+        cache_aware: config.cache_aware,
     }));
     if config.capable_system_prompt.is_some() || config.efficient_system_prompt.is_some() {
         router = router.with_processor(Arc::new(TierPromptProcessor {
@@ -411,6 +430,7 @@ mod tests {
             source: DecisionSource::LlmClassifier,
             judge: None,
             skip_user_turn: false,
+            cache_aware: false,
         };
         let (driver, mut rx) = Driver::new("test", Arc::new(crate::RuntimeModels::default()));
         stamp
@@ -469,63 +489,100 @@ mod tests {
         .into()
     }
 
-    fn cache_call(
-        model: &str,
-        usage: Option<switchyard_protocol::Usage>,
-    ) -> switchyard_costs::session::SessionCall {
-        switchyard_costs::session::SessionCall::new(
+    /// A completed call as the host reports it. Each has a prompt of 80,000 bytes
+    /// and 20,000 tokens, and the model read `read` of them from its cache. The
+    /// provider model IDs differ from the target names.
+    fn cache_call(target: &str, read: u64) -> switchyard_costs::session::SessionCall {
+        let model = if target == "weak" { "cold" } else { "warm" };
+        let mut call = switchyard_costs::session::SessionCall::new(
             switchyard_observability::ModelCallObservation {
                 selected_model: model.into(),
                 is_success: true,
                 duration: std::time::Duration::ZERO,
-                usage,
+                usage: Some(switchyard_protocol::Usage {
+                    input_tokens: Some(20_000 - read),
+                    output_tokens: Some(500),
+                    cache: switchyard_protocol::Usage::cache_details(Some(read), None),
+                    ..Default::default()
+                }),
             },
-        )
+        );
+        call.request_metadata = Some(switchyard_protocol::Metadata::default());
+        call.response_metadata = Some(switchyard_protocol::Metadata {
+            served_model: Some(target.into()),
+            ..Default::default()
+        });
+        // Every recorded prompt has the size of the request that the test routes.
+        let bytes = switchyard_costs::session::prompt_bytes(&turn_request(false).llm_request);
+        call.record_sent_request(bytes, None);
+        call
     }
 
     #[tokio::test]
-    async fn cache_feedback_uses_the_served_model_and_session() -> Result<()> {
-        let mut config = config();
-        config.cache_weight = 1.0;
-        config.capable_hold_turns = 0;
-        let router = Arc::new(StageRouter::new(config)?);
-        let recorder = Arc::new(Recorder::default());
-        let models = crate::RuntimeModels::new(runtime_models()).with_provider_models(
+    async fn a_pick_follows_the_prefill_of_the_next_call() -> Result<()> {
+        // `stayer` serves the agent and read `stayed` of 20,000 prompt tokens each
+        // time it kept the agent. Each return to `visitor` read `returned`.
+        let history = |stayer: &'static str, stayed, visitor: &'static str, returned| {
+            let (stay, visit) = ((stayer, stayed), (visitor, returned));
             [
-                ("weak".into(), "cold".into()),
-                ("strong".into(), "warm".into()),
+                (visitor, 0),
+                (stayer, 0),
+                stay,
+                visit,
+                stay,
+                stay,
+                visit,
+                stay,
             ]
-            .into(),
-        );
-        let prices = switchyard_costs::Pricing::parse(br#"{"prices":[{"models":["cold","warm"],"input":10,"cache_read":0,"cache_write":10,"output":10}]}"#).unwrap();
-        models.set_pricing(Arc::new(prices));
-        let run = |request| {
-            test_drive_with_models(router.clone(), request, models.clone(), recorder.serve())
         };
-        assert!(router.tracks_calls(&production_request()));
-        for (model, cached) in [("cold", 0), ("warm", 90)] {
-            assert_eq!(run(production_request()).await?.0.as_str(), "weak");
-            let usage = switchyard_protocol::Usage {
-                input_tokens: Some(100 - cached),
-                cache: switchyard_protocol::Usage::cache_details(Some(cached), None),
-                ..Default::default()
+        for (judge, calls, expected) in [
+            // The default pick, weak, would move the agent off strong and add 85% of
+            // the prompt as prefill, so the agent stays.
+            (None, history("strong", 19_000, "weak", 2_000), "strong"),
+            // The default pick keeps the agent on weak. A move to strong saves 2,001
+            // of 20,000 tokens, so the agent moves.
+            (None, history("weak", 16_999, "strong", 19_000), "strong"),
+            // A move that saves exactly a tenth leaves the default pick alone.
+            (None, history("weak", 17_000, "strong", 19_000), "weak"),
+            // A judge's pick of weak is not a default, so it stands whatever a move saves.
+            (Some(1.0), history("weak", 2_000, "strong", 19_000), "weak"),
+            // A judge's pick of strong would move the agent off weak and add 85%, so
+            // the agent stays.
+            (Some(0.0), history("weak", 19_000, "strong", 2_000), "weak"),
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let mut config =
+                judge.map_or_else(config, |p_solve| config_with_judge(&recorder, p_solve));
+            config.cache_aware = true;
+            config.capable_hold_turns = 0;
+            let router = Arc::new(StageRouter::new(config)?);
+            let models = crate::RuntimeModels::new(runtime_models()).with_provider_models(
+                [
+                    ("weak".into(), "cold".into()),
+                    ("strong".into(), "warm".into()),
+                ]
+                .into(),
+            );
+            // A clean tool result gives no signal, so the judge or the default decides.
+            let run = |session: &str, agent: Option<&str>| {
+                let mut request = turn_request(false);
+                let metadata = request.metadata.as_mut().unwrap();
+                metadata.session_id = Some(session.into());
+                metadata.agent_id = agent.map(Into::into);
+                test_drive_with_models(router.clone(), request, models.clone(), recorder.serve())
             };
-            router
-                .observe_call("session-1", &cache_call(model, Some(usage)))
-                .await;
+            assert!(router.tracks_calls(&turn_request(false)));
+            // The first request opens the session and has no history to check.
+            let unchecked = run("s", None).await?.0;
+            // The host reports the agent's calls.
+            for (target, read) in calls {
+                router.observe_call("s", cache_call(target, read)).await;
+            }
+            assert_eq!(run("s", None).await?.0.as_str(), expected, "{judge:?}");
+            // Another agent in the same session and another session have no history.
+            assert_eq!(run("s", Some("child")).await?.0, unchecked);
+            assert_eq!(run("other", None).await?.0, unchecked);
         }
-        // The host reported a fallback to warm, though Stage had selected cold.
-        assert_eq!(run(production_request()).await?.0.as_str(), "strong");
-        let mut other = production_request();
-        other.metadata.as_mut().unwrap().session_id = Some("other".into());
-        assert_eq!(run(other).await?.0.as_str(), "weak");
-        let mut child = production_request();
-        child.metadata.as_mut().unwrap().agent_id = Some("child".into());
-        assert_eq!(run(child).await?.0.as_str(), "weak");
-        router
-            .observe_call("session-1", &cache_call("warm", None))
-            .await;
-        assert_eq!(run(production_request()).await?.0.as_str(), "weak");
         Ok(())
     }
 

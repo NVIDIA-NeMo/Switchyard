@@ -479,7 +479,7 @@ the signals work and for tuning.
 | `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. `efficient_first_threshold` is accepted as an alias. |
 | `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
-| `cache_weight` | No | `0.0` | On a scored switch, subtract this weight times the estimated fraction of input cost saved by staying. Range `[0, 1]`. Stage uses input and cached token counts from up to eight recent answers per model and agent. For the current model, it prefers consecutive-call observations once two are available. Missing usage or prices leave the decision unchanged. Overrides and holds take precedence. |
+| `cache_aware` | No | `false` | Checks each pick that is not a hard override or a hold against the prefill of the agent's next call: Stage keeps the agent when a move adds more than 10% of the destination's prompt as uncached tokens, and moves the agent off a default pick when the move saves more than 10%. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches). |
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `compaction_override` | No | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
@@ -599,6 +599,7 @@ confidence threshold. Tool signals still drive escalation and recovery. See
 | `stage.efficient_target` | Yes | — | Efficient tier. |
 | `stage.efficient_first_threshold` | No | `0.4` | Signal confidence required after an Efficient classification. In `[0, 1]`. Also accepts `confidence_threshold`. |
 | `stage.capable_first_threshold` | No | `0.0` | Signal confidence required after a Capable classification. In `[0, 1]`. |
+| `stage.cache_aware` | No | `false` | Same prefill check as `stage_router`. Can also be set per `efficient` or `capable` profile. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches). |
 | `stage.recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `stage.compaction_override` | No | `true` | Same compaction override as `stage_router`. Can also be set per `efficient` or `capable` profile. |
 | `stage.capable_hold_turns` | No | CF: `0`, EF: `2` | Same capable hold as `stage_router`: `0` disables; `-1` pins after a switch. |

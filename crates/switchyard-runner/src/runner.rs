@@ -114,13 +114,6 @@ impl Runner {
             .map(|(_, route)| route)
     }
 
-    /// Shares one deployment price catalog across all routes.
-    pub fn set_pricing(&self, pricing: Arc<switchyard_costs::Pricing>) {
-        for (_, route) in &self.routes {
-            route.set_pricing(Arc::clone(&pricing));
-        }
-    }
-
     /// Iterates over configured routes in caller-provided order.
     pub fn models(&self) -> impl Iterator<Item = ModelInfo<'_>> {
         self.routes.iter().map(|(id, route)| ModelInfo {
