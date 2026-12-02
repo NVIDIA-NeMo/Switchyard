@@ -64,7 +64,7 @@ pub const DEFAULT_LISTEN_BACKLOG: u32 = 65_535;
 /// Default time allowed for active requests to finish during shutdown.
 pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum buffered JSON request size accepted by the LLM endpoints.
+/// Default maximum buffered JSON request size accepted by the LLM endpoints.
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 const HEADER_SELECTED_MODEL: &str = "x-model-router-selected-model";
@@ -197,6 +197,7 @@ pub struct ServerState {
     routing_log: Option<SharedRoutingLog>,
     track_cache_eligibility: bool,
     model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+    max_request_body_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -273,7 +274,19 @@ impl ServerState {
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
             model_catalog: Arc::default(),
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
         })
+    }
+
+    /// Sets the maximum buffered JSON request size, including encoded media.
+    pub fn with_max_request_body_bytes(mut self, max_bytes: usize) -> ServerResult<Self> {
+        if max_bytes == 0 {
+            return Err(ServerError::new(
+                "max_request_body_bytes must be greater than zero",
+            ));
+        }
+        self.max_request_body_bytes = max_bytes;
+        Ok(self)
     }
 
     /// Enables durable per-request routing records at `path`.
@@ -608,7 +621,7 @@ fn primary_llm_routes() -> Router<ServerState> {
 // Applies the serving limits and request timing shared by both public router constructors.
 fn finish_router(router: Router<ServerState>, state: ServerState) -> Router {
     router
-        .layer(DefaultBodyLimit::max(DEFAULT_MAX_REQUEST_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(state.max_request_body_bytes))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             redaction::redact_response,
@@ -1369,10 +1382,11 @@ fn sanitize_routing_header_value(value: &str) -> Option<String> {
 }
 
 fn algorithm_error(error: LibsyError) -> Response {
-    let LibsyError::ClientCall { source, .. } = &error else {
-        return server_error(error.to_string());
-    };
-    client_error(source)
+    match &error {
+        LibsyError::InvalidRequest { message } => invalid_request_error(message),
+        LibsyError::ClientCall { source, .. } => client_error(source),
+        _ => server_error(error.to_string()),
+    }
 }
 
 fn runner_error(error: RunnerError) -> Response {
@@ -1398,24 +1412,26 @@ fn client_error(error: &LlmClientError) -> Response {
             "response_state_conflict",
         ),
         LlmClientError::InvalidRequest { message }
-        | LlmClientError::RequestTranslation(message) => error_response(
-            StatusCode::BAD_REQUEST,
-            message,
-            "invalid_request_error",
-            "invalid_request_error",
-        ),
+        | LlmClientError::RequestTranslation(message) => invalid_request_error(message),
         LlmClientError::Configuration { message } => error_response(
             StatusCode::BAD_GATEWAY,
             message,
             "upstream_error",
             "upstream_configuration_error",
         ),
-        LlmClientError::ContextWindowExceeded { message, .. } => error_response(
-            StatusCode::BAD_REQUEST,
-            message,
-            "invalid_request_error",
-            "context_length_exceeded",
-        ),
+        LlmClientError::ContextWindowExceeded { message, .. } => {
+            let mut response = error_response(
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                "context_length_exceeded",
+            );
+            // The provider's message can quote request content; log only the error class.
+            response
+                .extensions_mut()
+                .insert(RequestLogError("context_length_exceeded".to_string()));
+            response
+        }
         LlmClientError::TemporarilyUnavailable => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             error.to_string(),
@@ -1565,6 +1581,15 @@ fn server_error(message: impl Into<String>) -> Response {
 
 fn invalid_body_error(status: StatusCode, message: impl Into<String>) -> Response {
     error_response(status, message, "invalid_request_error", "invalid_body")
+}
+
+fn invalid_request_error(message: impl Into<String>) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        message,
+        "invalid_request_error",
+        "invalid_request_error",
+    )
 }
 
 fn error_response(
@@ -2339,35 +2364,47 @@ target = "judge"
     // The provider's message can quote request content, so the request log
     // records only the error class while the client still sees the message.
     #[test]
-    fn upstream_error_redacts_request_log_error() {
+    fn provider_error_redacts_request_log_error() {
         const LEAKED: &str = "SECRET-quoted-request-content";
-        let error = LlmClientError::UpstreamHttp {
-            status: StatusCode::BAD_GATEWAY,
-            body: format!(
-                r#"{{"error":{{"message":"validation failed: {LEAKED}","code":"invalid_request_{LEAKED}"}}}}"#
+        for (error, log_class, api_code) in [
+            (
+                LlmClientError::UpstreamHttp {
+                    status: StatusCode::BAD_GATEWAY,
+                    body: format!(
+                        r#"{{"error":{{"message":"validation failed: {LEAKED}","code":"invalid_request_{LEAKED}"}}}}"#
+                    ),
+                    headers: Box::default(),
+                },
+                "upstream_error",
+                format!("invalid_request_{LEAKED}"),
             ),
-            headers: Box::default(),
-        };
-        for wire_format in [
-            WireFormat::OpenAiChat,
-            WireFormat::OpenAiResponses,
-            WireFormat::AnthropicMessages,
+            (
+                LlmClientError::ContextWindowExceeded {
+                    model: ModelId::from("strong"),
+                    message: format!("prompt too long: {LEAKED}"),
+                },
+                "context_length_exceeded",
+                "context_length_exceeded".to_string(),
+            ),
         ] {
-            let response = render_error_response(client_error(&error), wire_format);
-            let events = captured_events(|| request_log_context().emit(&response));
-            assert_eq!(events.len(), 1);
-            assert!(!events[0].message.contains(LEAKED), "{}", events[0].message);
-            assert!(
-                events[0].message.contains("upstream_error"),
-                "{}",
-                events[0].message
-            );
-            let api_error = response
-                .extensions()
-                .get::<ApiError>()
-                .expect("ApiError extension");
-            assert!(api_error.message.contains(LEAKED), "{}", api_error.message);
-            assert_eq!(api_error.code, format!("invalid_request_{LEAKED}"));
+            for wire_format in [
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                WireFormat::AnthropicMessages,
+            ] {
+                let response = render_error_response(client_error(&error), wire_format);
+                let events = captured_events(|| request_log_context().emit(&response));
+                assert_eq!(events.len(), 1);
+                let log = &events[0].message;
+                assert!(!log.contains(LEAKED), "{log}");
+                assert!(log.contains(log_class), "{log}");
+                let api_error = response
+                    .extensions()
+                    .get::<ApiError>()
+                    .expect("ApiError extension");
+                assert!(api_error.message.contains(LEAKED), "{}", api_error.message);
+                assert_eq!(api_error.code, api_code);
+            }
         }
     }
 

@@ -15,8 +15,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use switchyard_llm_client::{
-    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
-    OpenAiDecisionClient, ReasoningFormat, ResponsesReasoningPolicy, SystemOneClient,
+    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, MediaConfig,
+    ModelConfig, OpenAiDecisionClient, ReasoningFormat, ResponsesReasoningPolicy, SystemOneClient,
     TranslatingLlmClient,
 };
 use switchyard_protocol::{
@@ -1161,6 +1161,9 @@ impl DeploymentConfig {
             )
             .with_responses_reasoning(client_config.responses_reasoning.unwrap_or_default())
             .with_provider_model(target.id.clone());
+            if let Some(media) = &target.media {
+                model_config = model_config.with_media(media.clone());
+            }
             if let Some(reasoning_format) = target.reasoning_format {
                 model_config = model_config.with_reasoning_format(reasoning_format);
             }
@@ -1582,6 +1585,8 @@ struct TargetConfig {
     system_prompt: Option<String>,
     /// Reasoning effort forced on every request to this target, replacing the caller's value.
     reasoning_effort: Option<String>,
+    /// Media preparation for every outgoing call to this target.
+    media: Option<MediaConfig>,
     /// Chat field the target expects assistant reasoning under: `openai` for `reasoning`,
     /// `deepseek` for `reasoning_content`. Only valid on `openai_chat` clients.
     reasoning_format: Option<ReasoningFormat>,
@@ -2607,6 +2612,21 @@ task_typing = false
         Ok(())
     }
 
+    /// Reject an invalid image budget or a mode that never consumes it.
+    #[test]
+    fn rejects_invalid_judge_image_limits() {
+        let negative = VALID_CONFIG.replace(
+            "base_threshold = 0.5",
+            "base_threshold = 0.5\njudge_max_images = -1",
+        );
+        assert!(Runner::from_toml(&negative).is_err());
+        let escalation = VALID_CONFIG.replace(
+            "base_threshold = 0.5",
+            "mode = \"escalation\"\nescalation = { confirmations = 1 }\njudge_max_images = 1",
+        );
+        assert!(error_message(&escalation).contains("mode escalation cannot use judge_max_images"));
+    }
+
     fn with_subagent_llm_classifier(config: &str, route: &str, extra: &str) -> String {
         let mut configured = config.to_string();
         configured.push_str(&format!("\n[routes.{route}.subagents]\n"));
@@ -3083,6 +3103,35 @@ classify_trigger"#,
             error_message(&minimal)
         );
         Ok(())
+    }
+
+    #[test]
+    fn target_media_config_is_validated_per_target() {
+        let target = "[targets.strong]\nid = \"strong/model\"\nllm_client = \"responses\"";
+        let valid = VALID_CONFIG.replace(target, &format!("{target}\nmedia = {{ video = \"frames\", video_max_frames = 2, frame_max_edge = 384 }}"));
+        let result = runner_from_toml(&valid);
+        if !cfg!(feature = "media") {
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("require the `media` Cargo feature")
+            );
+            return;
+        }
+        result.unwrap();
+        let error = error_message(&valid.replace("video_max_frames = 2", "video_max_frames = 0"));
+        assert!(error.contains("target strong"));
+        assert!(error.contains("invalid media limits"));
+        assert!(
+            error_message(&valid.replace("video = \"frames\"", "video = \"video_url\""))
+                .contains("require an openai_chat")
+        );
+        let distinct = format!(
+            "{valid}\n[targets.duplicate]\nid = \"strong/model\"\nllm_client = \"responses\"\nmedia = {{ video = \"frames\", video_max_frames = 1 }}\n"
+        );
+        assert!(runner_from_toml(&distinct).is_ok());
     }
 
     #[test]

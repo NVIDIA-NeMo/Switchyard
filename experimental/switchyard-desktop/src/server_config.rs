@@ -918,6 +918,19 @@ fn choose_target<'a>(
     if doc.get("targets").is_none() {
         doc["targets"] = Item::Table(Table::new());
     }
+    let is_chat = doc
+        .get("llm_clients")
+        .and_then(|clients| clients.get(&choice.client))
+        .and_then(|client| client.get("format"))
+        .and_then(Item::as_str)
+        == Some("openai_chat");
+    let retarget = |target: &mut dyn TableLike| {
+        set_value(target, "id", Value::from(choice.model.as_str()));
+        set_value(target, "llm_client", Value::from(choice.client.as_str()));
+        if !is_chat {
+            target.remove("reasoning_format");
+        }
+    };
     let targets = doc
         .get_mut("targets")
         .and_then(Item::as_table_like_mut)
@@ -937,7 +950,7 @@ fn choose_target<'a>(
             model: text(target, "id")?.to_string(),
         })
     });
-    if let Some(name) = reusable(&*targets, current, choice).map(str::to_string) {
+    if let Some(name) = reusable(&*targets, current, choice, is_chat).map(str::to_string) {
         if let Some(routes) = users.get_mut(name.as_str()) {
             routes.push(route);
         }
@@ -947,8 +960,7 @@ fn choose_target<'a>(
         && users.get(name).is_some_and(|routes| routes.len() == 1)
         && let Some(target) = targets.get_mut(name).and_then(Item::as_table_like_mut)
     {
-        set_value(target, "id", Value::from(choice.model.as_str()));
-        set_value(target, "llm_client", Value::from(choice.client.as_str()));
+        retarget(target);
         return Ok((name.to_string(), old));
     }
 
@@ -963,12 +975,7 @@ fn choose_target<'a>(
             table.insert(key, item);
         }
     }
-    set_value(&mut table, "id", Value::from(choice.model.as_str()));
-    set_value(
-        &mut table,
-        "llm_client",
-        Value::from(choice.client.as_str()),
-    );
+    retarget(&mut table);
     let base = format!("{route}_{}", role.label.to_lowercase().replace(' ', "_"));
     let mut name = base.clone();
     let mut suffix = 1;
@@ -1012,6 +1019,7 @@ fn kept_settings_note(
         .as_table_like()?;
     let kept: Vec<String> = REQUEST_SETTINGS
         .iter()
+        .chain([&"reasoning_format"])
         .filter_map(|key| Some(format!("{key} = {}", setting(target, key)?)))
         .collect();
     Some(if kept.is_empty() {
@@ -1050,9 +1058,11 @@ fn reusable<'t>(
     targets: &'t dyn TableLike,
     current: Option<&dyn TableLike>,
     choice: &Choice,
+    is_chat: bool,
 ) -> Option<&'t str> {
     let same = |target: &dyn TableLike, keys: &[&str]| {
         keys.iter()
+            .filter(|key| is_chat || **key != "reasoning_format")
             .all(|key| setting(target, key) == current.and_then(|current| setting(current, key)))
     };
     let candidates: Vec<(&str, &dyn TableLike)> = targets
@@ -1367,6 +1377,69 @@ target = "old"
             .expect("edit");
         let doc: DocumentMut = edited.text.parse().unwrap();
         assert_eq!(doc["routes"]["main"]["target"].as_str(), Some("deepseek"));
+    }
+
+    #[test]
+    fn moving_a_target_keeps_reasoning_format_only_for_chat() {
+        for (format, shared) in [
+            ("anthropic_messages", false),
+            ("openai_responses", true),
+            ("openai_chat", false),
+        ] {
+            let mut source = format!(
+                r#"
+schema_version = 1
+[llm_clients.old]
+format = "openai_chat"
+base_url = "https://example.test/v1"
+[llm_clients.new]
+format = "{format}"
+base_url = "https://example.test/v1"
+[targets.original]
+id = "old-model"
+llm_client = "old"
+reasoning_format = "deepseek"
+[routes.main]
+id = "main"
+type = "passthrough"
+target = "original"
+"#
+            );
+            if shared {
+                source.push_str(
+                    "\n[routes.other]\nid = 'other'\ntype = 'passthrough'\ntarget = 'original'\n",
+                );
+            }
+            let config = ServerConfig::parse(&source).expect("config");
+            let choice = Choice {
+                client: "new".into(),
+                model: "new-model".into(),
+            };
+            let edited = config
+                .edit("main", config.algorithm("main").unwrap(), &[choice])
+                .expect("edit");
+            let doc: DocumentMut = edited.text.parse().unwrap();
+            let name = doc["routes"]["main"]["target"].as_str().unwrap();
+            let target = doc["targets"][name].as_table_like().unwrap();
+            let retained = text(target, "reasoning_format");
+            if format == "openai_chat" {
+                assert_eq!(retained, Some("deepseek"));
+                assert!(
+                    edited
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("reasoning_format"))
+                );
+            } else {
+                assert_eq!(retained, None);
+            }
+            if shared {
+                assert_eq!(
+                    doc["targets"]["original"]["reasoning_format"].as_str(),
+                    Some("deepseek")
+                );
+            }
+        }
     }
 
     // `[routes.name]` headers leave `[routes]` implicit. Deleting the last route must still
