@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Format-neutral events and activity categories extracted from Codex and Claude JSONL.
+//! Trajectory events and activity categories for logs and observed traffic.
 //!
 //! Records retain source order. Usage events contain newly observed tokens, so
 //! repeated cumulative usage reports do not count the same tokens twice.
@@ -138,7 +138,7 @@ pub struct Event {
 }
 
 impl Event {
-    fn new(kind: EventKind, turn: &str, timestamp: &str) -> Self {
+    pub(crate) fn new(kind: EventKind, turn: &str, timestamp: &str) -> Self {
         Self {
             kind,
             turn_id: turn.into(),
@@ -152,7 +152,7 @@ impl Event {
         }
     }
 
-    fn text(kind: EventKind, turn: &str, timestamp: &str, text: &str) -> Self {
+    pub(crate) fn text(kind: EventKind, turn: &str, timestamp: &str, text: &str) -> Self {
         Self {
             text: text.into(),
             ..Self::new(kind, turn, timestamp)
@@ -291,34 +291,122 @@ pub fn codex_tool(payload: &Value, cwd: &str) -> ToolCall {
                 .or_else(|| payload.get("arguments"))
                 .cloned()
                 .unwrap_or(Value::String(String::new()));
-            tool.description = patch_label(patch.as_str().unwrap_or(""));
-            tool.category = Some(ArtifactEditing);
-            tool.name = name.into();
-            tool.inputs.insert("patch".into(), patch);
+            tool = patch_tool(patch, cwd);
         }
-        _ if !name.is_empty() => {
-            tool.description = name.into();
-            tool.name = name.into();
-            tool.inputs = arguments(payload);
-            tool.category = Some(match name {
-                "update_plan" | "write_stdin" => Orchestration,
-                _ => UnclassifiedTool,
-            });
-            if name == "exec_command" {
-                tool.command = tool
-                    .inputs
-                    .get("cmd")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| Command::Text(s.into()));
-            }
-        }
+        _ if !name.is_empty() => tool = function_tool(name, arguments(payload), cwd),
         _ if !kind.is_empty() && !matches!(kind, "function_call" | "custom_tool_call") => {
             tool.description = kind.strip_suffix("_call").unwrap_or(kind).into()
         }
         _ => {}
     }
     tool
+}
+
+fn patch_tool(patch: Value, cwd: &str) -> ToolCall {
+    ToolCall {
+        description: patch_label(patch.as_str().unwrap_or("")),
+        category: Some(Category::ArtifactEditing),
+        command: None,
+        name: "apply_patch".into(),
+        inputs: Map::from_iter([("patch".into(), patch)]),
+        cwd: cwd.into(),
+    }
+}
+
+fn function_tool(name: &str, inputs: Map<String, Value>, cwd: &str) -> ToolCall {
+    ToolCall {
+        description: name.into(),
+        category: Some(match name {
+            "update_plan" | "write_stdin" => Category::Orchestration,
+            _ => Category::UnclassifiedTool,
+        }),
+        command: if name == "exec_command" {
+            inputs
+                .get("cmd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| Command::Text(s.into()))
+        } else {
+            None
+        },
+        name: name.into(),
+        inputs,
+        cwd: cwd.into(),
+    }
+}
+
+/// Adapt normalized tool inputs to the shared activity classifier.
+pub(crate) fn ir_tool(
+    call: &switchyard_protocol::ToolCall,
+    request: &switchyard_protocol::LlmRequest,
+) -> ToolCall {
+    use switchyard_protocol::codex_namespaces::{split_qualified_name, tool_namespaces};
+    let name = tool_namespaces(&request.extensions)
+        .and_then(|namespaces| split_qualified_name(namespaces, &call.name))
+        .map(|(name, _)| name)
+        .unwrap_or(&call.name);
+    let mut tool = match name {
+        "apply_patch" => patch_tool(
+            call.arguments
+                .get("input")
+                .cloned()
+                .unwrap_or_else(|| call.arguments.clone()),
+            "",
+        ),
+        "exec_command" | "update_plan" | "write_stdin" => {
+            function_tool(name, object(&call.arguments), "")
+        }
+        _ => claude_tool_fields(name, object(&call.arguments), ""),
+    };
+    tool.name.clone_from(&call.name);
+    tool
+}
+
+pub(crate) fn ir_text(blocks: &[switchyard_protocol::ContentBlock]) -> Option<String> {
+    use switchyard_protocol::ContentBlock;
+    let parts: Vec<_> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } | ContentBlock::Refusal { text } => Some(text.as_str()),
+            ContentBlock::Image { .. } => Some("[image]"),
+            ContentBlock::Audio { .. } => Some("[audio]"),
+            ContentBlock::Video { .. } => Some("[video]"),
+            ContentBlock::File { .. } => Some("[file]"),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+pub(crate) fn ir_result(result: &switchyard_protocol::ToolResult, turn: &str) -> Event {
+    let text = ir_text(&result.content).unwrap_or_default();
+    let session_id = result
+        .is_error
+        .is_none()
+        .then(|| running_session(&text))
+        .flatten();
+    let parsed = match result.is_error {
+        Some(false) => ToolResult("Success".into(), text),
+        Some(true) => {
+            let (header, body) = text.split_once('\n').unwrap_or((&text, ""));
+            if let Some(code) = exit_code(header, &["Exit code "]) {
+                ToolResult(format!("Failure, exit code {code}"), body.into())
+            } else {
+                let mut parsed = text_result(&text);
+                if !parsed.0.starts_with("Failure") {
+                    parsed.0 = "Failure".into();
+                }
+                parsed
+            }
+        }
+        None => text_result(&text),
+    };
+    Event {
+        call_id: Some(result.tool_call_id.clone()),
+        result: Some(parsed),
+        session_id,
+        ..Event::new(EventKind::Result, turn, "")
+    }
 }
 
 fn web_label(action: &Value) -> String {
@@ -497,10 +585,13 @@ fn python_json(value: &Value) -> String {
 
 /// Remove Codex execution headers and retain the reported result status.
 pub fn tool_result(output: &Value) -> ToolResult {
-    let text = output
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| python_json(output));
+    match output.as_str() {
+        Some(text) => text_result(text),
+        None => text_result(&python_json(output)),
+    }
+}
+
+fn text_result(text: &str) -> ToolResult {
     let mut status = "Unknown".to_owned();
     let mut body_start = 0;
     for line in text.split('\n') {
@@ -531,7 +622,7 @@ pub fn tool_result(output: &Value) -> ToolResult {
         }
         body_start += line.len() + 1;
     }
-    if body_start == 0 && shell::regex!(r"^\S+ (?:verification )?failed:").is_match(&text) {
+    if body_start == 0 && shell::regex!(r"^\S+ (?:verification )?failed:").is_match(text) {
         status = "Failure".into();
     }
     ToolResult(status, text[body_start.min(text.len())..].into())
@@ -665,9 +756,15 @@ pub fn claude_content(content: &Value) -> String {
 
 /// Normalize a Claude tool's inputs and native activity category.
 pub fn claude_tool(block: &Value, cwd: &str) -> ToolCall {
+    claude_tool_fields(
+        nonempty(block, "name").unwrap_or("unknown"),
+        object(&block["input"]),
+        cwd,
+    )
+}
+
+fn claude_tool_fields(name: &str, inputs: Map<String, Value>, cwd: &str) -> ToolCall {
     use Category::*;
-    let name = nonempty(block, "name").unwrap_or("unknown");
-    let inputs = object(&block["input"]);
     let category = match name {
         "Read" | "Grep" | "Glob" => Exploration,
         "Write" | "Edit" | "MultiEdit" => ArtifactEditing,

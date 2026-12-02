@@ -4,13 +4,19 @@
 //! Cost queries over a host-owned session history.
 
 mod prediction;
+mod trajectory;
 
 use std::{fmt, ops::RangeInclusive};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
-pub use switchyard_observability::ModelCallObservation;
-pub use switchyard_protocol::{InputCacheUsage, Metadata, ModelId, ToolCall, Usage};
+pub use switchyard_observability::{ModelCallObservation, ObservedCall};
+pub use switchyard_protocol::{
+    AggLlmResponse, InputCacheUsage, LlmRequest, Metadata, ModelId, ToolCall, Usage,
+};
+pub use trajectory::{CallAnnotations, ToolActivity};
+
+use trajectory::TrajectoryHistory;
 
 /// A completed harness call and the evidence retained for it.
 pub struct SessionCall {
@@ -20,32 +26,74 @@ pub struct SessionCall {
     pub request_metadata: Option<Metadata>,
     /// Metadata from the response, when available.
     pub response_metadata: Option<Metadata>,
-    /// Final outcome, including terminal usage and elapsed time when available.
-    pub outcome: ModelCallObservation,
-    /// Tool calls issued by the response. An empty list means zero observed.
-    pub response_tool_calls: Option<Vec<ToolCall>>,
+    /// Finalized outcome and the request and response IR supplied by the host.
+    pub observed: ObservedCall,
+    annotations: CallAnnotations,
 }
 
 impl SessionCall {
-    /// Build a call record from the outcome at completion.
-    pub fn new(outcome: ModelCallObservation) -> Self {
+    /// Build a record from finalized observed traffic.
+    pub fn new(observed: ObservedCall) -> Self {
         Self {
             call_index: None,
             request_metadata: None,
             response_metadata: None,
-            outcome,
-            response_tool_calls: None,
+            observed,
+            annotations: CallAnnotations::default(),
         }
     }
 
-    /// Read the charge already reported by the provider.
+    /// Events and activity labels computed when this call was appended.
+    pub fn annotations(&self) -> &CallAnnotations {
+        &self.annotations
+    }
+
+    /// Harness turn identity. Several calls may share the same turn.
+    pub fn turn_id(&self) -> Option<&str> {
+        [&self.request_metadata, &self.response_metadata]
+            .into_iter()
+            .flatten()
+            .filter_map(|metadata| metadata.turn_id.as_deref())
+            .find(|id| !id.is_empty())
+    }
+
+    fn agent_id(&self) -> Option<&str> {
+        [&self.request_metadata, &self.response_metadata]
+            .into_iter()
+            .flatten()
+            .filter_map(|metadata| metadata.agent_id.as_deref())
+            .find(|id| !id.is_empty())
+    }
+
+    /// Tool calls borrowed from the observed assistant response.
+    pub fn response_tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
+        self.observed
+            .response
+            .iter()
+            .flat_map(|response| &response.outputs)
+            .filter(|output| output.role == switchyard_protocol::Role::Assistant)
+            .flat_map(|output| &output.content)
+            .filter_map(|block| match block {
+                switchyard_protocol::ContentBlock::ToolCall(call) => Some(call),
+                _ => None,
+            })
+    }
+
+    /// Read the provider charge, preferring outcome usage over response usage.
     pub fn spend(&self) -> CallCost {
         CallCost {
             cost: self
+                .observed
                 .outcome
                 .usage
                 .as_ref()
-                .and_then(RecordedCost::from_provider),
+                .and_then(RecordedCost::from_provider)
+                .or_else(|| {
+                    self.observed
+                        .response
+                        .as_ref()
+                        .and_then(|response| RecordedCost::from_provider(&response.usage))
+                }),
             ..CallCost::default()
         }
     }
@@ -63,6 +111,7 @@ pub struct SessionState {
     /// Models offered to the router.
     pub model_pool: Vec<ModelId>,
     calls: Vec<SessionCall>,
+    trajectory: TrajectoryHistory,
 }
 
 impl SessionState {
@@ -72,6 +121,7 @@ impl SessionState {
             session_id: session_id.into(),
             model_pool,
             calls: Vec::new(),
+            trajectory: TrajectoryHistory::default(),
         }
     }
 
@@ -98,6 +148,7 @@ impl SessionState {
         }
         let call_index = self.calls.len();
         call.call_index = Some(call_index);
+        call.annotations = self.trajectory.annotate(&call);
         self.calls.push(call);
         Ok(&self.calls[call_index])
     }
