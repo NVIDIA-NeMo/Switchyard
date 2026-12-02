@@ -1,0 +1,19 @@
+{"type": "metadata"}
+{"type": "session_meta", "payload": {"cwd": "/project"}}
+{"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}
+{"type": "turn_context", "payload": {"model": "codex-model"}}
+{"type": "event_msg", "payload": {"type": "item_completed", "turn_id": "t1", "item": {"type": "UserMessage", "content": [{"text": "Fix "}, {"text": "it"}]}}}
+{"type": "response_item", "timestamp": "now", "payload": {"type": "reasoning"}}
+{"type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{\"cmd\":\"pwd\", \"workdir\":\"/other\"}"}}
+{"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "Chunk ID: abc\nWall time: 1 second\nProcess running with session ID 42\nOutput:\nhello"}}
+{"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c2", "name": "apply_patch", "input": "*** Begin Patch\n*** Add File: x.rs\n+hi\n*** Update File: y.rs\n*** End Patch"}}
+{"type": "response_item", "payload": {"type": "web_search_call", "id": "web1", "status": "completed", "action": {"type": "search", "queries": ["a", "b"]}}}
+{"type": "response_item", "payload": {"type": "local_shell_call", "call_id": "c3", "action": {"type": "exec", "command": ["bash", "-c", "ls"]}}}
+{"type": "response_item", "payload": {"type": "function_call", "name": "update_plan", "arguments": {}}}
+{"type": "response_item", "payload": {"type": "function_call", "name": "oops", "arguments": "invalid"}}
+{"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
+{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 10}}}}
+{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 10}}}}
+{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 8}}}}
+{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 12}}}}
+{"type": "event_msg", "timestamp": "end", "payload": {"type": "task_complete"}}
