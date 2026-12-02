@@ -1,0 +1,9 @@
+{"type": "metadata"}
+{"type": "user", "uuid": "u1", "message": {"content": [{"type": "text", "text": "Fix it"}, {"type": "image"}]}}
+{"type": "assistant", "timestamp": "now", "cwd": "/project", "message": {"id": "m1", "model": "claude-model", "usage": {"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 3}, "content": [{"type": "thinking"}, {"type": "text", "text": "ok"}, {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "ls"}}]}}
+{"type": "assistant", "message": {"id": "m1", "model": "<synthetic>", "stop_reason": "tool_use", "usage": {"input_tokens": 10, "output_tokens": 4, "cache_read_input_tokens": 3}, "content": [{"type": "redacted_thinking"}, {"type": "tool_use", "id": "c2", "name": "Read", "input": {"file_path": "x.rs"}}]}}
+{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c1", "is_error": true, "content": "Exit code -1\nfailed"}, {"type": "tool_result", "tool_use_id": "c2", "content": [{"type": "text", "text": "file"}, {"type": "image"}]}]}}
+{"type": "assistant", "message": {"id": "m1", "stop_reason": "end_turn", "content": "Done", "usage": {"input_tokens": 10, "output_tokens": 1}}}
+{"type": "user", "promptId": "u2", "message": {"content": "Next"}}
+{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c3", "name": "Edit", "input": {"file_path": "x.rs"}}]}}
+{"type": "user", "message": {"content": "Again"}}

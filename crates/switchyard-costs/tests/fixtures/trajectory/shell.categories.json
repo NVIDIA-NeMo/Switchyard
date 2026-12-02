@@ -1,0 +1,402 @@
+[
+  {
+    "command": "pwd",
+    "category": "Exploration"
+  },
+  {
+    "command": "rg foo src && cargo test",
+    "category": "Verification"
+  },
+  {
+    "command": "git add . && git commit -m fix",
+    "category": "Submission"
+  },
+  {
+    "command": "FOO=1 timeout 10s cargo +stable test",
+    "category": "Verification"
+  },
+  {
+    "command": "env -S \"uv run pytest\" -q",
+    "category": "Verification"
+  },
+  {
+    "command": "npm run test:unit",
+    "category": "Verification"
+  },
+  {
+    "command": "pnpm --filter app lint",
+    "category": "Verification"
+  },
+  {
+    "command": "npx prettier --check src",
+    "category": "Verification"
+  },
+  {
+    "command": "uv run python -m pytest tests",
+    "category": "Verification"
+  },
+  {
+    "command": "python -c \"print(1)\"",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "node -e \"console.log(1)\"",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'from pathlib import Path; Path(\"x\").write_text(\"a\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c \"import time; print(time.perf_counter())\"",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python bench.py",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "cargo fmt",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "cargo fmt --check",
+    "category": "Verification"
+  },
+  {
+    "command": "git diff --check",
+    "category": "Verification"
+  },
+  {
+    "command": "git apply --stat x.patch",
+    "category": "Exploration"
+  },
+  {
+    "command": "git worktree add /tmp/w",
+    "category": "Environment Setup/Repair"
+  },
+  {
+    "command": "git branch --show-current",
+    "category": "Exploration"
+  },
+  {
+    "command": "git branch new",
+    "category": "Environment Setup/Repair"
+  },
+  {
+    "command": "git config user.name",
+    "category": "Exploration"
+  },
+  {
+    "command": "git config user.name foo",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "git -C /repo status",
+    "category": "Exploration"
+  },
+  {
+    "command": "sed -i s/a/b/ x",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "sed -n 1,5p x",
+    "category": "Exploration"
+  },
+  {
+    "command": "ruff check --fix .",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "black --check .",
+    "category": "Verification"
+  },
+  {
+    "command": "cargo test | head -10",
+    "category": "Verification"
+  },
+  {
+    "command": "cat x > out",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "echo hi >/dev/null",
+    "category": null
+  },
+  {
+    "command": "echo hi > x",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "echo \"$(git status)\"",
+    "category": "Exploration"
+  },
+  {
+    "command": "echo '$(git status)'",
+    "category": null
+  },
+  {
+    "command": "cat <(cargo test)",
+    "category": "Verification"
+  },
+  {
+    "command": "cat <<'EOF'\ncargo test\nEOF\nls",
+    "category": "Exploration"
+  },
+  {
+    "command": "bash -lc \"ls && cargo test\"",
+    "category": "Verification"
+  },
+  {
+    "command": "if test -f x; then cat x; else cargo check; fi",
+    "category": "Verification"
+  },
+  {
+    "command": "for x in a b; do cat \"$x\"; done",
+    "category": "Exploration"
+  },
+  {
+    "command": "f() { cargo test; }; f",
+    "category": "Verification"
+  },
+  {
+    "command": "case x in a) cargo test;; b) git status;; esac",
+    "category": "Verification"
+  },
+  {
+    "command": "find . -exec rm {} \\;",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "curl -o x https://example.com",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "curl --get https://example.com",
+    "category": "Exploration"
+  },
+  {
+    "command": "curl -X POST https://example.com",
+    "category": "Unclassified Tool"
+  },
+  {
+    "command": "tar -tf a.tar",
+    "category": "Exploration"
+  },
+  {
+    "command": "tar xf a.tar",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "gofmt -w a.go",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "go test ./...",
+    "category": "Verification"
+  },
+  {
+    "command": "go run repro.go",
+    "category": "Verification"
+  },
+  {
+    "command": "which cargo",
+    "category": "Environment Setup/Repair"
+  },
+  {
+    "command": "sleep 1",
+    "category": "Orchestration"
+  },
+  {
+    "command": "command -v cargo",
+    "category": "Environment Setup/Repair"
+  },
+  {
+    "command": "unknown",
+    "category": "Unclassified Tool"
+  },
+  {
+    "command": "./custom-script",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "gzip -c a | wc -c",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "touch /tmp/result",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "jest -u",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "git status\ncat x",
+    "category": "Exploration"
+  },
+  {
+    "command": "echo \"h\u00e9llo\" && ls",
+    "category": "Exploration"
+  },
+  {
+    "command": "python -c 'print(\"score: 1\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'print(\".write_text(\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'from pathlib import Path; p=Path(\"x.py\"); p.write_text(\"ok\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'from pathlib import Path; Path(\"/tmp/x.py\").write_text(\"ok\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'open(\"x\", mode=\"w\").write(\"ok\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'open(\"x\", \"w\").write(\"ok\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'print(open(\"x\").read())'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'import json; json.load(open(\"x\"))'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'Path(x).write_text(y)'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python - <<'PY'\nfrom pathlib import Path\nPath('x.py').write_text('ok')\nPY\n",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python - <<'PY'\nprint('score: 1')\nPY\n",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "uv run python script.py",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "uv run python -c 'open(\"x\", \"w\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "env FOO=1 python -c 'open(\"x\", \"w\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "mkdir -p /tmp/test",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "cp src.rs /tmp/dst.rs",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "cp /tmp/src.rs dst.rs",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "touch /tmp/x.log",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "rm .venv/x.py",
+    "category": "Environment Setup/Repair"
+  },
+  {
+    "command": "mkdir .venv",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "cd /tmp && touch x.py",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "cd /repo && touch x.py",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "UPDATE_GOLDEN=1 go test ./...",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "REGENERATE_FIXTURES=1 pytest",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "REFRESH_GOLDEN=1 cargo test",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "unknown | jq .",
+    "category": "Unclassified Tool"
+  },
+  {
+    "command": "ls | jq .",
+    "category": "Exploration"
+  },
+  {
+    "command": "[[ a > b ]]",
+    "category": "Exploration"
+  },
+  {
+    "command": "[[ -f x ]] && cargo test",
+    "category": "Verification"
+  },
+  {
+    "command": "echo \"$(touch x)\"",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "echo $((1+2))",
+    "category": null
+  },
+  {
+    "command": "echo $((1+$(git status)))",
+    "category": "Exploration"
+  },
+  {
+    "command": "echo `git status`",
+    "category": "Exploration"
+  },
+  {
+    "command": "cat <<EOF | head\na\nEOF\n",
+    "category": "Exploration"
+  },
+  {
+    "command": "cat <<EOF && cargo test\na\nEOF\n",
+    "category": "Verification"
+  },
+  {
+    "command": "f() { ls; }; f; cargo test",
+    "category": "Verification"
+  },
+  {
+    "command": "f() { ls; }; echo no",
+    "category": null
+  },
+  {
+    "command": "case x in a) ls;; b) cargo test;; esac",
+    "category": "Verification"
+  },
+  {
+    "command": "find . -exec sh -c 'cargo test' \\;",
+    "category": "Verification"
+  },
+  {
+    "command": "bash -c 'python -c '\"'\"'open(\"x\", \"w\")'\"'\"''",
+    "category": "Artifact Editing"
+  }
+]

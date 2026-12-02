@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use switchyard_protocol::Usage;
 
 pub mod session;
+pub mod trajectory;
 
 /// Pricing maps served model IDs to token rates in USD per million tokens.
 #[derive(Clone, Debug, Default)]

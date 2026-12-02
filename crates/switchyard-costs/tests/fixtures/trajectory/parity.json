@@ -1,0 +1,1683 @@
+[
+  {
+    "request": {
+      "cmd": "echo hi",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "cd /tmp",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "true | cat",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Exploration",
+      "operations": [
+        {
+          "command": "true | cat",
+          "category": "Exploration"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "echo ok | head",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "(echo hi) | head",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "(cargo test) | head",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "git add .; echo \"unterminated",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Submission",
+      "operations": [
+        {
+          "command": "git add .",
+          "category": "Submission"
+        },
+        {
+          "command": "echo \"unterminated",
+          "category": "Unclassified Tool"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "cargo test && cat <<EOF\nmissing",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        },
+        {
+          "command": "cat <<EOF",
+          "category": "Exploration"
+        },
+        {
+          "command": "cargo test && cat <<EOF\nmissing",
+          "category": "Unclassified Tool"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "git status && echo $(oops",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Exploration",
+      "operations": [
+        {
+          "command": "git status",
+          "category": "Exploration"
+        },
+        {
+          "command": "echo $(oops",
+          "category": "Unclassified Tool"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "cat <<EOF && cargo test\nhello\nEOF\n",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "cat <<EOF\nhello\nEOF\n",
+          "category": "Exploration"
+        },
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python <<PY | head\nopen(\"x.py\", \"w\")\nPY\n",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "python <<PY\nopen(\"x.py\", \"w\")\nPY\n | head",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python <<PY && cargo test\nopen(\"/tmp/x.py\", \"w\")\nPY\n",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "python <<PY\nopen(\"/tmp/x.py\", \"w\")\nPY\n",
+          "category": "Experiment/Measurement"
+        },
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "sudo bash -c \"ls; cargo test\"",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "ls",
+          "category": "Exploration"
+        },
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "env bash -c \"ls; cargo test\"",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "ls",
+          "category": "Exploration"
+        },
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "f()\n{ cargo test; }; f",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        },
+        {
+          "command": "f",
+          "category": "Unclassified Tool"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "echo a; f() { git add .; }; f",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Submission",
+      "operations": [
+        {
+          "command": "f",
+          "category": "Submission"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "case x in a) echo a;; esac; cargo test",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "[[ a > b ]] && cargo test",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "[[ a > b ]]",
+          "category": "Exploration"
+        },
+        {
+          "command": "cargo test",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "x=/tmp/file.rs; touch \"$x\"",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "touch \"$x\"",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "tmp=$(mktemp); echo hi > \"$tmp\"",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "echo hi > \"$tmp\"",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "git -C /tmp restore x.rs",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "git -C /tmp restore x.rs",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "cp .venv/x.py /tmp/x.py",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "cp .venv/x.py /tmp/x.py",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "cp src.rs .venv/x.py",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "cp src.rs .venv/x.py",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "apply_patch <<EOF\n*** Begin Patch\n*** Add File: /tmp/x.rs\n+ok\n*** End Patch\nEOF\n",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "apply_patch <<EOF\n*** Begin Patch\n*** Add File: /tmp/x.rs\n+ok\n*** End Patch\nEOF\n",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "cat > /tmp/s.py <<EOF\nopen(\"x.rs\", \"w\")\nEOF\npython /tmp/s.py",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "cat > /tmp/s.py <<EOF\nopen(\"x.rs\", \"w\")\nEOF\n",
+          "category": "Experiment/Measurement"
+        },
+        {
+          "command": "python /tmp/s.py",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "gzip-file | wc -c",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Unclassified Tool",
+      "operations": [
+        {
+          "command": "gzip-file | wc -c",
+          "category": "Unclassified Tool"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "echo gzip | wc -c",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "gzip -c x | cat | wc -c | tail",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "gzip -c x | cat | wc -c | tail",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "curl -o /tmp/x https://example.com",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "curl -o /tmp/x https://example.com",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "printf x > /dev/fd/2",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'open(\"x\").read(); print(\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'open(\"x\").read(); print(\"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'open(\"x\", \"r\"); open(\"y\", \"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "python -c 'open(\"x\", \"r\"); open(\"y\", \"w\")'",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'open(\"x\", \"r\", mode=\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "python -c 'open(\"x\", \"r\", mode=\"w\")'",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'p=Path(\"x.rs\"); p.write_text(\"ok\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "python -c 'p=Path(\"x.rs\"); p.write_text(\"ok\")'",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'pathlib.Path(\"x.rs\").write_text(\"ok\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "python -c 'pathlib.Path(\"x.rs\").write_text(\"ok\")'",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'Path(\"x.rs\" + suffix).write_text(\"ok\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'Path(\"x.rs\" + suffix).write_text(\"ok\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'Path(\"x.rs\").parent.write_text(\"ok\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'Path(\"x.rs\").parent.write_text(\"ok\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'print(open(\"x\").read(), \"score\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'print(open(\"x\").read(), \"score\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'open(\"/tmp/x.py\", \"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'open(\"/tmp/x.py\", \"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'p=\"/tmp/\" \"x.py\"; open(p, \"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'p=\"/tmp/\" \"x.py\"; open(p, \"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'print(\"score\"); Path(\"x.py\").write_text(\"x\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'print(\"score\"); Path(\"x.py\").write_text(\"x\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'print(str(\"score\")); Path(\"x.py\").write_text(\"x\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "python -c 'print(str(\"score\")); Path(\"x.py\").write_text(\"x\")'",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'print(f\"score: {x}\"); Path(\"x.py\").write_text(\"x\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'print(f\"score: {x}\"); Path(\"x.py\").write_text(\"x\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'print(\"x\"); # open(\"x\", \"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'print(\"x\"); # open(\"x\", \"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'if: open(\"x\", \"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'if: open(\"x\", \"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 's=\"\"\"open(\"x\", \"w\")\"\"\"'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 's=\"\"\"open(\"x\", \"w\")\"\"\"'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'def open(x): pass'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'def open(x): pass'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'open(\"/t\\x6dp/x.py\", \"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'open(\"/t\\x6dp/x.py\", \"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'open(\"x\" / other, \"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'open(\"x\" / other, \"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'Path(\"/tmp/x.py\").open(\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'Path(\"/tmp/x.py\").open(\"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'p=\"x\"; p==\"y\"; open(p, \"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "python -c 'p=\"x\"; p==\"y\"; open(p, \"w\")'",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch x.rs",
+      "cwd": "",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "touch x.rs",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch x.rs",
+      "cwd": "/repo",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "touch x.rs",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch x.rs",
+      "cwd": "/tmp/project",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "touch x.rs",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch /tmp/project/x.rs",
+      "cwd": "",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "touch /tmp/project/x.rs",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch /tmp/project/x.rs",
+      "cwd": "/repo",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "touch /tmp/project/x.rs",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch /tmp/project/x.rs",
+      "cwd": "/tmp/project",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "touch /tmp/project/x.rs",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch /tmp/x.rs",
+      "cwd": "",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "touch /tmp/x.rs",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch /tmp/x.rs",
+      "cwd": "/repo",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "touch /tmp/x.rs",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch /tmp/x.rs",
+      "cwd": "/tmp/project",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "touch /tmp/x.rs",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch .venv/x.rs",
+      "cwd": "",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Environment Setup/Repair",
+      "operations": [
+        {
+          "command": "touch .venv/x.rs",
+          "category": "Environment Setup/Repair"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch .venv/x.rs",
+      "cwd": "/repo",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Environment Setup/Repair",
+      "operations": [
+        {
+          "command": "touch .venv/x.rs",
+          "category": "Environment Setup/Repair"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "touch .venv/x.rs",
+      "cwd": "/tmp/project",
+      "workdir": "/tmp/project"
+    },
+    "expected": {
+      "category": "Environment Setup/Repair",
+      "operations": [
+        {
+          "command": "touch .venv/x.rs",
+          "category": "Environment Setup/Repair"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "claude": {
+        "name": "Write",
+        "input": {
+          "file_path": ".venv/x.py"
+        }
+      },
+      "cwd": "/repo"
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "Write: .venv/x.py",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "claude": {
+        "name": "Edit",
+        "input": {
+          "file_path": "/tmp/x.py"
+        }
+      },
+      "cwd": "/repo"
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "Edit: /tmp/x.py",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "claude": {
+        "name": "Write",
+        "input": {
+          "file_path": "/tmp/x.log"
+        }
+      },
+      "cwd": "/repo"
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "Write: /tmp/x.log",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "function_call_output",
+            "call_id": "x",
+            "output": {
+              "a": [
+                true,
+                "\u00e9",
+                "\ud83d\ude00"
+              ],
+              "n": null
+            }
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": "x",
+        "tool": null,
+        "result": [
+          "Unknown",
+          "{\"a\": [true, \"\\u00e9\", \"\\ud83d\\ude00\"], \"n\": null}"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "function_call_output",
+            "call_id": "x",
+            "output": [
+              1,
+              2,
+              "a"
+            ]
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": "x",
+        "tool": null,
+        "result": [
+          "Unknown",
+          "[1, 2, \"a\"]"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "function_call_output",
+            "call_id": "x",
+            "output": {
+              "x": 1e-07
+            }
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": "x",
+        "tool": null,
+        "result": [
+          "Unknown",
+          "{\"x\": 1e-07}"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "function_call_output",
+            "call_id": "x",
+            "output": "Exit code: 0001\nOutput:\ntext"
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": "x",
+        "tool": null,
+        "result": [
+          "Failure, exit code 1",
+          "text"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "function_call_output",
+            "call_id": "x",
+            "output": "Exit code: -0\nOutput:\ntext"
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": "x",
+        "tool": null,
+        "result": [
+          "Success",
+          "text"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "codex": {
+        "name": "apply_patch",
+        "input": "--- a/old.rs\n+++ b/new.rs\n"
+      }
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "apply_patch: Edit new.rs",
+          "category": "Artifact Editing"
+        }
+      ],
+      "tool": {
+        "description": "apply_patch: Edit new.rs",
+        "category": "Artifact Editing",
+        "command": null,
+        "name": "apply_patch",
+        "inputs": {
+          "patch": "--- a/old.rs\n+++ b/new.rs\n"
+        },
+        "cwd": ""
+      }
+    }
+  },
+  {
+    "request": {
+      "codex": {
+        "name": "apply_patch",
+        "input": "--- a/x.rs\n+++ /dev/null\n"
+      }
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "apply_patch: Edit x.rs",
+          "category": "Artifact Editing"
+        }
+      ],
+      "tool": {
+        "description": "apply_patch: Edit x.rs",
+        "category": "Artifact Editing",
+        "command": null,
+        "name": "apply_patch",
+        "inputs": {
+          "patch": "--- a/x.rs\n+++ /dev/null\n"
+        },
+        "cwd": ""
+      }
+    }
+  },
+  {
+    "request": {
+      "codex": {
+        "name": "apply_patch",
+        "input": "--- \"a/file name.rs\"\n+++ \"b/file name.rs\"\n"
+      }
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "apply_patch: Edit file name.rs",
+          "category": "Artifact Editing"
+        }
+      ],
+      "tool": {
+        "description": "apply_patch: Edit file name.rs",
+        "category": "Artifact Editing",
+        "command": null,
+        "name": "apply_patch",
+        "inputs": {
+          "patch": "--- \"a/file name.rs\"\n+++ \"b/file name.rs\"\n"
+        },
+        "cwd": ""
+      }
+    }
+  },
+  {
+    "request": {
+      "codex": {
+        "name": "apply_patch",
+        "input": "*** Add File: x\n*** Add File: x\n"
+      }
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "apply_patch: Create x",
+          "category": "Artifact Editing"
+        }
+      ],
+      "tool": {
+        "description": "apply_patch: Create x",
+        "category": "Artifact Editing",
+        "command": null,
+        "name": "apply_patch",
+        "inputs": {
+          "patch": "*** Add File: x\n*** Add File: x\n"
+        },
+        "cwd": ""
+      }
+    }
+  },
+  {
+    "request": {
+      "codex": {
+        "name": "apply_patch",
+        "input": "--- a/x.rs\nnoise\n+++ b/y.rs\n"
+      }
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "apply_patch",
+          "category": "Artifact Editing"
+        }
+      ],
+      "tool": {
+        "description": "apply_patch",
+        "category": "Artifact Editing",
+        "command": null,
+        "name": "apply_patch",
+        "inputs": {
+          "patch": "--- a/x.rs\nnoise\n+++ b/y.rs\n"
+        },
+        "cwd": ""
+      }
+    }
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "user",
+          "message": {
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "content": "Exit code 001\noops",
+                "is_error": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": "x",
+        "tool": null,
+        "result": [
+          "Failure, exit code 001",
+          "oops"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "user",
+          "message": {
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "content": "Exit code -0\noops",
+                "is_error": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": "x",
+        "tool": null,
+        "result": [
+          "Failure, exit code -0",
+          "oops"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "user",
+          "message": {
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "content": "Exit code -001\noops",
+                "is_error": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": "x",
+        "tool": null,
+        "result": [
+          "Failure, exit code -001",
+          "oops"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "cmd": "env -S \"echo x\"",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "env -S true",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "env -S 'echo hi >/tmp/x.rs'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": null,
+      "operations": []
+    }
+  },
+  {
+    "request": {
+      "cmd": "env -S 'rg \"x#y\" src'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Exploration",
+      "operations": [
+        {
+          "command": "env -S 'rg \"x#y\" src'",
+          "category": "Exploration"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "env -S 'ls\npwd'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Exploration",
+      "operations": [
+        {
+          "command": "env -S 'ls\npwd'",
+          "category": "Exploration"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "bash -c 'echo hi' && ls",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Exploration",
+      "operations": [
+        {
+          "command": "ls",
+          "category": "Exploration"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "node scripts/pytest",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "node scripts/pytest",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "node scripts/pytest.js",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "node scripts/pytest.js",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "node scripts/pytest/",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Verification",
+      "operations": [
+        {
+          "command": "node scripts/pytest/",
+          "category": "Verification"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'print(f\"hi {str(\"score\")}\"); open(\"x\",\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Artifact Editing",
+      "operations": [
+        {
+          "command": "python -c 'print(f\"hi {str(\"score\")}\"); open(\"x\",\"w\")'",
+          "category": "Artifact Editing"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'print(f\"{score=}\"); open(\"x\",\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'print(f\"{score=}\"); open(\"x\",\"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'print(\"sco\" f\"re{x}\"); open(\"x\",\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'print(\"sco\" f\"re{x}\"); open(\"x\",\"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "records": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "function_call_output",
+            "output": [
+              1e-05,
+              0.0001,
+              1000000000000000.0,
+              1e+16,
+              1e+23,
+              -0.0,
+              1.234e-05
+            ]
+          }
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "result",
+        "turn_id": "unknown",
+        "timestamp": "",
+        "text": "",
+        "call_id": null,
+        "tool": null,
+        "result": [
+          "Unknown",
+          "[1e-05, 0.0001, 1000000000000000.0, 1e+16, 1e+23, -0.0, 1.234e-05]"
+        ],
+        "session_id": null,
+        "tokens": null
+      }
+    ]
+  },
+  {
+    "request": {
+      "cmd": "python -c 'try:\n pass\nexcept Exception:\n p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'try:\n pass\nexcept Exception:\n p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'if x:\n pass\nelif y:\n p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'if x:\n pass\nelif y:\n p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "cmd": "python -c 'match x:\n case _:\n  p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+      "cwd": ""
+    },
+    "expected": {
+      "category": "Experiment/Measurement",
+      "operations": [
+        {
+          "command": "python -c 'match x:\n case _:\n  p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+          "category": "Experiment/Measurement"
+        }
+      ]
+    }
+  }
+]

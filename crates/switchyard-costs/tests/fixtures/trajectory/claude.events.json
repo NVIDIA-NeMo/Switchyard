@@ -1,0 +1,222 @@
+[
+  {
+    "kind": "prompt",
+    "turn_id": "u1",
+    "timestamp": "",
+    "text": "Fix it\n[image]",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "model",
+    "turn_id": "u1",
+    "timestamp": "now",
+    "text": "claude-model",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "usage",
+    "turn_id": "u1",
+    "timestamp": "now",
+    "text": "",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": 15
+  },
+  {
+    "kind": "step",
+    "turn_id": "u1",
+    "timestamp": "now",
+    "text": "Think",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "step",
+    "turn_id": "u1",
+    "timestamp": "now",
+    "text": "Content",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "tool",
+    "turn_id": "u1",
+    "timestamp": "now",
+    "text": "",
+    "call_id": "c1",
+    "tool": {
+      "description": "Bash",
+      "category": "Unclassified Tool",
+      "command": "ls",
+      "name": "Bash",
+      "inputs": {
+        "command": "ls"
+      },
+      "cwd": "/project"
+    },
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "stop",
+    "turn_id": "u1",
+    "timestamp": "",
+    "text": "tool_use",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "usage",
+    "turn_id": "u1",
+    "timestamp": "",
+    "text": "",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": 2
+  },
+  {
+    "kind": "step",
+    "turn_id": "u1",
+    "timestamp": "",
+    "text": "Think",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "tool",
+    "turn_id": "u1",
+    "timestamp": "",
+    "text": "",
+    "call_id": "c2",
+    "tool": {
+      "description": "Read: x.rs",
+      "category": "Exploration",
+      "command": null,
+      "name": "Read",
+      "inputs": {
+        "file_path": "x.rs"
+      },
+      "cwd": ""
+    },
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "result",
+    "turn_id": "unknown",
+    "timestamp": "",
+    "text": "",
+    "call_id": "c1",
+    "tool": null,
+    "result": [
+      "Failure, exit code -1",
+      "failed"
+    ],
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "result",
+    "turn_id": "unknown",
+    "timestamp": "",
+    "text": "",
+    "call_id": "c2",
+    "tool": null,
+    "result": [
+      "Success",
+      "file\n[image]"
+    ],
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "stop",
+    "turn_id": "u1",
+    "timestamp": "",
+    "text": "end_turn",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "step",
+    "turn_id": "u1",
+    "timestamp": "",
+    "text": "Content",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "prompt",
+    "turn_id": "u2",
+    "timestamp": "",
+    "text": "Next",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "tool",
+    "turn_id": "u2",
+    "timestamp": "",
+    "text": "",
+    "call_id": "c3",
+    "tool": {
+      "description": "Edit: x.rs",
+      "category": "Artifact Editing",
+      "command": null,
+      "name": "Edit",
+      "inputs": {
+        "file_path": "x.rs"
+      },
+      "cwd": ""
+    },
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  },
+  {
+    "kind": "prompt",
+    "turn_id": "turn-3",
+    "timestamp": "",
+    "text": "Again",
+    "call_id": null,
+    "tool": null,
+    "result": null,
+    "session_id": null,
+    "tokens": null
+  }
+]

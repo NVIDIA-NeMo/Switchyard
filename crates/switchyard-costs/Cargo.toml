@@ -12,6 +12,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+regex.workspace = true
+ruff_python_parser = "0.0.12"
+ruff_python_ast = "0.0.12"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 switchyard-observability.workspace = true
 switchyard-protocol.workspace = true
