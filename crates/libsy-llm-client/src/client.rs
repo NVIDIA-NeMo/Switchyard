@@ -312,20 +312,35 @@ impl TranslatingLlmClient {
             .apply_auth(builder)
             .build()
             .map_err(convert_reqwest_error)?;
-        let request = self.sign_if_required(request, backend).await?;
-        let response = self
-            .forward_auth_client
-            .execute(request)
-            .await
-            .map_err(convert_reqwest_error)?
-            .error_for_status()
-            .map_err(convert_reqwest_error)?;
-        response
-            .json()
-            .await
-            .map_err(|source| LlmClientError::InvalidResponse {
-                source: Box::new(source),
+        // The timeout also covers signing, which can wait on the credential provider.
+        tokio::time::timeout(timeout, async {
+            let request = self.sign_if_required(request, backend).await?;
+            let response = self
+                .forward_auth_client
+                .execute(request)
+                .await
+                .map_err(convert_reqwest_error)?
+                .error_for_status()
+                .map_err(convert_reqwest_error)?;
+            response
+                .json()
+                .await
+                .map_err(|source| LlmClientError::InvalidResponse {
+                    source: Box::new(source),
+                })
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(LlmClientError::Timeout {
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "model properties request did not finish within {} ms",
+                        duration_millis(timeout)
+                    ),
+                )),
             })
+        })
     }
 
     /// Calls a model-bearing auxiliary provider operation.
@@ -1886,6 +1901,59 @@ mod tests {
                 .await?;
             assert_eq!(properties["default_generation_settings"]["n_ctx"], 65_536);
         }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct HangingProvider;
+
+    impl aws_credential_types::provider::ProvideCredentials for HangingProvider {
+        fn provide_credentials<'a>(
+            &'a self,
+        ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            aws_credential_types::provider::future::ProvideCredentials::new(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn model_properties_timeout_covers_sigv4_credential_loading()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        let backend_config = HttpBackendConfig {
+            api_key: None,
+            sigv4: Some(crate::sigv4::SigV4Settings::new(
+                crate::sigv4::DEFAULT_SERVICE,
+                Some("us-east-1".to_string()),
+            )),
+            ..config(&format!("{}/v1", server.uri()))
+        };
+        let mut client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "gpt",
+            Backend::OpenAiChat(backend_config),
+            None,
+        )])?;
+        client.credentials =
+            crate::sigv4::CredentialSource::for_tests(HangingProvider, Some("us-east-1"));
+
+        let result = client
+            .get_model_properties(
+                &ModelId::from("gpt"),
+                WireFormat::OpenAiChat,
+                Duration::from_millis(100),
+            )
+            .await;
+
+        assert!(matches!(result, Err(LlmClientError::Timeout { .. })));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .ok_or("request recording should be enabled")?
+                .is_empty()
+        );
         Ok(())
     }
 
