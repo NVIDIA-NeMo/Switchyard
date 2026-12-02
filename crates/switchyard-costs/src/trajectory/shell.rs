@@ -125,23 +125,6 @@ fn split_words(text: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
-pub(super) fn join(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| {
-            if !arg.is_empty()
-                && arg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
-            {
-                arg.clone()
-            } else {
-                format!("'{}'", arg.replace('\'', "'\"'\"'"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn git(args: &[String]) -> Category {
     if args.first().is_some_and(|s| member(s, "--version --help")) {
         return Exploration;

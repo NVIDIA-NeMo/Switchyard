@@ -398,5 +398,269 @@
   {
     "command": "bash -c 'python -c '\"'\"'open(\"x\", \"w\")'\"'\"''",
     "category": "Artifact Editing"
+  },
+  {
+    "command": "echo hi",
+    "category": null
+  },
+  {
+    "command": "cd /tmp",
+    "category": null
+  },
+  {
+    "command": "true | cat",
+    "category": "Exploration"
+  },
+  {
+    "command": "echo ok | head",
+    "category": null
+  },
+  {
+    "command": "(echo hi) | head",
+    "category": null
+  },
+  {
+    "command": "(cargo test) | head",
+    "category": "Verification"
+  },
+  {
+    "command": "git add .; echo \"unterminated",
+    "category": "Submission"
+  },
+  {
+    "command": "cargo test && cat <<EOF\nmissing",
+    "category": "Verification"
+  },
+  {
+    "command": "git status && echo $(oops",
+    "category": "Exploration"
+  },
+  {
+    "command": "cat <<EOF && cargo test\nhello\nEOF\n",
+    "category": "Verification"
+  },
+  {
+    "command": "python <<PY | head\nopen(\"x.py\", \"w\")\nPY\n",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python <<PY && cargo test\nopen(\"/tmp/x.py\", \"w\")\nPY\n",
+    "category": "Verification"
+  },
+  {
+    "command": "sudo bash -c \"ls; cargo test\"",
+    "category": "Verification"
+  },
+  {
+    "command": "env bash -c \"ls; cargo test\"",
+    "category": "Verification"
+  },
+  {
+    "command": "f()\n{ cargo test; }; f",
+    "category": "Verification"
+  },
+  {
+    "command": "echo a; f() { git add .; }; f",
+    "category": "Submission"
+  },
+  {
+    "command": "case x in a) echo a;; esac; cargo test",
+    "category": "Verification"
+  },
+  {
+    "command": "[[ a > b ]] && cargo test",
+    "category": "Verification"
+  },
+  {
+    "command": "x=/tmp/file.rs; touch \"$x\"",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "tmp=$(mktemp); echo hi > \"$tmp\"",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "git -C /tmp restore x.rs",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "cp .venv/x.py /tmp/x.py",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "cp src.rs .venv/x.py",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "apply_patch <<EOF\n*** Begin Patch\n*** Add File: /tmp/x.rs\n+ok\n*** End Patch\nEOF\n",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "cat > /tmp/s.py <<EOF\nopen(\"x.rs\", \"w\")\nEOF\npython /tmp/s.py",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "gzip-file | wc -c",
+    "category": "Unclassified Tool"
+  },
+  {
+    "command": "echo gzip | wc -c",
+    "category": null
+  },
+  {
+    "command": "gzip -c x | cat | wc -c | tail",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "curl -o /tmp/x https://example.com",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "printf x > /dev/fd/2",
+    "category": null
+  },
+  {
+    "command": "python -c 'open(\"x\").read(); print(\"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'open(\"x\", \"r\"); open(\"y\", \"w\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'open(\"x\", \"r\", mode=\"w\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'p=Path(\"x.rs\"); p.write_text(\"ok\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'pathlib.Path(\"x.rs\").write_text(\"ok\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'Path(\"x.rs\" + suffix).write_text(\"ok\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'Path(\"x.rs\").parent.write_text(\"ok\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'print(open(\"x\").read(), \"score\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'open(\"/tmp/x.py\", \"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'p=\"/tmp/\" \"x.py\"; open(p, \"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'print(\"score\"); Path(\"x.py\").write_text(\"x\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'print(str(\"score\")); Path(\"x.py\").write_text(\"x\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'print(f\"score: {x}\"); Path(\"x.py\").write_text(\"x\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'print(\"x\"); # open(\"x\", \"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'if: open(\"x\", \"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 's=\"\"\"open(\"x\", \"w\")\"\"\"'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'def open(x): pass'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'open(\"/t\\x6dp/x.py\", \"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'open(\"x\" / other, \"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'Path(\"/tmp/x.py\").open(\"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'p=\"x\"; p==\"y\"; open(p, \"w\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "env -S \"echo x\"",
+    "category": null
+  },
+  {
+    "command": "env -S true",
+    "category": null
+  },
+  {
+    "command": "env -S 'echo hi >/tmp/x.rs'",
+    "category": null
+  },
+  {
+    "command": "env -S 'rg \"x#y\" src'",
+    "category": "Exploration"
+  },
+  {
+    "command": "env -S 'ls\npwd'",
+    "category": "Exploration"
+  },
+  {
+    "command": "bash -c 'echo hi' && ls",
+    "category": "Exploration"
+  },
+  {
+    "command": "node scripts/pytest",
+    "category": "Verification"
+  },
+  {
+    "command": "node scripts/pytest.js",
+    "category": "Verification"
+  },
+  {
+    "command": "node scripts/pytest/",
+    "category": "Verification"
+  },
+  {
+    "command": "python -c 'print(f\"hi {str(\"score\")}\"); open(\"x\",\"w\")'",
+    "category": "Artifact Editing"
+  },
+  {
+    "command": "python -c 'print(f\"{score=}\"); open(\"x\",\"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'print(\"sco\" f\"re{x}\"); open(\"x\",\"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'try:\n pass\nexcept Exception:\n p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'if x:\n pass\nelif y:\n p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+    "category": "Experiment/Measurement"
+  },
+  {
+    "command": "python -c 'match x:\n case _:\n  p=\"/tmp/x.py\"\nif True:\n p=\"x.py\"\nopen(p,\"w\")'",
+    "category": "Experiment/Measurement"
   }
 ]
