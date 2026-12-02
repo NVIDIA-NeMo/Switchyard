@@ -301,8 +301,18 @@ def test_route_validation_and_rewritten_input(judge, tmp_path):
     )
     with pytest.raises(ValueError, match="multiple routes"):
         Runner.load(path)
+    runner = Runner.load(path, model="fixed")
+    assert runner.classifier_mode is None
+    decision = runner.decide(
+        {
+            "model": "fixed",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "easy"}]}],
+        }
+    )
+    assert decision.selected_model_ids == ["a"]
+    assert decision.response is None
     with pytest.raises(ValueError, match="LLM classifier"):
-        Runner.load(path, model="fixed")
+        evaluate(tasks, runner)
     assert len(calls) == 1
 
 

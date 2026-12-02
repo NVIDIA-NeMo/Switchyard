@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native TOML-configured task-classifier execution."""
+"""Native TOML-configured routing decisions."""
 
 from collections.abc import Mapping
 from os import PathLike
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     class Runner:
         @staticmethod
         def load(path: str | PathLike[str], *, model: str | None = None) -> "Runner":
-            """Load a classifier route from TOML; model selects its public ID."""
+            """Load a route from TOML; model selects its public ID."""
             ...
 
         @property
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
         @property
         def classifier_mode(self) -> str | None:
-            """Return the classifier mode resolved from TOML."""
+            """Return the resolved classifier mode, or None for other algorithms."""
             ...
 
         def decide(
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
             headers: Mapping[str, str] | None = None,
             timeout: float = 60.0,
         ) -> RoutingOutcome:
-            """Run native judge calls within timeout seconds and return the routing outcome."""
+            """Run routing-time calls within timeout seconds and return the outcome."""
             ...
 
 

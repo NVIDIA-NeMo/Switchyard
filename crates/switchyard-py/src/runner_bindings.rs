@@ -23,7 +23,7 @@ struct PyRunner {
 
 #[pymethods]
 impl PyRunner {
-    /// Load one task-classifier route. Multiple routes require an explicit public ID.
+    /// Load one route. Multiple routes require an explicit public ID.
     #[staticmethod]
     #[pyo3(signature = (path, *, model=None))]
     fn load(py: Python<'_>, path: PathBuf, model: Option<String>) -> PyResult<Self> {
@@ -50,14 +50,9 @@ impl PyRunner {
             let route = runner
                 .route(&model)
                 .ok_or_else(|| PyValueError::new_err("unknown route"))?;
-            if route.algorithm_name() != "llm_task_classifier" {
-                return Err(PyValueError::new_err(
-                    "evaluation requires an LLM classifier route",
-                ));
-            }
             if route.caller_auth().is_some() {
                 return Err(PyValueError::new_err(
-                    "evaluation requires configured provider credentials",
+                    "Runner requires configured provider credentials",
                 ));
             }
             Ok(Self {

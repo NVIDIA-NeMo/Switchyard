@@ -40,6 +40,8 @@ def evaluate(
     targets = set(tasks[0].outcomes)
     if len(targets) != 2 or any(set(task.outcomes) != targets for task in tasks):
         raise ValueError("each task must contain outcomes for the same two targets")
+    if runner.classifier_mode is None:
+        raise ValueError("evaluation requires an LLM classifier route")
     if set(runner.targets) != targets:
         raise ValueError(f"baseline targets must match route targets: {sorted(runner.targets)}")
     if runner.classifier_mode == "escalation":
