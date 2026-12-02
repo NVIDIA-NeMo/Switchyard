@@ -56,3 +56,4 @@ aws-smithy-async.workspace = true
 opentelemetry_sdk = { workspace = true, default-features = true, features = ["metrics", "testing", "trace"] }
 tracing-subscriber.workspace = true
 wiremock.workspace = true
+tempfile.workspace = true

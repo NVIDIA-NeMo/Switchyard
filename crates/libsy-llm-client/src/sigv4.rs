@@ -56,18 +56,34 @@ impl SigV4Settings {
 /// the cause. The same load supplies the fallback region.
 ///
 /// aws-config's provider chain does not cache credentials (SDK service clients do), so this
-/// type caches them. Otherwise every request would read the profile files or call the
-/// container endpoint, instance metadata or STS again.
-#[derive(Debug, Default)]
+/// type caches them. Otherwise every request would call the container endpoint, instance
+/// metadata or STS again.
+///
+/// A profile provider parses the credentials file once and keeps it for its lifetime. When
+/// credentials with no expiry come due, the chain is therefore built again, so a key that was
+/// replaced in the file is used without a restart.
+#[derive(Default)]
 pub(crate) struct CredentialSource {
     config: OnceCell<SdkConfig>,
     // The last credentials and when to fetch them again. One lock, so one fetch at a time.
     cached: Mutex<Option<(Credentials, SystemTime)>>,
+    #[cfg(test)]
+    reload: Option<ReloadHook>,
 }
+
+impl std::fmt::Debug for CredentialSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialSource").finish_non_exhaustive()
+    }
+}
+
+// Stands in for building the chain again.
+#[cfg(test)]
+struct ReloadHook(Box<dyn Fn() -> SharedCredentialsProvider + Send + Sync>);
 
 // The timing of the AWS SDK clients' own credential cache (`IdentityCache::lazy`): fetch
 // again 10 seconds before credentials expire, and after 15 minutes for credentials that state
-// no expiry, such as keys in a profile file that another tool rewrites.
+// no expiry, such as keys in a profile file.
 const EXPIRY_BUFFER: Duration = Duration::from_secs(10);
 const NO_EXPIRY_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
@@ -75,6 +91,15 @@ fn refresh_time(expiry: Option<SystemTime>, now: SystemTime) -> SystemTime {
     match expiry {
         Some(expiry) => expiry.checked_sub(EXPIRY_BUFFER).unwrap_or(expiry),
         None => now + NO_EXPIRY_LIFETIME,
+    }
+}
+
+fn no_provider_error() -> LlmClientError {
+    LlmClientError::Configuration {
+        message: "sigv4 auth is configured but no AWS credentials provider could be \
+                  resolved (checked environment, profile and container/instance \
+                  metadata)"
+            .to_string(),
     }
 }
 
@@ -89,25 +114,44 @@ impl CredentialSource {
         self.config()
             .await
             .credentials_provider()
-            .ok_or_else(|| LlmClientError::Configuration {
-                message: "sigv4 auth is configured but no AWS credentials provider could be \
-                          resolved (checked environment, profile and container/instance \
-                          metadata)"
-                    .to_string(),
-            })
+            .ok_or_else(no_provider_error)
+    }
+
+    // Builds the chain again, with the region of the first load so that no region lookup
+    // is repeated.
+    async fn reloaded_provider(&self) -> Result<SharedCredentialsProvider> {
+        #[cfg(test)]
+        if let Some(hook) = &self.reload {
+            return Ok((hook.0)());
+        }
+        let region = self.config().await.region().cloned();
+        aws_config::defaults(BehaviorVersion::latest())
+            .region(region)
+            .load()
+            .await
+            .credentials_provider()
+            .ok_or_else(no_provider_error)
     }
 
     async fn credentials(&self) -> Result<Credentials> {
+        self.credentials_at(SystemTime::now()).await
+    }
+
+    async fn credentials_at(&self, now: SystemTime) -> Result<Credentials> {
         let mut cached = self.cached.lock().await;
-        let now = SystemTime::now();
-        if let Some((credentials, refresh_at)) = cached.as_ref()
-            && now < *refresh_at
-        {
-            return Ok(credentials.clone());
+        let mut reload = false;
+        if let Some((credentials, refresh_at)) = cached.as_ref() {
+            if now < *refresh_at {
+                return Ok(credentials.clone());
+            }
+            reload = credentials.expiry().is_none();
         }
-        let credentials = self
-            .provider()
-            .await?
+        let provider = if reload {
+            self.reloaded_provider().await?
+        } else {
+            self.provider().await?
+        };
+        let credentials = provider
             .provide_credentials()
             .await
             .map_err(credentials_error)?;
@@ -134,6 +178,16 @@ impl CredentialSource {
         let source = Self::default();
         source.config.set(config).expect("fresh cell");
         source
+    }
+
+    // Replaces the chain that is built again for credentials with no expiry.
+    #[cfg(test)]
+    fn with_reload(
+        mut self,
+        reload: impl Fn() -> SharedCredentialsProvider + Send + Sync + 'static,
+    ) -> Self {
+        self.reload = Some(ReloadHook(Box::new(reload)));
+        self
     }
 }
 
@@ -374,6 +428,85 @@ mod tests {
             aws_smithy_async::rt::sleep::default_async_sleep().is_some(),
             "no default AsyncSleep: enable aws-config's `rt-tokio` feature"
         );
+    }
+
+    // A provider that reads the given credentials file, as the default chain's profile
+    // provider does.
+    #[allow(deprecated)]
+    fn profile_provider(path: &std::path::Path) -> SharedCredentialsProvider {
+        use aws_config::profile::ProfileFileCredentialsProvider;
+        use aws_config::profile::profile_file::{ProfileFileKind, ProfileFiles};
+
+        let files = ProfileFiles::builder()
+            .include_default_config_file(false)
+            .include_default_credentials_file(false)
+            .with_file(ProfileFileKind::Credentials, path)
+            .build();
+        SharedCredentialsProvider::new(
+            ProfileFileCredentialsProvider::builder()
+                .profile_name("default")
+                .profile_files(files)
+                .build(),
+        )
+    }
+
+    fn write_key(path: &std::path::Path, key: &str) {
+        std::fs::write(
+            path,
+            format!("[default]\naws_access_key_id = {key}\naws_secret_access_key = secret\n"),
+        )
+        .expect("writes the credentials file");
+    }
+
+    #[tokio::test]
+    async fn a_profile_key_replaced_after_startup_is_used_after_the_refresh() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("credentials");
+        write_key(&path, "AKIAOLD");
+        let source = CredentialSource::for_tests(profile_provider(&path), None).with_reload({
+            let path = path.clone();
+            move || profile_provider(&path)
+        });
+        let start = SystemTime::now();
+
+        let first = source.credentials_at(start).await.expect("credentials");
+        assert_eq!(first.access_key_id(), "AKIAOLD");
+
+        write_key(&path, "AKIANEW");
+        let before_refresh = start + NO_EXPIRY_LIFETIME - Duration::from_secs(1);
+        let cached = source
+            .credentials_at(before_refresh)
+            .await
+            .expect("credentials");
+        assert_eq!(cached.access_key_id(), "AKIAOLD");
+
+        let after_refresh = start + NO_EXPIRY_LIFETIME + Duration::from_secs(1);
+        let rotated = source
+            .credentials_at(after_refresh)
+            .await
+            .expect("credentials");
+        assert_eq!(rotated.access_key_id(), "AKIANEW");
+    }
+
+    #[tokio::test]
+    async fn credentials_with_an_expiry_keep_their_chain_at_the_refresh() {
+        let start = SystemTime::now();
+        let expiring = Credentials::new(
+            "AKIAEXPIRING",
+            "secret",
+            Some("token".to_string()),
+            Some(start + Duration::from_secs(3600)),
+            "test",
+        );
+        let source = CredentialSource::for_tests(expiring, None)
+            .with_reload(|| panic!("the chain is built again for credentials with an expiry"));
+
+        source.credentials_at(start).await.expect("credentials");
+        let refreshed = source
+            .credentials_at(start + Duration::from_secs(3600))
+            .await
+            .expect("credentials");
+        assert_eq!(refreshed.access_key_id(), "AKIAEXPIRING");
     }
 
     #[tokio::test]
