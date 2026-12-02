@@ -2,24 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde_json::json;
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use switchyard_costs::session::{
-    CostSource, Metadata, ModelCallObservation, RecordedCost, SessionCall, SessionState, ToolCall,
-    Usage,
+    CostSource, Metadata, ModelCallObservation, ObservedCall, RecordedCost, SessionCall,
+    SessionState, ToolCall, Usage,
 };
 use switchyard_protocol::{
     LlmResponse, Request, Response, slice_to_header_map, text_request, text_response,
 };
 
-fn observed(model: &str) -> ModelCallObservation {
-    ModelCallObservation {
-        selected_model: model.into(),
-        is_success: true,
-        duration: Duration::from_millis(12),
-        usage: Some(Usage {
-            input_tokens: Some(10),
-            ..Usage::default()
-        }),
+fn observed(model: &str) -> ObservedCall {
+    ObservedCall {
+        request: Arc::new(Default::default()),
+        response: None,
+        outcome: ModelCallObservation {
+            selected_model: model.into(),
+            is_success: true,
+            duration: Duration::from_millis(12),
+            usage: Some(Usage {
+                input_tokens: Some(10),
+                ..Usage::default()
+            }),
+        },
     }
 }
 
@@ -64,7 +68,7 @@ fn each_external_call_appends_once_even_when_header_ids_repeat() {
     assert_eq!(state.snapshot(0..=0).unwrap().len(), 1);
 
     let mut outcome = observed("b");
-    outcome.is_success = false;
+    outcome.outcome.is_success = false;
     let mut next_call = SessionCall::new(outcome);
     next_call.request_metadata = request.metadata;
     let second = state.append_call(next_call).unwrap();
@@ -77,9 +81,9 @@ fn each_external_call_appends_once_even_when_header_ids_repeat() {
     let calls = state.snapshot(0..=1).unwrap();
     assert_eq!(calls.len(), 2);
     let second = &calls[1];
-    assert_eq!(second.outcome.selected_model, "b");
+    assert_eq!(second.observed.outcome.selected_model, "b");
     assert_eq!(
-        second.outcome.usage.as_ref().unwrap().input_tokens,
+        second.observed.outcome.usage.as_ref().unwrap().input_tokens,
         Some(10)
     );
     let request = second.request_metadata.as_ref().unwrap();
@@ -126,14 +130,22 @@ fn snapshots_preserve_partial_measurements_and_reported_zeroes() {
         arguments: json!({"path": "lib.rs"}),
     };
     let mut outcome = observed("a");
-    outcome.usage.as_mut().unwrap().provider_cost = Some(0.0);
+    outcome.outcome.usage.as_mut().unwrap().provider_cost = Some(0.0);
     let mut call = SessionCall::new(outcome);
-    call.response_tool_calls = Some(vec![tool.clone()]);
+    call.observed.response = Some(Arc::new(switchyard_protocol::AggLlmResponse {
+        outputs: vec![switchyard_protocol::ResponseOutput {
+            role: switchyard_protocol::Role::Assistant,
+            content: vec![switchyard_protocol::ContentBlock::ToolCall(tool.clone())],
+            url_citations: Vec::new(),
+            stop_reason: Some(switchyard_protocol::StopReason::ToolUse),
+        }],
+        ..Default::default()
+    }));
     state.append_call(call).unwrap();
     state.append_call(SessionCall::new(observed("a"))).unwrap();
     let call = &state.snapshot(0..=0).unwrap()[0];
     assert_eq!(call.call_index(), Some(0));
-    assert_eq!(call.outcome.duration, Duration::from_millis(12));
+    assert_eq!(call.observed.outcome.duration, Duration::from_millis(12));
     let spend = call.spend();
     assert_eq!(
         spend.cost,
@@ -144,10 +156,11 @@ fn snapshots_preserve_partial_measurements_and_reported_zeroes() {
     );
     assert_eq!((spend.input_usd, spend.output_usd), (None, None));
     assert_eq!((spend.cache_read_usd, spend.cache_write_usd), (None, None));
-    assert_eq!(call.response_tool_calls.as_deref(), Some([tool].as_slice()));
+    assert_eq!(call.response_tool_calls().collect::<Vec<_>>(), vec![&tool]);
     let latest = &state.calls()[1];
     assert_eq!(latest.call_index(), Some(1));
-    assert!(latest.response_tool_calls.is_none());
+    assert!(latest.observed.response.is_none());
+    assert_eq!(latest.response_tool_calls().count(), 0);
     assert!(latest.spend().cost.is_none());
 }
 

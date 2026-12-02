@@ -8,5 +8,5 @@
 mod observation;
 mod outcome_metadata;
 
-pub use observation::{ModelCallObservation, RunObservation, RunObserver};
+pub use observation::{ModelCallObservation, ObservedCall, RunObservation, RunObserver};
 pub use outcome_metadata::{JudgeDecision, OutcomeMetadata};

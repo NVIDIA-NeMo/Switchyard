@@ -31,10 +31,10 @@ use switchyard_libsy::{
     Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
     RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
 };
-use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
+use switchyard_observability::{ModelCallObservation, ObservedCall, RunObservation, RunObserver};
 use switchyard_protocol::{
-    AggLlmResponse, LlmClientError, LlmResponse, LlmResponseChunk, LlmResponseStream, Message,
-    Metadata, ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient,
+    AggLlmResponse, LlmClientError, LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream,
+    Message, Metadata, ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient,
     RoutedLlmClient, RoutingFallbackReason, Usage, WireFormat,
 };
 use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
@@ -94,8 +94,8 @@ pub async fn run(
         observer(RunObservation::Outcome(metadata));
     }
     let tracks_calls = algorithm.tracks_calls(&outcome.request);
-    // Prompt size of the target that answered, including a successful fallback.
-    let mut sent_bytes = None;
+    // Prepared request of the target that answered, including a successful fallback.
+    let mut sent_request = None;
     let result = if let Some(response) = outcome.response {
         let result = clients.remember_state_owner(&outcome.request, response);
         let served_model = result
@@ -122,8 +122,8 @@ pub async fn run(
             tracks_calls,
         )
         .await
-        .and_then(|(request, response, bytes)| {
-            sent_bytes = bytes;
+        .and_then(|(request, response, prepared)| {
+            sent_request = prepared;
             clients.remember_state_owner(request, response)
         })
     };
@@ -140,11 +140,17 @@ pub async fn run(
     {
         if tracks_calls {
             let target = response.served_model().unwrap_or(&selected_model_id);
-            let mut call = SessionCall::new(ModelCallObservation {
-                selected_model: clients.provider_model(target).clone(),
-                is_success: true,
-                duration: std::time::Duration::ZERO,
-                usage: None,
+            let sent_bytes = sent_request.as_deref().map(prompt_bytes);
+            let mut call = SessionCall::new(ObservedCall {
+                outcome: ModelCallObservation {
+                    selected_model: clients.provider_model(target).clone(),
+                    is_success: true,
+                    duration: std::time::Duration::ZERO,
+                    usage: None,
+                },
+                request: sent_request
+                    .unwrap_or_else(|| Arc::new(outcome.request.llm_request.clone())),
+                response: None,
             });
             // The stored call keeps the IDs that the cost API reads: with the served
             // target, they record which model served each turn of each agent. It
@@ -180,8 +186,8 @@ pub async fn run(
     Ok((selected_model_id, response))
 }
 
-/// Reports a completed answer call to the algorithm, once, with the usage that the
-/// answer reported. A stream can report its usage after its finish reason.
+/// Reports a completed answer call to the algorithm once. A stream can report
+/// its usage after its finish reason.
 async fn report_call(
     algorithm: Arc<dyn Algorithm>,
     session: String,
@@ -189,13 +195,16 @@ async fn report_call(
     started: Instant,
     mut response: Response,
 ) -> Response {
-    let report = async move |mut call: SessionCall, usage: Option<Usage>| {
-        call.outcome.usage = usage;
-        call.outcome.duration = started.elapsed();
+    let report = async move |mut call: SessionCall, usage: Option<Usage>, answer| {
+        call.observed.outcome.usage = usage;
+        call.observed.response = Some(Arc::new(answer));
+        call.observed.outcome.duration = started.elapsed();
         algorithm.observe_call(&session, call).await;
     };
     match response.llm_response {
-        LlmResponse::Agg(ref answer) => report(call, Some(answer.usage.clone())).await,
+        LlmResponse::Agg(ref answer) => {
+            report(call, Some(answer.usage.clone()), answer.clone()).await;
+        }
         LlmResponse::Stream(mut upstream) => {
             response.llm_response = LlmResponse::Stream(Box::pin(async_stream::stream! {
                 static CODECS: LazyLock<StreamCodecRegistry> = LazyLock::new(StreamCodecRegistry::with_builtins);
@@ -203,10 +212,13 @@ async fn report_call(
                 let mut stopped = false;
                 let mut failed = false;
                 // Empty once the call is reported.
-                let mut call = Some(call);
+                let mut report_state = Some((call, ResponseAccumulator::new()));
                 while let Some(item) = upstream.next().await {
                     match &item {
                         Ok(event) => for chunk in event.normalized() {
+                            if let Some((_, answer)) = &mut report_state {
+                                answer.push(chunk.clone());
+                            }
                             match chunk {
                                 LlmResponseChunk::Usage(value) => usage = Some(value.clone()),
                                 LlmResponseChunk::MessageStop { .. } => stopped = true,
@@ -223,17 +235,17 @@ async fn report_call(
                         && CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
                             codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
                         })
-                        && let Some(call) = call.take()
+                        && let Some((call, answer)) = report_state.take()
                     {
-                        report(call, usage.clone()).await;
+                        report(call, usage.clone(), answer.finish()).await;
                     }
                     yield item;
                 }
                 // A decoder returns an error when its stream ends before the terminal
                 // event, so a clean end is a completed answer. Some Chat providers send
                 // no finish reason before it.
-                if !failed && let Some(call) = call {
-                    report(call, usage).await;
+                if !failed && let Some((call, answer)) = report_state {
+                    report(call, usage, answer.finish()).await;
                 }
             }));
         }
@@ -427,9 +439,8 @@ async fn call_first_available<'a>(
     candidate_requests: &'a HashMap<ModelId, Request>,
     models: &[ModelId],
     observe: &(dyn Fn(ModelCallObservation) + Send + Sync),
-    // Whether to measure the prepared prompt of the target that answers.
-    sized: bool,
-) -> Result<(&'a Request, Response, Option<u64>)> {
+    track_request: bool,
+) -> Result<(&'a Request, Response, Option<Arc<LlmRequest>>)> {
     for (index, target) in models.iter().enumerate() {
         let request = candidate_requests
             .get(target)
@@ -438,7 +449,7 @@ async fn call_first_available<'a>(
                 _ => request,
             });
         let prepared = clients.prepare_completion_request(request.clone(), target);
-        let bytes = sized.then(|| prompt_bytes(&prepared.llm_request));
+        let sent_request = track_request.then(|| Arc::new(prepared.llm_request.clone()));
         match call_one(
             clients,
             target,
@@ -451,7 +462,7 @@ async fn call_first_available<'a>(
         )
         .await
         {
-            Ok(response) => return Ok((request, response, bytes)),
+            Ok(response) => return Ok((request, response, sent_request)),
             Err(error) if index + 1 == models.len() => return Err(error),
             Err(error)
                 if clients.rate_limit_fallback_disabled.contains(target)
@@ -1794,11 +1805,15 @@ mod tests {
     }
 
     fn feedback_call(model: &str) -> SessionCall {
-        let mut call = SessionCall::new(ModelCallObservation {
-            selected_model: model.into(),
-            is_success: true,
-            duration: std::time::Duration::ZERO,
-            usage: None,
+        let mut call = SessionCall::new(ObservedCall {
+            outcome: ModelCallObservation {
+                selected_model: model.into(),
+                is_success: true,
+                duration: std::time::Duration::ZERO,
+                usage: None,
+            },
+            request: Default::default(),
+            response: None,
         });
         call.request_metadata = Some(switchyard_protocol::Metadata {
             session_id: Some("chat".into()),
@@ -1846,9 +1861,9 @@ mod tests {
                 request.http_headers.is_none(),
                 "a stored call keeps no headers"
             );
-            let usage = call.outcome.usage.as_ref();
+            let usage = call.observed.outcome.usage.as_ref();
             self.calls.lock().push((
-                call.outcome.selected_model,
+                call.observed.outcome.selected_model,
                 usage.and_then(Usage::cached_input_tokens),
             ));
             let extra = request.extra_metadata.unwrap_or_default();

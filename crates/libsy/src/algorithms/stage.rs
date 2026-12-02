@@ -595,19 +595,22 @@ mod tests {
     /// A completed 20,000-token call. Provider model IDs differ from route targets.
     fn cache_call(target: &str, read: u64) -> switchyard_costs::session::SessionCall {
         let model = if target == "weak" { "cold" } else { "warm" };
-        let mut call = switchyard_costs::session::SessionCall::new(
-            switchyard_observability::ModelCallObservation {
-                selected_model: model.into(),
-                is_success: true,
-                duration: std::time::Duration::ZERO,
-                usage: Some(switchyard_protocol::Usage {
-                    input_tokens: Some(20_000 - read),
-                    output_tokens: Some(500),
-                    cache: switchyard_protocol::Usage::cache_details(Some(read), None),
-                    ..Default::default()
-                }),
-            },
-        );
+        let mut call =
+            switchyard_costs::session::SessionCall::new(switchyard_observability::ObservedCall {
+                outcome: switchyard_observability::ModelCallObservation {
+                    selected_model: model.into(),
+                    is_success: true,
+                    duration: std::time::Duration::ZERO,
+                    usage: Some(switchyard_protocol::Usage {
+                        input_tokens: Some(20_000 - read),
+                        output_tokens: Some(500),
+                        cache: switchyard_protocol::Usage::cache_details(Some(read), None),
+                        ..Default::default()
+                    }),
+                },
+                request: Default::default(),
+                response: None,
+            });
         call.request_metadata = Some(switchyard_protocol::Metadata::default());
         call.response_metadata = Some(switchyard_protocol::Metadata {
             served_model: Some(target.into()),

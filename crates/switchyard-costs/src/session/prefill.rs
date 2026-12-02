@@ -102,10 +102,11 @@ impl SessionState {
         let mut outputs: Vec<_> = calls
             .filter_map(|call| {
                 let usage = call
+                    .observed
                     .outcome
                     .usage
                     .as_ref()
-                    .filter(|_| call.outcome.is_success)?;
+                    .filter(|_| call.observed.outcome.is_success)?;
                 Some(usage.output_tokens? as f64)
             })
             .take(SIZE_WINDOW.recent)
@@ -148,7 +149,7 @@ fn predict_cache(
             if seen
                 && (previous == Some(target)) == stays
                 && let Some(total) = call.prompt_tokens().filter(|total| *total > 0)
-                && let Some(usage) = call.outcome.usage.as_ref()
+                && let Some(usage) = call.observed.outcome.usage.as_ref()
                 && let Some(read) = usage.cached_input_tokens()
             {
                 if recent.len() == REUSE_WINDOW.recent {
