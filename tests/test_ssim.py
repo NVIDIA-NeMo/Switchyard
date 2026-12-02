@@ -9,6 +9,7 @@ import sys
 import time
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 
@@ -237,6 +238,7 @@ decision_client = "test"
         capture_output=True,
         text=True,
         timeout=15,
+        cwd=Path(__file__).resolve().parents[1],
     )
     assert result.returncode == int(fail), result.stderr
     report = json.loads(result.stdout)
