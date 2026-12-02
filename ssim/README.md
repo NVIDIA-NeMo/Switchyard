@@ -35,5 +35,4 @@ The JSON output reports oracle accuracy, reward, recorded cost, model selections
 routing time and errors. Recorded cost excludes judge cost. Comparisons use the
 same successfully evaluated tasks. Run `python -m ssim eval --help` for options.
 
-Progress appears on stderr; stdout contains the JSON report. Try the
-[10-task DeepSWE sample](examples/deepswe-10/README.md) with recorded Astra/Luna outcomes.
+Progress appears on stderr; stdout contains the JSON report.
