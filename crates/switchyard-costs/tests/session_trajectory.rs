@@ -5,8 +5,10 @@ use std::{sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use switchyard_costs::{
-    session::{Metadata, ModelCallObservation, ObservedCall, SessionCall, SessionState},
-    trajectory::{Category, EventKind},
+    session::{
+        CallAnnotations, Metadata, ModelCallObservation, ObservedCall, SessionCall, SessionState,
+    },
+    trajectory::{Category, Event, EventKind},
 };
 use switchyard_protocol::{
     AggLlmResponse, ContentBlock, LlmRequest, LlmResponseChunk, Message, ResponseAccumulator,
@@ -68,15 +70,73 @@ fn with_response(request: &LlmRequest, response: &AggLlmResponse) -> LlmRequest 
     next
 }
 
+fn result_block(id: &str, text: &str, is_error: Option<bool>) -> ContentBlock {
+    ContentBlock::ToolResult(ToolResult {
+        tool_call_id: id.into(),
+        content: vec![ContentBlock::Text { text: text.into() }],
+        is_error,
+    })
+}
+
 fn result(id: &str, text: &str, is_error: Option<bool>) -> Message {
-    Message::new(
-        Role::Tool,
-        vec![ContentBlock::ToolResult(ToolResult {
-            tool_call_id: id.into(),
-            content: vec![ContentBlock::Text { text: text.into() }],
-            is_error,
-        })],
-    )
+    Message::new(Role::Tool, vec![result_block(id, text, is_error)])
+}
+
+fn events(call: &SessionCall, kind: EventKind) -> impl Iterator<Item = &Event> {
+    call.annotations()
+        .events
+        .iter()
+        .filter(move |event| event.kind == kind)
+}
+
+fn event(call: &SessionCall, kind: EventKind) -> &Event {
+    events(call, kind).next().unwrap()
+}
+
+fn text(block: &ContentBlock) -> &str {
+    match block {
+        ContentBlock::Text { text } | ContentBlock::Refusal { text } => text,
+        _ => panic!("expected text"),
+    }
+}
+
+fn prompts(call: &SessionCall) -> Vec<&str> {
+    events(call, EventKind::Prompt)
+        .flat_map(|event| call.event_content(event).unwrap())
+        .map(text)
+        .collect()
+}
+
+fn raw_result<'a>(call: &'a SessionCall, event: &Event) -> &'a ToolResult {
+    let [ContentBlock::ToolResult(result)] = call.event_content(event).unwrap() else {
+        panic!("expected one tool result");
+    };
+    result
+}
+
+fn operations(annotations: &CallAnnotations) -> &[switchyard_costs::trajectory::Operation] {
+    &annotations
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::Tool)
+        .unwrap()
+        .operations
+}
+
+fn classify(name: &str, arguments: Value) -> CallAnnotations {
+    let mut state = SessionState::new("session", Vec::new());
+    state
+        .append_call(call(
+            LlmRequest::default(),
+            Some(response(
+                vec![tool("tool", name, arguments)],
+                StopReason::ToolUse,
+            )),
+            None,
+        ))
+        .unwrap()
+        .annotations()
+        .clone()
 }
 
 #[test]
@@ -117,21 +177,24 @@ fn append_enriches_a_tool_cycle_without_replaying_history() {
         first.observed.response.as_ref().unwrap(),
         shared.response.as_ref().unwrap()
     ));
-    assert_eq!(
-        first
-            .annotations()
-            .events
-            .iter()
-            .find(|event| event.kind == EventKind::Tool)
-            .unwrap()
-            .tool
-            .as_ref()
-            .unwrap()
-            .name,
-        "functions__exec_command"
-    );
+    let [ContentBlock::ToolCall(raw_tool)] =
+        first.event_content(event(first, EventKind::Tool)).unwrap()
+    else {
+        panic!("expected one tool call");
+    };
+    assert_eq!(raw_tool.name, "functions__exec_command");
+    assert!(std::ptr::eq(
+        raw_tool,
+        first.response_tool_calls().next().unwrap()
+    ));
+    assert!(std::ptr::eq(
+        &first
+            .event_content(event(first, EventKind::Prompt))
+            .unwrap()[0],
+        &first.observed.request.messages[0].content[0],
+    ));
     assert_eq!(first.annotations().states, vec![Category::Exploration]);
-    assert_eq!(first.annotations().tools[0].operations.len(), 2);
+    assert_eq!(operations(first.annotations()).len(), 2);
     assert_eq!(
         first
             .annotations()
@@ -150,7 +213,7 @@ fn append_enriches_a_tool_cycle_without_replaying_history() {
             EventKind::Usage,
         ]
     );
-    assert_eq!(first.annotations().events[1].text, "Fix the parser");
+    assert_eq!(prompts(first), vec!["Fix the parser"]);
     assert_eq!(first.annotations().events.last().unwrap().tokens, Some(12));
 
     request = with_response(&request, &explore);
@@ -173,12 +236,12 @@ fn append_enriches_a_tool_cycle_without_replaying_history() {
     assert_eq!(second.annotations().states, vec![Category::ArtifactEditing]);
     assert_eq!(second.annotations().events[0].kind, EventKind::Result);
     assert_eq!(
-        second.annotations().events[0].call_id.as_deref(),
-        Some("read")
+        raw_result(second, event(second, EventKind::Result)).tool_call_id,
+        "read"
     );
     assert_eq!(
-        second.annotations().events[0].result.as_ref().unwrap().0,
-        "Success"
+        event(second, EventKind::Result).status.as_deref(),
+        Some("Success")
     );
     assert!(
         !second
@@ -200,18 +263,10 @@ fn append_enriches_a_tool_cycle_without_replaying_history() {
         .append_call(call(request.clone(), Some(verify.clone()), Some("turn")))
         .unwrap();
     assert_eq!(third.annotations().states, vec![Category::Verification]);
+    assert_eq!(events(third, EventKind::Result).count(), 1);
     assert_eq!(
-        third
-            .annotations()
-            .events
-            .iter()
-            .filter(|event| event.kind == EventKind::Result)
-            .count(),
-        1
-    );
-    assert_eq!(
-        third.annotations().events[0].call_id.as_deref(),
-        Some("edit")
+        raw_result(third, event(third, EventKind::Result)).tool_call_id,
+        "edit"
     );
 
     request = with_response(&request, &verify);
@@ -236,24 +291,20 @@ fn append_enriches_a_tool_cycle_without_replaying_history() {
         .unwrap();
     assert_eq!(final_call.annotations().events[1].kind, EventKind::Result);
     assert_eq!(final_call.annotations().events[2].kind, EventKind::Prompt);
-    let result = final_call
-        .annotations()
-        .events
-        .iter()
-        .find(|event| event.kind == EventKind::Result)
-        .unwrap();
-    assert_eq!(result.turn_id, "turn");
-    assert_eq!(result.result.as_ref().unwrap().0, "Failure, exit code 1");
-    assert_eq!(result.result.as_ref().unwrap().1, "test failed");
+    let result = event(final_call, EventKind::Result);
+    assert_eq!(result.origin_call_index, Some(2));
+    assert_eq!(result.status.as_deref(), Some("Failure, exit code 1"));
+    assert_eq!(
+        text(&raw_result(final_call, result).content[0]),
+        "Exit code 1\ntest failed"
+    );
     assert_eq!(final_call.turn_id(), Some("next-turn"));
     assert!(final_call.annotations().states.is_empty());
-    assert!(
-        final_call
-            .annotations()
-            .events
-            .iter()
-            .any(|event| event.kind == EventKind::Stop && event.text == "end_turn")
+    assert_eq!(
+        event(final_call, EventKind::Stop).stop_reason,
+        Some(StopReason::EndTurn)
     );
+    assert_eq!(state.calls()[2].turn_id(), Some("turn"));
 
     let repeated = state
         .append_call(call(request, Some(final_response), Some("next-turn")))
@@ -300,13 +351,7 @@ fn rejected_and_failed_calls_preserve_session_boundaries_and_evidence() {
         .append_call(call(failed_request, None, Some("turn")))
         .unwrap();
     assert_eq!(failed.call_index(), Some(0));
-    assert!(
-        failed
-            .annotations()
-            .events
-            .iter()
-            .any(|event| event.kind == EventKind::Turn)
-    );
+    assert!(events(failed, EventKind::Turn).next().is_some());
     assert!(!failed.annotations().events.iter().any(|event| matches!(
         event.kind,
         EventKind::Result | EventKind::Stop | EventKind::Usage | EventKind::Tool
@@ -324,13 +369,6 @@ fn rejected_and_failed_calls_preserve_session_boundaries_and_evidence() {
     let partial = state.append_call(partial).unwrap();
     assert_eq!(partial.turn_id(), None);
     assert_eq!(partial.annotations().states, vec![Category::Verification]);
-    assert!(
-        partial
-            .annotations()
-            .events
-            .iter()
-            .all(|event| event.turn_id == "unknown")
-    );
     assert_eq!(partial.annotations().events.last().unwrap().tokens, Some(0));
     assert_eq!(partial.spend().cost.unwrap().usd, 0.0);
 
@@ -343,13 +381,7 @@ fn rejected_and_failed_calls_preserve_session_boundaries_and_evidence() {
     let compacted = state
         .append_call(call(compacted, None, Some("compaction")))
         .unwrap();
-    assert!(
-        !compacted
-            .annotations()
-            .events
-            .iter()
-            .any(|event| event.kind == EventKind::Prompt)
-    );
+    assert!(events(compacted, EventKind::Prompt).next().is_none());
 }
 
 #[test]
@@ -434,8 +466,15 @@ fn buffered_and_stream_aggregated_responses_have_identical_annotations() {
             Category::ArtifactEditing
         ]
     );
-    assert_eq!(streamed.tools.len(), 2);
-    assert_eq!(streamed.tools[0].operations.len(), 4);
+    assert_eq!(
+        streamed
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::Tool)
+            .count(),
+        2
+    );
+    assert_eq!(operations(streamed).len(), 4);
 }
 
 #[test]
@@ -456,14 +495,7 @@ fn history_tracking_ignores_notes_and_handles_extended_messages() {
     let first = state
         .append_call(call(request.clone(), Some(generated.clone()), None))
         .unwrap();
-    let prompts: Vec<_> = first
-        .annotations()
-        .events
-        .iter()
-        .filter(|e| e.kind == EventKind::Prompt)
-        .map(|e| e.text.as_str())
-        .collect();
-    assert_eq!(prompts, vec!["Real prompt"]);
+    assert_eq!(prompts(first), vec!["Real prompt"]);
 
     request.messages.pop();
     request.temporary_note_count = 0;
@@ -474,13 +506,7 @@ fn history_tracking_ignores_notes_and_handles_extended_messages() {
             ContentBlock::Text {
                 text: "Before".into(),
             },
-            ContentBlock::ToolResult(ToolResult {
-                tool_call_id: "tool".into(),
-                content: vec![ContentBlock::Text {
-                    text: "first result".into(),
-                }],
-                is_error: Some(false),
-            }),
+            result_block("tool", "first result", Some(false)),
             ContentBlock::Text {
                 text: "After".into(),
             },
@@ -494,16 +520,13 @@ fn history_tracking_ignores_notes_and_handles_extended_messages() {
         .events
         .iter()
         .filter(|e| matches!(e.kind, EventKind::Prompt | EventKind::Result))
-        .map(|e| (e.kind, e.text.as_str()))
+        .map(|e| e.kind)
         .collect();
     assert_eq!(
         input,
-        vec![
-            (EventKind::Prompt, "Before"),
-            (EventKind::Result, ""),
-            (EventKind::Prompt, "After")
-        ]
+        vec![EventKind::Prompt, EventKind::Result, EventKind::Prompt]
     );
+    assert_eq!(prompts(second), vec!["Before", "After"]);
 
     // A provider can regroup results into tool messages and extend the final message.
     let content = request.messages.pop().unwrap().content;
@@ -517,34 +540,18 @@ fn history_tracking_ignores_notes_and_handles_extended_messages() {
         .messages
         .push(Message::new(Role::User, vec![content[2].clone()]));
     request.messages.last_mut().unwrap().content.extend([
-        ContentBlock::ToolResult(ToolResult {
-            tool_call_id: "tool".into(),
-            content: vec![ContentBlock::Text {
-                text: "second result".into(),
-            }],
-            is_error: Some(true),
-        }),
+        result_block("tool", "second result", Some(true)),
         ContentBlock::Text {
             text: String::new(),
         },
     ]);
     let third = state.append_call(call(request, None, None)).unwrap();
-    let results: Vec<_> = third
-        .annotations()
-        .events
-        .iter()
-        .filter_map(|e| e.result.as_ref())
-        .collect();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].1, "second result");
-    let prompts: Vec<_> = third
-        .annotations()
-        .events
-        .iter()
-        .filter(|e| e.kind == EventKind::Prompt)
-        .map(|e| e.text.as_str())
-        .collect();
-    assert_eq!(prompts, vec![""]);
+    assert_eq!(events(third, EventKind::Result).count(), 1);
+    assert_eq!(
+        text(&raw_result(third, event(third, EventKind::Result)).content[0]),
+        "second result"
+    );
+    assert_eq!(prompts(third), vec![""]);
 }
 
 #[test]
@@ -570,20 +577,8 @@ fn agent_histories_are_independent() {
         );
         observed.request_metadata.as_mut().unwrap().agent_id = Some(agent.into());
         let appended = state.append_call(observed).unwrap();
-        assert!(
-            appended
-                .annotations()
-                .events
-                .iter()
-                .any(|e| e.kind == EventKind::Turn)
-        );
-        assert!(
-            appended
-                .annotations()
-                .events
-                .iter()
-                .any(|e| e.kind == EventKind::Prompt)
-        );
+        assert!(events(appended, EventKind::Turn).next().is_some());
+        assert!(events(appended, EventKind::Prompt).next().is_some());
     }
     for (agent, request) in [("a", request_a), ("b", request_b)] {
         let mut request = with_response(&request, &generated);
@@ -593,62 +588,185 @@ fn agent_histories_are_independent() {
         let mut observed = call(request, None, Some("shared-turn"));
         observed.request_metadata.as_mut().unwrap().agent_id = Some(agent.into());
         let appended = state.append_call(observed).unwrap();
-        let result = appended
-            .annotations()
-            .events
-            .iter()
-            .find(|e| e.kind == EventKind::Result)
-            .unwrap();
-        assert_eq!(result.result.as_ref().unwrap().1, agent);
-        assert!(
-            !appended
-                .annotations()
-                .events
-                .iter()
-                .any(|e| e.kind == EventKind::Prompt)
+        let result = event(appended, EventKind::Result);
+        assert_eq!(text(&raw_result(appended, result).content[0]), agent);
+        assert!(events(appended, EventKind::Prompt).next().is_none());
+    }
+}
+
+#[test]
+fn live_shell_classification_preserves_categories_and_operation_order() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/trajectory/shell.categories.json")).unwrap();
+    for case in cases {
+        let annotations = classify("exec_command", json!({"cmd":case["command"]}));
+        assert_eq!(
+            serde_json::to_value(annotations.states.iter().min()).unwrap(),
+            case["category"],
+            "{}",
+            case["command"]
+        );
+    }
+    let annotations = classify(
+        "exec_command",
+        json!({"cmd":"rg foo src && cargo test | head -10; git add src"}),
+    );
+    let classified = operations(&annotations);
+    assert_eq!(
+        classified.iter().map(|op| op.category).collect::<Vec<_>>(),
+        vec![
+            Some(Category::Exploration),
+            Some(Category::Verification),
+            Some(Category::Submission)
+        ]
+    );
+    assert_eq!(classified[1].command, "cargo test | head -10");
+
+    let annotations = classify(
+        "exec_command",
+        json!({"cmd":"cat <<EOF && cargo test\nhello\nEOF\n"}),
+    );
+    assert_eq!(
+        operations(&annotations)[0].command,
+        "cat <<EOF\nhello\nEOF\n"
+    );
+    assert_eq!(operations(&annotations)[1].command, "cargo test");
+    for command in [
+        r"rg \é src",
+        r#"rg "a;b|c" src"#,
+        "rg '$(touch x)' src",
+        "rg '日本語' src",
+    ] {
+        assert_eq!(
+            classify("exec_command", json!({"cmd":command})).states,
+            vec![Category::Exploration]
         );
     }
 }
 
 #[test]
-fn provider_evidence_takes_precedence_over_missing_or_inferred_values() {
-    let mut state = SessionState::new("session", Vec::new());
-    let request = LlmRequest::default();
-    let mut generated = response(
-        vec![tool("read", "Read", json!({"file_path":"log.txt"}))],
-        StopReason::ToolUse,
-    );
-    generated.usage.provider_cost = Some(1.25);
-    let mut initial = call(request.clone(), Some(generated.clone()), None);
-    initial.observed.outcome.usage = Some(Usage {
-        total_tokens: Some(12),
-        ..Usage::default()
-    });
-    let first = state.append_call(initial).unwrap();
-    assert_eq!(first.spend().cost.unwrap().usd, 1.25);
+fn live_native_tools_use_normalized_arguments_and_working_directories() {
+    for (name, arguments, expected) in [
+        ("Read", json!({"file_path":"lib.rs"}), Category::Exploration),
+        (
+            "Write",
+            json!({"file_path":"/tmp/script.py"}),
+            Category::ExperimentMeasurement,
+        ),
+        (
+            "Write",
+            json!({"file_path":"/tmp/project/script.py", "cwd":"/tmp/project"}),
+            Category::ArtifactEditing,
+        ),
+        (
+            "exec_command",
+            json!({"cmd":"touch x.rs", "cwd":"/tmp/project"}),
+            Category::ArtifactEditing,
+        ),
+        (
+            "exec_command",
+            json!({"cmd":"touch /tmp/script.rs", "workdir":"/repo"}),
+            Category::ExperimentMeasurement,
+        ),
+        (
+            "exec_command",
+            json!({"cmd":"touch .venv/x.py", "cwd":"/repo"}),
+            Category::EnvironmentSetupRepair,
+        ),
+        (
+            "Bash",
+            json!({"command":"cargo test"}),
+            Category::Verification,
+        ),
+        ("update_plan", json!({}), Category::Orchestration),
+        ("unknown-tool", json!({}), Category::UnclassifiedTool),
+    ] {
+        assert_eq!(classify(name, arguments).states, vec![expected], "{name}");
+    }
+    for (patch, category, description) in [
+        (
+            "*** Begin Patch\n*** Update File: src/lib.rs\n*** End Patch",
+            Category::ArtifactEditing,
+            "apply_patch: Edit src/lib.rs",
+        ),
+        (
+            "*** Begin Patch\n*** Add File: /tmp/x.rs\n+x\n*** End Patch",
+            Category::ExperimentMeasurement,
+            "apply_patch: Create /tmp/x.rs",
+        ),
+        (
+            "--- a/old.rs\n+++ b/new.rs\n",
+            Category::ArtifactEditing,
+            "apply_patch: Edit new.rs",
+        ),
+    ] {
+        let annotations = classify("apply_patch", json!({"input":patch}));
+        assert_eq!(annotations.states, vec![category]);
+        assert_eq!(operations(&annotations)[0].command, description);
+    }
+}
 
-    let text = "Exit code: 1\nOutput:\nfile contents, not an execution status";
-    let mut request = with_response(&request, &generated);
-    request.messages.push(result("read", text, Some(false)));
-    let mut observed = call(request, Some(generated), None);
-    observed
-        .observed
-        .outcome
-        .usage
-        .as_mut()
-        .unwrap()
-        .provider_cost = Some(0.0);
-    let appended = state.append_call(observed).unwrap();
-    assert_eq!(appended.spend().cost.unwrap().usd, 0.0);
-    let result = appended
-        .annotations()
-        .events
-        .iter()
-        .find(|e| e.kind == EventKind::Result)
-        .unwrap()
-        .result
-        .as_ref()
-        .unwrap();
-    assert_eq!(result.0, "Success");
-    assert_eq!(result.1, text);
+#[test]
+fn live_tool_results_preserve_status_output_and_process_sessions() {
+    for (text, is_error, status, process_session) in [
+        (
+            "Process exited with code 0\nOutput:\nhello",
+            None,
+            "Success",
+            None,
+        ),
+        (
+            "Exit code: -1\nOutput:\nfailed",
+            None,
+            "Failure, exit code -1",
+            None,
+        ),
+        (
+            "apply_patch verification failed: missing file",
+            None,
+            "Failure",
+            None,
+        ),
+        (
+            "Process running with session ID 42\nOutput:\n",
+            None,
+            "Running",
+            Some("42"),
+        ),
+        ("plain output\nExit code: 0", None, "Unknown", None),
+        (
+            "Exit code: 1\nOutput:\nfile contents",
+            Some(false),
+            "Success",
+            None,
+        ),
+        (
+            "Exit code 1\nfailed",
+            Some(true),
+            "Failure, exit code 1",
+            None,
+        ),
+    ] {
+        let mut state = SessionState::new("session", Vec::new());
+        state
+            .append_call(call(
+                LlmRequest::default(),
+                Some(response(
+                    vec![tool("tool", "exec_command", json!({"cmd":"cargo test"}))],
+                    StopReason::ToolUse,
+                )),
+                None,
+            ))
+            .unwrap();
+        let request = LlmRequest {
+            messages: vec![result("tool", text, is_error)],
+            ..LlmRequest::default()
+        };
+        let call = state.append_call(call(request, None, None)).unwrap();
+        let event = event(call, EventKind::Result);
+        assert_eq!(event.status.as_deref(), Some(status));
+        assert_eq!(self::text(&raw_result(call, event).content[0]), text);
+        assert_eq!(event.origin_call_index, Some(0));
+        assert_eq!(event.session_id.as_deref(), process_session);
+    }
 }

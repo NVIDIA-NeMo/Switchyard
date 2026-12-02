@@ -141,6 +141,12 @@ fn snapshots_preserve_partial_measurements_and_reported_zeroes() {
         }],
         ..Default::default()
     }));
+    Arc::make_mut(call.observed.response.as_mut().unwrap())
+        .usage
+        .provider_cost = Some(1.25);
+    call.observed.outcome.usage.as_mut().unwrap().provider_cost = None;
+    assert_eq!(call.spend().cost.unwrap().usd, 1.25);
+    call.observed.outcome.usage.as_mut().unwrap().provider_cost = Some(0.0);
     state.append_call(call).unwrap();
     state.append_call(SessionCall::new(observed("a"))).unwrap();
     let call = &state.snapshot(0..=0).unwrap()[0];

@@ -14,7 +14,7 @@ pub use switchyard_observability::{ModelCallObservation, ObservedCall};
 pub use switchyard_protocol::{
     AggLlmResponse, InputCacheUsage, LlmRequest, Metadata, ModelId, ToolCall, Usage,
 };
-pub use trajectory::{CallAnnotations, ToolActivity};
+pub use trajectory::CallAnnotations;
 
 use trajectory::TrajectoryHistory;
 
@@ -46,6 +46,14 @@ impl SessionCall {
     /// Events and activity labels computed when this call was appended.
     pub fn annotations(&self) -> &CallAnnotations {
         &self.annotations
+    }
+
+    /// Borrow the original IR blocks referenced by this call's event.
+    pub fn event_content(
+        &self,
+        event: &crate::trajectory::Event,
+    ) -> Option<&[switchyard_protocol::ContentBlock]> {
+        event.source.as_ref()?.content(&self.observed)
     }
 
     /// Harness turn identity. Several calls may share the same turn.
@@ -148,7 +156,7 @@ impl SessionState {
         }
         let call_index = self.calls.len();
         call.call_index = Some(call_index);
-        call.annotations = self.trajectory.annotate(&call);
+        call.annotations = self.trajectory.annotate(&call, call_index);
         self.calls.push(call);
         Ok(&self.calls[call_index])
     }
