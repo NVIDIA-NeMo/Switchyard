@@ -179,6 +179,17 @@ impl AffinityRouter {
         self
     }
 
+    /// Drops the assignments retained for `session`, including its sub-agents'.
+    pub(crate) fn release_session(&self, session: &str) {
+        self.assignments
+            .lock()
+            .retain(|identity, _| match identity {
+                RoutingIdentity::Session(id) | RoutingIdentity::Subagent { session: id, .. } => {
+                    id != session
+                }
+            });
+    }
+
     /// Whether a decision for `model` should be retained.
     fn should_latch(&self, model: &str) -> bool {
         self.latch_only
@@ -545,6 +556,24 @@ mod tests {
             scores.first().map(|score| score.target.as_str()),
             Some("model-a")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_drops_a_sessions_subagents_but_not_other_sessions() -> Result<(), BoxErr> {
+        let router = AffinityRouter::new();
+        let mut state = State::default();
+        let mut root = request(session("session-1", "root"));
+        let mut child = request(subagent("child-1", "task-1"));
+        let mut other = request(session("session-2", "root"));
+        for request in [&mut root, &mut child, &mut other] {
+            retain(&router, &mut state, request, "model-a").await?;
+        }
+
+        router.release_session("session-1");
+        assert!(scores(&router, &mut state, &mut root).await?.is_empty());
+        assert!(scores(&router, &mut state, &mut child).await?.is_empty());
+        assert_eq!(scores(&router, &mut state, &mut other).await?.len(), 1);
         Ok(())
     }
 
