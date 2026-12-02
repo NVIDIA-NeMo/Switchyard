@@ -16,6 +16,7 @@ members = [
     "crates/switchyard-nemo-relay-plugin",
     "crates/switchyard-runner",
     "crates/switchyard-costs",
+    "crates/switchyard-observability",
     "crates/switchyard-server",
     "crates/switchyard-soak",
     "crates/switchyard-translation",
@@ -60,6 +61,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 switchyard-costs = { path = "crates/switchyard-costs", version = "0.4.0" }
 switchyard-libsy = { path = "crates/libsy", version = "0.4.0" }
 switchyard-llm-client = { path = "crates/libsy-llm-client", version = "0.4.0" }
+switchyard-observability = { path = "crates/switchyard-observability", version = "0.4.0" }
 switchyard-protocol = { path = "crates/protocol", version = "0.4.0" }
 switchyard-runner = { path = "crates/switchyard-runner", version = "0.4.0" }
 switchyard-server = { path = "crates/switchyard-server", version = "0.4.0" }
