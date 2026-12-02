@@ -1,0 +1,49 @@
+{
+  "source_runs": {
+    "astra": "bmr_dbc33e117f884c979916d601e0",
+    "luna": "bmr_091e16ab17e6458fad8971aec4"
+  },
+  "cost_kind": "estimated_from_recorded_tokens",
+  "formula": "((input_tokens - cached_tokens) * input_rate + cached_tokens * cache_read_rate + output_tokens * output_rate) / 1000000",
+  "rates_usd_per_million": {
+    "astra": {
+      "input": 10,
+      "cache_read": 1,
+      "output": 50
+    },
+    "luna": {
+      "input": 0.1,
+      "cache_read": 0.01,
+      "output": 0.5
+    }
+  },
+  "pricing_sources": [
+    "Switchyard crates/switchyard-costs/prices.toml",
+    "https://developers.openai.com/api/docs/pricing",
+    "https://developers.openai.com/api/docs/models/gpt-6-luna"
+  ],
+  "pricing_checked_date": "2026-12-01",
+  "assumptions": [
+    "Standard short-context text list rates for both models; not provider invoices.",
+    "Aggregate input includes cached tokens, which are subtracted before pricing uncached input.",
+    "Cache-write breakdown is unavailable; extra cache-write charges are excluded.",
+    "Long-context premiums, service tiers, tools and provider-specific pricing are excluded.",
+    "The observed_cost field contains estimates in these explicitly named files.",
+    "Both instructions must match exactly; tasks with execution errors in either run are excluded."
+  ],
+  "selection": "Outcome-selected smoke-test sample: 4 both pass, 4 Astra-only pass, 1 Luna-only pass, 1 both fail. First sorted task IDs within each group. Selected using recorded outcomes, without consulting judge scores. Not a representative benchmark sample.",
+  "mean_reward": {
+    "astra": 0.8,
+    "luna": 0.5
+  },
+  "outcome_counts": {
+    "both_pass": 4,
+    "astra_only_pass": 4,
+    "luna_only_pass": 1,
+    "both_fail": 1
+  },
+  "sha256": {
+    "luna.estimated.json": "44c874ec777b91af077ad216f290f32663d707a542b72f8cbbb1549938eda7c1",
+    "astra.estimated.json": "81744ca057146b300bac974aabc9cb888d292ec1b504a020113718542e61f1c0"
+  }
+}
