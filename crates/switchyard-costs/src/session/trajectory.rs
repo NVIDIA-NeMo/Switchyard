@@ -19,7 +19,7 @@ use super::SessionCall;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CallAnnotations {
     /// New prompt, tool-result, and response events in observation order.
-    /// Missing turn IDs use `unknown`; unavailable timestamps stay empty.
+    /// Missing turn IDs use `unknown`.
     pub events: Vec<Event>,
     /// Activities for tools issued by this response, in output order.
     pub tools: Vec<ToolActivity>,
@@ -91,9 +91,7 @@ impl AgentHistory {
             .turn_id()
             .is_some_and(|id| self.seen_turns.insert(id.into()));
         if is_new_turn {
-            annotations
-                .events
-                .push(Event::new(EventKind::Turn, turn, ""));
+            annotations.events.push(Event::new(EventKind::Turn, turn));
         }
 
         let current = messages(&call.observed.request);
@@ -138,7 +136,7 @@ impl AgentHistory {
                     if let Some(text) = trajectory::ir_text(&segment[start..]) {
                         annotations
                             .events
-                            .push(Event::text(EventKind::Prompt, turn, "", &text));
+                            .push(Event::text(EventKind::Prompt, turn, &text));
                     }
                 }
                 if matches!(message.role, Role::User | Role::Tool)
@@ -159,23 +157,20 @@ impl AgentHistory {
             .unwrap_or(&observed.outcome.selected_model);
         annotations
             .events
-            .push(Event::text(EventKind::Model, turn, "", model));
+            .push(Event::text(EventKind::Model, turn, model));
         if let Some(response) = &observed.response {
             for output in &response.outputs {
                 for block in &output.content {
                     match (output.role, block) {
                         (Role::Assistant, ContentBlock::Reasoning { .. }) => annotations
                             .events
-                            .push(Event::text(EventKind::Step, turn, "", "Think")),
+                            .push(Event::text(EventKind::Step, turn, "Think")),
                         (
                             Role::Assistant,
                             ContentBlock::Text { .. } | ContentBlock::Refusal { .. },
-                        ) => annotations.events.push(Event::text(
-                            EventKind::Step,
-                            turn,
-                            "",
-                            "Content",
-                        )),
+                        ) => annotations
+                            .events
+                            .push(Event::text(EventKind::Step, turn, "Content")),
                         (Role::Assistant, ContentBlock::ToolCall(tool)) => {
                             let normalized = trajectory::ir_tool(tool, &call.observed.request);
                             let operations = normalized.operations();
@@ -194,7 +189,7 @@ impl AgentHistory {
                             annotations.events.push(Event {
                                 call_id: Some(tool.id.clone()).filter(|id| !id.is_empty()),
                                 tool: Some(normalized),
-                                ..Event::new(EventKind::Tool, turn, "")
+                                ..Event::new(EventKind::Tool, turn)
                             });
                         }
                         (Role::Assistant | Role::Tool, ContentBlock::ToolResult(result)) => {
@@ -216,7 +211,7 @@ impl AgentHistory {
                     };
                     annotations
                         .events
-                        .push(Event::text(EventKind::Stop, turn, "", reason));
+                        .push(Event::text(EventKind::Stop, turn, reason));
                 }
             }
         }
@@ -236,7 +231,7 @@ impl AgentHistory {
         {
             annotations.events.push(Event {
                 tokens: Some(tokens),
-                ..Event::new(EventKind::Usage, turn, "")
+                ..Event::new(EventKind::Usage, turn)
             });
         }
         self.previous_request = Some(Arc::clone(&observed.request));

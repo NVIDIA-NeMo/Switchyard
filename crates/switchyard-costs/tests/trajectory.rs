@@ -1,203 +1,247 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::{sync::Arc, time::Duration};
+
 use serde_json::{Value, json};
-use switchyard_costs::trajectory::{
-    Category, EventKind, ToolResult, codex_tool, extract, shell_operations, tool_result,
+use switchyard_costs::{
+    session::{CallAnnotations, ModelCallObservation, ObservedCall, SessionCall, SessionState},
+    trajectory::{Category, EventKind},
+};
+use switchyard_protocol::{
+    AggLlmResponse, ContentBlock, LlmRequest, Message, ResponseOutput, Role, ToolCall, ToolResult,
 };
 
-// Expected events and categories were captured from the Python reference extractor.
-#[test]
-fn reference_events() {
-    for (input, expected) in [
-        (
-            include_str!("fixtures/trajectory/codex.jsonl"),
-            include_str!("fixtures/trajectory/codex.events.json"),
-        ),
-        (
-            include_str!("fixtures/trajectory/claude.jsonl"),
-            include_str!("fixtures/trajectory/claude.events.json"),
-        ),
-    ] {
-        let result = extract(input.as_bytes()).unwrap();
-        assert_eq!(result.skipped_lines, 0);
-        assert_eq!(
-            serde_json::to_value(result.events).unwrap(),
-            serde_json::from_str::<Value>(expected).unwrap()
-        );
-    }
+fn call(request: LlmRequest, output: Vec<ContentBlock>) -> SessionCall {
+    SessionCall::new(ObservedCall {
+        outcome: ModelCallObservation {
+            selected_model: "model".into(),
+            is_success: true,
+            duration: Duration::ZERO,
+            usage: None,
+        },
+        request: Arc::new(request),
+        response: Some(Arc::new(AggLlmResponse {
+            outputs: vec![ResponseOutput {
+                role: Role::Assistant,
+                content: output,
+                stop_reason: None,
+                url_citations: Vec::new(),
+            }],
+            ..AggLlmResponse::default()
+        })),
+    })
+}
+
+fn tool(name: &str, arguments: Value) -> ContentBlock {
+    ContentBlock::ToolCall(ToolCall {
+        id: "tool".into(),
+        name: name.into(),
+        arguments,
+    })
+}
+
+fn classify(name: &str, arguments: Value) -> CallAnnotations {
+    let mut state = SessionState::new("session", Vec::new());
+    state
+        .append_call(call(LlmRequest::default(), vec![tool(name, arguments)]))
+        .unwrap()
+        .annotations()
+        .clone()
 }
 
 #[test]
-fn reference_categories() {
-    let rows: Vec<Value> =
+fn live_shell_classification_preserves_categories_and_operation_order() {
+    let cases: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/trajectory/shell.categories.json")).unwrap();
-    let mut failures = Vec::new();
-    for row in rows {
-        let command = row["command"].as_str().unwrap();
-        let tool = codex_tool(
-            &json!({"name":"exec_command", "arguments":{"cmd": command}}),
-            "",
+    for case in cases {
+        let annotations = classify("exec_command", json!({"cmd":case["command"]}));
+        assert_eq!(
+            serde_json::to_value(annotations.states.iter().min()).unwrap(),
+            case["category"],
+            "{}",
+            case["command"]
         );
-        let actual = serde_json::to_value(tool.category()).unwrap();
-        if actual != row["category"] {
-            failures.push(format!("{command:?}: {actual} != {}", row["category"]));
-        }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn operations_keep_order_and_group_pipelines() {
-    let ops = shell_operations("rg foo src && cargo test | head -10; git add src");
+    let annotations = classify(
+        "exec_command",
+        json!({"cmd":"rg foo src && cargo test | head -10; git add src"}),
+    );
+    let operations = &annotations.tools[0].operations;
     assert_eq!(
-        ops.iter().map(|op| op.category).collect::<Vec<_>>(),
+        operations.iter().map(|op| op.category).collect::<Vec<_>>(),
         vec![
             Some(Category::Exploration),
             Some(Category::Verification),
             Some(Category::Submission)
         ]
     );
-    assert_eq!(ops[1].command, "cargo test | head -10");
-}
+    assert_eq!(operations[1].command, "cargo test | head -10");
 
-#[test]
-fn malformed_jsonl_and_redaction() {
-    let input = concat!(
-        "\nnot json\n",
-        "{\"type\":\"user\",\"message\":{\"content\":\"token = <redacted>\" value\"}}\n"
-    );
-    let result = extract(input.as_bytes()).unwrap();
-    assert_eq!(result.skipped_lines, 1);
-    assert_eq!(result.events[0].kind, EventKind::Prompt);
-    assert_eq!(result.events[0].text, "token = <redacted>\" value");
-    assert!(
-        extract(b"{\"type\":\"metadata\"}\n".as_slice())
-            .unwrap()
-            .events
-            .is_empty()
-    );
-}
-
-#[test]
-fn result_headers_and_errors() {
-    for (output, status, body) in [
-        (
-            "Process exited with code 0\nOutput:\nhello",
-            "Success",
-            "hello",
-        ),
-        (
-            "Exit code: -1\nOutput:\nfailed",
-            "Failure, exit code -1",
-            "failed",
-        ),
-        (
-            "apply_patch verification failed: missing file",
-            "Failure",
-            "apply_patch verification failed: missing file",
-        ),
-        (
-            "Process running with session ID 42\nOutput:\n",
-            "Running",
-            "",
-        ),
-        (
-            "plain output\nExit code: 0",
-            "Unknown",
-            "plain output\nExit code: 0",
-        ),
-    ] {
-        assert_eq!(
-            tool_result(&json!(output)),
-            ToolResult(status.into(), body.into())
-        );
-    }
-    assert_eq!(tool_result(&json!({"ok": true})).0, "Unknown");
-}
-
-#[test]
-fn working_directory_controls_scratch_classification() {
-    let tool = |cmd: &str, workdir: &str, root: &str| {
-        codex_tool(
-            &json!({"name": "exec_command", "arguments": {"cmd": cmd, "workdir": workdir}}),
-            root,
-        )
-    };
-    assert_eq!(
-        tool("touch /tmp/project/x.rs", "/tmp/project", "/tmp/project").category(),
-        Some(Category::ArtifactEditing)
+    let annotations = classify(
+        "exec_command",
+        json!({"cmd":"cat <<EOF && cargo test\nhello\nEOF\n"}),
     );
     assert_eq!(
-        tool("touch x.rs", "/tmp/scratch", "/repo").category(),
-        Some(Category::ExperimentMeasurement)
+        annotations.tools[0].operations[0].command,
+        "cat <<EOF\nhello\nEOF\n"
     );
-    assert_eq!(
-        tool("touch x.rs", "/repo", "/repo").category(),
-        Some(Category::ArtifactEditing)
-    );
-    assert_eq!(
-        tool("touch .venv/x.py", "/repo", "/repo").category(),
-        Some(Category::EnvironmentSetupRepair)
-    );
-    for (path, root, expected) in [
-        ("/tmp/script.py", "/repo", Category::ExperimentMeasurement),
-        (
-            "/tmp/project/script.py",
-            "/tmp/project",
-            Category::ArtifactEditing,
-        ),
-    ] {
-        let call = switchyard_costs::trajectory::claude_tool(
-            &json!({"name":"Write", "input":{"file_path":path}}),
-            root,
-        );
-        assert_eq!(call.category(), Some(expected));
-    }
-}
-
-#[test]
-fn unicode_and_quoted_shell_syntax_are_data() {
-    for cmd in [
+    assert_eq!(annotations.tools[0].operations[1].command, "cargo test");
+    for command in [
         r"rg \é src",
         r#"rg "a;b|c" src"#,
         "rg '$(touch x)' src",
         "rg '日本語' src",
     ] {
         assert_eq!(
-            shell_operations(cmd)[0].category,
-            Some(Category::Exploration)
+            classify("exec_command", json!({"cmd":command})).states,
+            vec![Category::Exploration]
         );
     }
 }
 
 #[test]
-fn extraction_and_classification_match_python() {
-    let cases: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/trajectory/parity.json")).unwrap();
-    for case in cases {
-        let request = &case["request"];
-        let expected = &case["expected"];
-        let actual = if let Some(records) = request["records"].as_array() {
-            serde_json::to_value(switchyard_costs::trajectory::transcript_events(records)).unwrap()
-        } else {
-            let cwd = request["cwd"].as_str().unwrap_or("");
-            let tool = if let Some(block) = request.get("claude") {
-                switchyard_costs::trajectory::claude_tool(block, cwd)
-            } else if let Some(payload) = request.get("codex") {
-                codex_tool(payload, cwd)
-            } else {
-                codex_tool(
-                    &json!({"name":"exec_command", "arguments":{"cmd":request["cmd"], "cwd":request["workdir"]}}),
-                    cwd,
-                )
-            };
-            let mut value = json!({"category":tool.category(), "operations":tool.operations()});
-            if expected.get("tool").is_some() {
-                value["tool"] = serde_json::to_value(tool).unwrap();
-            }
-            value
+fn live_native_tools_use_normalized_arguments_and_working_directories() {
+    for (name, arguments, expected) in [
+        ("Read", json!({"file_path":"lib.rs"}), Category::Exploration),
+        (
+            "Write",
+            json!({"file_path":"/tmp/script.py"}),
+            Category::ExperimentMeasurement,
+        ),
+        (
+            "Write",
+            json!({"file_path":"/tmp/project/script.py", "cwd":"/tmp/project"}),
+            Category::ArtifactEditing,
+        ),
+        (
+            "exec_command",
+            json!({"cmd":"touch x.rs", "cwd":"/tmp/project"}),
+            Category::ArtifactEditing,
+        ),
+        (
+            "exec_command",
+            json!({"cmd":"touch /tmp/script.rs", "workdir":"/repo"}),
+            Category::ExperimentMeasurement,
+        ),
+        (
+            "exec_command",
+            json!({"cmd":"touch .venv/x.py", "cwd":"/repo"}),
+            Category::EnvironmentSetupRepair,
+        ),
+        (
+            "Bash",
+            json!({"command":"cargo test"}),
+            Category::Verification,
+        ),
+        ("update_plan", json!({}), Category::Orchestration),
+        ("unknown-tool", json!({}), Category::UnclassifiedTool),
+    ] {
+        assert_eq!(classify(name, arguments).states, vec![expected], "{name}");
+    }
+    for (patch, category, description) in [
+        (
+            "*** Begin Patch\n*** Update File: src/lib.rs\n*** End Patch",
+            Category::ArtifactEditing,
+            "apply_patch: Edit src/lib.rs",
+        ),
+        (
+            "*** Begin Patch\n*** Add File: /tmp/x.rs\n+x\n*** End Patch",
+            Category::ExperimentMeasurement,
+            "apply_patch: Create /tmp/x.rs",
+        ),
+        (
+            "--- a/old.rs\n+++ b/new.rs\n",
+            Category::ArtifactEditing,
+            "apply_patch: Edit new.rs",
+        ),
+    ] {
+        let annotations = classify("apply_patch", json!({"input":patch}));
+        assert_eq!(annotations.states, vec![category]);
+        assert_eq!(annotations.tools[0].operations[0].command, description);
+    }
+}
+
+#[test]
+fn live_tool_results_preserve_status_output_and_process_sessions() {
+    for (text, is_error, status, body, process_session) in [
+        (
+            "Process exited with code 0\nOutput:\nhello",
+            None,
+            "Success",
+            "hello",
+            None,
+        ),
+        (
+            "Exit code: -1\nOutput:\nfailed",
+            None,
+            "Failure, exit code -1",
+            "failed",
+            None,
+        ),
+        (
+            "apply_patch verification failed: missing file",
+            None,
+            "Failure",
+            "apply_patch verification failed: missing file",
+            None,
+        ),
+        (
+            "Process running with session ID 42\nOutput:\n",
+            None,
+            "Running",
+            "",
+            Some("42"),
+        ),
+        (
+            "plain output\nExit code: 0",
+            None,
+            "Unknown",
+            "plain output\nExit code: 0",
+            None,
+        ),
+        (
+            "Exit code: 1\nOutput:\nfile contents",
+            Some(false),
+            "Success",
+            "Exit code: 1\nOutput:\nfile contents",
+            None,
+        ),
+        (
+            "Exit code 1\nfailed",
+            Some(true),
+            "Failure, exit code 1",
+            "failed",
+            None,
+        ),
+    ] {
+        let mut state = SessionState::new("session", Vec::new());
+        state
+            .append_call(call(
+                LlmRequest::default(),
+                vec![tool("exec_command", json!({"cmd":"cargo test"}))],
+            ))
+            .unwrap();
+        let request = LlmRequest {
+            messages: vec![Message::new(
+                Role::Tool,
+                vec![ContentBlock::ToolResult(ToolResult {
+                    tool_call_id: "tool".into(),
+                    content: vec![ContentBlock::Text { text: text.into() }],
+                    is_error,
+                })],
+            )],
+            ..LlmRequest::default()
         };
-        assert_eq!(actual, *expected, "request: {request}");
+        let call = state.append_call(call(request, Vec::new())).unwrap();
+        let event = call
+            .annotations()
+            .events
+            .iter()
+            .find(|event| event.kind == EventKind::Result)
+            .unwrap();
+        let result = event.result.as_ref().unwrap();
+        assert_eq!((&*result.0, &*result.1), (status, body));
+        assert_eq!(event.session_id.as_deref(), process_session);
     }
 }
