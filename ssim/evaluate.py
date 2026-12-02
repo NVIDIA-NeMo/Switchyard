@@ -42,6 +42,8 @@ def evaluate(
         raise ValueError("each task must contain outcomes for the same two targets")
     if set(runner.targets) != targets:
         raise ValueError(f"baseline targets must match route targets: {sorted(runner.targets)}")
+    if runner.classifier_mode == "escalation":
+        raise ValueError("evaluation cannot use escalation routes: they generate new answers")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
     choose = ORACLES[oracle]

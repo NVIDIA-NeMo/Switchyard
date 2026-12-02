@@ -39,7 +39,7 @@ class Task:
 
 def load_baseline(path: Path) -> list[Record]:
     """Load and validate a non-empty JSON list of baseline records."""
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, list) or not data:
         raise ValueError(f"{path}: expected a non-empty list of records")
     try:

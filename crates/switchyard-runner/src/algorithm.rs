@@ -1435,7 +1435,7 @@ fn subagent_runtime_model_names(
     }
 }
 impl LlmClassifierRouteConfig {
-    fn classifier_mode(&self) -> ClassifierMode {
+    pub(crate) fn classifier_mode(&self) -> ClassifierMode {
         let default = if self.escalation.is_some() {
             ClassifierMode::Escalation
         } else {

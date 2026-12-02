@@ -28,6 +28,11 @@ if TYPE_CHECKING:
             """Return the route's completion target keys."""
             ...
 
+        @property
+        def classifier_mode(self) -> str | None:
+            """Return the classifier mode resolved from TOML."""
+            ...
+
         def decide(
             self,
             request: Mapping[str, object],

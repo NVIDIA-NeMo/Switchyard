@@ -10,7 +10,7 @@ use std::time::Duration;
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use switchyard_protocol::Category;
-use switchyard_runner::{Route, Runner};
+use switchyard_runner::{ClassifierMode, Route, Runner};
 
 use crate::libsy_bindings::{PyRoutingOutcome, outcome_to_python, request_from_python};
 
@@ -76,6 +76,17 @@ impl PyRunner {
             .iter()
             .map(ToString::to_string)
             .collect()
+    }
+
+    /// Classifier mode resolved from deployment TOML.
+    #[getter]
+    fn classifier_mode(&self) -> Option<&'static str> {
+        self.route.classifier_mode().map(|mode| match mode {
+            ClassifierMode::Capability => "capability",
+            ClassifierMode::Escalation => "escalation",
+            ClassifierMode::Custom => "custom",
+            ClassifierMode::Direct => "direct",
+        })
     }
 
     /// Make routing calls only; release the GIL while native execution runs.

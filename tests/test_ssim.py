@@ -22,10 +22,10 @@ from switchyard.runner import Runner
 
 
 def test_pairing_and_oracles(tmp_path):
-    a = [Record("one", "easy", 1, 1), Record("two", "hard", 0, 1)]
-    b = [Record("two", "hard", 1, 3), Record("one", "easy", 1, 3)]
+    a = [Record("one", "café", 1, 1), Record("two", "hard", 0, 1)]
+    b = [Record("two", "hard", 1, 3), Record("one", "café", 1, 3)]
     path = tmp_path / "baseline.json"
-    path.write_text(json.dumps([asdict(r) for r in a]))
+    path.write_text(json.dumps([asdict(r) for r in a], ensure_ascii=False), encoding="utf-8")
     tasks = pair_baselines({"a": load_baseline(path), "b": b})
     assert [t.task_id for t in tasks] == ["one", "two"]
     assert maximum_reward(tasks[0].outcomes) == {"a", "b"}
@@ -181,7 +181,13 @@ fail_open = false
 
 @pytest.mark.parametrize(
     "mode,fail",
-    [("capability", False), ("capability", True), ("custom", False), ("decision", False)],
+    [
+        ("capability", False),
+        ("capability", True),
+        ("custom", False),
+        ("decision", False),
+        ("direct", False),
+    ],
 )
 def test_native_cli(judge, tmp_path, monkeypatch, mode, fail):
     url, calls = judge
@@ -205,15 +211,28 @@ response_schema = '{"type":"object","properties":{"target":{"type":"string","enu
 policy = {type="target_selector", selector="/target"}
 """
         )
-    elif mode == "decision":
+    elif mode in ("decision", "direct"):
         monkeypatch.setenv("SSIM_TEST_KEY", "test")
-        source = (
-            source.replace('classifier_target = "judge"', 'classifier_target = "decision"').replace(
-                "base_threshold = 0.5\n", ""
+        if mode == "direct":
+            source = (
+                source.split("classifier_target =")[0]
+                + """
+mode = "direct"
+models = {judge=["decision"], capable=["b"], efficient=["a"], any=["a", "b"]}
+default_target = "capable"
+"""
             )
-            + f'''
+        else:
+            source = (
+                source.replace(
+                    'classifier_target = "judge"', 'classifier_target = "decision"'
+                ).replace("base_threshold = 0.5\n", "")
+                + """
 [routes.classifier.decision]
 cutoff = 0.5
+"""
+            )
+        source += f'''
 [decision_clients.test]
 format = "openai_decisions"
 endpoint = "{url}/decisions"
@@ -223,8 +242,8 @@ timeout_ms = 1000
 id = "judge/model"
 decision_client = "test"
 '''
-        )
     config.write_text(source)
+    assert Runner.load(config).classifier_mode == ("capability" if mode == "decision" else mode)
     result = subprocess.run(
         [
             sys.executable,
@@ -305,6 +324,7 @@ def test_fallback_is_an_error(judge, tmp_path):
 def test_empty_selection_is_an_error():
     class EmptyRunner:
         model, targets = "auto", ["a", "b"]
+        classifier_mode = "capability"
 
         def decide(self, request, **_):
             return SimpleNamespace(selected_model_ids=[], metadata=None)
@@ -314,6 +334,27 @@ def test_empty_selection_is_an_error():
     report = evaluate(tasks, EmptyRunner(), progress=progress.append)
     assert progress == [0, 1]
     assert report["results"][0]["error"] == "selected target has no baseline outcome"
+
+
+@pytest.mark.parametrize("explicit_mode", [False, True])
+def test_escalation_rejected_before_calls(judge, tmp_path, explicit_mode):
+    url, calls = judge
+    config = deployment(url)
+    for line in (
+        "base_threshold = 0.5\n",
+        'classify_trigger = "new_session"\n',
+        "fail_open = false\n",
+    ):
+        config = config.replace(line, "")
+    config += "\nescalation = { confirmations = 1 }\n"
+    if explicit_mode:
+        config += 'mode = "escalation"\n'
+    path = tmp_path / "route.toml"
+    path.write_text(config)
+    tasks = pair_baselines({"a": [Record("id", "easy", 1, 1)], "b": [Record("id", "easy", 1, 3)]})
+    with pytest.raises(ValueError, match="escalation"):
+        evaluate(tasks, Runner.load(path))
+    assert calls == []
 
 
 def test_decision_timeout(judge, tmp_path):
