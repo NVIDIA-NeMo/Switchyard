@@ -8,7 +8,10 @@ mod python;
 mod shell;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use std::ops::Range;
+
+use switchyard_observability::ObservedCall;
+use switchyard_protocol::{ContentBlock, LlmRequest, StopReason, ToolCall, ToolResult};
 
 pub use shell::{Operation, shell_operations};
 
@@ -29,54 +32,6 @@ pub enum Category {
     UnclassifiedTool,
 }
 
-/// Tool details adapted from the normalized request and response IR.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct ToolCall {
-    pub description: String,
-    /// Native-tool category. Use `category()` to include shell classification.
-    pub category: Option<Category>,
-    pub command: Option<String>,
-    pub name: String,
-    pub inputs: Map<String, Value>,
-}
-
-impl ToolCall {
-    /// Separate shell actions in source order; native tools have one operation.
-    pub fn operations(&self) -> Vec<Operation> {
-        let cwd = [self.inputs.get("cwd"), self.inputs.get("workdir")]
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .find(|s| !s.is_empty())
-            .unwrap_or_default();
-        match &self.command {
-            Some(text) => shell::operations_in(text, cwd, cwd),
-            None => {
-                let mut paths = self
-                    .inputs
-                    .get("file_path")
-                    .and_then(Value::as_str)
-                    .map(|p| vec![shell::resolve(p.trim(), cwd)])
-                    .unwrap_or_default();
-                if let Some(patch) = self.inputs.get("patch").and_then(Value::as_str) {
-                    paths.extend(
-                        patch_files(patch).map(|(_, path)| shell::resolve(path.trim(), cwd)),
-                    );
-                }
-                vec![Operation {
-                    command: self.description.clone(),
-                    category: shell::scratch_category(self.category, &paths, cwd),
-                }]
-            }
-        }
-    }
-
-    /// Highest-priority activity observed in this call's instructions.
-    pub fn category(&self) -> Option<Category> {
-        self.operations().iter().filter_map(|op| op.category).min()
-    }
-}
-
 /// Events derived from observed traffic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,87 +46,125 @@ pub enum EventKind {
     Stop,
 }
 
-/// An observed tool status and output body.
+/// A range of blocks in the IR retained by an observed call.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ToolResult(pub String, pub String);
+pub enum ContentSource {
+    Request {
+        message: usize,
+        blocks: Range<usize>,
+    },
+    Response {
+        output: usize,
+        blocks: Range<usize>,
+    },
+}
 
-/// One source observation. Result events link to tools through `call_id`.
+impl ContentSource {
+    /// Borrow the original content. Indices are local to the annotated call.
+    pub fn content<'a>(&self, observed: &'a ObservedCall) -> Option<&'a [ContentBlock]> {
+        match self {
+            Self::Request { message, blocks } => observed
+                .request
+                .messages
+                .get(*message)?
+                .content
+                .get(blocks.clone()),
+            Self::Response { output, blocks } => observed
+                .response
+                .as_ref()?
+                .outputs
+                .get(*output)?
+                .content
+                .get(blocks.clone()),
+        }
+    }
+}
+
+/// Event metadata and positions in the owning call's request or response IR.
+/// Model identity and raw payloads remain on `ObservedCall`.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Event {
     pub kind: EventKind,
-    pub turn_id: String,
-    pub text: String,
-    pub call_id: Option<String>,
-    pub tool: Option<ToolCall>,
-    pub result: Option<ToolResult>,
+    pub source: Option<ContentSource>,
+    /// For a result, the session call that issued its tool invocation.
+    pub origin_call_index: Option<usize>,
+    /// Classified operations, populated for tool events.
+    pub operations: Vec<Operation>,
+    pub status: Option<String>,
     pub session_id: Option<String>,
     pub tokens: Option<u64>,
+    pub stop_reason: Option<StopReason>,
 }
 
 impl Event {
-    pub(crate) fn new(kind: EventKind, turn: &str) -> Self {
+    pub(crate) fn new(kind: EventKind) -> Self {
         Self {
             kind,
-            turn_id: turn.into(),
-            text: String::new(),
-            call_id: None,
-            tool: None,
-            result: None,
+            source: None,
+            origin_call_index: None,
+            operations: Vec::new(),
+            status: None,
             session_id: None,
             tokens: None,
-        }
-    }
-
-    pub(crate) fn text(kind: EventKind, turn: &str, text: &str) -> Self {
-        Self {
-            text: text.into(),
-            ..Self::new(kind, turn)
+            stop_reason: None,
         }
     }
 }
 
-/// Adapt normalized tool inputs to the shared activity classifier.
-pub(crate) fn ir_tool(
-    call: &switchyard_protocol::ToolCall,
-    request: &switchyard_protocol::LlmRequest,
-) -> ToolCall {
+pub(crate) fn tool_operations(call: &ToolCall, request: &LlmRequest) -> Vec<Operation> {
     use Category::*;
     use switchyard_protocol::codex_namespaces::{split_qualified_name, tool_namespaces};
-
     let name = tool_namespaces(&request.extensions)
         .and_then(|namespaces| split_qualified_name(namespaces, &call.name))
         .map(|(name, _)| name)
         .unwrap_or(&call.name);
-    let inputs = if name == "apply_patch" {
-        Map::from_iter([(
-            "patch".into(),
-            call.arguments
-                .get("input")
-                .cloned()
-                .unwrap_or_else(|| call.arguments.clone()),
-        )])
-    } else {
-        call.arguments.as_object().cloned().unwrap_or_default()
+    if name == "apply_patch" {
+        let patch = call
+            .arguments
+            .get("input")
+            .unwrap_or(&call.arguments)
+            .as_str()
+            .unwrap_or("");
+        let paths = patch_files(patch)
+            .map(|(_, path)| shell::resolve(path.trim(), ""))
+            .collect::<Vec<_>>();
+        return vec![Operation {
+            command: patch_label(patch),
+            category: shell::scratch_category(Some(ArtifactEditing), &paths, ""),
+        }];
+    }
+    let inputs = &call.arguments;
+    let cwd = [inputs.get("cwd"), inputs.get("workdir")]
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let command = match name {
+        "exec_command" => inputs.get("cmd"),
+        "Bash" => inputs.get("command"),
+        _ => None,
     };
+    if let Some(command) = command
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return shell::operations_in(command, cwd, cwd);
+    }
     let category = match name {
         "Read" | "Grep" | "Glob" => Exploration,
-        "apply_patch" | "Write" | "Edit" | "MultiEdit" => ArtifactEditing,
+        "Write" | "Edit" | "MultiEdit" => ArtifactEditing,
         "update_plan" | "write_stdin" | "TodoWrite" | "Task" | "AskUserQuestion" => Orchestration,
         _ => UnclassifiedTool,
     };
-    let command_key = match name {
-        "exec_command" => Some("cmd"),
-        "Bash" => Some("command"),
-        _ => None,
-    };
-    let command = command_key
-        .and_then(|key| inputs.get(key))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
-    let description = if name == "apply_patch" {
-        patch_label(inputs.get("patch").and_then(Value::as_str).unwrap_or(""))
-    } else if matches!(
+    let path = inputs.get("file_path").and_then(serde_json::Value::as_str);
+    let mut paths = path
+        .map(|p| vec![shell::resolve(p.trim(), cwd)])
+        .unwrap_or_default();
+    if let Some(patch) = inputs.get("patch").and_then(serde_json::Value::as_str) {
+        paths.extend(patch_files(patch).map(|(_, path)| shell::resolve(path.trim(), cwd)));
+    }
+    let description = if matches!(
         name,
         "Read"
             | "Grep"
@@ -182,69 +175,63 @@ pub(crate) fn ir_tool(
             | "TodoWrite"
             | "Task"
             | "AskUserQuestion"
-    ) && let Some(path) = inputs
-        .get("file_path")
-        .and_then(Value::as_str)
-        .filter(|p| !p.is_empty())
+    ) && let Some(path) = path.filter(|p| !p.is_empty())
     {
         format!("{name}: {path}")
     } else {
         name.into()
     };
-    ToolCall {
-        description,
-        category: Some(category),
-        command,
-        name: call.name.clone(),
-        inputs,
+    vec![Operation {
+        command: description,
+        category: shell::scratch_category(Some(category), &paths, cwd),
+    }]
+}
+
+pub(crate) fn is_text(block: &ContentBlock) -> bool {
+    block_text(block).is_some()
+}
+
+fn block_text(block: &ContentBlock) -> Option<&str> {
+    match block {
+        ContentBlock::Text { text } | ContentBlock::Refusal { text } => Some(text),
+        ContentBlock::Image { .. } => Some("[image]"),
+        ContentBlock::Audio { .. } => Some("[audio]"),
+        ContentBlock::Video { .. } => Some("[video]"),
+        ContentBlock::File { .. } => Some("[file]"),
+        _ => None,
     }
 }
 
-pub(crate) fn ir_text(blocks: &[switchyard_protocol::ContentBlock]) -> Option<String> {
-    use switchyard_protocol::ContentBlock;
-    let parts: Vec<_> = blocks
+pub(crate) fn result_status(result: &ToolResult) -> (String, Option<String>) {
+    let text = result
+        .content
         .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } | ContentBlock::Refusal { text } => Some(text.as_str()),
-            ContentBlock::Image { .. } => Some("[image]"),
-            ContentBlock::Audio { .. } => Some("[audio]"),
-            ContentBlock::Video { .. } => Some("[video]"),
-            ContentBlock::File { .. } => Some("[file]"),
-            _ => None,
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-pub(crate) fn ir_result(result: &switchyard_protocol::ToolResult, turn: &str) -> Event {
-    let text = ir_text(&result.content).unwrap_or_default();
+        .filter_map(block_text)
+        .collect::<Vec<_>>()
+        .join("\n");
     let session_id = result
         .is_error
         .is_none()
         .then(|| running_session(&text))
         .flatten();
-    let parsed = match result.is_error {
-        Some(false) => ToolResult("Success".into(), text),
+    let status = match result.is_error {
+        Some(false) => "Success".into(),
         Some(true) => {
-            let (header, body) = text.split_once('\n').unwrap_or((&text, ""));
+            let header = text.split('\n').next().unwrap_or_default();
             if let Some(code) = exit_code(header, &["Exit code "]) {
-                ToolResult(format!("Failure, exit code {code}"), body.into())
+                format!("Failure, exit code {code}")
             } else {
-                let mut parsed = text_result(&text);
-                if !parsed.0.starts_with("Failure") {
-                    parsed.0 = "Failure".into();
+                let status = text_status(&text);
+                if status.starts_with("Failure") {
+                    status
+                } else {
+                    "Failure".into()
                 }
-                parsed
             }
         }
-        None => text_result(&text),
+        None => text_status(&text),
     };
-    Event {
-        call_id: Some(result.tool_call_id.clone()),
-        result: Some(parsed),
-        session_id,
-        ..Event::new(EventKind::Result, turn)
-    }
+    (status, session_id)
 }
 
 fn patch_files(text: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -335,7 +322,7 @@ fn exit_code<'a>(line: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     })
 }
 
-fn text_result(text: &str) -> ToolResult {
+fn text_status(text: &str) -> String {
     let mut status = "Unknown".to_owned();
     let mut body_start = 0;
     for line in text.split('\n') {
@@ -369,5 +356,5 @@ fn text_result(text: &str) -> ToolResult {
     if body_start == 0 && shell::regex!(r"^\S+ (?:verification )?failed:").is_match(text) {
         status = "Failure".into();
     }
-    ToolResult(status, text[body_start.min(text.len())..].into())
+    status
 }
