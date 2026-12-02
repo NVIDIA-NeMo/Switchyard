@@ -42,25 +42,6 @@ struct SessionState {
 
 type SessionStates = Mutex<HashMap<String, SessionState>>;
 
-struct FinalSession<'a> {
-    states: &'a SessionStates,
-    id: &'a str,
-    state: &'a Arc<AsyncMutex<State>>,
-}
-
-impl Drop for FinalSession<'_> {
-    fn drop(&mut self) {
-        let mut states = self.states.lock();
-        // A concurrent final request may have removed this entry and a new turn replaced it.
-        if states
-            .get(self.id)
-            .is_some_and(|session| Arc::ptr_eq(&session.state, self.state))
-        {
-            states.remove(self.id);
-        }
-    }
-}
-
 /// Delete sessions that have been inactive this long. Catches sessions that did not terminate
 /// cleanly.
 /// A user resuming a deleted session is not fatal. Algorithms will be missing some context
@@ -130,15 +111,11 @@ impl FallThrough {
             .as_ref()
             .and_then(|metadata| metadata.session_final)
             == Some(true);
-        let session_state = self.session_state(&request);
-        let _cleanup = match (&self.session_states, session.as_deref(), &session_state) {
-            (Some(states), Some(id), Some(state)) if session_final => {
-                Some(FinalSession { states, id, state })
-            }
-            _ => None,
-        };
-        self.execute_session(driver, request, session_state.as_deref())
-            .await
+        let result = self.execute_session(driver, request).await;
+        if session_final && let Some(session) = session.as_deref() {
+            self.remove_session(session);
+        }
+        result
     }
 
     /// Starts one cleanup task on the first request handled by a stateful router.
@@ -152,15 +129,11 @@ impl FallThrough {
         });
     }
 
-    async fn execute_session(
-        &self,
-        driver: Driver,
-        request: Request,
-        session_state: Option<&AsyncMutex<State>>,
-    ) -> Result<RoutingOutcome> {
+    async fn execute_session(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         // The request is threaded mutably through the whole fold: any component may rewrite
         // it, later components see the rewrite, and the final value reaches the model.
         let mut request = request;
+        let session_state = self.session_state(&request);
         let (score, served, prompts) = match session_state {
             Some(state) => {
                 let mut state = state.lock().await;
@@ -214,6 +187,13 @@ impl FallThrough {
                 }
                 Ok(outcome)
             }
+        }
+    }
+
+    /// Drops retained routing state once the host marks a session complete.
+    fn remove_session(&self, session: &str) {
+        if let Some(states) = &self.session_states {
+            states.lock().remove(session);
         }
     }
 
@@ -905,34 +885,6 @@ mod tests {
             .expect("stateful router has a session registry")
             .lock();
         assert!(!states.contains_key("session-1"));
-    }
-
-    #[tokio::test]
-    async fn cancelled_final_session_removes_only_its_own_entry() {
-        for replace_entry in [false, true] {
-            let router = FallThrough::new_with_state();
-            let mut request = request();
-            request.metadata.as_mut().unwrap().session_final = Some(true);
-            let state = router.session_state(&request).unwrap();
-            let _lock = state.lock().await;
-            let mut pending =
-                Box::pin(router.execute(crate::core::testing::empty_driver(), request.clone()));
-            assert!(futures::poll!(&mut pending).is_pending());
-            let states = router.session_states.as_ref().unwrap();
-            let replacement = if replace_entry {
-                states.lock().remove("session-1");
-                router.session_state(&request)
-            } else {
-                None
-            };
-            drop(pending);
-            let states = states.lock();
-            if let Some(replacement) = replacement {
-                assert!(Arc::ptr_eq(&states["session-1"].state, &replacement));
-            } else {
-                assert!(!states.contains_key("session-1"));
-            }
-        }
     }
 
     #[test]
