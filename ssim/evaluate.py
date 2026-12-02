@@ -54,9 +54,13 @@ def evaluate(
                 },
                 timeout=timeout,
             )
-            selected = decision.selected_model_ids[0]
+            selected = next(iter(decision.selected_model_ids), None)
             if selected not in task.outcomes:
                 raise ValueError("selected target has no baseline outcome")
+            # Judge errors, invalid verdicts and the default target are not classifier choices.
+            evidence = (decision.metadata.evidence if decision.metadata else None) or {}
+            if evidence.get("source") in ("fail_open", "fall_open"):
+                raise ValueError("router fell back to its default target")
             if (
                 decision.response is not None
                 or decision.request.get("messages") != messages

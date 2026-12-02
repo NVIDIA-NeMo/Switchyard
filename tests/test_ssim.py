@@ -10,6 +10,7 @@ import time
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -280,6 +281,33 @@ def test_route_validation_and_rewritten_input(judge, tmp_path):
     with pytest.raises(ValueError, match="LLM classifier"):
         Runner.load(path, model="fixed")
     assert len(calls) == 1
+
+
+def test_fallback_is_an_error(judge, tmp_path):
+    url, _ = judge
+    path = tmp_path / "route.toml"
+    path.write_text(deployment(url).replace("fail_open = false", "fail_open = true"))
+    tasks = pair_baselines(
+        {
+            "a": [Record("ok", "easy", 1, 1), Record("bad", "FAIL_REQUEST", 0, 1)],
+            "b": [Record("ok", "easy", 1, 3), Record("bad", "FAIL_REQUEST", 1, 3)],
+        }
+    )
+    report = evaluate(tasks, Runner.load(path))
+    errors = [row["error"] for row in report["results"]]
+    assert errors == [None, "router fell back to its default target"]
+
+
+def test_empty_selection_is_an_error():
+    class EmptyRunner:
+        model, targets = "auto", ["a", "b"]
+
+        def decide(self, request, **_):
+            return SimpleNamespace(selected_model_ids=[], metadata=None)
+
+    tasks = pair_baselines({"a": [Record("id", "easy", 1, 1)], "b": [Record("id", "easy", 1, 3)]})
+    report = evaluate(tasks, EmptyRunner())
+    assert report["results"][0]["error"] == "selected target has no baseline outcome"
 
 
 def test_decision_timeout(judge, tmp_path):
