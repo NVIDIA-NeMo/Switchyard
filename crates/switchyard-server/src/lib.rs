@@ -23,7 +23,7 @@ use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -184,17 +184,35 @@ struct DecisionLlmClientResponse {
     base_url: String,
 }
 
+/// Configuration that `SIGHUP` replaces. Requests clone it when they start.
+#[derive(Clone)]
+pub(crate) struct ActiveDeployment {
+    runner: Arc<Runner>,
+    redactor: Arc<redaction::Redactor>,
+    model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+}
+
+impl ActiveDeployment {
+    fn new(runner: Runner) -> Self {
+        Self {
+            redactor: Arc::new(redaction::Redactor::new(runner.provider_api_keys())),
+            runner: Arc::new(runner),
+            model_catalog: Arc::default(),
+        }
+    }
+}
+
 /// Shared server state used by all endpoint handlers.
 #[derive(Clone)]
 pub struct ServerState {
-    runner: Arc<Runner>,
-    redactor: Arc<redaction::Redactor>,
+    deployment: Arc<parking_lot::RwLock<ActiveDeployment>>,
+    config_path: Option<PathBuf>,
+    pricing_path: Option<PathBuf>,
     fallback_http: reqwest::Client,
     metrics: prometheus::Registry,
     stats: StatsAccumulator,
     routing_log: Option<SharedRoutingLog>,
     track_cache_eligibility: bool,
-    model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
     max_request_body_bytes: usize,
 }
 
@@ -262,16 +280,15 @@ impl ServerState {
             metrics.clone(),
             runner.models().map(|model| model.algorithm),
         );
-        let redactor = redaction::Redactor::new(runner.provider_api_keys());
         Ok(Self {
-            redactor: Arc::new(redactor),
-            runner: Arc::new(runner),
+            deployment: Arc::new(parking_lot::RwLock::new(ActiveDeployment::new(runner))),
+            config_path: None,
+            pricing_path: None,
             fallback_http,
             metrics,
             stats,
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
-            model_catalog: Arc::default(),
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
         })
     }
@@ -294,58 +311,88 @@ impl ServerState {
     }
 
     /// This method loads rates in USD per million tokens for saved routing records.
-    pub fn with_pricing_file(self, path: impl AsRef<std::path::Path>) -> ServerResult<Self> {
-        let prices = switchyard_costs::Pricing::load(path.as_ref()).map_err(ServerError::new)?;
+    pub fn with_pricing_file(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
+        let path = path.into();
+        self.load_pricing(&path)?;
+        self.pricing_path = Some(path);
+        Ok(self)
+    }
+
+    fn load_pricing(&self, path: &Path) -> ServerResult<()> {
+        let prices = switchyard_costs::Pricing::load(path).map_err(ServerError::new)?;
         let log = self
             .routing_log
             .as_ref()
             .ok_or_else(|| ServerError::new("pricing requires a routing log"))?;
         log.writer.lock().pricing = prices;
-        Ok(self)
+        Ok(())
+    }
+
+    /// Reloads the config and pricing files. New requests use the new configuration.
+    /// Requests already running keep the configuration they started with.
+    /// A state built without a config file keeps its runner.
+    pub fn reload(&self) -> ServerResult<()> {
+        let runner = self.config_path.as_deref().map(Runner::load).transpose()?;
+        if let Some(path) = &self.pricing_path {
+            self.load_pricing(path)?;
+        }
+        if let Some(runner) = runner {
+            self.stats
+                .add_algorithms(runner.models().map(|model| model.algorithm));
+            *self.deployment.write() = ActiveDeployment::new(runner);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deployment(&self) -> ActiveDeployment {
+        self.deployment.read().clone()
     }
 
     /// Returns the route model IDs served by the configured algorithms.
-    pub fn models(&self) -> impl Iterator<Item = &str> {
-        self.runner.models().map(|model| model.id.as_str())
+    pub fn models(&self) -> Vec<String> {
+        self.deployment()
+            .runner
+            .models()
+            .map(|model| model.id.to_string())
+            .collect()
     }
 
     /// Returns the caller credential family used by `model`, if any.
-    pub fn caller_auth_kind(&self, model: &str) -> Option<&'static str> {
-        self.runner
+    /// Fails if no route matches `model`.
+    pub fn caller_auth_kind(&self, model: &str) -> ServerResult<Option<&'static str>> {
+        let runner = self.deployment().runner;
+        let route = runner
             .route(model)
-            .and_then(|route| route.caller_auth())
-            .map(|kind| kind.as_str())
-    }
-
-    fn route_for_model(&self, model: &str) -> Option<&Route> {
-        self.runner.route(model)
-    }
-
-    fn decision_response(
-        &self,
-        route_model: &ModelId,
-        outcome: &RoutingOutcome,
-        response: Option<Value>,
-    ) -> Option<DecisionResponse> {
-        let description = self.runner.describe_decision(route_model, outcome)?;
-        let convert = |target: DecisionTarget| DecisionTargetResponse {
-            target: target.target,
-            model: target.model,
-            llm_client: DecisionLlmClientResponse {
-                format: target.format,
-                base_url: target.base_url,
-            },
-            extra_body: target.extra_body,
-            reasoning_effort: target.reasoning_effort,
-        };
-        Some(DecisionResponse {
-            selected: convert(description.selected),
-            fallbacks: description.fallbacks.into_iter().map(convert).collect(),
-            metadata: description.metadata,
-            response,
-        })
+            .ok_or_else(|| ServerError::new(format!("unknown route model {model:?}")))?;
+        Ok(route.caller_auth().map(|kind| kind.as_str()))
     }
 }
+
+fn decision_response(
+    runner: &Runner,
+    route_model: &ModelId,
+    outcome: &RoutingOutcome,
+    response: Option<Value>,
+) -> Option<DecisionResponse> {
+    let description = runner.describe_decision(route_model, outcome)?;
+    let convert = |target: DecisionTarget| DecisionTargetResponse {
+        target: target.target,
+        model: target.model,
+        llm_client: DecisionLlmClientResponse {
+            format: target.format,
+            base_url: target.base_url,
+        },
+        extra_body: target.extra_body,
+        reasoning_effort: target.reasoning_effort,
+    };
+    Some(DecisionResponse {
+        selected: convert(description.selected),
+        fallbacks: description.fallbacks.into_iter().map(convert).collect(),
+        metadata: description.metadata,
+        response,
+    })
+}
+
 /// Runtime options shared by server entry points.
 #[derive(Clone, Debug)]
 pub struct ServerRunOptions {
@@ -419,11 +466,34 @@ impl BoundServer {
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> ServerResult<()> {
+        let mut reload_signal = shutdown::ReloadSignal::new();
         let shutdown_timeout = self.options.shutdown_timeout;
-        if let Some(tls) = self.options.tls {
-            serve_tls(self.listener, self.router, tls, shutdown_timeout, shutdown).await
-        } else {
-            serve(self.listener, self.router, shutdown_timeout, shutdown).await
+        let tls_config = match &self.options.tls {
+            Some(tls) => Some(load_tls_config(tls).await?),
+            None => None,
+        };
+        let (listener, router, server_tls_config) =
+            (self.listener, self.router, tls_config.clone());
+        let server = async move {
+            match server_tls_config {
+                Some(config) => {
+                    serve_tls(listener, router, config, shutdown_timeout, shutdown).await
+                }
+                None => serve(listener, router, shutdown_timeout, shutdown).await,
+            }
+        };
+        tokio::pin!(server);
+        loop {
+            tokio::select! {
+                result = &mut server => return result,
+                () = reload_signal.recv() => {
+                    tracing::info!("SIGHUP received; reloading configuration");
+                    let tls = self.options.tls.as_ref().zip(tls_config.as_ref());
+                    if let Err(error) = reload(&self.state, tls).await {
+                        tracing::error!(%error, "reload failed; keeping the current configuration");
+                    }
+                }
+            }
         }
     }
 
@@ -432,20 +502,39 @@ impl BoundServer {
     }
 }
 
+// Validates every file before it replaces anything, so a bad file changes nothing.
+async fn reload(
+    state: &ServerState,
+    tls: Option<(&TlsOptions, &RustlsConfig)>,
+) -> ServerResult<()> {
+    if let Some((tls, config)) = tls {
+        let new_config = load_tls_config(tls).await?;
+        state.reload()?;
+        config.reload_from_config(new_config.get_inner());
+    } else {
+        state.reload()?;
+    }
+    tracing::info!("configuration reloaded");
+    Ok(())
+}
+
+async fn load_tls_config(tls: &TlsOptions) -> ServerResult<RustlsConfig> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // This fails only if another thread installed a provider first, which is fine.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+    RustlsConfig::from_pem_file(&tls.cert, &tls.key)
+        .await
+        .map_err(server_io_error)
+}
+
 async fn serve_tls(
     listener: TcpListener,
     router: Router,
-    tls: TlsOptions,
+    config: RustlsConfig,
     shutdown_timeout: Duration,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> ServerResult<()> {
-    if let Err(error) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
-        tracing::debug!(?error, "TLS crypto provider was already installed");
-    }
-
-    let config = RustlsConfig::from_pem_file(tls.cert, tls.key)
-        .await
-        .map_err(server_io_error)?;
     let std_listener = listener.into_std().map_err(server_io_error)?;
     let server = axum_server::from_tcp_rustls(std_listener, config).map_err(server_io_error)?;
     let handle = axum_server::Handle::new();
@@ -647,34 +736,65 @@ fn server_io_error(error: std::io::Error) -> ServerError {
 
 async fn openai_chat_completions(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Extension(started): Extension<RequestStart>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    handle_endpoint(state, started, headers, body, WireFormat::OpenAiChat).await
+    handle_endpoint(
+        state,
+        deployment,
+        started,
+        headers,
+        body,
+        WireFormat::OpenAiChat,
+    )
+    .await
 }
 
 async fn anthropic_messages(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Extension(started): Extension<RequestStart>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    handle_endpoint(state, started, headers, body, WireFormat::AnthropicMessages).await
+    handle_endpoint(
+        state,
+        deployment,
+        started,
+        headers,
+        body,
+        WireFormat::AnthropicMessages,
+    )
+    .await
 }
 
 async fn openai_responses(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Extension(started): Extension<RequestStart>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    handle_endpoint(state, started, headers, body, WireFormat::OpenAiResponses).await
+    handle_endpoint(
+        state,
+        deployment,
+        started,
+        headers,
+        body,
+        WireFormat::OpenAiResponses,
+    )
+    .await
 }
 
 // Forwards unmatched requests unchanged to the configured API root.
-async fn proxy_unmatched(State(state): State<ServerState>, request: HttpRequest) -> Response {
-    let Some(base_url) = state.runner.fallback_base_url() else {
+async fn proxy_unmatched(
+    State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
+    request: HttpRequest,
+) -> Response {
+    let Some(base_url) = deployment.runner.fallback_base_url() else {
         return not_found().await;
     };
     let (mut parts, body) = request.into_parts();
@@ -798,16 +918,18 @@ struct DecisionEndpointRequest {
 
 /// Selects a target while still allowing the algorithm's classifier and judge calls.
 async fn decision(
-    State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
 ) -> Response {
     let span = observability::request_span(&headers);
-    decision_inner(state, headers, body).instrument(span).await
+    decision_inner(deployment.runner, headers, body)
+        .instrument(span)
+        .await
 }
 
 async fn decision_inner(
-    state: ServerState,
+    runner: Arc<Runner>,
     headers: HeaderMap,
     body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
 ) -> Response {
@@ -825,7 +947,7 @@ async fn decision_inner(
     };
     let input_format = body.input_format;
     let (route, request) = match resolve_route(
-        &state,
+        &runner,
         metadata_from_headers(headers),
         body.request,
         input_format,
@@ -868,7 +990,7 @@ async fn decision_inner(
         }
         None => None,
     };
-    match state.decision_response(&route_model, &outcome, response) {
+    match decision_response(&runner, &route_model, &outcome, response) {
         Some(response) => Json(response).into_response(),
         None => {
             server_error("routing outcome contains a model with no callable target configuration")
@@ -878,7 +1000,7 @@ async fn decision_inner(
 
 /// Anthropic token counting against the route's explicitly configured target.
 async fn anthropic_count_tokens(
-    State(state): State<ServerState>,
+    Extension(ActiveDeployment { runner, .. }): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
@@ -889,7 +1011,7 @@ async fn anthropic_count_tokens(
         }
     };
     let (route, request) = match resolve_route(
-        &state,
+        &runner,
         metadata_from_headers(headers),
         body,
         WireFormat::AnthropicMessages,
@@ -916,12 +1038,12 @@ async fn anthropic_count_tokens(
 }
 
 async fn openai_responses_input_tokens(
-    State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
     openai_responses_auxiliary(
-        state,
+        deployment.runner,
         headers,
         body,
         AuxiliaryOperation::ResponsesInputTokens,
@@ -930,16 +1052,22 @@ async fn openai_responses_input_tokens(
 }
 
 async fn openai_responses_compact(
-    State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    openai_responses_auxiliary(state, headers, body, AuxiliaryOperation::ResponsesCompact).await
+    openai_responses_auxiliary(
+        deployment.runner,
+        headers,
+        body,
+        AuxiliaryOperation::ResponsesCompact,
+    )
+    .await
 }
 
 // Resolves route aliases and configured credentials before calling a model-bearing Responses API.
 async fn openai_responses_auxiliary(
-    state: ServerState,
+    runner: Arc<Runner>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
     operation: AuxiliaryOperation,
@@ -954,7 +1082,7 @@ async fn openai_responses_auxiliary(
         }
     };
     let (route, request) = match resolve_route(
-        &state,
+        &runner,
         metadata_from_headers(headers),
         body,
         WireFormat::OpenAiResponses,
@@ -981,19 +1109,21 @@ async fn openai_responses_auxiliary(
 
 async fn handle_endpoint(
     state: ServerState,
+    deployment: ActiveDeployment,
     started: RequestStart,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
     wire_format: WireFormat,
 ) -> Response {
     let span = observability::request_span(&headers);
-    handle_endpoint_inner(state, started, headers, body, wire_format)
+    handle_endpoint_inner(state, deployment, started, headers, body, wire_format)
         .instrument(span)
         .await
 }
 
 async fn handle_endpoint_inner(
     state: ServerState,
+    deployment: ActiveDeployment,
     started: RequestStart,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
@@ -1033,6 +1163,7 @@ async fn handle_endpoint_inner(
         Ok(body) => {
             handle_llm_request(
                 state,
+                deployment,
                 started,
                 metadata,
                 body,
@@ -1073,7 +1204,7 @@ fn llm_json_body(
 // the large error type is intentional, not propagated up a call stack.
 #[allow(clippy::type_complexity, clippy::result_large_err)]
 fn resolve_route(
-    state: &ServerState,
+    runner: &Runner,
     metadata: Metadata,
     mut body: Value,
     wire_format: WireFormat,
@@ -1098,7 +1229,7 @@ fn resolve_route(
                 "invalid_request_error",
             )
         })?;
-    let route = state.route_for_model(&requested_model).ok_or_else(|| {
+    let route = runner.route(&requested_model).ok_or_else(|| {
         error_response(
             StatusCode::NOT_FOUND,
             format!("No route registered for model {requested_model}"),
@@ -1145,6 +1276,9 @@ fn resolve_route(
 /// Resolves and executes an LLM request, attaching route identity when durable logging is enabled.
 async fn handle_llm_request(
     state: ServerState,
+    ActiveDeployment {
+        runner, redactor, ..
+    }: ActiveDeployment,
     started: RequestStart,
     metadata: Metadata,
     body: Value,
@@ -1152,7 +1286,7 @@ async fn handle_llm_request(
     routing_log_context: Option<routing_log::RoutingLogContext>,
 ) -> Response {
     let cache_probe = state.track_cache_eligibility.then(|| prefix_probe(&body));
-    let (route, request) = match resolve_route(&state, metadata, body, wire_format) {
+    let (route, request) = match resolve_route(&runner, metadata, body, wire_format) {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
@@ -1229,7 +1363,7 @@ async fn handle_llm_request(
         wire_format,
         response_model,
         request_extensions,
-        Arc::clone(&state.redactor),
+        redactor,
     ) {
         Ok(response) => response,
         Err(error) => return server_error(error.to_string()),
@@ -1598,20 +1732,25 @@ fn error_response(
     ApiError::new(status, message, error_type, code).into_response(WireFormat::OpenAiChat)
 }
 
-async fn models(State(state): State<ServerState>) -> Json<Value> {
-    let mut cache = state.model_catalog.lock().await;
+async fn models(
+    Extension(ActiveDeployment {
+        runner,
+        model_catalog,
+        ..
+    }): Extension<ActiveDeployment>,
+) -> Json<Value> {
+    let mut cache = model_catalog.lock().await;
     if let Some((updated, catalog)) = cache.as_ref()
         && updated.elapsed() < Duration::from_secs(60)
     {
         return Json(catalog.clone());
     }
-    let mut models: Vec<_> = state.runner.models().collect();
+    let mut models: Vec<_> = runner.models().collect();
     let probes = models
         .iter_mut()
         .filter(|model| model.capabilities.context_window.is_none())
         .map(|model| async {
-            model.capabilities.context_window =
-                discover_context_window(&state.runner, model.id).await;
+            model.capabilities.context_window = discover_context_window(&runner, model.id).await;
         });
     // Keep completed discoveries even when another backend exhausts the shared budget.
     let _ = tokio::time::timeout(
@@ -1763,9 +1902,9 @@ fn startup_banner(options: &ServerRunOptions, state: &ServerState, color: bool) 
     let scheme = if options.is_tls() { "https" } else { "http" };
     let listen_url = url_for_addr(scheme, options.addr);
     let request_url = request_url_for_addr(scheme, options.addr);
-    let routes = state.models().collect::<Vec<_>>();
+    let routes = state.models();
     let route_list = routes.join(", ");
-    let example_model = routes.first().copied().unwrap_or("switchyard/route");
+    let example_model = routes.first().map_or("switchyard/route", String::as_str);
     let example_body = json!({
         "model": example_model,
         "messages": [{"role": "user", "content": "Hello from Switchyard"}],
@@ -1799,10 +1938,7 @@ fn render_startup_banner_art(color: bool) -> String {
 }
 
 fn dry_run_summary(state: &ServerState) -> String {
-    format!(
-        "server OK: {}",
-        state.models().collect::<Vec<_>>().join(", ")
-    )
+    format!("server OK: {}", state.models().join(", "))
 }
 
 fn url_for_addr(scheme: &'static str, addr: SocketAddr) -> String {
@@ -2422,5 +2558,188 @@ target = "judge"
         }
         let secret: HeaderName = "authorization".parse().expect("header name");
         assert!(!should_forward_upstream_header(&secret));
+    }
+
+    // SIGHUP swaps in a new route and TLS certificate while a stream on the old config finishes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sighup_reloads_config_and_tls_while_active_stream_finishes() {
+        const CERT_A: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBODCB36ADAgECAhR2cl+8700Tg0Zec5l9kY7RxTaAgDAKBggqhkjOPQQDAjAR\n\
+MQ8wDQYDVQQDDAZ0ZXN0LUEwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTEyMzEwMDAw\n\
+MDBaMBExDzANBgNVBAMMBnRlc3QtQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n\
+BBPeo3YxmfOrsw/YlpKKSkAosUi5L+DCBIbEsNCSs2kudmKozPwzsNtSg/0vZtt7\n\
+Js79vKmAK3WaGSruW4pnWp2jEzARMA8GA1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0E\n\
+AwIDSAAwRQIgRRPZilHS3cciOi9JfPQ7Wmz9djMDePkSJ5N8KTKqesUCIQC2OV3V\n\
+h/Y5z7M5ihn7xcUwfcyG6WCz6J0Rt5dJk5V+og==\n\
+-----END CERTIFICATE-----\n";
+        const KEY_A: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgltJE0yR+8JtLvviW\n\
+rVe4MTA3Nc6wXdfTrXiK4WxvXtChRANCAAQT3qN2MZnzq7MP2JaSikpAKLFIuS/g\n\
+wgSGxLDQkrNpLnZiqMz8M7DbUoP9L2bbeybO/bypgCt1mhkq7luKZ1qd\n\
+-----END PRIVATE KEY-----\n";
+        const CERT_B: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBODCB36ADAgECAhRT7APq5IL1fczdoL8ROkzs2rOwBTAKBggqhkjOPQQDAjAR\n\
+MQ8wDQYDVQQDDAZ0ZXN0LUIwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTEyMzEwMDAw\n\
+MDBaMBExDzANBgNVBAMMBnRlc3QtQjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n\
+BIvUjJNxIh8zMJySXYVW/HBz5+v4fG6F6rgRuCESfwguahRRh1OrrS2ElB6fYhnI\n\
+Y7LmTda4wpz++JWc1yTsxMujEzARMA8GA1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0E\n\
+AwIDSAAwRQIgUU1RQTVbXwAFQNK3gDmF5iW2hEBOCQxxwyWT2fgIsgQCIQD6gVG5\n\
+mxM+d/PPNUY6FjdYkC9D58qmvSxENwivDnZVqA==\n\
+-----END CERTIFICATE-----\n";
+        const KEY_B: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHGS227k/LpI1mpjf\n\
+aGelqtFerlWJ42oISDR2UBOWKAWhRANCAASL1IyTcSIfMzCckl2FVvxwc+fr+Hxu\n\
+heq4EbghEn8ILmoUUYdTq60thJQen2IZyGOy5k3WuMKc/viVnNck7MTL\n\
+-----END PRIVATE KEY-----\n";
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (upstream_started, upstream_release) = (Arc::clone(&started), Arc::clone(&release));
+        let upstream_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                if body["stream"] == true {
+                    let stream = async_stream::stream! {
+                        upstream_started.notify_one();
+                        upstream_release.notified().await;
+                        let chunk = json!({
+                            "id": "1",
+                            "object": "chat.completion.chunk",
+                            "model": body["model"],
+                            "choices": [{"index": 0, "delta": {"content": "stream-ok"}, "finish_reason": "stop"}],
+                        });
+                        yield Ok::<_, std::convert::Infallible>(format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+                    };
+                    return ([(CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream))
+                        .into_response();
+                }
+                Json(json!({
+                    "id": "1",
+                    "object": "chat.completion",
+                    "model": body["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                }))
+                .into_response()
+            }),
+        );
+        let upstream_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("upstream bind");
+        let upstream_url = format!("http://{}/v1", upstream_listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let route = |name: &str| {
+            format!(
+                "[routes.{name}]\nid = \"route-{name}\"\ntype = \"passthrough\"\ntarget = \"only\"\n"
+            )
+        };
+        let config_a = format!(
+            r#"schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{upstream_url}"
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+{}"#,
+            route("a")
+        );
+        std::fs::write(&config_path, &config_a).expect("write config A");
+        std::fs::write(&cert_path, CERT_A).expect("write cert A");
+        std::fs::write(&key_path, KEY_A).expect("write key A");
+
+        let state = config::load_server_state(&config_path).expect("load state");
+        let bound = BoundServer::bind(
+            state,
+            ServerRunOptions {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                backlog: 16,
+                dry_run: false,
+                shutdown_timeout: Duration::from_secs(1),
+                tls: Some(TlsOptions {
+                    cert: cert_path.clone(),
+                    key: key_path.clone(),
+                }),
+            },
+        )
+        .expect("bind server");
+        let base_url = format!("https://{}", bound.local_addr());
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(bound.serve(async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        let client_for = |pem: &str| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+                .build()
+                .unwrap()
+        };
+        let client_a = client_for(CERT_A);
+        let client_b = client_for(CERT_B);
+        let chat = |client: &reqwest::Client, model: &str, stream: bool| {
+            client
+                .post(format!("{base_url}/v1/chat/completions"))
+                .json(&json!({
+                    "model": model,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .send()
+        };
+
+        // Start a stream on route-a and hold it open across the reload.
+        let stream = chat(&client_a, "route-a", true);
+        let stream_task = tokio::spawn(async move {
+            stream
+                .await
+                .expect("stream response")
+                .text()
+                .await
+                .expect("stream body")
+        });
+        started.notified().await;
+
+        // Add route-b, switch to certificate B, and send SIGHUP.
+        std::fs::write(&config_path, config_a + &route("b")).expect("write config B");
+        std::fs::write(&cert_path, CERT_B).expect("write cert B");
+        std::fs::write(&key_path, KEY_B).expect("write key B");
+        std::process::Command::new("kill")
+            .args(["-HUP", &std::process::id().to_string()])
+            .status()
+            .expect("send SIGHUP");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client_b
+                .get(format!("{base_url}/health"))
+                .send()
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("TLS certificate reloaded on SIGHUP");
+
+        release.notify_one();
+        let stream_body = stream_task.await.expect("stream task");
+        assert!(stream_body.contains("stream-ok"), "{stream_body}");
+
+        let response = chat(&client_b, "route-b", false)
+            .await
+            .expect("route-b request");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let _ = shutdown.send(());
+        let _ = server_task.await;
+        upstream_task.abort();
     }
 }
