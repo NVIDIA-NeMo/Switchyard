@@ -17,6 +17,7 @@ class Record:
     observed_cost: float
 
     def __post_init__(self) -> None:
+        """Require task text, finite measurements and non-negative cost."""
         for name in ("task_id", "task_instruction"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
@@ -37,6 +38,7 @@ class Task:
 
 
 def load_baseline(path: Path) -> list[Record]:
+    """Load and validate a non-empty JSON list of baseline records."""
     data = json.loads(path.read_text())
     if not isinstance(data, list) or not data:
         raise ValueError(f"{path}: expected a non-empty list of records")

@@ -67,6 +67,7 @@ impl PyRunner {
         })
     }
 
+    /// Completion target keys exposed by the loaded route.
     #[getter]
     fn targets(&self) -> Vec<String> {
         self.route

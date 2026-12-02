@@ -14,13 +14,19 @@ if TYPE_CHECKING:
 
     class Runner:
         @staticmethod
-        def load(path: str | PathLike[str], *, model: str | None = None) -> "Runner": ...
+        def load(path: str | PathLike[str], *, model: str | None = None) -> "Runner":
+            """Load a classifier route from TOML; model selects its public ID."""
+            ...
 
         @property
-        def model(self) -> str: ...
+        def model(self) -> str:
+            """Return the loaded route's public ID."""
+            ...
 
         @property
-        def targets(self) -> list[str]: ...
+        def targets(self) -> list[str]:
+            """Return the route's completion target keys."""
+            ...
 
         def decide(
             self,
@@ -28,10 +34,13 @@ if TYPE_CHECKING:
             *,
             headers: Mapping[str, str] | None = None,
             timeout: float = 60.0,
-        ) -> RoutingOutcome: ...
+        ) -> RoutingOutcome:
+            """Run native judge calls within timeout seconds and return the routing outcome."""
+            ...
 
 
 def __getattr__(name: str) -> object:
+    """Load the native Runner class on first access."""
     if name == "Runner":
         return load_native().runner.Runner
     raise AttributeError(name)

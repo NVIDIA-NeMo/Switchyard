@@ -28,6 +28,7 @@ class Result:
 def evaluate(
     tasks: list[Task], runner: Runner, *, oracle: str = "reward_then_cost", timeout: float = 60.0
 ) -> dict[str, object]:
+    """Score native routing decisions against recorded outcomes and an oracle."""
     if not tasks or len({task.task_id for task in tasks}) != len(tasks):
         raise ValueError("evaluation requires non-empty, unique tasks")
     targets = set(tasks[0].outcomes)
@@ -78,6 +79,7 @@ def evaluate(
     labeled = [row for _, row in scored if len(row.oracle_targets) == 1]
 
     def means(records: list[Record]) -> dict[str, float | None]:
+        """Average reward and cost, returning None for an empty cohort."""
         return {
             "mean_reward": sum(r.observed_reward for r in records) / len(records)
             if records

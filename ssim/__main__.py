@@ -15,6 +15,7 @@ from .oracle import ORACLES
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run evaluation, print its JSON report and return the exit status."""
     parser = argparse.ArgumentParser(prog="ssim")
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("eval", help="evaluate paired task baselines")

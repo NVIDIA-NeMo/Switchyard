@@ -11,6 +11,7 @@ Oracle = Callable[[Mapping[str, Record]], frozenset[str]]
 
 
 def maximum_reward(outcomes: Mapping[str, Record]) -> frozenset[str]:
+    """Return all targets tied for the highest observed reward."""
     best = max(record.observed_reward for record in outcomes.values())
     return frozenset(
         target for target, record in outcomes.items() if record.observed_reward == best
@@ -18,11 +19,13 @@ def maximum_reward(outcomes: Mapping[str, Record]) -> frozenset[str]:
 
 
 def minimum_cost(outcomes: Mapping[str, Record]) -> frozenset[str]:
+    """Return all targets tied for the lowest observed cost."""
     best = min(record.observed_cost for record in outcomes.values())
     return frozenset(target for target, record in outcomes.items() if record.observed_cost == best)
 
 
 def reward_then_cost(outcomes: Mapping[str, Record]) -> frozenset[str]:
+    """Maximize reward, then minimize cost, preserving remaining ties."""
     return minimum_cost({target: outcomes[target] for target in maximum_reward(outcomes)})
 
 
