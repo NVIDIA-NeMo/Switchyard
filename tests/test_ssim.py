@@ -241,6 +241,8 @@ decision_client = "test"
         cwd=Path(__file__).resolve().parents[1],
     )
     assert result.returncode == int(fail), result.stderr
+    assert "Evaluating [####################] 3/3" in result.stderr
+    assert len(result.stderr.strip().splitlines()) == 1
     report = json.loads(result.stdout)
     assert report["counts"] == {
         "tasks": 3,
@@ -308,7 +310,9 @@ def test_empty_selection_is_an_error():
             return SimpleNamespace(selected_model_ids=[], metadata=None)
 
     tasks = pair_baselines({"a": [Record("id", "easy", 1, 1)], "b": [Record("id", "easy", 1, 3)]})
-    report = evaluate(tasks, EmptyRunner())
+    progress = []
+    report = evaluate(tasks, EmptyRunner(), progress=progress.append)
+    assert progress == [0, 1]
     assert report["results"][0]["error"] == "selected target has no baseline outcome"
 
 

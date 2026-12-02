@@ -6,6 +6,7 @@
 import math
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 from switchyard.runner import Runner
@@ -26,7 +27,12 @@ class Result:
 
 
 def evaluate(
-    tasks: list[Task], runner: Runner, *, oracle: str = "reward_then_cost", timeout: float = 60.0
+    tasks: list[Task],
+    runner: Runner,
+    *,
+    oracle: str = "reward_then_cost",
+    timeout: float = 60.0,
+    progress: Callable[[int], None] | None = None,
 ) -> dict[str, object]:
     """Score native routing decisions against recorded outcomes and an oracle."""
     if not tasks or len({task.task_id for task in tasks}) != len(tasks):
@@ -41,6 +47,8 @@ def evaluate(
     choose = ORACLES[oracle]
     run_id = uuid.uuid4().hex
     results = []
+    if progress is not None:
+        progress(0)
     for index, task in enumerate(tasks):
         row = Result(task.task_id, sorted(choose(task.outcomes)))
         messages = [{"role": "user", "content": [{"type": "text", "text": task.task_instruction}]}]
@@ -78,6 +86,8 @@ def evaluate(
             row.error = str(error)
         row.routing_seconds = time.monotonic() - started
         results.append(row)
+        if progress is not None:
+            progress(index + 1)
 
     scored = [(task, row) for task, row in zip(tasks, results, strict=True) if row.error is None]
     labeled = [row for _, row in scored if len(row.oracle_targets) == 1]

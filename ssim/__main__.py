@@ -5,6 +5,8 @@
 
 import argparse
 import json
+import sys
+import time
 from pathlib import Path
 
 from switchyard.runner import Runner
@@ -34,7 +36,28 @@ def main(argv: list[str] | None = None) -> int:
             baselines[target] = load_baseline(Path(filename))
         tasks = pair_baselines(baselines)
         runner = Runner.load(args.routing_toml, model=args.route)
-        report = evaluate(tasks, runner, oracle=args.oracle, timeout=args.timeout)
+        started = time.monotonic()
+
+        def progress(completed: int) -> None:
+            """Refresh one terminal line; redirected stderr gets only the final count."""
+            if not sys.stderr.isatty() and completed < len(tasks):
+                return
+            filled = 20 * completed // len(tasks)
+            bar = "#" * filled + "-" * (20 - filled)
+            print(
+                f"\rEvaluating [{bar}] {completed}/{len(tasks)} ({time.monotonic() - started:.1f}s)",
+                end="" if sys.stderr.isatty() else "\n",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        try:
+            report = evaluate(
+                tasks, runner, oracle=args.oracle, timeout=args.timeout, progress=progress
+            )
+        finally:
+            if sys.stderr.isatty():
+                print(file=sys.stderr)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, allow_nan=False))
