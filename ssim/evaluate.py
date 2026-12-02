@@ -1,0 +1,122 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Native classifier decisions scored against a fixed recorded cohort."""
+
+import math
+import time
+import uuid
+from dataclasses import asdict, dataclass
+
+from switchyard.runner import Runner
+
+from .dataset import Record, Task
+from .oracle import ORACLES
+
+
+@dataclass
+class Result:
+    task_id: str
+    oracle_targets: list[str]
+    selected_target: str | None = None
+    observed_reward: float | None = None
+    observed_cost: float | None = None
+    routing_seconds: float = 0.0
+    error: str | None = None
+
+
+def evaluate(
+    tasks: list[Task], runner: Runner, *, oracle: str = "reward_then_cost", timeout: float = 60.0
+) -> dict[str, object]:
+    if not tasks or len({task.task_id for task in tasks}) != len(tasks):
+        raise ValueError("evaluation requires non-empty, unique tasks")
+    targets = set(tasks[0].outcomes)
+    if len(targets) != 2 or any(set(task.outcomes) != targets for task in tasks):
+        raise ValueError("each task must contain outcomes for the same two targets")
+    if set(runner.targets) != targets:
+        raise ValueError(f"baseline targets must match route targets: {sorted(runner.targets)}")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    choose = ORACLES[oracle]
+    run_id = uuid.uuid4().hex
+    results = []
+    for index, task in enumerate(tasks):
+        row = Result(task.task_id, sorted(choose(task.outcomes)))
+        messages = [{"role": "user", "content": [{"type": "text", "text": task.task_instruction}]}]
+        started = time.monotonic()
+        try:
+            decision = runner.decide(
+                {"model": runner.model, "messages": messages},
+                headers={
+                    "x-switchyard-session-id": f"ssim-{run_id}-{index}",
+                    "x-switchyard-session-final": "true",
+                },
+                timeout=timeout,
+            )
+            selected = decision.selected_model_ids[0]
+            if selected not in task.outcomes:
+                raise ValueError("selected target has no baseline outcome")
+            if (
+                decision.response is not None
+                or decision.request.get("messages") != messages
+                or decision.request.get("instructions")
+                or decision.request.get("tools")
+            ):
+                raise ValueError(
+                    "recorded outcomes cannot score a rewritten input or a generated answer"
+                )
+            record = task.outcomes[selected]
+            row.selected_target = selected
+            row.observed_reward = record.observed_reward
+            row.observed_cost = record.observed_cost
+        except (RuntimeError, ValueError, TimeoutError) as error:
+            row.error = str(error)
+        row.routing_seconds = time.monotonic() - started
+        results.append(row)
+
+    scored = [(task, row) for task, row in zip(tasks, results, strict=True) if row.error is None]
+    labeled = [row for _, row in scored if len(row.oracle_targets) == 1]
+
+    def means(records: list[Record]) -> dict[str, float | None]:
+        return {
+            "mean_reward": sum(r.observed_reward for r in records) / len(records)
+            if records
+            else None,
+            "mean_recorded_cost_usd": sum(r.observed_cost for r in records) / len(records)
+            if records
+            else None,
+        }
+
+    return {
+        "oracle": oracle,
+        "complete": len(scored) == len(tasks),
+        "counts": {
+            "tasks": len(tasks),
+            "scored": len(scored),
+            "errors": len(tasks) - len(scored),
+            "ties": sum(len(row.oracle_targets) > 1 for row in results),
+            "accuracy_tasks": len(labeled),
+        },
+        "oracle_accuracy": sum(row.selected_target in row.oracle_targets for row in labeled)
+        / len(labeled)
+        if labeled
+        else None,
+        "selection_counts": {
+            target: sum(row.selected_target == target for _, row in scored)
+            for target in sorted(targets)
+        },
+        "routed": means(
+            [
+                task.outcomes[row.selected_target]
+                for task, row in scored
+                if row.selected_target is not None
+            ]
+        ),
+        "baselines": {
+            target: means([task.outcomes[target] for task, _ in scored])
+            for target in sorted(targets)
+        },
+        "routing_seconds": sum(row.routing_seconds for row in results),
+        "routing_cost_usd": None,
+        "results": [asdict(row) for row in results],
+    }
