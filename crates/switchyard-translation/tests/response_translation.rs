@@ -141,7 +141,11 @@ fn responses_native_output_is_preserved_or_rejected() -> TestResult {
             if replay["output"] != body["output"] {
                 failures.push(format!("{kind}: same-format buffered output lost"));
             }
-            for target in [WireFormat::OpenAiChat, WireFormat::AnthropicMessages] {
+            for target in [
+                WireFormat::OpenAiChat,
+                WireFormat::AnthropicMessages,
+                WireFormat::AmazonConverse,
+            ] {
                 for output in [json!([item]), json!([text, item])] {
                     let mut body = body.clone();
                     body["output"] = output;
@@ -402,6 +406,26 @@ fn buffered_refusals_survive_translation() -> TestResult {
             "{source:?} decoded stop reason"
         );
 
+        let converse = engine.encode_response(WireFormat::AmazonConverse, &decoded, &policy)?;
+        assert_eq!(converse.body["stopReason"], "content_filtered");
+        assert_eq!(
+            converse.body["output"]["message"]["content"],
+            json!([{"text":refusal}])
+        );
+        assert!(
+            converse
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "lossy_conversion" && d.message.contains("refusal"))
+        );
+        let strict = TranslationPolicy {
+            lossy_conversion_policy: switchyard_translation::LossyConversionPolicy::Reject,
+            ..normalized_policy()
+        };
+        assert!(
+            matches!(engine.encode_response(WireFormat::AmazonConverse, &decoded, &strict),
+            Err(switchyard_translation::TranslationError::LossyConversion(message)) if message.contains("refusal"))
+        );
         let chat = engine
             .encode_response(WireFormat::OpenAiChat, &decoded, &policy)?
             .body;
@@ -619,6 +643,19 @@ fn responses_reasoning_and_message_preserve_the_final_answer() -> TestResult {
         chat["choices"][0]["message"]["reasoning_content"],
         "private reasoning"
     );
+    let converse = engine.translate_response(
+        WireFormat::OpenAiResponses,
+        WireFormat::AmazonConverse,
+        &body,
+        &normalized_policy(),
+    )?;
+    assert_eq!(
+        converse.body["output"]["message"]["content"],
+        json!([
+            {"reasoningContent":{"reasoningText":{"text":"private reasoning"}}},
+            {"text":"Visible answer"}
+        ])
+    );
     Ok(())
 }
 
@@ -727,6 +764,19 @@ fn anthropic_thinking_response_translates_to_openai_reasoning_content() -> TestR
     let message = &output["choices"][0]["message"];
     assert_eq!(message["content"], "Visible answer");
     assert_eq!(message["reasoning_content"], "private reasoning");
+    let converse = engine.translate_response(
+        WireFormat::AnthropicMessages,
+        WireFormat::AmazonConverse,
+        &body,
+        &normalized_policy(),
+    )?;
+    assert_eq!(
+        converse.body["output"]["message"]["content"],
+        json!([
+            {"reasoningContent":{"reasoningText":{"text":"private reasoning"}}},
+            {"text":"Visible answer"}
+        ])
+    );
     for (details, thinking_tokens) in [
         (json!({"thinking_tokens": 0}), 0),
         (json!({"thinking_tokens": 5}), 5),
@@ -1077,6 +1127,15 @@ fn openai_chat_response_with_tool_call_translates_to_responses_output_item() -> 
             &policy,
         )?
         .body;
+    let converse = json!({
+        "output":{"message":{"role":"assistant","content":[
+            {"toolUse":{"toolUseId":"call_1","name":"search","input":{"q":"rust"}}},
+            {"toolUse":{"toolUseId":"call_2","name":"mcp__docs__search","input":{"query":"streaming"}}},
+            {"toolUse":{"toolUseId":"call_3","name":"exec","input":{"input":"ls -la"}}},
+            {"toolUse":{"toolUseId":"call_4","name":"docs__search","input":{}}}
+        ]}},
+        "stopReason":"tool_use","usage":{"inputTokens":4,"outputTokens":3,"totalTokens":7}
+    });
     let mut preserved = output.clone();
     preserved["output"][2]["id"] = json!("fc_custom");
     let mut restored_preserved = restored.clone();
@@ -1098,6 +1157,14 @@ fn openai_chat_response_with_tool_call_translates_to_responses_output_item() -> 
             &body,
             extensions,
             &restored,
+        ),
+        (
+            "Converse tool calls",
+            WireFormat::OpenAiChat,
+            WireFormat::AmazonConverse,
+            &body,
+            extensions,
+            &converse,
         ),
         (
             "Anthropic unchanged",
@@ -1323,10 +1390,9 @@ fn incomplete_responses_source_survives_translation() -> TestResult {
     Ok(())
 }
 
-// Verifies an incomplete Responses source reports its reason to Chat and Anthropic
-// clients, including when the response has no output items.
+// Incomplete responses can carry a stop reason even when the output list is empty.
 #[test]
-fn incomplete_responses_reason_reaches_chat_and_anthropic_clients() -> TestResult {
+fn incomplete_responses_reason_reaches_other_clients() -> TestResult {
     let engine = TranslationEngine::default();
     let message = json!({
         "type": "message",
@@ -1334,15 +1400,28 @@ fn incomplete_responses_reason_reaches_chat_and_anthropic_clients() -> TestResul
         "status": "incomplete",
         "content": [{"type": "output_text", "text": "Partial answer", "annotations": []}]
     });
-    for (reason, output, finish_reason, stop_reason) in [
+    for (reason, output, finish_reason, stop_reason, converse_reason) in [
         (
             "content_filter",
             json!([message]),
             "content_filter",
             "refusal",
+            "content_filtered",
         ),
-        ("content_filter", json!([]), "content_filter", "refusal"),
-        ("max_output_tokens", json!([]), "length", "max_tokens"),
+        (
+            "content_filter",
+            json!([]),
+            "content_filter",
+            "refusal",
+            "content_filtered",
+        ),
+        (
+            "max_output_tokens",
+            json!([]),
+            "length",
+            "max_tokens",
+            "max_tokens",
+        ),
     ] {
         let body = json!({
             "id": "resp_1",
@@ -1353,6 +1432,16 @@ fn incomplete_responses_reason_reaches_chat_and_anthropic_clients() -> TestResul
             "output": output,
             "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}
         });
+        let converse = engine.translate_response(
+            WireFormat::OpenAiResponses,
+            WireFormat::AmazonConverse,
+            &body,
+            &normalized_policy(),
+        )?;
+        assert_eq!(
+            converse.body["stopReason"], converse_reason,
+            "{reason} with output {output}"
+        );
         let chat = engine
             .translate_response(
                 WireFormat::OpenAiResponses,
