@@ -38,6 +38,8 @@ mod tests;
 /// A verification-gated route between an efficient and a capable tier.
 pub struct Vgr {
     route: FallThrough,
+    /// The escalation hold, which lives outside the route's per-session state.
+    affinity: Arc<AffinityRouter>,
 }
 
 impl Vgr {
@@ -64,10 +66,10 @@ impl Vgr {
         if classifier.config.mode != ServingMode::Shadow {
             route = route
                 .with_processor(affinity.clone())
-                .with_classifier(Arc::new(runtime::Held(affinity, reason)));
+                .with_classifier(Arc::new(runtime::Held(affinity.clone(), reason)));
         }
         let route = route.with_classifier(classifier);
-        Ok(Self { route })
+        Ok(Self { route, affinity })
     }
 }
 
@@ -78,7 +80,17 @@ impl Algorithm for Vgr {
     }
 
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
-        let mut outcome = self.route.execute(driver, request).await?;
+        let ended = request
+            .metadata
+            .as_ref()
+            .filter(|metadata| metadata.session_final == Some(true))
+            .and_then(|metadata| metadata.session_id.clone());
+        let routed = self.route.execute(driver, request).await;
+        // The route drops its own state for a final request; the hold must go with it.
+        if let Some(session) = ended {
+            self.affinity.release_session(&session);
+        }
+        let mut outcome = routed?;
         // An efficient answer must pass verification before it can be served.
         outcome.selected_model_ids.truncate(1);
         Ok(outcome)
