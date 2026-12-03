@@ -882,6 +882,7 @@ impl StageClassifierConfig {
         config.recent_turn_window = self.recent_turn_window;
         config.judge_max_images = self.judge_max_images;
         config.max_output_tokens = self.max_output_tokens;
+        config.judge_deadline_ms = self.judge_deadline_ms;
         Ok(config)
     }
 }

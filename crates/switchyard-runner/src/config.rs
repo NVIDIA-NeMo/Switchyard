@@ -2856,7 +2856,7 @@ target = "judge"
     }
 
     #[test]
-    fn composite_custom_judge_builds_and_rejects_capability_settings() -> RunnerResult<()> {
+    fn composite_custom_judge_validates_settings() -> RunnerResult<()> {
         let source = composite_config().replace(
             "base_threshold = 0.5\nclassify_trigger",
             r#"mode = "custom"
@@ -2866,9 +2866,10 @@ policy = { type = "target_selector", selector = "/decision/target" }
 classify_trigger"#,
         );
         runner_from_toml(&source)?;
-        runner_from_toml(
-            &source.replace("mode = \"custom\"", "mode = \"custom\"\nfail_open = true"),
-        )?;
+        runner_from_toml(&source.replace(
+            "mode = \"custom\"",
+            "mode = \"custom\"\nfail_open = true\njudge_deadline_ms = 25",
+        ))?;
         for (setting, expected) in [
             (
                 "base_threshold = 0.5",
@@ -2877,6 +2878,10 @@ classify_trigger"#,
             (
                 "fail_open = false",
                 "composite custom classifiers always fail open",
+            ),
+            (
+                "judge_deadline_ms = 0",
+                "judge_deadline_ms must be at least 1",
             ),
         ] {
             let invalid = source.replace(
