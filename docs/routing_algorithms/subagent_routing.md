@@ -35,7 +35,7 @@ type = "passthrough"
 target = "parent"
 context_window = 400000
 tool_calling = true
-reasoning_levels = ["low", "high", "max"]
+reasoning_levels = ["low", "medium", "high", "max"]
 
 [routes.agent.subagents]
 type = "llm_classifier"
