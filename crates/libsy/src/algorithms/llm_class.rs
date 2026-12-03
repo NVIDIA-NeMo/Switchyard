@@ -338,7 +338,7 @@ impl JudgePolicy for TaskClassifierPolicy {
             target,
             confidence: 1.0,
             category: Some(category),
-            forced: false,
+            target_locked: false,
         }]))
     }
 }
@@ -733,9 +733,7 @@ impl Classifier for DefaultCategoryClassifier {
                 target: target.clone(),
                 confidence: 0.0,
                 category: Some(self.0.clone()),
-                // Every classifier before this one abstained, so the pick is only the
-                // default category, and a post-processor may replace it.
-                forced: false,
+                target_locked: false,
             }]),
             None,
         ))

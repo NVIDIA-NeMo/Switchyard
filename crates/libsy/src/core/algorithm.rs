@@ -1083,7 +1083,7 @@ mod tests {
                     target: target.clone(),
                     category: Some(Category::Capable),
                     confidence: 1.0,
-                    forced: false,
+                    target_locked: false,
                 }),
                 Some(serde_json::json!({"source": "judge"})),
             );

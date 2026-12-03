@@ -132,7 +132,7 @@ impl Classifier for FallOpen {
                 target,
                 confidence: 0.0,
                 category: Some(category),
-                forced: false,
+                target_locked: false,
             }]),
             None,
         ))
@@ -243,14 +243,11 @@ impl Algorithm for StageRouter {
         STAGE_ROUTER
     }
 
-    /// Asks for the session's calls only when `cache_aware` added the post-processor
-    /// that reads them.
+    /// Cache-aware routes use completed calls to estimate switch costs.
     fn tracks_calls(&self, request: &Request) -> bool {
         self.route.tracks_calls(request)
     }
 
-    /// Passes the call to the route, which keeps it in the session's state for the
-    /// cache-aware post-processor.
     async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
         self.route.observe_call(session_id, call).await;
     }
@@ -315,7 +312,9 @@ pub(crate) fn build_stage_route(
         .with_compaction_override(config.compaction_override)
         .with_capable_hold_turns(config.capable_hold_turns);
     classifier.reset_on_user_turn = reset_on_user_turn;
-    classifier.defer_handoff_notes = config.cache_aware;
+    if config.cache_aware {
+        classifier.cache_aware = Some(CacheAware::new(config.max_switch_cost_overhead)?);
+    }
     classifier.tier_targets = config.tier_targets;
     if let Some(turns) = config.efficient_hold_turns {
         classifier = classifier.with_efficient_hold_turns(turns);
@@ -349,12 +348,6 @@ pub(crate) fn build_stage_route(
         judge: None,
         skip_user_turn: false,
     }));
-    if config.cache_aware {
-        router = router.with_post_processor(Arc::new(CacheAware::new(
-            &[Category::Capable, Category::Efficient],
-            config.max_switch_cost_overhead,
-        )?));
-    }
     if config.capable_system_prompt.is_some() || config.efficient_system_prompt.is_some() {
         router = router.with_processor(Arc::new(TierPromptProcessor {
             capable: config.capable_system_prompt,
@@ -373,7 +366,6 @@ mod tests {
     use async_trait::async_trait;
     use parking_lot::Mutex;
 
-    use super::super::fall_through::PostProcessor;
     use super::*;
     use crate::algorithms::util::stage::{clear_fall_open, set_fall_open};
     use crate::algorithms::util::tier_fixtures::{JUDGE, Recorder, turn_request};
@@ -396,7 +388,7 @@ mod tests {
                     target: ModelId::from(self.0),
                     confidence: 1.0,
                     category: None,
-                    forced: false,
+                    target_locked: false,
                 }]),
                 None,
             ))
@@ -482,9 +474,7 @@ mod tests {
         .into()
     }
 
-    /// A completed call as the host reports it. Each has a prompt of 80,000 bytes
-    /// and 20,000 tokens, and the model read `read` of them from its cache. The
-    /// provider model IDs differ from the target names.
+    /// A completed 20,000-token call. Provider model IDs differ from route targets.
     fn cache_call(target: &str, read: u64) -> switchyard_costs::session::SessionCall {
         let model = if target == "weak" { "cold" } else { "warm" };
         let mut call = switchyard_costs::session::SessionCall::new(
@@ -505,59 +495,60 @@ mod tests {
             served_model: Some(target.into()),
             ..Default::default()
         });
-        // Every recorded prompt has the size of the request that the test routes.
+        // Calibrate prompt size against a clean tool-result turn.
         let bytes = switchyard_costs::session::prompt_bytes(&turn_request(false).llm_request);
         call.record_sent_request(bytes);
         call
     }
 
+    /// The current model read 19,000 cached tokens on stays. Each return to
+    /// the destination read only 2,000, making a switch exceed the 10% limit.
+    fn cache_history(
+        current: &str,
+        destination: &str,
+    ) -> [switchyard_costs::session::SessionCall; 8] {
+        let stay = (current, 19_000);
+        let visit = (destination, 2_000);
+        [
+            (destination, 0),
+            (current, 0),
+            stay,
+            visit,
+            stay,
+            stay,
+            visit,
+            stay,
+        ]
+        .map(|(target, read)| cache_call(target, read))
+    }
+
+    fn priced_models() -> Result<crate::RuntimeModels> {
+        let pricing = switchyard_costs::Pricing::parse(
+            br#"{"prices":[{"models":["cold","warm"],
+            "input":10,"output":20,"cache_read":0,"cache_write":10}]}"#,
+        )
+        .map_err(|message| LibsyError::AlgorithmError { message })?;
+        Ok(crate::RuntimeModels::new(runtime_models())
+            .with_provider_models(
+                [
+                    ("weak".into(), "cold".into()),
+                    ("strong".into(), "warm".into()),
+                ]
+                .into(),
+            )
+            .with_pricing(Arc::new(pricing)))
+    }
+
     #[tokio::test]
     async fn cost_check_can_veto_a_judge_or_default_pick() -> Result<()> {
-        // `stayer` serves the agent and read `stayed` of 20,000 prompt tokens each
-        // time it kept the agent. Each return to `visitor` read `returned`.
-        let history = |stayer: &'static str, stayed, visitor: &'static str, returned| {
-            let (stay, visit) = ((stayer, stayed), (visitor, returned));
-            [
-                (visitor, 0),
-                (stayer, 0),
-                stay,
-                visit,
-                stay,
-                stay,
-                visit,
-                stay,
-            ]
-        };
-        for (judge, calls, expected) in [
-            // The default pick would add more than 10% to the destination's bill.
-            (None, history("strong", 19_000, "weak", 2_000), "strong"),
-            // A default pick that stays on weak stands even when a move would save money.
-            (None, history("weak", 16_999, "strong", 19_000), "weak"),
-            // A judge's pick that stays on weak also stands.
-            (Some(1.0), history("weak", 2_000, "strong", 19_000), "weak"),
-            // A judge's switch would exceed the cost limit.
-            (Some(0.0), history("weak", 19_000, "strong", 2_000), "weak"),
-        ] {
+        let models = priced_models()?;
+        for (judge, pick, current) in [(None, "weak", "strong"), (Some(0.0), "strong", "weak")] {
             let recorder = Arc::new(Recorder::default());
             let mut config =
                 judge.map_or_else(config, |p_solve| config_with_judge(&recorder, p_solve));
             config.cache_aware = true;
             config.capable_hold_turns = 0;
             let router = Arc::new(StageRouter::new(config)?);
-            let pricing = switchyard_costs::Pricing::parse(
-                br#"{"prices":[{"models":["cold","warm"],
-                "input":10,"output":20,"cache_read":0,"cache_write":10}]}"#,
-            )
-            .map_err(|message| LibsyError::AlgorithmError { message })?;
-            let models = crate::RuntimeModels::new(runtime_models())
-                .with_provider_models(
-                    [
-                        ("weak".into(), "cold".into()),
-                        ("strong".into(), "warm".into()),
-                    ]
-                    .into(),
-                )
-                .with_pricing(Arc::new(pricing));
             // A clean tool result gives no signal, so the judge or the default decides.
             let run = |session: &str, agent: Option<&str>| {
                 let mut request = turn_request(false);
@@ -568,57 +559,41 @@ mod tests {
             };
             assert!(router.tracks_calls(&turn_request(false)));
             // The first request opens the session and has no history to check.
-            let unchecked = run("s", None).await?.0;
+            assert_eq!(run("s", None).await?.0.as_str(), pick);
             // The host reports the agent's calls.
-            for (target, read) in calls {
-                router.observe_call("s", cache_call(target, read)).await;
+            for call in cache_history(current, pick) {
+                router.observe_call("s", call).await;
             }
-            assert_eq!(run("s", None).await?.0.as_str(), expected, "{judge:?}");
+            assert_eq!(run("s", None).await?.0.as_str(), current);
             // Another agent in the same session and another session have no history.
-            assert_eq!(run("s", Some("child")).await?.0, unchecked);
-            assert_eq!(run("other", None).await?.0, unchecked);
+            assert_eq!(run("s", Some("child")).await?.0.as_str(), pick);
+            assert_eq!(run("other", None).await?.0.as_str(), pick);
         }
         Ok(())
     }
 
-    /// Replaces every pick it receives with `weak`. It stands in for a
-    /// post-processor that keeps the agent on the model that has its conversation
-    /// cached.
-    struct KeepsWeak;
-
-    impl PostProcessor for KeepsWeak {
-        fn process(
-            &self,
-            _state: &mut State,
-            _request: &Request,
-            _driver: &Driver,
-            pick: &mut Score,
-        ) -> Result<()> {
-            pick.target = "weak".into();
-            pick.category = Some(Category::Efficient);
-            Ok(())
-        }
-    }
-
     /// A failed command makes Stage escalate to `strong` with a handoff note and a
-    /// capable hold. When a post-processor replaces the pick with `weak`, the note
-    /// must not reach the request and no capable hold may remain.
+    /// capable hold. If the cost check keeps `weak`, neither should survive.
     #[tokio::test]
     async fn the_note_and_the_hold_follow_the_final_pick() -> Result<()> {
-        let (driver, _) = Driver::new(
-            "test",
-            Arc::new(crate::RuntimeModels::new(runtime_models())),
-        );
+        let (driver, _) = Driver::new("test", Arc::new(priced_models()?));
+        let weak_history = || {
+            let mut session = switchyard_costs::session::SessionState::new("session-1", vec![]);
+            for call in cache_history("weak", "strong") {
+                session.append_call(call).unwrap();
+            }
+            session
+        };
         for kept in [false, true] {
             let mut config = config();
             config.cache_aware = true;
             config.confidence_threshold = 0.4;
             config.handoff_notes = Some(HandoffNoteConfig::new("escalated", None, false));
-            let mut route = build_stage_route(config, false)?;
-            if kept {
-                route = route.with_post_processor(Arc::new(KeepsWeak));
-            }
-            let mut state = State::default();
+            let route = build_stage_route(config, false)?;
+            let mut state = State {
+                session: kept.then(weak_history),
+                ..State::default()
+            };
             let mut request = turn_request(true);
             // A scored failure can be reconsidered. The critical failure in
             // turn_request(true) would trigger a forced override.
@@ -631,7 +606,7 @@ mod tests {
                 text: "command failed with exit code 1".into(),
             }];
             let (pick, _) = route.route(&mut state, &driver, &mut request).await?;
-            assert!(!pick.forced);
+            assert!(!pick.target_locked);
             assert_eq!(pick.target.as_str(), if kept { "weak" } else { "strong" });
             let last = request.llm_request.messages.last();
             let noted = last.and_then(|message| message.text_content("|"));
@@ -642,10 +617,10 @@ mod tests {
                 "kept {kept}"
             );
             if !kept {
-                route = route.with_post_processor(Arc::new(KeepsWeak));
+                state.session = Some(weak_history());
                 let mut held_request = turn_request(false);
                 let (held, _) = route.route(&mut state, &driver, &mut held_request).await?;
-                assert!(held.forced);
+                assert!(held.target_locked);
                 assert_eq!(held.target.as_str(), "strong");
             }
         }

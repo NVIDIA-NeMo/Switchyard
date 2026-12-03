@@ -22,6 +22,7 @@ use opentelemetry::KeyValue;
 use serde::Deserialize;
 
 use super::affinity::has_new_user_turn;
+use super::cache_aware::CacheAware;
 use super::prompts::append_note;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::Result;
@@ -533,9 +534,7 @@ pub struct StageClassifier {
     capable_hold_turns: i64,
     efficient_hold_turns: Option<i64>,
     pub(crate) reset_on_user_turn: bool,
-    /// Lets the route attach the note after a cache-aware decision. Direct
-    /// classifier callers get the note on their request during scoring.
-    pub(crate) defer_handoff_notes: bool,
+    pub(crate) cache_aware: Option<CacheAware>,
     pub(crate) tier_targets: Option<[switchyard_protocol::ModelId; 2]>,
     signals: ToolSignalProcessor,
     handoff_notes: Option<HandoffNoteConfig>,
@@ -553,7 +552,7 @@ impl StageClassifier {
             capable_hold_turns: 2,
             efficient_hold_turns: None,
             reset_on_user_turn: false,
-            defer_handoff_notes: false,
+            cache_aware: None,
             tier_targets: None,
             signals: ToolSignalProcessor::default(),
             handoff_notes: None,
@@ -658,6 +657,16 @@ impl StageClassifier {
 /// Observe the final cascade choice, including judge and fall-open decisions.
 #[async_trait]
 impl Processor for StageClassifier {
+    fn tracks_calls(&self) -> bool {
+        self.cache_aware.is_some()
+    }
+
+    fn revise_pick(&self, state: &State, request: &Request, driver: &Driver, pick: &mut Score) {
+        if let (Some(cache), Some(session)) = (&self.cache_aware, &state.session) {
+            cache.revise_pick(session, request, driver, pick);
+        }
+    }
+
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
         if let Event::Request { request, driver } = event {
             if let Some(pair) = &self.tier_targets {
@@ -715,10 +724,8 @@ impl Processor for StageClassifier {
                 ),
                 _ => return Ok(()),
             };
-            // Clear the other tier's hold on every decision, not only on a switch.
-            // `score` starts a capable hold when it picks the capable tier, and a
-            // post-processor can then keep the agent on the efficient tier. That turn
-            // is not a switch, so the capable hold would otherwise stay.
+            // A cost veto can cancel the capable hold set during scoring even
+            // when the final tier matches the previous turn.
             state.extra.remove(&Self::agent_key(request, other_key));
             let previous_key = Self::agent_key(request, PREVIOUS_TIER_KEY);
             let previous = state
@@ -763,9 +770,7 @@ impl Classifier for StageClassifier {
                         target,
                         confidence: 1.0,
                         category: Some(category),
-                        // A hold keeps the tier that an earlier pick started, so a
-                        // post-processor must not change it.
-                        forced: true,
+                        target_locked: true,
                     }]),
                     None,
                 ));
@@ -820,8 +825,8 @@ impl Classifier for StageClassifier {
                 // is the only branch whose tier the signals actually chose — an
                 // ambiguous turn is decided further down the cascade.
                 if let Some(note) = self.handoff_note(tier, source) {
-                    if self.defer_handoff_notes {
-                        // A routing post-processor may still change the target.
+                    if self.cache_aware.is_some() {
+                        // Price the original prompt before adding the final target's note.
                         state.pick_note = Some((target.clone(), note.to_owned()));
                     } else {
                         append_note(&mut request.llm_request, note);
@@ -844,10 +849,7 @@ impl Classifier for StageClassifier {
                         target: target.clone(),
                         confidence: conf,
                         category: Some(category),
-                        // A recovery override must reach the capable tier. A post-processor
-                        // may change a scored pick, for example to keep the agent on the
-                        // model that has its conversation cached.
-                        forced: source == DecisionSource::Override,
+                        target_locked: source == DecisionSource::Override,
                     }]),
                     None,
                 ))
@@ -1250,8 +1252,7 @@ mod tests {
                 assert_eq!(scores[0].target, "strong");
                 // An override is maximally certain, not `score.abs() == 0.0`.
                 assert_eq!(scores[0].confidence, 1.0);
-                // A post-processor must not undo a recovery override.
-                assert!(scores[0].forced);
+                assert!(scores[0].target_locked);
             }
             _ => panic!("expected a definite classification"),
         }
@@ -1273,11 +1274,9 @@ mod tests {
             .score(&mut state, &mut Request::default(), &driver)
             .await?;
         match classification.0 {
-            // A post-processor may replace a scored pick to keep the agent on its
-            // current model.
             Classification::Scores(scores) => {
                 assert_eq!(scores[0].target, "weak");
-                assert!(!scores[0].forced);
+                assert!(!scores[0].target_locked);
             }
             _ => panic!("expected a definite classification"),
         }
@@ -1415,7 +1414,7 @@ mod tests {
                 assert_eq!(winner.target, target);
                 assert_eq!(winner.category, Some(category.clone()));
                 assert_eq!(winner.confidence, 1.0);
-                assert!(winner.forced);
+                assert!(winner.target_locked);
                 assert_eq!(
                     request.llm_request, original,
                     "held turns must not add handoff notes"

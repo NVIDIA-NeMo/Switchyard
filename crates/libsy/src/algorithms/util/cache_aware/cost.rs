@@ -3,8 +3,7 @@
 
 use serde::Serialize;
 use switchyard_costs::Pricing;
-
-use super::prefill::UsagePrediction;
+use switchyard_costs::session::UsagePrediction;
 
 /// Compares like-for-like catalog quotes for staying and switching.
 #[derive(Serialize)]

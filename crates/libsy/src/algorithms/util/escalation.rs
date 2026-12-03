@@ -247,13 +247,13 @@ impl JudgePolicy for EscalationPolicy {
                 target: driver.first_model_for(&Category::Capable)?.clone(),
                 confidence: 1.0,
                 category: Some(Category::Capable),
-                forced: false,
+                target_locked: false,
             }])),
             Some(_) => Ok(Classification::Scores(vec![Score {
                 target: driver.first_model_for(&Category::Efficient)?.clone(),
                 confidence: 1.0,
                 category: Some(Category::Efficient),
-                forced: false,
+                target_locked: false,
             }])),
             None => Ok(Classification::Ambiguous(Vec::new())),
         }

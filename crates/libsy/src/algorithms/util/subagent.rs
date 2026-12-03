@@ -136,9 +136,7 @@ impl Classifier for SubagentOverride {
                     confidence: 1.0,
                     target: self.worker.clone(),
                     category: None,
-                    // Delegated work always goes to the worker model, so a
-                    // post-processor must not move it.
-                    forced: true,
+                    target_locked: true,
                 }]
             } else {
                 Vec::new()

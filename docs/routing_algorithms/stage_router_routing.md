@@ -269,8 +269,8 @@ Stage binds its handoff note and its capable hold to the final pick. When the
 check keeps the agent on the efficient model, the escalation note does not reach
 that model and no capable hold starts.
 
-The routing utility estimates both calls from the completed records in the
-Switchyard cost API:
+The Switchyard cost API estimates usage for both targets from the session's
+completed calls. Stage compares the two quotes:
 
 1. Prompt tokens. For each target, the check multiplies the incoming prompt's
    byte count by the median tokens per byte from that target's 32 most recent
@@ -307,10 +307,13 @@ The check has these limits:
   other routing state. It is gone after the session's final request, after an
   hour without a request, after a config reload, and after a restart. Each
   replica sees only the calls that it served.
-- A session keeps one record for every completed call: the session ID, the agent
-  ID, the turn ID, the target that served it, the usage and the prompt size. It keeps no prompt text and no request headers. The number of
-  records has no limit.
-- A call without reported usage is not a sample.
+- The session keeps one record per completed call, with its IDs, serving target,
+  usage (if reported), and measured prompt size (if available). It keeps no
+  prompt text or request headers. The 32- and 8-sample windows limit each
+  estimate, not memory use: the history can grow as long as the session stays active.
+- A successful call without usage still identifies the last model that served
+  the agent. It counts when distinguishing a stay from a return, but supplies
+  no token sample.
 - The check uses the same incoming instructions, messages and tools for both
   estimates. It assumes the instructions and handoff notes added during routing
   are small relative to the incoming prompt. Call history records the prepared

@@ -5,21 +5,15 @@
 //! destination's bill. Switchyard's cost API prices both candidates.
 
 mod cost;
-mod prefill;
 
 use opentelemetry::KeyValue;
 use switchyard_costs::Pricing;
-use switchyard_costs::session::prompt_bytes;
+use switchyard_costs::session::{SessionState, prompt_bytes};
 use switchyard_protocol::{Category, Request};
 
-use self::{
-    cost::SwitchCost,
-    prefill::{Calibration, predict},
-};
-use crate::algorithms::fall_through::PostProcessor;
+use self::cost::SwitchCost;
 use crate::core::algorithm::Driver;
 use crate::core::classifier::Score;
-use crate::core::state::State;
 use crate::observability::meter;
 use crate::{LibsyError, Result};
 
@@ -28,71 +22,55 @@ const DECISIONS_METRIC: &str = "switchyard.cache_aware.decisions";
 
 /// Keeps an agent on its current model when a switch costs too much.
 pub(crate) struct CacheAware {
-    /// Bounds the historical evidence used in each prefill estimate.
-    calibration: Calibration,
-    /// The route's eligible categories in the order used to restore a kept target.
-    categories: &'static [Category],
+    /// Maximum extra charge for switching, as a fraction of the destination's
+    /// predicted bill. A switch at the limit is allowed.
     max_overhead: f64,
     /// Used by library callers and hosts that supply no pricing override.
     bundled_pricing: Pricing,
 }
 
 impl CacheAware {
-    pub(crate) fn new(categories: &'static [Category], max_overhead: f64) -> Result<Self> {
+    pub(crate) fn new(max_overhead: f64) -> Result<Self> {
         Ok(Self {
-            calibration: Calibration::default(),
-            categories,
             max_overhead,
             bundled_pricing: Pricing::bundled()
                 .map_err(|message| LibsyError::AlgorithmError { message })?,
         })
     }
-}
-
-impl PostProcessor for CacheAware {
-    /// The check reads the agent's earlier calls from [`State::session`].
-    fn tracks_calls(&self) -> bool {
-        true
-    }
-
-    /// Runs the rule on `pick` and replaces its target and tier when the rule
-    /// returns another model. Every early return keeps the pick.
-    fn process(
+    /// Keeps the classifier's pick unless the agent's history and both prices
+    /// show that switching exceeds the limit.
+    pub(crate) fn revise_pick(
         &self,
-        state: &mut State,
+        session: &SessionState,
         request: &Request,
         driver: &Driver,
         pick: &mut Score,
-    ) -> Result<()> {
-        let Some(session) = state.session.as_ref() else {
-            return Ok(());
-        };
+    ) {
         let metadata = request.metadata.as_ref();
         let agent = metadata.and_then(|metadata| metadata.agent_id.as_deref());
         let Some(current) = session.last_model(agent) else {
-            return Ok(());
+            return;
         };
 
         if pick.target == *current {
-            return Ok(());
+            return;
         }
 
-        let Some(category) = self
-            .categories
-            .iter()
+        let Some(category) = [Category::Capable, Category::Efficient]
+            .into_iter()
             .find(|category| driver.models_for(category).contains(current))
         else {
-            return Ok(());
+            return;
         };
         let destination = &pick.target;
         // Use the original prompt for both estimates. We assume the tier and target
         // instructions and handoff note added later are small relative to the prompt.
         let bytes = prompt_bytes(&request.llm_request);
-        let estimate = |target| predict(session, agent, target, bytes, &self.calibration);
+        let estimate = |target| session.predict_usage(agent, target, bytes);
         let (Some(current_usage), Some(destination_usage)) =
             (estimate(current), estimate(destination))
         else {
-            return Ok(());
+            return;
         };
         let current_model = driver.provider_model(current);
         let destination_model = driver.provider_model(destination);
@@ -101,7 +79,7 @@ impl PostProcessor for CacheAware {
             (current_model.as_str(), &current_usage),
             (destination_model.as_str(), &destination_usage),
         ) else {
-            return Ok(());
+            return;
         };
         let stay = cost.exceeds(self.max_overhead);
         let decision = if stay { "cache_stay" } else { "keep_pick" };
@@ -122,18 +100,17 @@ impl PostProcessor for CacheAware {
             tracing::debug!(session_id, agent_id = agent, turn_id, cache = %evidence, "cache-aware check");
         }
         if !stay {
-            return Ok(());
+            return;
         }
         meter().u64_counter(DECISIONS_METRIC).build().add(
             1,
             &[
                 KeyValue::new("decision", decision),
-                KeyValue::new("target_name", driver.provider_model(current).to_string()),
+                KeyValue::new("target_name", current_model.to_string()),
             ],
         );
         pick.target = current.clone();
-        pick.category = Some(category.clone());
-        Ok(())
+        pick.category = Some(category);
     }
 }
 
@@ -141,7 +118,7 @@ impl PostProcessor for CacheAware {
 mod tests {
     use std::sync::Arc;
 
-    use switchyard_costs::session::{SessionCall, SessionState};
+    use switchyard_costs::session::SessionCall;
     use switchyard_protocol::{Metadata, ModelId, Usage, text_request};
 
     use super::*;
@@ -220,9 +197,9 @@ mod tests {
             target: target.into(),
             confidence: 0.6,
             category: None,
-            forced: false,
+            target_locked: false,
         };
-        let cache = CacheAware::new(&[Category::Capable, Category::Efficient], 0.10)?;
+        let cache = CacheAware::new(0.10)?;
         for (pick, prompt, reads, output, calls, expected) in [
             // A stay costs $0.001800. The move costs $0.002001, above the limit.
             (pick("strong"), 20_000, (18_700, 18_499), short, 9, "weak"),
@@ -243,14 +220,13 @@ mod tests {
             // A move would save 85% of the prompt. The pick already stays on weak.
             (pick("weak"), 20_000, (2_000, 19_000), short, 9, "weak"),
         ] {
-            let mut state = State {
-                session: Some(session(prompt, reads, output, calls)),
-                // The pending handoff note does not affect the prompt measurement.
-                pick_note: Some(("strong".into(), "handoff note".into())),
-                ..Default::default()
-            };
             let mut decided = pick.clone();
-            cache.process(&mut state, &request, &driver, &mut decided)?;
+            cache.revise_pick(
+                &session(prompt, reads, output, calls),
+                &request,
+                &driver,
+                &mut decided,
+            );
             assert_eq!(
                 decided.target.as_str(),
                 expected,

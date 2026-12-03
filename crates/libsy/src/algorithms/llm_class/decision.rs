@@ -269,7 +269,7 @@ impl Classifier for DecisionClassifier {
             target: target.clone(),
             confidence: 1.0,
             category: Some(category),
-            forced: false,
+            target_locked: false,
         };
         driver.record_judgment(Some(selected.clone()), Some(evidence.clone()));
         driver.set_evidence(evidence);
@@ -387,7 +387,7 @@ impl Classifier for DirectClassifier {
             target: driver.first_model_for(category)?.clone(),
             confidence: 1.0,
             category: Some(category.clone()),
-            forced: false,
+            target_locked: false,
         };
         driver.record_judgment(Some(selected.clone()), Some(evidence.clone()));
         driver.set_evidence(evidence);

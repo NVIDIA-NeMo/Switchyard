@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Fall-through classifier routing: a composable [`Algorithm`] that routes each turn
-//! through a processor chain, a classifier cascade, and a post-processor chain.
+//! through a processor chain and a classifier cascade.
 //!
 //! Each turn: request-side [`Processor`]s fold facts into the composition's state; the
-//! [`Classifier`] cascade is consulted in order and the first to score decides the target
-//! (its `argmax`). [`PostProcessor`]s can revise an unserved, discretionary pick.
-//! The processors then receive the final pick and can bind state such as affinity.
+//! first [`Classifier`] to score picks a target (its `argmax`). Processors can revise an
+//! unserved, unlocked pick. All processors receive the same final [`Event::Decision`]
+//! so they can bind state such as affinity.
 //!
 //! The default `FallThrough` carries no session registry. Stateful compositions share one
 //! private [`State`] across turns with the same session ID. Requests without a session ID run
@@ -51,37 +51,11 @@ const SESSION_STATE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Run the expired session cleanup code this often.
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Checks the classifier cascade's pick and may replace it, before the processors
-/// see the decision.
-///
-/// The cascade calls post-processors for unserved, discretionary picks.
-/// The processors then receive the final pick in [`Event::Decision`].
-pub(crate) trait PostProcessor: Send + Sync {
-    /// Checks `pick` for `request`, and may replace it.
-    fn process(
-        &self,
-        state: &mut State,
-        request: &Request,
-        driver: &Driver,
-        pick: &mut Score,
-    ) -> Result<()>;
-
-    /// Whether the post-processor reads the session's completed calls from
-    /// [`State::session`]. When it does, the route asks the host to report each
-    /// completed call.
-    fn tracks_calls(&self) -> bool {
-        false
-    }
-}
-
-/// Processor chain → classifier cascade → post-processors → routed model call. See the
-/// module docs.
+/// Routes each request through its processors and classifiers. See the module docs.
 pub struct FallThrough {
     name: String,
     processors: Vec<Arc<dyn Processor>>,
     classifiers: Vec<Arc<dyn Classifier>>,
-    /// Revises eligible picks in registration order before decision hooks run.
-    post_processors: Vec<Arc<dyn PostProcessor>>,
     session_states: Option<Arc<SessionStates>>,
     cleanup_started: Once,
 }
@@ -93,7 +67,6 @@ impl FallThrough {
             name: "fall_through".to_string(),
             processors: Vec::new(),
             classifiers: Vec::new(),
-            post_processors: Vec::new(),
             session_states: None,
             cleanup_started: Once::new(),
         }
@@ -105,7 +78,6 @@ impl FallThrough {
             name: "fall_through".to_string(),
             processors: Vec::new(),
             classifiers: Vec::new(),
-            post_processors: Vec::new(),
             session_states: Some(Arc::new(Mutex::new(HashMap::new()))),
             cleanup_started: Once::new(),
         }
@@ -117,7 +89,7 @@ impl FallThrough {
         self
     }
 
-    /// Appends a processor to the head-of-request chain.
+    /// Appends a processor. Each hook runs in registration order.
     pub fn with_processor(mut self, processor: Arc<dyn Processor>) -> Self {
         self.processors.push(processor);
         self
@@ -126,12 +98,6 @@ impl FallThrough {
     /// Appends a classifier to the cascade.
     pub fn with_classifier(mut self, classifier: Arc<dyn Classifier>) -> Self {
         self.classifiers.push(classifier);
-        self
-    }
-
-    /// Appends a post-processor, which checks the cascade's pick and may replace it.
-    pub(crate) fn with_post_processor(mut self, post_processor: Arc<dyn PostProcessor>) -> Self {
-        self.post_processors.push(post_processor);
         self
     }
 
@@ -286,21 +252,13 @@ impl FallThrough {
             });
         };
 
-        // 3. Post-processors may revise an unserved, discretionary pick.
-        //    The deciding classifier may have left a note for the model it picked, such
-        //    as Stage's escalation note. The route appends the note only when that model
-        //    is still the final pick, so a replaced pick does not send the note to a
-        //    model it was not written for. Taking the note on every turn, served or not,
-        //    keeps it from reaching a later turn.
-        let processed = if served.is_none() && !score.forced {
-            self.post_processors
-                .iter()
-                .try_for_each(|processor| processor.process(state, request, driver, &mut score))
-        } else {
-            Ok(())
-        };
+        if served.is_none() && !score.target_locked {
+            for processor in &self.processors {
+                processor.revise_pick(state, request, driver, &mut score);
+            }
+        }
+        // Discard the classifier's handoff note if its target no longer answers this turn.
         let note = state.pick_note.take();
-        processed?;
         if served.is_none()
             && let Some((target, note)) = note
             && target == score.target
@@ -308,16 +266,13 @@ impl FallThrough {
             append_note(&mut request.llm_request, &note);
         }
 
-        // 4. Resolve the target.
         algorithm::ensure_model_is_target(driver.models_for(&Category::Any), &score.target)?;
-        let target = score.target.clone();
 
-        // 5. Post-decision replay: every processor sees the selection so stateful ones
-        //    can bind it, and may rewrite the outbound request (e.g. add a target prompt).
+        // Bind affinity, holds, and prompts only after the final target is known.
         for processor in &self.processors {
             let event = Event::Decision {
                 request,
-                selected_model_id: &target,
+                selected_model_id: &score.target,
                 category: score.category.clone(),
                 driver,
             };
@@ -378,17 +333,17 @@ impl Algorithm for FallThrough {
                 .any(|classifier| classifier.tracks_answers())
     }
 
-    /// Asks for calls only when the route keeps per-session state to store them in
-    /// and one of its post-processors reads them.
+    /// Collects calls only for stateful routes with a processor that uses the history.
     fn tracks_calls(&self, _request: &Request) -> bool {
-        self.session_states.is_some() && self.post_processors.iter().any(|post| post.tracks_calls())
+        self.session_states.is_some()
+            && self
+                .processors
+                .iter()
+                .any(|processor| processor.tracks_calls())
     }
 
-    /// Appends a completed call to the routing history of its session, which the
-    /// post-processors read from [`State::session`]. The route creates the history
-    /// on the first reported call. It drops the call when it holds no state for the
-    /// session, for example after that state expired, or when the call's metadata
-    /// names another session.
+    /// Appends a completed call to its session's history. Late reports cannot
+    /// recreate an expired session.
     async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
         let Some(state) = self.existing_session(session_id) else {
             return;
@@ -468,7 +423,7 @@ mod tests {
                             confidence: s.confidence,
                             target: s.target.clone(),
                             category: None,
-                            forced: false,
+                            target_locked: false,
                         })
                         .collect(),
                 ),
@@ -482,7 +437,7 @@ mod tests {
             confidence,
             target: ModelId::from(target),
             category: None,
-            forced: false,
+            target_locked: false,
         }
     }
 

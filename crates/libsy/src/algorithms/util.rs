@@ -27,7 +27,7 @@ pub(crate) fn decisive(target: &ModelId) -> Classification {
         target: target.clone(),
         confidence: 1.0,
         category: None,
-        forced: false,
+        target_locked: false,
     }])
 }
 

@@ -1,57 +1,40 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Estimates call usage from completed Switchyard cost API records. Prompt size
-//! calibration uses the target's calls in this session. Cache reuse is specific
-//! to the agent and to whether it stays on a target or returns to it.
+//! Predicts the next call's token usage from completed calls in the session.
 
 use std::collections::VecDeque;
 
 use serde::Serialize;
-use switchyard_costs::session::{ModelId, SessionState, Usage};
+
+use super::{ModelId, SessionState, Usage};
 
 /// Evidence requirements for one part of the estimator.
-#[derive(Clone, Copy)]
-pub(super) struct SampleWindow {
+struct SampleWindow {
     /// Minimum number of usable observations needed to make a prediction.
     minimum: usize,
     /// Maximum number of the most recent usable observations to consider.
     recent: usize,
 }
 
-/// Separate windows let a target learn prompt size before it has enough returns
-/// to estimate reuse.
-pub(super) struct Calibration {
-    /// Target-level sizing samples from the session.
-    pub(super) size: SampleWindow,
-    /// Agent-level cache-read samples for the same transition type.
-    pub(super) reuse: SampleWindow,
-}
+const SIZE_WINDOW: SampleWindow = SampleWindow {
+    minimum: 3,
+    recent: 32,
+};
+const REUSE_WINDOW: SampleWindow = SampleWindow {
+    minimum: 2,
+    recent: 8,
+};
 
-impl Default for Calibration {
-    fn default() -> Self {
-        Self {
-            size: SampleWindow {
-                minimum: 3,
-                recent: 32,
-            },
-            reuse: SampleWindow {
-                minimum: 2,
-                recent: 8,
-            },
-        }
-    }
-}
-
-/// Estimated token counts for one candidate. Included in the cache decision log.
+/// Estimates the token counts for the next call to one model.
 #[derive(Debug, PartialEq, Eq, Serialize)]
-pub(super) struct UsagePrediction {
+pub struct UsagePrediction {
     /// Total prompt tokens, including predicted cache reads.
-    pub(super) input: u64,
+    input: u64,
     /// Prompt tokens the target would need to process again.
-    pub(super) uncached: u64,
+    uncached: u64,
     /// Estimated generated tokens, when the target has enough reported output.
-    pub(super) output: Option<u64>,
+    pub output: Option<u64>,
     /// Estimated cache writes, included in uncached input.
     cache_write: u64,
     /// Estimated cache writes billed at the one-hour rate.
@@ -63,8 +46,8 @@ pub(super) struct UsagePrediction {
 }
 
 impl UsagePrediction {
-    /// Builds the normalized usage accepted by the cost API.
-    pub(super) fn usage(&self, include_output: bool) -> Usage {
+    /// Returns usage for pricing. Set `include_output` to false to price only input.
+    pub fn usage(&self, include_output: bool) -> Usage {
         let mut cache =
             Usage::cache_details(Some(self.input - self.uncached), Some(self.cache_write));
         if let Some(cache) = &mut cache {
@@ -79,58 +62,65 @@ impl UsagePrediction {
     }
 }
 
-/// Estimates input, cache reads and writes, and output from cost API call records.
-pub(super) fn predict(
-    session: &SessionState,
-    agent: Option<&str>,
-    target: &ModelId,
-    prompt_bytes: u64,
-    calibration: &Calibration,
-) -> Option<UsagePrediction> {
-    if prompt_bytes == 0 {
-        return None;
-    }
+impl SessionState {
+    /// Estimates token usage for a prompt of `prompt_bytes` bytes on `target`.
+    /// Prompt and reply sizes use this model's history across agents. Cache reuse
+    /// uses this agent's previous stays on or returns to the target. `None` as
+    /// the agent identifies the root agent.
+    ///
+    /// Returns `None` without enough prompt size or cache evidence. Missing reply
+    /// sizes leave only the output estimate unknown.
+    pub fn predict_usage(
+        &self,
+        agent: Option<&str>,
+        target: &ModelId,
+        prompt_bytes: u64,
+    ) -> Option<UsagePrediction> {
+        if prompt_bytes == 0 {
+            return None;
+        }
 
-    // The cost API supplies successful calls' inclusive prompt-token counts and
-    // the byte measurements recorded at dispatch. Cache writes count as input.
-    let calls = session
-        .calls()
-        .iter()
-        .rev()
-        .filter(|call| call.served_model() == target);
-    // Native Responses continuations can report input tokens for provider-held
-    // history. Dispatch only measures the prompt it sends, so these calls can
-    // inflate the tokens-per-byte estimate.
-    let mut ratios: Vec<_> = calls
-        .clone()
-        .filter_map(|call| Some(call.prompt_tokens()? as f64 / call.sent_prompt_bytes()? as f64))
-        .take(calibration.size.recent)
-        .collect();
-    let size_samples = ratios.len();
-    let input =
-        (prompt_bytes as f64 * median(&mut ratios, calibration.size.minimum)?).round() as u64;
-    let (cache, reuse_samples) = predict_cache(session, agent, target, input, calibration.reuse)?;
-    let mut outputs: Vec<_> = calls
-        .filter_map(|call| {
-            let usage = call
-                .outcome
-                .usage
-                .as_ref()
-                .filter(|_| call.outcome.is_success)?;
-            Some(usage.output_tokens? as f64)
+        let calls = self
+            .calls()
+            .iter()
+            .rev()
+            .filter(|call| call.served_model() == target);
+        // Native Responses continuations can report input tokens for provider-held
+        // history. Dispatch only measures the prompt it sends, so these calls can
+        // inflate the tokens-per-byte estimate.
+        let mut ratios: Vec<_> = calls
+            .clone()
+            .filter_map(|call| {
+                Some(call.prompt_tokens()? as f64 / call.sent_prompt_bytes()? as f64)
+            })
+            .take(SIZE_WINDOW.recent)
+            .collect();
+        let size_samples = ratios.len();
+        let input =
+            (prompt_bytes as f64 * median(&mut ratios, SIZE_WINDOW.minimum)?).round() as u64;
+        let (cache, reuse_samples) = predict_cache(self, agent, target, input)?;
+        let mut outputs: Vec<_> = calls
+            .filter_map(|call| {
+                let usage = call
+                    .outcome
+                    .usage
+                    .as_ref()
+                    .filter(|_| call.outcome.is_success)?;
+                Some(usage.output_tokens? as f64)
+            })
+            .take(SIZE_WINDOW.recent)
+            .collect();
+        let output = median(&mut outputs, SIZE_WINDOW.minimum).map(|value| value.round() as u64);
+        Some(UsagePrediction {
+            input,
+            uncached: input - cache.read,
+            output,
+            cache_write: cache.write,
+            cache_write_1h: cache.write_1h,
+            size_samples,
+            reuse_samples,
         })
-        .take(calibration.size.recent)
-        .collect();
-    let output = median(&mut outputs, calibration.size.minimum).map(|value| value.round() as u64);
-    Some(UsagePrediction {
-        input,
-        uncached: input - cache.read,
-        output,
-        cache_write: cache.write,
-        cache_write_1h: cache.write_1h,
-        size_samples,
-        reuse_samples,
-    })
+    }
 }
 
 struct CacheTokens {
@@ -145,7 +135,6 @@ fn predict_cache(
     agent: Option<&str>,
     target: &ModelId,
     input: u64,
-    window: SampleWindow,
 ) -> Option<(CacheTokens, usize)> {
     let stays = session.last_model(agent)? == target;
     let mut previous = None;
@@ -162,7 +151,7 @@ fn predict_cache(
                 && let Some(usage) = call.outcome.usage.as_ref()
                 && let Some(read) = usage.cached_input_tokens()
             {
-                if recent.len() == window.recent {
+                if recent.len() == REUSE_WINDOW.recent {
                     recent.pop_front();
                 }
                 recent.push_back((
@@ -182,7 +171,7 @@ fn predict_cache(
         }
         previous = Some(served);
     }
-    if recent.is_empty() || recent.len() < window.minimum {
+    if recent.len() < REUSE_WINDOW.minimum {
         return None;
     }
     let total = recent.iter().map(|(tokens, _)| *tokens as f64).sum::<f64>();

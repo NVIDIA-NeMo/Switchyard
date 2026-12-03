@@ -181,7 +181,7 @@ mod tests {
                     confidence: 1.0,
                     target: driver.first_model_for(&category)?.clone(),
                     category: Some(category),
-                    forced: false,
+                    target_locked: false,
                 }],
                 None => Vec::new(),
             };

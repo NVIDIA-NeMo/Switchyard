@@ -327,9 +327,7 @@ impl Classifier for AffinityRouter {
                     confidence: 1.0,
                     target: target.clone(),
                     category: category.clone(),
-                    // The agent keeps the model that an earlier turn assigned to it,
-                    // so a post-processor must not move it.
-                    forced: true,
+                    target_locked: true,
                 }],
                 None => Vec::new(),
             }),

@@ -112,7 +112,7 @@ impl Classifier for RandomClassifier {
                 confidence: 1.0,
                 target,
                 category: Some(Category::Any),
-                forced: false,
+                target_locked: false,
             }]),
             None,
         ))

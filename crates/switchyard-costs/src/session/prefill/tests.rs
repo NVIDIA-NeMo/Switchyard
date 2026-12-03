@@ -3,9 +3,7 @@
 
 use std::time::Duration;
 
-use switchyard_costs::session::{Metadata, ModelCallObservation, SessionCall, SessionState, Usage};
-
-use super::{Calibration, predict};
+use crate::session::{Metadata, ModelCallObservation, SessionCall, SessionState, Usage};
 
 const K: u64 = 1_000;
 
@@ -98,14 +96,9 @@ fn a_trajectory_predicts_the_next_call_on_each_model() {
     // bytes longer than the last one.
     let predict = |calls: usize, target: &str| {
         let bytes = (40 + 4 * calls as u64) * K;
-        predict(
-            &session(&trajectory[..calls]),
-            None,
-            &target.into(),
-            bytes,
-            &Calibration::default(),
-        )
-        .map(|call| (call.input, call.uncached, call.output))
+        session(&trajectory[..calls])
+            .predict_usage(None, &target.into(), bytes)
+            .map(|call| (call.input, call.uncached, call.output))
     };
 
     // Two calls give too few prompt sizes for weak.
@@ -138,14 +131,9 @@ fn only_reported_usage_of_the_same_agent_counts_as_reuse() {
         call("weak", 40, 10, 9, 500),
     ];
     let predict = |calls: &[Call], agent| {
-        predict(
-            &session(calls),
-            agent,
-            &"weak".into(),
-            40 * K,
-            &Calibration::default(),
-        )
-        .map(|call| (call.input, call.uncached, call.output))
+        session(calls)
+            .predict_usage(agent, &"weak".into(), 40 * K)
+            .map(|call| (call.input, call.uncached, call.output))
     };
     assert_eq!(predict(&stays, None), next(10_000, 500, 9_000));
     let with = |extra: Call| [&stays[..], &[extra]].concat();
@@ -190,36 +178,24 @@ fn only_reported_usage_of_the_same_agent_counts_as_reuse() {
 
 #[test]
 fn sizing_window_and_optional_output_are_independent_of_reuse() {
-    let calls = [
-        call("weak", 40, 10, 0, 500),
-        call("weak", 40, 10, 9, 500),
-        Call {
-            output: None,
-            ..call("weak", 40, 20, 18, 0)
-        },
-        Call {
-            output: None,
-            ..call("weak", 40, 20, 18, 0)
-        },
-    ];
-    let calibration = Calibration {
-        size: super::SampleWindow {
-            minimum: 2,
-            recent: 2,
-        },
-        ..Calibration::default()
-    };
-    let predicted = predict(
-        &session(&calls[1..]),
-        None,
-        &"weak".into(),
-        40 * K,
-        &calibration,
-    )
-    .unwrap();
+    // Older prompts had half as many tokens per byte. Only two calls reported output.
+    let old = [Call {
+        output: None,
+        ..call("weak", 40, 10, 9, 0)
+    }; 32];
+    let recent = [Call {
+        output: None,
+        ..call("weak", 40, 20, 18, 0)
+    }; 32];
+    let mut calls = [&old[..], &recent[..]].concat();
+    calls[0].output = Some(500);
+    calls[1].output = Some(500);
+    let predicted = session(&calls)
+        .predict_usage(None, &"weak".into(), 40 * K)
+        .unwrap();
     assert_eq!(
         (predicted.input, predicted.uncached, predicted.output),
         (20_000, 2_000, None)
     );
-    assert_eq!((predicted.size_samples, predicted.reuse_samples), (2, 2));
+    assert_eq!((predicted.size_samples, predicted.reuse_samples), (32, 8));
 }
