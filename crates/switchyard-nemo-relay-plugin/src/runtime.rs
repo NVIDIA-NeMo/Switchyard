@@ -112,16 +112,12 @@ impl SwitchyardRuntime {
     pub(crate) fn decode_request(
         &self,
         inbound: WireFormat,
-        mut request: RelayRequest,
+        request: RelayRequest,
         streaming: bool,
     ) -> Result<Request, String> {
-        // Same-format targets reuse this body, so it must carry the intercept's stream mode.
-        if let Some(body) = request.content.as_object_mut() {
-            body.insert("stream".into(), Json::Bool(streaming));
-        }
-        let mut llm_request = translation::decode_request(&self.translation, inbound, &request)
-            .map_err(|error| self.redactor.text(error))?;
-        llm_request.stream = streaming;
+        let mut llm_request =
+            translation::decode_request(&self.translation, inbound, &request, streaming)
+                .map_err(|error| self.redactor.text(error))?;
         let headers = string_headers(&request.headers);
         switchyard_translation::normalize_compaction(&mut llm_request, Some(&headers));
         let mut metadata = Metadata::from_headers(&headers);
@@ -923,6 +919,7 @@ fn identity_metadata(metadata: Option<&Metadata>) -> Json {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::TryStreamExt;
     use std::collections::{BTreeMap, HashMap};
     use switchyard_runner::RuntimeModels;
 
@@ -1401,21 +1398,72 @@ seed = 17
         assert_eq!(completed["response"]["output"][0]["namespace"], "mcp__docs");
     }
 
+    const CHAT_TEXT_STREAM: &str = concat!(
+        "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"target/model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"target/model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn stream_intercept_overrides_preserved_chat_flag_from_responses() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(CHAT_TEXT_STREAM, "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let runtime = runtime_for_target("openai_chat", &format!("{}/v1", server.uri()));
+        let request = RelayRequest {
+            headers: Map::new(),
+            content: json!({
+                "model": "switchyard/default",
+                "input": "hello",
+                "metadata": {"_switchyard_translation": {"requests": {"openai_chat": {
+                    "model": "switchyard/default",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": false,
+                    "logit_bias": {"42": 5}
+                }}}}
+            }),
+        };
+        let request = runtime
+            .decode_request(WireFormat::OpenAiResponses, request, true)
+            .unwrap();
+        let execution = runtime
+            .execute_stream(WireFormat::OpenAiResponses, request, Arc::new(|_| {}))
+            .await;
+
+        let posts = server.received_requests().await.unwrap();
+        let upstream: Json = posts[0].body_json().unwrap();
+        assert_eq!(upstream["logit_bias"], json!({"42": 5}));
+        assert_eq!(upstream["stream"], true);
+
+        let events: Vec<Json> = execution.result.unwrap().try_collect().await.unwrap();
+        assert!(events.iter().any(
+            |event| event["type"] == "response.output_text.delta" && event["delta"] == "hello"
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "response.completed")
+        );
+    }
+
     #[tokio::test]
     async fn stream_intercept_overrides_preserved_wire_flag() {
         for flag in [None, Some(false), Some(true)] {
             let server = MockServer::start().await;
-            let sse = concat!(
-                "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"target/model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
-                "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"target/model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: [DONE]\n\n",
-            );
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
                 .and(body_partial_json(
                     json!({"model": "target/model", "stream": true}),
                 ))
-                .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(CHAT_TEXT_STREAM, "text/event-stream"),
+                )
                 .expect(1)
                 .mount(&server)
                 .await;
