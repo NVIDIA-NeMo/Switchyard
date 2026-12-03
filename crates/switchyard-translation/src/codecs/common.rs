@@ -5,6 +5,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::error::{Result, TranslationError};
 use crate::llm::{ANTHROPIC_REQUEST_KEY, ContentBlock, LlmRequest, Tool, ToolChoice};
 
@@ -229,7 +230,10 @@ pub(crate) fn provider_extensions(
 ) -> Map<String, Value> {
     let mut extensions = Map::new();
     for (key, value) in object {
-        if key != ANTHROPIC_REQUEST_KEY && !known.contains(&key.as_str()) {
+        if key != ANTHROPIC_REQUEST_KEY
+            && key != CONVERSE_NATIVE_FIELDS_KEY
+            && !known.contains(&key.as_str())
+        {
             extensions.insert(key.clone(), value.clone());
         }
     }
@@ -279,6 +283,19 @@ pub(crate) fn encode_usage_metadata(mut value: Value, usage: &crate::llm::Usage)
         value["cache_creation"] = serde_json::json!({"ephemeral_1h_input_tokens": tokens});
     }
     value
+}
+
+/// Splits an inline base64 data URI with an explicit media type and unescaped payload.
+pub(super) fn split_base64_data_uri(url: &str) -> Option<(&str, &str)> {
+    let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
+    let parameters = metadata.strip_suffix(";base64")?;
+    let media_type = parameters
+        .split_once(';')
+        .map_or(parameters, |(media_type, _)| media_type);
+    if media_type.is_empty() || data.contains('%') {
+        return None;
+    }
+    Some((media_type, data))
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 use super::{DEFAULT_TEMPERATURE, MAX_TEMPERATURE};
 use crate::codecs::common::{
     is_anthropic_request, is_known_role_name, provider_extensions, scale_temperature,
-    text_from_blocks,
+    split_base64_data_uri, text_from_blocks,
 };
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
@@ -1280,22 +1280,6 @@ fn document_media_type(filename: Option<&str>) -> &'static str {
         }
         _ => "application/pdf",
     }
-}
-
-// Splits `data:<media type>[;<parameter>...];base64,<payload>`, the form OpenAI-compatible
-// clients use for inline images. A percent-encoded payload has to be decoded before it is
-// base64, and a data URI with no media type leaves Anthropic's `media_type` with nothing to
-// carry, so both keep the handling they had before and are relayed as-is.
-fn split_base64_data_uri(url: &str) -> Option<(&str, &str)> {
-    let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
-    let parameters = metadata.strip_suffix(";base64")?;
-    let media_type = parameters
-        .split_once(';')
-        .map_or(parameters, |(media_type, _)| media_type);
-    if media_type.is_empty() || data.contains('%') {
-        return None;
-    }
-    Some((media_type, data))
 }
 
 // Anthropic requires `tool_use.input` to be object-shaped, while OpenAI and
