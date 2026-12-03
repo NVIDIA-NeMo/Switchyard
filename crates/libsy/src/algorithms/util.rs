@@ -3,13 +3,13 @@
 
 pub mod affinity;
 pub(crate) mod buffered_response;
+pub(crate) mod cache_aware;
 pub(crate) mod classifier_contract;
 pub mod escalation;
 pub(crate) mod llm_judge;
 pub(crate) mod prompts;
 pub(crate) mod robustness;
 pub(crate) mod stage;
-pub(crate) mod stage_cache;
 pub mod subagent;
 pub(crate) mod target_selector;
 #[cfg(test)]
@@ -19,7 +19,7 @@ pub(crate) mod transcript;
 
 use switchyard_protocol::ModelId;
 
-use crate::core::classifier::{Classification, Score};
+use crate::core::classifier::{Classification, Commitment, Score};
 
 /// A single full-confidence recommendation.
 pub(crate) fn decisive(target: &ModelId) -> Classification {
@@ -27,6 +27,7 @@ pub(crate) fn decisive(target: &ModelId) -> Classification {
         target: target.clone(),
         confidence: 1.0,
         category: None,
+        commitment: Commitment::Chosen,
     }])
 }
 

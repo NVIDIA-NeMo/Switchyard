@@ -17,7 +17,7 @@ use rand::rngs::StdRng;
 
 use crate::algorithms::fall_through::FallThrough;
 use crate::core::algorithm::{Algorithm, Driver};
-use crate::core::classifier::{Classification, Classifier, Score};
+use crate::core::classifier::{Classification, Classifier, Commitment, Score};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
 use switchyard_protocol::{Category, Request, Response};
@@ -112,6 +112,7 @@ impl Classifier for RandomClassifier {
                 confidence: 1.0,
                 target,
                 category: Some(Category::Any),
+                commitment: Commitment::Chosen,
             }]),
             None,
         ))

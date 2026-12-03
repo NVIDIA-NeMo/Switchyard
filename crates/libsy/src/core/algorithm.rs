@@ -512,9 +512,14 @@ impl Driver {
     }
 
     /// Adds one field to the current run's evidence, which keeps the fields that an
-    /// earlier component recorded.
+    /// earlier component recorded. When the run has no evidence yet, this starts a
+    /// record with this one field.
     pub(crate) fn add_evidence(&self, key: &str, value: Value) {
-        if let Some(Value::Object(fields)) = &mut self.evidence.lock().outcome {
+        let mut evidence = self.evidence.lock();
+        let outcome = evidence
+            .outcome
+            .get_or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(fields) = outcome {
             fields.insert(key.to_owned(), value);
         }
     }
@@ -951,12 +956,18 @@ pub trait Algorithm: Send + Sync + 'static {
     /// [`run_stream`](Self::run_stream) runs this method and exposes its work to the host.
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome>;
 
-    /// Whether to report completed solver calls for this request.
+    /// Whether the host passes the model call that answered this request to
+    /// [`Self::observe_call`]. A route returns `true` when it routes later requests
+    /// from the session's completed calls, as a cache-aware route does.
     fn tracks_calls(&self, _request: &Request) -> bool {
         false
     }
 
-    /// Records the completed call, including the actual serving model and final usage.
+    /// Receives the model call that answered a request of `session_id`, after the
+    /// answer finishes. The call names the route target that answered, carries the
+    /// usage that the answer reported, and records the size and reasoning effort of
+    /// the request that the target received. It keeps the request's session, agent
+    /// and turn IDs, but no prompt text and no request headers.
     async fn observe_call(&self, _session_id: &str, _call: switchyard_costs::session::SessionCall) {
     }
 
@@ -1094,6 +1105,7 @@ mod tests {
                     target: target.clone(),
                     category: Some(Category::Capable),
                     confidence: 1.0,
+                    commitment: crate::Commitment::Chosen,
                 }),
                 Some(serde_json::json!({"source": "judge"})),
             );

@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Fall-through classifier routing: a composable [`Algorithm`] that routes each turn
-//! through a processor chain and a classifier cascade.
+//! through a processor chain, a classifier cascade, and a post-processor chain.
 //!
 //! Each turn: request-side [`Processor`]s fold facts into the composition's state; the
 //! [`Classifier`] cascade is consulted in order and the first to score decides the target
-//! (its `argmax`); the selected model is replayed to the processors so
+//! (its `argmax`); unless that classifier already served the response, [`PostProcessor`]s
+//! check the pick and may replace it; the final pick is replayed to the processors so
 //! stateful ones (latch, affinity) can bind it.
 //!
 //! The default `FallThrough` carries no session registry. Stateful compositions share one
@@ -27,10 +28,10 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::algorithms::util::prompts::prepend_system_prompt;
+use crate::algorithms::util::prompts::{append_note, prepend_system_prompt};
 use crate::core::algorithm::{self, Algorithm, AnswerSummary, Driver};
 use crate::core::classifier::{Classifier, Score};
-use crate::core::processor::{Event, Processor};
+use crate::core::processor::{Event, PostProcessor, Processor};
 use crate::core::state::State;
 use crate::{LibsyError, Result, RoutingOutcome};
 use switchyard_protocol::{Category, ModelId, Request, Response};
@@ -51,11 +52,13 @@ const SESSION_STATE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Run the expired session cleanup code this often.
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Processor chain → classifier cascade → routed model call. See the module docs.
+/// Processor chain → classifier cascade → post-processors → routed model call. See the
+/// module docs.
 pub struct FallThrough {
     name: String,
     processors: Vec<Arc<dyn Processor>>,
     classifiers: Vec<Arc<dyn Classifier>>,
+    post_processors: Vec<Arc<dyn PostProcessor>>,
     session_states: Option<Arc<SessionStates>>,
     cleanup_started: Once,
 }
@@ -67,6 +70,7 @@ impl FallThrough {
             name: "fall_through".to_string(),
             processors: Vec::new(),
             classifiers: Vec::new(),
+            post_processors: Vec::new(),
             session_states: None,
             cleanup_started: Once::new(),
         }
@@ -78,6 +82,7 @@ impl FallThrough {
             name: "fall_through".to_string(),
             processors: Vec::new(),
             classifiers: Vec::new(),
+            post_processors: Vec::new(),
             session_states: Some(Arc::new(Mutex::new(HashMap::new()))),
             cleanup_started: Once::new(),
         }
@@ -100,6 +105,20 @@ impl FallThrough {
         self.classifiers.push(classifier);
         self
     }
+
+    /// Appends a post-processor, which checks the cascade's pick and may replace it.
+    pub(crate) fn with_post_processor(mut self, post_processor: Arc<dyn PostProcessor>) -> Self {
+        self.post_processors.push(post_processor);
+        self
+    }
+
+    /// Whether a post-processor of this route reads the session's completed calls. A
+    /// composite router runs this route on its own state, so it uses this to decide
+    /// whether the host should report calls to the composite.
+    pub(crate) fn reads_calls(&self) -> bool {
+        self.post_processors.iter().any(|post| post.tracks_calls())
+    }
+
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
     pub(crate) async fn execute(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         let session = session_id(&request);
@@ -205,25 +224,6 @@ impl FallThrough {
             .map(|entry| Arc::clone(&entry.state))
     }
 
-    /// Appends a completed call to the history of its session. Only a route that
-    /// asks for call reports gets a history.
-    pub(crate) async fn record_call(
-        &self,
-        session_id: &str,
-        call: switchyard_costs::session::SessionCall,
-    ) {
-        let Some(state) = self.existing_session(session_id) else {
-            return;
-        };
-        let mut state = state.lock().await;
-        let session = state.session.get_or_insert_with(|| {
-            switchyard_costs::session::SessionState::new(session_id, Vec::new())
-        });
-        if let Err(error) = session.append_call(call) {
-            tracing::warn!(session_id, %error, "dropped a completed call");
-        }
-    }
-
     /// Returns this request's retained state without holding the registry lock.
     fn session_state(&self, request: &Request) -> Option<Arc<AsyncMutex<State>>> {
         let states = self.session_states.as_ref()?;
@@ -263,17 +263,37 @@ impl FallThrough {
                 break;
             }
         }
-        let Some((score, served)) = routed else {
+        let Some((mut score, served)) = routed else {
             return Err(LibsyError::AlgorithmError {
                 message: "every classifier abstained".to_string(),
             });
         };
 
-        // 3. Resolve the target.
+        // 3. Unless the deciding classifier already served the response, post-processors
+        //    check the pick and may replace it. A served response came from the picked
+        //    model, so a new target could not change it.
+        //    The deciding classifier may have left a note for the model it picked, such
+        //    as Stage's escalation note. The route appends the note only when that model
+        //    is still the final pick, so a replaced pick does not send the note to a
+        //    model it was not written for. Taking the note on every turn, served or not,
+        //    keeps it from reaching a later turn.
+        let note = state.pick_note.take();
+        if served.is_none() {
+            for post_processor in &self.post_processors {
+                post_processor.process(state, request, driver, &mut score)?;
+            }
+            if let Some((target, note)) = note
+                && target == score.target
+            {
+                append_note(&mut request.llm_request, &note);
+            }
+        }
+
+        // 4. Resolve the target.
         algorithm::ensure_model_is_target(driver.models_for(&Category::Any), &score.target)?;
         let target = score.target.clone();
 
-        // 4. Post-decision replay: every processor sees the selection so stateful ones
+        // 5. Post-decision replay: every processor sees the selection so stateful ones
         //    can bind it, and may rewrite the outbound request (e.g. add a target prompt).
         for processor in &self.processors {
             let event = Event::Decision {
@@ -339,6 +359,30 @@ impl Algorithm for FallThrough {
                 .any(|classifier| classifier.tracks_answers())
     }
 
+    /// Asks for calls only when the route keeps per-session state to store them in
+    /// and one of its post-processors reads them.
+    fn tracks_calls(&self, _request: &Request) -> bool {
+        self.session_states.is_some() && self.reads_calls()
+    }
+
+    /// Appends a completed call to the routing history of its session, which the
+    /// post-processors read from [`State::session`]. The route creates the history
+    /// on the first reported call. It drops the call when it holds no state for the
+    /// session, for example after that state expired, or when the call's metadata
+    /// names another session.
+    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
+        let Some(state) = self.existing_session(session_id) else {
+            return;
+        };
+        let mut state = state.lock().await;
+        let session = state.session.get_or_insert_with(|| {
+            switchyard_costs::session::SessionState::new(session_id, Vec::new())
+        });
+        if let Err(error) = session.append_call(call) {
+            tracing::warn!(session_id, %error, "dropped a completed call");
+        }
+    }
+
     async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
         let Some(state) = self.existing_session(session_id) else {
             return;
@@ -352,10 +396,10 @@ impl Algorithm for FallThrough {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Classification;
     use crate::algorithms::llm_class::DefaultCategoryClassifier;
     use crate::algorithms::util::prompts;
     use crate::core::testing::{Serve, category_models, echo, reply, test_drive_with_models};
+    use crate::{Classification, Commitment};
     use switchyard_protocol::{LlmRequest, Message, Metadata, Role, completion_text, text_request};
 
     #[derive(Debug, thiserror::Error)]
@@ -405,6 +449,7 @@ mod tests {
                             confidence: s.confidence,
                             target: s.target.clone(),
                             category: None,
+                            commitment: Commitment::Chosen,
                         })
                         .collect(),
                 ),
@@ -418,6 +463,7 @@ mod tests {
             confidence,
             target: ModelId::from(target),
             category: None,
+            commitment: Commitment::Chosen,
         }
     }
 

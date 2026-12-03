@@ -21,7 +21,7 @@ use async_trait::async_trait;
 
 use crate::Result;
 use crate::core::algorithm::Driver;
-use crate::core::classifier::{Classification, Classifier, Score};
+use crate::core::classifier::{Classification, Classifier, Commitment, Score};
 use crate::core::state::State;
 use switchyard_protocol::{
     ContentBlock, LlmRequest, Message, Metadata, ModelId, Request, Response, Role,
@@ -136,6 +136,9 @@ impl Classifier for SubagentOverride {
                     confidence: 1.0,
                     target: self.worker.clone(),
                     category: None,
+                    // Delegated work always goes to the worker model, so a
+                    // post-processor must not move it.
+                    commitment: Commitment::Forced,
                 }]
             } else {
                 Vec::new()

@@ -9,7 +9,7 @@ mod prediction;
 use std::{fmt, ops::RangeInclusive};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
-pub use cache::{PrefillPrediction, prompt_bytes};
+pub use cache::{PrefillComparison, PrefillPrediction, prompt_bytes};
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
 pub use switchyard_observability::ModelCallObservation;
 pub use switchyard_protocol::{InputCacheUsage, Metadata, ModelId, ToolCall, Usage};
@@ -56,6 +56,18 @@ impl SessionCall {
     /// Zero-based append position, assigned when the session records the call.
     pub fn call_index(&self) -> Option<usize> {
         self.call_index
+    }
+
+    /// The route target that answered this call, from the response metadata. With the
+    /// agent ID and turn ID of `request_metadata`, it records which model served each
+    /// turn, which is the routing history that a router reads. A call whose response
+    /// does not name the target falls back to the provider model ID, which matches no
+    /// target of a route.
+    pub fn served_model(&self) -> &ModelId {
+        let served = self.response_metadata.as_ref();
+        served
+            .and_then(|metadata| metadata.served_model.as_ref())
+            .unwrap_or(&self.outcome.selected_model)
     }
 }
 

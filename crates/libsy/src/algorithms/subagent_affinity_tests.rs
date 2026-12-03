@@ -17,7 +17,7 @@ use super::util::affinity::AffinityRouter;
 use super::util::subagent::SubagentOverride;
 use crate::Result;
 use crate::core::algorithm::Driver;
-use crate::core::classifier::{Classification, Classifier, Score};
+use crate::core::classifier::{Classification, Classifier, Commitment, Score};
 use crate::core::state::State;
 use crate::core::testing::{echo, test_drive_with_models};
 use switchyard_protocol::{
@@ -41,6 +41,7 @@ impl Classifier for AlwaysOrchestrator {
                 confidence: 0.5,
                 target: ModelId::from("orchestrator"),
                 category: None,
+                commitment: Commitment::Chosen,
             }]),
             None,
         ))

@@ -502,7 +502,7 @@ mod tests {
     use switchyard_protocol::{ContentBlock, LlmClientError, text_request, text_response};
 
     use crate::core::algorithm::Step;
-    use crate::core::classifier::Score;
+    use crate::core::classifier::{Commitment, Score};
     use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response};
 
     const VERDICT: &str = r#"{"ok":true}"#;
@@ -547,6 +547,7 @@ mod tests {
                 target: ModelId::from(target),
                 confidence: 1.0,
                 category: None,
+                commitment: Commitment::Chosen,
             }]))
         }
     }

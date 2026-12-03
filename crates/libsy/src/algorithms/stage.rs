@@ -20,14 +20,14 @@ use async_trait::async_trait;
 use super::fall_through::FallThrough;
 use super::llm_class::{LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig};
 use super::util::affinity::{ClassifyTrigger, has_new_user_turn};
+use super::util::cache_aware::CacheAware;
 use super::util::stage::{
     DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, Tier, fall_open_tier,
     record_routing_decision,
 };
-use super::util::stage_cache;
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
 use crate::core::algorithm::{Algorithm, Driver};
-use crate::core::classifier::{Classification, Classifier, Score};
+use crate::core::classifier::{Classification, Classifier, Commitment, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
@@ -78,8 +78,6 @@ struct SourceStamp {
     source: DecisionSource,
     judge: Option<switchyard_protocol::ModelId>,
     skip_user_turn: bool,
-    /// Whether the pick of `inner` goes through the prefill check in `stage_cache`.
-    cache_aware: bool,
 }
 
 #[async_trait]
@@ -98,27 +96,13 @@ impl Classifier for SourceStamp {
             .as_ref()
             .map(|judge| driver.for_judge(judge.clone()));
         let driver = scoped.as_ref().unwrap_or(driver);
-        let (mut classification, served) = self.inner.score(state, request, driver).await?;
+        let (classification, served) = self.inner.score(state, request, driver).await?;
         // An abstaining classifier passes the turn on, so it is not its to claim.
-        if let Some(mut winner) = classification.argmax(false)? {
-            let mut source = self.source;
-            driver.set_evidence_if_empty(serde_json::json!({ "source": source.as_str() }));
-            // A response that the classifier has already served stays with its model.
-            if self.cache_aware
-                && served.is_none()
-                && let Some(checked) =
-                    stage_cache::check(state, request, driver, &winner.target, source)
-            {
-                driver.add_evidence("cache", checked.evidence);
-                if let Some((category, target, changed)) = checked.change {
-                    source = changed;
-                    driver.add_evidence("source", source.as_str().into());
-                    winner.target = target.clone();
-                    winner.category = Some(category);
-                    classification = Classification::Scores(vec![winner.clone()]);
-                }
-            }
-            record_routing_decision(source, driver.provider_model(&winner.target));
+        if let Some(winner) = classification.argmax(false)? {
+            record_routing_decision(self.source, driver.provider_model(&winner.target));
+            driver.set_evidence_if_empty(serde_json::json!({
+                "source": self.source.as_str(),
+            }));
         }
         Ok((classification, served))
     }
@@ -148,6 +132,7 @@ impl Classifier for FallOpen {
                 target,
                 confidence: 0.0,
                 category: Some(category),
+                commitment: Commitment::Fallback,
             }]),
             None,
         ))
@@ -174,10 +159,12 @@ pub struct StageRouterConfig {
     pub mode: PickerMode,
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
     pub confidence_threshold: f64,
-    /// Checks each pick that is not a hard override or a hold against the prefill
-    /// of the agent's next call on both models, as `util/stage_cache.rs` describes.
-    /// Stage then keeps the agent when a move adds too much prefill, and moves the
-    /// agent off a default pick when the move saves enough. Defaults to `false`.
+    /// Adds the cache-aware post-processor in `util/cache_aware.rs`. For each pick
+    /// that is not a hard override or a hold, it predicts the prefill of the agent's
+    /// next call on the current model and on the destination. The route then keeps
+    /// the agent when a move adds more than 10% of the destination's prompt as
+    /// prefill, and moves the agent off a default pick when a move saves more than
+    /// 10%. Defaults to `false`.
     pub cache_aware: bool,
     /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
     pub capable_first_threshold: f64,
@@ -235,7 +222,6 @@ impl StageRouterConfig {
 /// the picker's default tier closes the cascade so a turn is never left unrouted.
 pub struct StageRouter {
     route: FallThrough,
-    cache_aware: bool,
 }
 
 impl StageRouter {
@@ -248,7 +234,6 @@ impl StageRouter {
     /// turn, so `classify_trigger` and `message_hash_fallback` would do nothing.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
         Ok(Self {
-            cache_aware: config.cache_aware,
             route: build_stage_route(config, false)?,
         })
     }
@@ -260,12 +245,16 @@ impl Algorithm for StageRouter {
         STAGE_ROUTER
     }
 
-    fn tracks_calls(&self, _request: &Request) -> bool {
-        self.cache_aware
+    /// Asks for the session's calls only when `cache_aware` added the post-processor
+    /// that reads them.
+    fn tracks_calls(&self, request: &Request) -> bool {
+        self.route.tracks_calls(request)
     }
 
+    /// Passes the call to the route, which keeps it in the session's state for the
+    /// cache-aware post-processor.
     async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
-        self.route.record_call(session_id, call).await;
+        self.route.observe_call(session_id, call).await;
     }
 
     async fn route(
@@ -326,7 +315,6 @@ pub(crate) fn build_stage_route(
         .with_capable_first_threshold(config.capable_first_threshold)
         .with_compaction_override(config.compaction_override)
         .with_capable_hold_turns(config.capable_hold_turns);
-    classifier.cache_aware = config.cache_aware;
     classifier.reset_on_user_turn = reset_on_user_turn;
     classifier.tier_targets = config.tier_targets;
     if let Some(turns) = config.efficient_hold_turns {
@@ -352,7 +340,6 @@ pub(crate) fn build_stage_route(
             source: DecisionSource::LlmClassifier,
             judge: fallback.target,
             skip_user_turn: reset_on_user_turn,
-            cache_aware: config.cache_aware,
         }));
     }
     // Nothing behind this, so no turn is left unrouted.
@@ -361,13 +348,15 @@ pub(crate) fn build_stage_route(
         source: DecisionSource::FallOpen,
         judge: None,
         skip_user_turn: false,
-        cache_aware: config.cache_aware,
     }));
     if config.capable_system_prompt.is_some() || config.efficient_system_prompt.is_some() {
         router = router.with_processor(Arc::new(TierPromptProcessor {
             capable: config.capable_system_prompt,
             efficient: config.efficient_system_prompt,
         }));
+    }
+    if config.cache_aware {
+        router = router.with_post_processor(Arc::new(CacheAware));
     }
     Ok(router)
 }
@@ -384,6 +373,7 @@ mod tests {
     use super::*;
     use crate::algorithms::util::stage::{clear_fall_open, set_fall_open};
     use crate::algorithms::util::tier_fixtures::{JUDGE, Recorder, turn_request};
+    use crate::core::processor::PostProcessor;
     use crate::core::testing::test_drive_with_models;
     use switchyard_protocol::{Category, ModelId};
 
@@ -403,6 +393,7 @@ mod tests {
                     target: ModelId::from(self.0),
                     confidence: 1.0,
                     category: None,
+                    commitment: Commitment::Chosen,
                 }]),
                 None,
             ))
@@ -430,7 +421,6 @@ mod tests {
             source: DecisionSource::LlmClassifier,
             judge: None,
             skip_user_turn: false,
-            cache_aware: false,
         };
         let (driver, mut rx) = Driver::new("test", Arc::new(crate::RuntimeModels::default()));
         stamp
@@ -582,6 +572,57 @@ mod tests {
             // Another agent in the same session and another session have no history.
             assert_eq!(run("s", Some("child")).await?.0, unchecked);
             assert_eq!(run("other", None).await?.0, unchecked);
+        }
+        Ok(())
+    }
+
+    /// Replaces every pick with `weak`, whatever its commitment. It stands in for a
+    /// post-processor that keeps the agent on the model that has its conversation
+    /// cached.
+    struct KeepsWeak;
+
+    impl PostProcessor for KeepsWeak {
+        fn process(
+            &self,
+            _state: &mut State,
+            _request: &Request,
+            _driver: &Driver,
+            pick: &mut Score,
+        ) -> Result<()> {
+            pick.target = "weak".into();
+            pick.category = Some(Category::Efficient);
+            Ok(())
+        }
+    }
+
+    /// A failed command makes Stage escalate to `strong` with a handoff note and a
+    /// capable hold. When a post-processor replaces the pick with `weak`, the note
+    /// must not reach the request and no capable hold may remain.
+    #[tokio::test]
+    async fn the_note_and_the_hold_follow_the_final_pick() -> Result<()> {
+        let (driver, _) = Driver::new(
+            "test",
+            Arc::new(crate::RuntimeModels::new(runtime_models())),
+        );
+        for kept in [false, true] {
+            let mut config = config();
+            config.handoff_notes = Some(HandoffNoteConfig::new("escalated", None, false));
+            let mut route = build_stage_route(config, false)?;
+            if kept {
+                route = route.with_post_processor(Arc::new(KeepsWeak));
+            }
+            let mut state = State::default();
+            let mut request = turn_request(true);
+            let (pick, _) = route.route(&mut state, &driver, &mut request).await?;
+            assert_eq!(pick.target.as_str(), if kept { "weak" } else { "strong" });
+            let last = request.llm_request.messages.last();
+            let noted = last.and_then(|message| message.text_content("|"));
+            assert_eq!(noted.as_deref() == Some("escalated"), !kept, "kept {kept}");
+            assert_eq!(
+                state.extra.contains_key("capable_hold_turns"),
+                !kept,
+                "kept {kept}"
+            );
         }
         Ok(())
     }

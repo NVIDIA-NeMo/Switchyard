@@ -29,12 +29,20 @@ pub struct State {
     /// so routers must treat absence as "no signal yet".
     #[serde(skip)]
     pub tool_signals: Option<ToolSignals>,
-    /// Completed solver calls of this session.
+    /// The session's completed calls, which the host reports to the route's
+    /// `observe_call`. Each call names the route target that served it, so
+    /// post-processors read the routing history here. `None` until the route
+    /// receives the first call.
     #[serde(skip)]
     pub session: Option<switchyard_costs::session::SessionState>,
     /// Per-model prompts for this routing outcome, cleared after routing.
     #[serde(skip)]
     pub target_prompts: HashMap<switchyard_protocol::ModelId, String>,
+    /// A note that the deciding classifier left for the target it picked. The route
+    /// appends the note to the request only if that target is still the final pick
+    /// after the post-processors run.
+    #[serde(skip)]
+    pub pick_note: Option<(switchyard_protocol::ModelId, String)>,
     /// Algorithm-specific state keyed by stable internal names.
     #[serde(flatten)]
     pub extra: BTreeMap<String, StateValue>,

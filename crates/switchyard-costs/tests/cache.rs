@@ -135,11 +135,22 @@ fn a_trajectory_predicts_the_next_call_on_each_model() {
     assert_eq!(stay, next(22_000, 500, 20_308));
     // Strong ran once with low effort, so the reply size comes from all its calls.
     assert_eq!(switch, next(44_000, 2_500, 5_351));
-    let uncached = |call: Option<PrefillPrediction>| call.map(|call| call.uncached);
+    // A move to strong adds 38,649 − 1,692 = 36,957 uncached tokens, which is 84% of
+    // its 44,000-token prompt.
+    let (weak, strong) = (&"weak".into(), &"strong".into());
+    let compare = |calls: usize, bytes: u64| {
+        session(&trajectory[..calls]).compare_prefill(None, bytes, (weak, low), (strong, low))
+    };
+    let comparison = compare(12, 88 * K).unwrap();
     assert_eq!(
-        (uncached(stay), uncached(switch)),
-        (Some(1_692), Some(38_649))
+        (comparison.current, comparison.destination),
+        (stay.unwrap(), switch.unwrap())
     );
+    assert_eq!(comparison.overhead, 36_957.0 / 44_000.0);
+    // Either estimate missing: after call 10, strong has returned only once.
+    assert_eq!(compare(10, 80 * K), None);
+    // An empty prompt has no tokens on the destination, so there is no share.
+    assert_eq!(compare(12, 0), None);
     // It ran four times with high effort, so those replies give the size.
     assert_eq!(
         predict(12, "strong", Some("high")).map(|call| call.output),

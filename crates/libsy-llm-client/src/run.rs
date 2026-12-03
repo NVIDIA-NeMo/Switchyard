@@ -149,12 +149,14 @@ pub async fn run(
                 duration: std::time::Duration::ZERO,
                 usage: None,
             });
-            // The stored call keeps the IDs that the cost API reads. It keeps none of
-            // the caller's headers.
+            // The stored call keeps the IDs that the cost API reads: with the served
+            // target, they record which model served each turn of each agent. It
+            // keeps none of the caller's headers.
             let metadata = outcome.request.metadata.as_ref();
             call.request_metadata = metadata.map(|metadata| Metadata {
                 session_id: metadata.session_id.clone(),
                 agent_id: metadata.agent_id.clone(),
+                turn_id: metadata.turn_id.clone(),
                 ..Default::default()
             });
             call.response_metadata = Some(Metadata {
@@ -1828,6 +1830,8 @@ mod tests {
         calls: Mutex<Vec<(ModelId, Option<u64>)>>,
         /// What the host recorded about the request of each reported call.
         requests: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+        /// The turn ID and the served target of each reported call.
+        turns: Mutex<Vec<(Option<String>, ModelId)>>,
     }
 
     #[async_trait]
@@ -1850,7 +1854,9 @@ mod tests {
 
         async fn observe_call(&self, session: &str, call: SessionCall) {
             assert_eq!(session, "chat");
+            let served = call.served_model().clone();
             let request = call.request_metadata.unwrap_or_default();
+            self.turns.lock().push((request.turn_id.clone(), served));
             assert_eq!(request.agent_id.as_deref(), Some("agent"));
             assert!(
                 request.http_headers.is_none(),
@@ -1881,6 +1887,7 @@ mod tests {
         req.metadata = Some(switchyard_protocol::Metadata {
             session_id: Some("chat".into()),
             agent_id: Some("agent".into()),
+            turn_id: Some("turn-1".into()),
             http_headers: Some([(http::header::AUTHORIZATION, key)].into_iter().collect()),
             ..Default::default()
         });
@@ -1902,6 +1909,11 @@ mod tests {
                 .with_effort_overrides([("strong".into(), "high".to_string())].into());
         run(recorder.clone(), clients, req, Arc::new(models), None).await?;
         assert_eq!(&*recorder.calls.lock(), &[("strong".into(), None)]);
+        // The cost API learns which target served the turn.
+        assert_eq!(
+            &*recorder.turns.lock(),
+            &[(Some("turn-1".to_string()), ModelId::from("strong"))]
+        );
         // The call records the request that `strong` received, after those changes.
         let sent = prompt_bytes(&client.requests.lock()[1].llm_request);
         assert!(sent > prompt_bytes(&request().llm_request));

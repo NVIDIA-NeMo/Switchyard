@@ -22,12 +22,10 @@ use opentelemetry::KeyValue;
 use serde::Deserialize;
 
 use super::affinity::has_new_user_turn;
-use super::prompts;
-use super::stage_cache;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::Result;
 use crate::core::algorithm::Driver;
-use crate::core::classifier::{Classification, Classifier, Score};
+use crate::core::classifier::{Classification, Classifier, Commitment, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::{State, StateValue};
 use crate::observability::meter;
@@ -167,10 +165,6 @@ pub enum DecisionSource {
     EfficientHold,
     /// Scorer crossed `confidence_threshold`.
     Dimensions,
-    /// The pick would move the agent, and the move adds too much prefill.
-    CacheStay,
-    /// The default pick would keep the agent, and a move saves enough prefill.
-    CacheSwitch,
     /// Scorer was not confident, so the signals did not decide this turn.
     Ambiguous,
     /// An LLM classifier behind the signals decided the turn.
@@ -187,8 +181,6 @@ impl DecisionSource {
             Self::CapableHold => "capable_hold",
             Self::EfficientHold => "efficient_hold",
             Self::Dimensions => "dimensions",
-            Self::CacheStay => "cache_stay",
-            Self::CacheSwitch => "cache_switch",
             Self::Ambiguous => "ambiguous",
             Self::LlmClassifier => "llm-classifier",
             Self::FallOpen => "fall_open",
@@ -530,11 +522,10 @@ impl HandoffNoteConfig {
 /// tiers from tool-result signals, via the configured picker mode and the
 /// confidence the scorer must reach before it acts on the signal alone.
 ///
-/// With [`with_handoff_notes`](Self::with_handoff_notes) it also splices a note
-/// into the request explaining why the signals sent the turn where they did.
+/// With [`with_handoff_notes`](Self::with_handoff_notes) it also leaves a note for
+/// the model it picks, explaining why the signals sent the turn there. The route
+/// appends the note to the request only if that model is still the final pick.
 pub struct StageClassifier {
-    /// Whether a scored pick goes through the prefill check in `stage_cache`.
-    pub(crate) cache_aware: bool,
     mode: PickerMode,
     confidence_threshold: f64,
     capable_first_threshold: f64,
@@ -552,7 +543,6 @@ impl StageClassifier {
     /// default tier (`mode`) and `confidence_threshold`.
     pub fn new(mode: PickerMode, confidence_threshold: f64) -> Self {
         Self {
-            cache_aware: false,
             mode,
             confidence_threshold,
             capable_first_threshold: 0.0,
@@ -611,13 +601,10 @@ impl StageClassifier {
         Classification::Ambiguous(Vec::new())
     }
 
-    fn apply_handoff_note(&self, request: &mut Request, tier: Tier, source: DecisionSource) {
-        let Some(config) = &self.handoff_notes else {
-            return;
-        };
-        if let Some(note) = config.note_for(tier, source) {
-            prompts::append_note(&mut request.llm_request, note);
-        }
+    /// Returns the configured note for the model of `tier` when `source` sent the
+    /// turn there.
+    fn handoff_note(&self, tier: Tier, source: DecisionSource) -> Option<&str> {
+        self.handoff_notes.as_ref()?.note_for(tier, source)
     }
 
     fn agent_key(request: &Request, key: &str) -> String {
@@ -724,13 +711,17 @@ impl Processor for StageClassifier {
                 ),
                 _ => return Ok(()),
             };
+            // Clear the other tier's hold on every decision, not only on a switch.
+            // `score` starts a capable hold when it picks the capable tier, and a
+            // post-processor can then keep the agent on the efficient tier. That turn
+            // is not a switch, so the capable hold would otherwise stay.
+            state.extra.remove(&Self::agent_key(request, other_key));
             let previous_key = Self::agent_key(request, PREVIOUS_TIER_KEY);
             let previous = state
                 .extra
                 .insert(previous_key, StateValue::String(tier.label().to_string()));
             // The initial choice is not a switch. Held turns must not rearm themselves.
             if matches!(previous, Some(StateValue::String(ref label)) if label != tier.label()) {
-                state.extra.remove(&Self::agent_key(request, other_key));
                 Self::set_hold(state, &Self::agent_key(request, hold_key), turns);
             }
         }
@@ -768,6 +759,9 @@ impl Classifier for StageClassifier {
                         target,
                         confidence: 1.0,
                         category: Some(category),
+                        // A hold keeps the tier that an earlier pick started, so a
+                        // post-processor must not change it.
+                        commitment: Commitment::Forced,
                     }]),
                     None,
                 ));
@@ -793,22 +787,11 @@ impl Classifier for StageClassifier {
                 probability,
                 confidence,
             } => {
-                let mut category = match tier {
+                let category = match tier {
                     Tier::Capable => Category::Capable,
                     Tier::Efficient => Category::Efficient,
                 };
-                let mut target = driver.first_model_for(&category)?;
-                let mut source = source;
-                let mut cache_evidence = None;
-                if self.cache_aware
-                    && let Some(checked) =
-                        stage_cache::check(state, request, driver, target, source)
-                {
-                    cache_evidence = Some(checked.evidence);
-                    if let Some(change) = checked.change {
-                        (category, target, source) = change;
-                    }
-                }
+                let target = driver.first_model_for(&category)?;
                 if tier == Tier::Capable
                     && self.capable_hold_turns > 0
                     && matches!(
@@ -832,22 +815,17 @@ impl Classifier for StageClassifier {
                 // Only a resolved turn routes on this classifier's target, so it
                 // is the only branch whose tier the signals actually chose — an
                 // ambiguous turn is decided further down the cascade.
-                if source != DecisionSource::CacheStay {
-                    self.apply_handoff_note(request, tier, source);
+                if let Some(note) = self.handoff_note(tier, source) {
+                    state.pick_note = Some((target.clone(), note.to_owned()));
                 }
-                let mut evidence = match (source, confidence) {
-                    (DecisionSource::Dimensions | DecisionSource::CacheStay, Some(confidence)) => {
-                        serde_json::json!({
-                            "source": source.as_str(),
-                            "confidence": confidence,
-                            "threshold": threshold,
-                        })
-                    }
+                let evidence = match (source, confidence) {
+                    (DecisionSource::Dimensions, Some(confidence)) => serde_json::json!({
+                        "source": source.as_str(),
+                        "confidence": confidence,
+                        "threshold": threshold,
+                    }),
                     _ => serde_json::json!({"source": source.as_str()}),
                 };
-                if let Some(cache) = cache_evidence {
-                    evidence["cache"] = cache;
-                }
                 driver.set_evidence(evidence);
                 // Prefer pick_tier's own confidence (e.g. 1.0 for an Override)
                 // over re-deriving it from the neutral 0.5 placeholder.
@@ -857,6 +835,14 @@ impl Classifier for StageClassifier {
                         target: target.clone(),
                         confidence: conf,
                         category: Some(category),
+                        // A recovery override must reach the capable tier. A post-processor
+                        // may change a scored pick, for example to keep the agent on the
+                        // model that has its conversation cached.
+                        commitment: if source == DecisionSource::Override {
+                            Commitment::Forced
+                        } else {
+                            Commitment::Chosen
+                        },
                     }]),
                     None,
                 ))
@@ -1203,102 +1189,6 @@ mod tests {
         }
     }
 
-    /// The agent is on the efficient model. A scored switch to the capable model
-    /// stays when it adds more than a tenth of the prompt as prefill. Every prompt
-    /// has 20,000 tokens, so the tenth is 2,000.
-    #[tokio::test]
-    async fn a_scored_switch_stays_when_it_adds_too_much_prefill() -> Result<()> {
-        use switchyard_costs::session::{SessionCall, SessionState, prompt_bytes};
-        let driver = driver();
-        let mut request = Request {
-            llm_request: text_request(None, "fix the build"),
-            ..Default::default()
-        };
-        // Every recorded prompt has the size of this request.
-        let bytes = prompt_bytes(&request.llm_request);
-        // The efficient model read `stayed` of its 20,000 prompt tokens each time it
-        // kept the agent. Each return to the capable model read `returned` of the
-        // `prompt` tokens that the capable model counts.
-        let session = |prompt: u64, (stayed, returned): (u64, u64), calls: usize| {
-            let (stay, visit) = (("weak", stayed), ("strong", returned));
-            let history = [
-                ("strong", 0),
-                ("weak", 0),
-                stay,
-                visit,
-                stay,
-                stay,
-                visit,
-                stay,
-                stay,
-                ("retired", 0),
-            ];
-            let mut session = SessionState::new("s", vec![]);
-            for (target, read) in &history[..calls] {
-                let tokens = if *target == "strong" { prompt } else { 20_000 };
-                let usage = switchyard_protocol::Usage {
-                    input_tokens: Some(tokens - read),
-                    output_tokens: Some(500),
-                    cache: switchyard_protocol::Usage::cache_details(Some(*read), None),
-                    ..Default::default()
-                };
-                let mut call = SessionCall::new(switchyard_observability::ModelCallObservation {
-                    selected_model: (*target).into(),
-                    is_success: true,
-                    duration: std::time::Duration::ZERO,
-                    usage: Some(usage),
-                });
-                call.request_metadata = Some(Metadata::default());
-                call.record_sent_request(bytes, None);
-                session.append_call(call).unwrap();
-            }
-            session
-        };
-        // An error with a stall scores toward the capable model: 0.61 for a soft
-        // error and 0.76 for a hard one. A critical error is a hard override.
-        let stall = |severity: f64| ToolSignals {
-            severity: severity as f32,
-            turn_depth: STALL_MIN_TURN_DEPTH,
-            ..Default::default()
-        };
-        // A write scores toward the efficient model, which already serves the agent.
-        let write = ToolSignals {
-            recent_write_count: 1,
-            ..Default::default()
-        };
-        for (signal, prompt, reads, calls, expected) in [
-            // A stay leaves 1,000 tokens uncached and the switch leaves 3,001.
-            (stall(0.3), 20_000, (19_000, 16_999), 9, "weak"),
-            // The switch adds exactly a tenth, so Stage follows its score.
-            (stall(0.3), 20_000, (19_000, 17_000), 9, "strong"),
-            // The share is of the capable model's prompt, which has 40,000 tokens
-            // here: the switch adds 3,000, which is 7.5%.
-            (stall(0.3), 40_000, (19_000, 36_000), 9, "strong"),
-            // A more confident score goes through the same check.
-            (stall(HARD_SEVERITY), 20_000, (19_000, 16_999), 9, "weak"),
-            // A hard override escalates.
-            (stall(1.0), 20_000, (19_000, 2_000), 9, "strong"),
-            // After six calls the capable model has returned once, so its reuse is
-            // unknown and Stage follows its score.
-            (stall(0.3), 20_000, (19_000, 2_000), 6, "strong"),
-            // The tenth call came from a model that the route no longer has.
-            (stall(0.3), 20_000, (19_000, 2_000), 10, "strong"),
-            // A move to the capable model would save 85% of the prompt. The score
-            // keeps the agent, and a score is not a default, so it stands.
-            (write, 20_000, (2_000, 19_000), 9, "weak"),
-        ] {
-            let mut classifier =
-                StageClassifier::new(PickerMode::EfficientFirst, 0.5).with_capable_hold_turns(0);
-            classifier.cache_aware = true;
-            let mut state = state_with(signal);
-            state.session = Some(session(prompt, reads, calls));
-            let (choices, _) = classifier.score(&mut state, &mut request, &driver).await?;
-            let target = choices.argmax(false)?.unwrap().target;
-            assert_eq!(target.as_str(), expected, "{reads:?} {calls}");
-        }
-        Ok(())
-    }
-
     #[tokio::test]
     async fn classified_tier_controls_the_stage_threshold() -> Result<()> {
         let mut state = state_with(ToolSignals {
@@ -1355,6 +1245,8 @@ mod tests {
                 assert_eq!(scores[0].target, "strong");
                 // An override is maximally certain, not `score.abs() == 0.0`.
                 assert_eq!(scores[0].confidence, 1.0);
+                // A post-processor must not undo a recovery override.
+                assert_eq!(scores[0].commitment, Commitment::Forced);
             }
             _ => panic!("expected a definite classification"),
         }
@@ -1376,7 +1268,12 @@ mod tests {
             .score(&mut state, &mut Request::default(), &driver)
             .await?;
         match classification.0 {
-            Classification::Scores(scores) => assert_eq!(scores[0].target, "weak"),
+            // A post-processor may replace a scored pick to keep the agent on its
+            // current model.
+            Classification::Scores(scores) => {
+                assert_eq!(scores[0].target, "weak");
+                assert_eq!(scores[0].commitment, Commitment::Chosen);
+            }
             _ => panic!("expected a definite classification"),
         }
         Ok(())
@@ -1513,6 +1410,7 @@ mod tests {
                 assert_eq!(winner.target, target);
                 assert_eq!(winner.category, Some(category.clone()));
                 assert_eq!(winner.confidence, 1.0);
+                assert_eq!(winner.commitment, Commitment::Forced);
                 assert_eq!(
                     request.llm_request, original,
                     "held turns must not add handoff notes"
@@ -1608,13 +1506,15 @@ mod tests {
         }
     }
 
-    /// The trailing user turn's text, note included.
-    fn trailing_text(request: &Request) -> Option<String> {
-        request
-            .llm_request
-            .messages
-            .last()
-            .and_then(|message| message.text_content("|"))
+    /// Takes the note that the classifier left, and the target it left it for. The
+    /// route appends that note to the request only if that target is the final pick.
+    fn note(state: &mut State) -> Option<(String, String)> {
+        let (target, note) = state.pick_note.take()?;
+        Some((target.to_string(), note))
+    }
+
+    fn noted(target: &str, note: &str) -> Option<(String, String)> {
+        Some((target.to_string(), note.to_string()))
     }
 
     /// The signal that forces an escalation on the override path.
@@ -1635,7 +1535,7 @@ mod tests {
             .score(&mut state, &mut request, &driver)
             .await?;
 
-        assert_eq!(trailing_text(&request), Some(ESCALATION.to_string()));
+        assert_eq!(note(&mut state), noted("strong", ESCALATION));
         Ok(())
     }
 
@@ -1647,12 +1547,12 @@ mod tests {
 
         let mut first = request();
         classifier.score(&mut state, &mut first, &driver).await?;
-        assert_eq!(trailing_text(&first), Some(ESCALATION.to_string()));
+        assert_eq!(note(&mut state), noted("strong", ESCALATION));
 
         for _ in 0..2 {
             let mut held = request();
             classifier.score(&mut state, &mut held, &driver).await?;
-            assert_eq!(trailing_text(&held), Some("hi".to_string()));
+            assert_eq!(note(&mut state), None);
         }
         Ok(())
     }
@@ -1673,7 +1573,7 @@ mod tests {
             .score(&mut state, &mut request, &driver)
             .await?;
 
-        assert_eq!(trailing_text(&request), Some(DEESCALATION.to_string()));
+        assert_eq!(note(&mut state), noted("weak", DEESCALATION));
         Ok(())
     }
 
@@ -1689,7 +1589,7 @@ mod tests {
             .await?;
 
         assert!(matches!(classification.0, Classification::Ambiguous(_)));
-        assert_eq!(trailing_text(&request), Some("hi".to_string()));
+        assert_eq!(note(&mut state), None);
         Ok(())
     }
 
@@ -1703,7 +1603,7 @@ mod tests {
             .score(&mut state, &mut request, &driver)
             .await?;
 
-        assert_eq!(trailing_text(&request), Some("hi".to_string()));
+        assert_eq!(note(&mut state), None);
         Ok(())
     }
 }

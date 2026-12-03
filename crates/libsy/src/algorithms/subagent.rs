@@ -153,7 +153,7 @@ mod tests {
 
     use super::{SubagentRouter, SubagentRouterConfig};
     use crate::algorithms::passthrough::Passthrough;
-    use crate::core::classifier::{Classification, Classifier, Score};
+    use crate::core::classifier::{Classification, Classifier, Commitment, Score};
     use crate::core::testing::{echo, test_drive_with_models};
     use crate::{ClassifyTrigger, Driver, RuntimeModels, State};
 
@@ -179,6 +179,7 @@ mod tests {
                     confidence: 1.0,
                     target: driver.first_model_for(&category)?.clone(),
                     category: Some(category),
+                    commitment: Commitment::Chosen,
                 }],
                 None => Vec::new(),
             };

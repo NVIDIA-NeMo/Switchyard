@@ -27,7 +27,7 @@ use serde::Deserialize;
 use switchyard_protocol::{Category, ContentBlock, Message, ModelId, Request, Role};
 
 use crate::core::algorithm::{Driver, RoutingIdentity};
-use crate::core::classifier::{Classification, Classifier, Score};
+use crate::core::classifier::{Classification, Classifier, Commitment, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
 
@@ -327,6 +327,9 @@ impl Classifier for AffinityRouter {
                     confidence: 1.0,
                     target: target.clone(),
                     category: category.clone(),
+                    // The agent keeps the model that an earlier turn assigned to it,
+                    // so a post-processor must not move it.
+                    commitment: Commitment::Forced,
                 }],
                 None => Vec::new(),
             }),

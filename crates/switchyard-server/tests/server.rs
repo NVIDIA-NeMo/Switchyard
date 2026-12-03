@@ -2813,10 +2813,14 @@ capable_hold_turns = 0
     }
 
     // Every test in this process adds to these counts, so this test reads only its own models.
-    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
-    let decisions = &stats["algorithm_stats"]["stage_router"]["routing_decisions"];
-    assert_eq!(decisions["cache_stay"]["targets"][PLANNER], 4);
-    assert_eq!(decisions["cache_switch"]["targets"][PLANNER], 1);
+    let response = send(&app, "GET", "/metrics", None).await?;
+    let metrics = response.text()?;
+    let decisions = |decision| {
+        let labels = [("decision", decision), ("target_name", PLANNER)];
+        metric_value(metrics, "switchyard_cache_aware_decisions_total", &labels)
+    };
+    assert_eq!(decisions("cache_stay"), Some(4.0));
+    assert_eq!(decisions("cache_switch"), Some(1.0));
     Ok(())
 }
 

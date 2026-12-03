@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::llm_judge::JudgePolicy;
 use crate::core::algorithm::Driver;
-use crate::core::classifier::{Classification, Score};
+use crate::core::classifier::{Classification, Commitment, Score};
 use crate::{LibsyError, Result};
 use switchyard_protocol::Category;
 
@@ -56,6 +56,7 @@ impl JudgePolicy for TargetSelectorPolicy {
                 target,
                 confidence: 1.0,
                 category: Some(category),
+                commitment: Commitment::Chosen,
             }])),
             None => Ok(Classification::Ambiguous(vec![])),
         }

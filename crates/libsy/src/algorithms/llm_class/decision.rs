@@ -18,7 +18,7 @@ use crate::algorithms::llm_class::TaskInput;
 use crate::algorithms::util::affinity::ClassifyTrigger;
 use crate::algorithms::util::llm_judge::{ClassifierInput, libsy_error_reason, report_fail_open};
 use crate::algorithms::util::robustness::safe_error_summary;
-use crate::{Classification, Classifier, Driver, LibsyError, Result, Score, State};
+use crate::{Classification, Classifier, Commitment, Driver, LibsyError, Result, Score, State};
 
 /// Trailing turns sent to a decision service when the route sets no window.
 const DEFAULT_TURN_WINDOW: usize = 10;
@@ -269,6 +269,7 @@ impl Classifier for DecisionClassifier {
             target: target.clone(),
             confidence: 1.0,
             category: Some(category),
+            commitment: Commitment::Chosen,
         };
         driver.record_judgment(Some(selected.clone()), Some(evidence.clone()));
         driver.set_evidence(evidence);
@@ -386,6 +387,7 @@ impl Classifier for DirectClassifier {
             target: driver.first_model_for(category)?.clone(),
             confidence: 1.0,
             category: Some(category.clone()),
+            commitment: Commitment::Chosen,
         };
         driver.record_judgment(Some(selected.clone()), Some(evidence.clone()));
         driver.set_evidence(evidence);
