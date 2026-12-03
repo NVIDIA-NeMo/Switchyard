@@ -4577,8 +4577,7 @@ async fn json_extractor_statuses_keep_api_specific_error_envelopes() -> TestResu
 }
 
 #[tokio::test]
-async fn models_endpoint_reports_declared_route_capabilities_and_null_when_undeclared() -> TestResult
-{
+async fn models_endpoint_reports_declared_and_default_route_capabilities() -> TestResult {
     const CONFIG: &str = r#"
 schema_version = 1
 
@@ -4627,11 +4626,13 @@ target = "shared"
     assert_eq!(entries["restricted"]["context_length"], json!(262_000));
     assert_eq!(capabilities("restricted")["tool_calling"], json!(false));
     assert_eq!(entries["undeclared"]["context_length"], json!(null));
-    assert_eq!(capabilities("undeclared")["tool_calling"], json!(null));
+    // tool_calling defaults to true, it's rare to not have it
+    assert_eq!(capabilities("undeclared")["tool_calling"], json!(true));
 
     assert_eq!(capabilities("declared")["vision"], json!(true));
     assert_eq!(capabilities("restricted")["vision"], json!(false));
-    assert_eq!(capabilities("undeclared")["vision"], json!(null));
+    // vision is false when undeclared
+    assert_eq!(capabilities("undeclared")["vision"], json!(false));
     assert_eq!(body["models"], json!([]));
 
     Ok(())

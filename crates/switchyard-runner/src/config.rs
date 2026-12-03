@@ -394,7 +394,8 @@ impl RouteConfig {
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             context_window: self.context_window,
-            tool_calling: self.tool_calling,
+            // Tool calling is so essential to modern LLMs, we default to true
+            tool_calling: self.tool_calling.unwrap_or(true),
             reasoning: self.reasoning,
             vision: self.vision,
         }
