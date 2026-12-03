@@ -11,22 +11,23 @@ use crate::codecs::common::{
     allowed_function_tools, is_anthropic_request, provider_extensions, scale_temperature,
     split_base64_data_uri,
 };
-use crate::codecs::{DecodedRequest, EncodedRequest, openai_media};
+use crate::codecs::{DecodedRequest, DecodedResponse, EncodedRequest, openai_media};
 use crate::util::{
-    capture_request_preservation, exact_preserved_request, json_string, object, push_lossy,
-    reject_responses_native_input_item, validate_request_capabilities,
+    capture_request_preservation, capture_response_preservation, exact_preserved_request,
+    json_string, push_lossy, reject_responses_native_input_item, validate_request_capabilities,
 };
 use crate::{
-    ContentBlock, FileSource, ImageSource, InstructionBlock, LlmRequest, MAX_IR_TEMPERATURE,
-    MediaSource, Message, Result, Role, Tool, ToolCall, ToolChoice, ToolDefinition, ToolResult,
-    TranslationDiagnostic, TranslationError, TranslationPolicy, WireFormat,
+    AggLlmResponse, ContentBlock, FileSource, ImageSource, InstructionBlock, LlmRequest,
+    MAX_IR_TEMPERATURE, MediaSource, Message, ResponseOutput, Result, Role, StopReason, Tool,
+    ToolCall, ToolChoice, ToolDefinition, ToolResult, TranslationDiagnostic, TranslationError,
+    TranslationPolicy, UrlCitation, Usage, WireFormat,
 };
 
 const FORMAT: WireFormat = WireFormat::AmazonConverse;
 
 /// Decodes the JSON body. The model and streaming mode belong to the HTTP route.
 pub fn decode_request(body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
-    let fields = object(body, "$")?;
+    let fields = crate::util::object(body, "$")?;
     let mut request = LlmRequest {
         preservation: capture_request_preservation(FORMAT, body, policy),
         ..Default::default()
@@ -374,6 +375,124 @@ pub fn encode_request(request: &LlmRequest, policy: &TranslationPolicy) -> Resul
     })
 }
 
+/// Decodes a buffered Converse response into a single assistant output.
+pub fn decode_response(body: &Value, policy: &TranslationPolicy) -> Result<DecodedResponse> {
+    let fields = crate::util::object(body, "$")?;
+    let mut native = provider_extensions(fields, &["output", "stopReason", "usage"]);
+    let blocks = &body["output"]["message"]["content"];
+    let content = decode_blocks(blocks, "$.output.message.content", false)?;
+    let mut diagnostics = Vec::new();
+    let url_citations = decode_url_citations(blocks, &mut diagnostics, policy)?;
+    let stop_reason = body["stopReason"].as_str().map(|reason| {
+        let normalized = match reason {
+            "end_turn" => return StopReason::EndTurn,
+            "tool_use" => return StopReason::ToolUse,
+            "max_tokens" => return StopReason::MaxTokens,
+            "content_filtered" => return StopReason::ContentFilter,
+            "stop_sequence" => StopReason::EndTurn,
+            "guardrail_intervened" => StopReason::ContentFilter,
+            "malformed_model_output" | "malformed_tool_use" => StopReason::Error,
+            _ => StopReason::Unknown,
+        };
+        // Preserve distinctions that the IR stop reason cannot express.
+        native.insert("stopReason".into(), reason.into());
+        normalized
+    });
+    let mut response = AggLlmResponse {
+        outputs: vec![ResponseOutput {
+            role: Role::Assistant,
+            content,
+            url_citations,
+            stop_reason,
+        }],
+        usage: decode_usage(&body["usage"]),
+        preservation: capture_response_preservation(FORMAT, body, policy),
+        ..Default::default()
+    };
+    if !native.is_empty() {
+        response
+            .extensions
+            .fields
+            .insert(CONVERSE_NATIVE_FIELDS_KEY.into(), native.into());
+    }
+    Ok(DecodedResponse {
+        response,
+        diagnostics,
+    })
+}
+
+fn decode_usage(value: &Value) -> Usage {
+    let mut cache = Usage::cache_details(
+        value["cacheReadInputTokens"].as_u64(),
+        value["cacheWriteInputTokens"].as_u64(),
+    );
+    if let Some(tokens) = value["cacheDetails"]
+        .as_array()
+        .and_then(|details| details.iter().find(|entry| entry["ttl"] == "1h"))
+        .and_then(|entry| entry["inputTokens"].as_u64())
+    {
+        cache
+            .get_or_insert_with(Default::default)
+            .cache_creation_1h_input_tokens = Some(tokens);
+    }
+    Usage {
+        input_tokens: value["inputTokens"].as_u64(),
+        output_tokens: value["outputTokens"].as_u64(),
+        total_tokens: value["totalTokens"].as_u64(),
+        cache,
+        ..Default::default()
+    }
+}
+
+fn decode_url_citations(
+    blocks: &Value,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Vec<UrlCitation>> {
+    let mut citations = Vec::new();
+    let mut offset = 0;
+    for (index, block) in blocks.as_array().into_iter().flatten().enumerate() {
+        if let Some(text) = block["text"].as_str() {
+            offset += text.chars().count();
+        } else if let Some(cited) = block.get("citationsContent") {
+            // A Converse citation applies to all generated text in this block.
+            let start_index = offset;
+            for part in cited["content"].as_array().into_iter().flatten() {
+                if let Some(text) = part["text"].as_str() {
+                    offset += text.chars().count();
+                }
+            }
+            for (i, citation) in cited["citations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if let Some(url) = citation
+                    .pointer("/location/web/url")
+                    .and_then(Value::as_str)
+                {
+                    citations.push(UrlCitation {
+                        start_index,
+                        end_index: offset,
+                        url: url.into(),
+                        title: citation["title"].as_str().unwrap_or_default().into(),
+                    });
+                } else {
+                    push_lossy(
+                        diagnostics,
+                        policy,
+                        format!(
+                            "Citation attribution at $.output.message.content[{index}].citationsContent.citations[{i}] has no representable web URL"
+                        ),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(citations)
+}
+
 fn encode_tools(
     request: &LlmRequest,
     diagnostics: &mut Vec<TranslationDiagnostic>,
@@ -512,11 +631,11 @@ fn decode_blocks(
                 details: Vec::new(),
             }
         } else if let Some(cited) = block.get("citationsContent") {
+            let Some(parts) = cited.get("content") else {
+                continue;
+            };
             let parts_path = format_args!("{block_path}.citationsContent.content");
-            for (index, part) in array_field(&cited["content"], parts_path)?
-                .iter()
-                .enumerate()
-            {
+            for (index, part) in array_field(parts, parts_path)?.iter().enumerate() {
                 content.push(ContentBlock::Text {
                     text: string_field(&part["text"], format_args!("{parts_path}[{index}].text"))?
                         .into(),

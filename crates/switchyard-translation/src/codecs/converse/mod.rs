@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Buffered requests for the Amazon Bedrock Runtime Converse operation (2023-09-30).
+//! Buffered translation for the Amazon Bedrock Runtime Converse operation (2023-09-30).
 
 mod buffered;
 
-pub use buffered::{decode_request, encode_request};
+pub use buffered::{decode_request, decode_response, encode_request};
 
 pub(crate) const CONVERSE_NATIVE_FIELDS_KEY: &str = "switchyard_converse_fields";
 
