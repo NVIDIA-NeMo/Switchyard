@@ -1885,6 +1885,8 @@ fn model_entry_json(model: &str, capabilities: ModelCapabilities) -> Value {
         "display_name": model,
         // OpenAI-compatible clients read the context window from this field.
         "context_length": capabilities.context_window,
+        "architecture": {"input_modalities": ["text"]},
+        "supports_vision": false,
         "capabilities": {
             "streaming": true,
             "tool_calling": capabilities.tool_calling,
