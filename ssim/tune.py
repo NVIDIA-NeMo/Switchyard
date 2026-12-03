@@ -100,7 +100,8 @@ def load_route(path: Path, model: str | None) -> tuple[Runner, str, dict[str, st
         or "eligibility" in route
     ):
         raise ValueError(
-            "threshold tuning requires a decision-model capability route with fixed targets"
+            "ssim tune supports only decision-model capability routes with fixed targets; "
+            "LLM-as-judge tuning is not supported yet"
         )
     targets = {"capable": route["strong_target"], "efficient": route["weak_target"]}
     input_fields = {"messages", "input", "prompt", "instructions", "system", "tools"}

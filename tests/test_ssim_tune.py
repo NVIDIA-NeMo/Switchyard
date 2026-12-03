@@ -213,14 +213,20 @@ def test_tune_preflight_and_missing_score(decision_route, monkeypatch):
         {name: [Record(str(i), "easy", 1, 1) for i in range(2)] for name in ("a", "b")}
     )
     source = path.read_text(encoding="utf-8")
-    for invalid in (
-        source.replace('classifier_target = "decision"', 'classifier_target = "judge"').replace(
-            "[routes.classifier.decision]\ncutoff = 0.5\n", "base_threshold = 0.5\n"
+    for invalid, message in (
+        (
+            source.replace('classifier_target = "decision"', 'classifier_target = "judge"').replace(
+                "[routes.classifier.decision]\ncutoff = 0.5\n", "base_threshold = 0.5\n"
+            ),
+            "LLM-as-judge tuning is not supported yet",
         ),
-        source.replace("[targets.b]", '[targets.b]\nsystem_prompt = "changed"'),
+        (
+            source.replace("[targets.b]", '[targets.b]\nsystem_prompt = "changed"'),
+            "recorded outcomes cannot score target prompt or tool rewrites",
+        ),
     ):
         path.write_text(invalid, encoding="utf-8")
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=message):
             tuning.tune(tasks, path, objectives={"maximize": "mean_reward"})
     assert calls == []
     path.write_text(source, encoding="utf-8")
