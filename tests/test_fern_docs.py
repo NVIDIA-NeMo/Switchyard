@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts.fern_markdown import convert_page
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -70,6 +72,19 @@ def test_standalone_configuration_and_navigation(fern: Path) -> None:
 
 def test_internal_notes_are_excluded(fern: Path) -> None:
     assert not (fern / "pages/internal").exists()
+
+
+def test_unmatched_backtick_does_not_hide_the_next_paragraph(tmp_path: Path) -> None:
+    source = tmp_path / "index.md"
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Guide\n", encoding="utf-8")
+    example = "```markdown\n[fenced](guide.md)\n```"
+    page = f"An unmatched ` here.\n\n{example}\n\nSee [guide](guide.md) or `[inline](guide.md)`.\n"
+    source.write_text(page, encoding="utf-8")
+
+    converted = convert_page(source, tmp_path, {guide.resolve(): "/guide"}, "main")
+
+    assert converted == page.replace("[guide](guide.md)", "[guide](/guide)")
 
 
 def test_assets_and_external_references(fern: Path) -> None:

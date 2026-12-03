@@ -35,7 +35,13 @@ def _mask_code(text: str) -> tuple[str, Callable[[str], str]]:
         literals.append(value)
         return f"\x00{len(literals) - 1}\x00"
 
-    lines = []
+    lines: list[str] = []
+    paragraph: list[str] = []
+
+    def flush_paragraph() -> None:
+        lines.append(INLINE_CODE.sub(lambda m: save(m[0]), "".join(paragraph)))
+        paragraph.clear()
+
     block: list[str] = []
     marker = ""
     for line in text.splitlines(keepends=True):
@@ -47,17 +53,22 @@ def _mask_code(text: str) -> tuple[str, Callable[[str], str]]:
                 block.clear()
                 marker = ""
         elif fence:
+            flush_paragraph()
             marker = fence["marker"]
             block.append(line)
+        elif line.strip():
+            paragraph.append(line)
         else:
+            flush_paragraph()
             lines.append(line)
+    flush_paragraph()
     if block:
         lines.append(save("".join(block)))
 
     def restore(value: str) -> str:
         return re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m[1])], value)
 
-    return INLINE_CODE.sub(lambda m: save(m[0]), "".join(lines)), restore
+    return "".join(lines), restore
 
 
 def _admonition(match: re.Match[str]) -> str:
