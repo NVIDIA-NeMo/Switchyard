@@ -13,8 +13,9 @@ use crate::codecs::common::{
     split_base64_data_uri,
 };
 use crate::codecs::{
-    DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, openai_media,
+    DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec, openai_media,
 };
+use crate::format::FormatId;
 use crate::util::{
     capture_request_preservation, capture_response_preservation, exact_preserved_request,
     exact_preserved_response, json_string, push_lossy, reject_responses_native_input_item,
@@ -29,396 +30,499 @@ use crate::{
 
 const FORMAT: WireFormat = WireFormat::AmazonConverse;
 
-/// Decodes the JSON body. The model and streaming mode belong to the HTTP route.
-pub fn decode_request(body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
-    let fields = crate::util::object(body, "$")?;
-    let mut request = LlmRequest {
-        preservation: capture_request_preservation(FORMAT, body, policy),
-        ..Default::default()
-    };
-    if let Some(blocks) = body.get("system") {
-        request.instructions.push(InstructionBlock {
-            role: Role::System,
-            content: decode_blocks(blocks, "$.system", false)?,
-        });
-    }
-    if let Some(messages) = body.get("messages") {
-        for (index, message) in array_field(messages, "$.messages")?.iter().enumerate() {
-            let role = match string_field(
-                &message["role"],
-                format_args!("$.messages[{index}].role"),
-            )? {
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                "system" => Role::System,
-                other => {
-                    return Err(TranslationError::InvalidValue {
-                        path: format!("$.messages[{index}].role"),
-                        message: format!(
-                            "Invalid value: {other:?}. Supported Converse message roles are user, assistant, system."
-                        ),
-                    });
-                }
-            };
-            let content = decode_blocks(
-                &message["content"],
-                format_args!("$.messages[{index}].content"),
-                false,
-            )?;
-            request.messages.push(Message::new(role, content));
-        }
+/// Buffered codec for Amazon Bedrock Converse requests and responses.
+pub struct AmazonConverseCodec;
+
+impl FormatCodec for AmazonConverseCodec {
+    fn format(&self) -> FormatId {
+        FORMAT.into()
     }
 
-    let inference = &body["inferenceConfig"];
-    request.output.max_output_tokens = inference["maxTokens"].as_u64();
-    request.sampling.temperature = inference["temperature"]
-        .as_f64()
-        .map(|t| scale_temperature(t, MAX_TEMPERATURE, MAX_IR_TEMPERATURE));
-    request.sampling.top_p = inference["topP"].as_f64();
-    if let Some(stop) = inference.get("stopSequences") {
-        // Chat reads the Anthropic spelling and Anthropic reads the Chat spelling.
-        request
-            .extensions
-            .fields
-            .insert("stop_sequences".into(), stop.clone());
-        request
-            .extensions
-            .fields
-            .insert("stop".into(), stop.clone());
-    }
-    // Converse passes additionalModelRequestFields as-is to the underlying model. These
-    // attributes are model-specific, so even another model served by Converse may reject them.
-    let mut diagnostics = Vec::new();
-    if fields.contains_key("additionalModelRequestFields") {
-        push_lossy(
-            &mut diagnostics,
-            policy,
-            "Parameters in $.additionalModelRequestFields are not portable across models. \
-             Other wire formats have no equivalent field for passing model-specific parameters.",
-        )?;
-    }
-    let native = provider_extensions(
-        fields,
-        &[
-            "system",
-            "messages",
-            "inferenceConfig",
-            "toolConfig",
-            "outputConfig",
-            // Routing and Switchyard preservation are handled outside the Converse body.
-            "model",
-            "stream",
-            "metadata",
-        ],
-    );
-    if !native.is_empty() {
-        request
-            .extensions
-            .fields
-            .insert(CONVERSE_NATIVE_FIELDS_KEY.into(), native.into());
-    }
-    request.reasoning.effort = body
-        .pointer("/outputConfig/effort")
-        .and_then(Value::as_str)
-        .map(String::from);
-    let config = &body["toolConfig"];
-    if let Some(tools) = config.get("tools") {
-        for (index, tool) in array_field(tools, "$.toolConfig.tools")?.iter().enumerate() {
-            let definition = match tool.get("toolSpec") {
-                Some(spec) => Tool::Function(ToolDefinition {
-                    name: string_field(
-                        &spec["name"],
-                        format_args!("$.toolConfig.tools[{index}].toolSpec.name"),
-                    )?
-                    .into(),
-                    description: spec["description"].as_str().map(String::from),
-                    parameters: spec["inputSchema"]["json"].clone(),
-                    strict: spec["strict"].as_bool(),
-                }),
-                None => Tool::Provider {
-                    provider: FORMAT.into(),
-                    raw: tool.clone(),
-                },
-            };
-            request.tools.push(definition);
+    fn decode_request(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
+        let fields = crate::util::object(body, "$")?;
+        let mut request = LlmRequest {
+            preservation: capture_request_preservation(FORMAT, body, policy),
+            ..Default::default()
+        };
+        if let Some(blocks) = body.get("system") {
+            request.instructions.push(InstructionBlock {
+                role: Role::System,
+                content: decode_blocks(blocks, "$.system", false)?,
+            });
         }
-    }
-    if let Some(choice) = config.get("toolChoice") {
-        request.tool_choice = Some(if choice.get("auto").is_some() {
-            ToolChoice::Auto
-        } else if choice.get("any").is_some() {
-            ToolChoice::Required
-        } else if let Some(tool) = choice.get("tool") {
-            ToolChoice::Tool {
-                name: string_field(&tool["name"], "$.toolConfig.toolChoice.tool.name")?.into(),
+        if let Some(messages) = body.get("messages") {
+            for (index, message) in array_field(messages, "$.messages")?.iter().enumerate() {
+                let role = match string_field(
+                    &message["role"],
+                    format_args!("$.messages[{index}].role"),
+                )? {
+                    "user" => Role::User,
+                    "assistant" => Role::Assistant,
+                    "system" => Role::System,
+                    other => {
+                        return Err(TranslationError::InvalidValue {
+                            path: format!("$.messages[{index}].role"),
+                            message: format!(
+                                "Invalid value: {other:?}. Supported Converse message roles are user, assistant, system."
+                            ),
+                        });
+                    }
+                };
+                let content = decode_blocks(
+                    &message["content"],
+                    format_args!("$.messages[{index}].content"),
+                    false,
+                )?;
+                request.messages.push(Message::new(role, content));
             }
-        } else {
-            ToolChoice::Raw(choice.clone())
-        });
-    }
-    if let Some(format) = body.pointer("/outputConfig/textFormat/structure/jsonSchema") {
-        let path = "$.outputConfig.textFormat.structure.jsonSchema.schema";
-        let schema: Value =
-            serde_json::from_str(string_field(&format["schema"], path)?).map_err(|err| {
-                TranslationError::InvalidValue {
+        }
+
+        let inference = &body["inferenceConfig"];
+        request.output.max_output_tokens = inference["maxTokens"].as_u64();
+        request.sampling.temperature = inference["temperature"]
+            .as_f64()
+            .map(|t| scale_temperature(t, MAX_TEMPERATURE, MAX_IR_TEMPERATURE));
+        request.sampling.top_p = inference["topP"].as_f64();
+        if let Some(stop) = inference.get("stopSequences") {
+            // Chat reads the Anthropic spelling and Anthropic reads the Chat spelling.
+            request
+                .extensions
+                .fields
+                .insert("stop_sequences".into(), stop.clone());
+            request
+                .extensions
+                .fields
+                .insert("stop".into(), stop.clone());
+        }
+        // Converse passes additionalModelRequestFields as-is to the underlying model. These
+        // attributes are model-specific, so even another model served by Converse may reject them.
+        let mut diagnostics = Vec::new();
+        if fields.contains_key("additionalModelRequestFields") {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "Parameters in $.additionalModelRequestFields are not portable across models. \
+                 Other wire formats have no equivalent field for passing model-specific parameters.",
+            )?;
+        }
+        let native = provider_extensions(
+            fields,
+            &[
+                "system",
+                "messages",
+                "inferenceConfig",
+                "toolConfig",
+                "outputConfig",
+                // Routing and Switchyard preservation are handled outside the Converse body.
+                "model",
+                "stream",
+                "metadata",
+            ],
+        );
+        if !native.is_empty() {
+            request
+                .extensions
+                .fields
+                .insert(CONVERSE_NATIVE_FIELDS_KEY.into(), native.into());
+        }
+        request.reasoning.effort = body
+            .pointer("/outputConfig/effort")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let config = &body["toolConfig"];
+        if let Some(tools) = config.get("tools") {
+            for (index, tool) in array_field(tools, "$.toolConfig.tools")?.iter().enumerate() {
+                let definition = match tool.get("toolSpec") {
+                    Some(spec) => Tool::Function(ToolDefinition {
+                        name: string_field(
+                            &spec["name"],
+                            format_args!("$.toolConfig.tools[{index}].toolSpec.name"),
+                        )?
+                        .into(),
+                        description: spec["description"].as_str().map(String::from),
+                        parameters: spec["inputSchema"]["json"].clone(),
+                        strict: spec["strict"].as_bool(),
+                    }),
+                    None => Tool::Provider {
+                        provider: FORMAT.into(),
+                        raw: tool.clone(),
+                    },
+                };
+                request.tools.push(definition);
+            }
+        }
+        if let Some(choice) = config.get("toolChoice") {
+            request.tool_choice = Some(if choice.get("auto").is_some() {
+                ToolChoice::Auto
+            } else if choice.get("any").is_some() {
+                ToolChoice::Required
+            } else if let Some(tool) = choice.get("tool") {
+                ToolChoice::Tool {
+                    name: string_field(&tool["name"], "$.toolConfig.toolChoice.tool.name")?.into(),
+                }
+            } else {
+                ToolChoice::Raw(choice.clone())
+            });
+        }
+        if let Some(format) = body.pointer("/outputConfig/textFormat/structure/jsonSchema") {
+            let path = "$.outputConfig.textFormat.structure.jsonSchema.schema";
+            let schema: Value = serde_json::from_str(string_field(&format["schema"], path)?)
+                .map_err(|err| TranslationError::InvalidValue {
                     path: path.into(),
                     message: err.to_string(),
-                }
-            })?;
-        let mut definition =
-            json!({"name": format["name"].as_str().unwrap_or("response"), "schema": schema});
-        if let Some(description) = format.get("description") {
-            definition["description"] = description.clone();
+                })?;
+            let mut definition =
+                json!({"name": format["name"].as_str().unwrap_or("response"), "schema": schema});
+            if let Some(description) = format.get("description") {
+                definition["description"] = description.clone();
+            }
+            request.output.response_format =
+                Some(json!({"type":"json_schema", "json_schema":definition}));
+            request.output.is_schema_enforced = Some(true);
         }
-        request.output.response_format =
-            Some(json!({"type":"json_schema", "json_schema":definition}));
-        request.output.is_schema_enforced = Some(true);
+        Ok(DecodedRequest {
+            request,
+            diagnostics,
+        })
     }
-    Ok(DecodedRequest {
-        request,
-        diagnostics,
-    })
+
+    fn encode_request(
+        &self,
+        request: &LlmRequest,
+        policy: &TranslationPolicy,
+    ) -> Result<EncodedRequest> {
+        if let Some(body) = exact_preserved_request(&request.preservation, FORMAT, policy) {
+            return Ok(EncodedRequest {
+                body,
+                diagnostics: Vec::new(),
+            });
+        }
+        let mut diagnostics = Vec::new();
+        validate_request_capabilities(request, &mut diagnostics, policy)?;
+        let mut body = request
+            .extensions
+            .fields
+            .get(CONVERSE_NATIVE_FIELDS_KEY)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut system = Vec::new();
+        for (index, instruction) in request.instructions.iter().enumerate() {
+            if instruction.role == Role::Developer {
+                push_lossy(
+                    &mut diagnostics,
+                    policy,
+                    "Converse doesn't support a developer role, mapping messages with a developer role to system role",
+                )?;
+            }
+            system.extend(encode_blocks(
+                &instruction.content,
+                format_args!("$.instructions[{index}].content"),
+                Role::System,
+                &[],
+                &mut diagnostics,
+                policy,
+            )?);
+        }
+        if !system.is_empty() {
+            body.insert("system".into(), system.into());
+        }
+        let mut messages: Vec<Value> = Vec::new();
+        let mut previous_tool_result = false;
+        for (index, message) in request.messages.iter().enumerate() {
+            let role = match message.role {
+                Role::Developer => {
+                    push_lossy(
+                        &mut diagnostics,
+                        policy,
+                        "Converse represents developer messages as system messages",
+                    )?;
+                    Role::System
+                }
+                Role::Tool => Role::User,
+                other => other,
+            };
+            let content = encode_blocks(
+                &message.content,
+                format_args!("$.messages[{index}].content"),
+                role,
+                &[],
+                &mut diagnostics,
+                policy,
+            )?;
+            if content.is_empty() {
+                continue;
+            }
+            let tool_result = content
+                .iter()
+                .all(|block| block.get("toolResult").is_some());
+            // Chat Completions sends a separate tool message for each parallel call.
+            // Merge adjacent results so the next Converse user message answers every
+            // toolUse in the preceding assistant message. Bedrock can reject split results.
+            // https://github.com/crewAIInc/crewAI/issues/4749
+            if tool_result
+                && previous_tool_result
+                && let Some(blocks) = messages
+                    .last_mut()
+                    .and_then(|m| m["content"].as_array_mut())
+            {
+                blocks.extend(content);
+            } else {
+                messages.push(json!({"role": role, "content": content}));
+            }
+            previous_tool_result = tool_result;
+        }
+        if !messages.is_empty() {
+            body.insert("messages".into(), messages.into());
+        }
+        let mut inference_config = Map::new();
+        if let Some(max) = request.output.max_output_tokens {
+            inference_config.insert("maxTokens".into(), max.into());
+        }
+        if let Some(t) = request.sampling.temperature {
+            inference_config.insert(
+                "temperature".into(),
+                scale_temperature(t, MAX_IR_TEMPERATURE, MAX_TEMPERATURE).into(),
+            );
+        }
+        if let Some(p) = request.sampling.top_p {
+            inference_config.insert("topP".into(), p.into());
+        }
+        let fields = &request.extensions.fields;
+        let stop = if is_anthropic_request(request) {
+            fields.get("stop_sequences")
+        } else {
+            fields.get("stop")
+        };
+        if let Some(stop) = stop {
+            match stop {
+                Value::Array(_) => {
+                    inference_config.insert("stopSequences".into(), stop.clone());
+                }
+                Value::String(_) => {
+                    inference_config.insert("stopSequences".into(), json!([stop]));
+                }
+                _ => {}
+            }
+        }
+        if !inference_config.is_empty() {
+            body.insert("inferenceConfig".into(), inference_config.into());
+        }
+        if request.sampling.top_k.is_some() {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "Converse has no portable top_k setting",
+            )?;
+        }
+        // Responses retains its reasoning object even when effort is its only setting.
+        if let Some(raw) = &request.reasoning.raw
+            && !raw.as_object().is_some_and(|fields| {
+                fields.keys().all(|key| key == "effort")
+                    && raw["effort"].as_str() == request.reasoning.effort.as_deref()
+            })
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "Converse cannot represent the source-specific reasoning configuration",
+            )?;
+        }
+        if let Some(config) = encode_tools(request, &mut diagnostics, policy)? {
+            body.insert("toolConfig".into(), config);
+        }
+        if let Some(format) = &request.output.response_format {
+            if format["type"] == "json_schema" && format["json_schema"]["schema"].is_object() {
+                if request
+                    .output
+                    .is_schema_enforced
+                    .or(format["json_schema"]["strict"].as_bool())
+                    == Some(false)
+                {
+                    push_lossy(
+                        &mut diagnostics,
+                        policy,
+                        "Converse enforces the requested JSON schema",
+                    )?;
+                }
+                let source = &format["json_schema"];
+                let mut definition = json!({"schema": source["schema"].to_string()});
+                for key in ["name", "description"] {
+                    if let Some(value) = source.get(key) {
+                        definition[key] = value.clone();
+                    }
+                }
+                body.insert(
+                    "outputConfig".into(),
+                    json!({"textFormat": {
+                        "type":"json_schema", "structure":{"jsonSchema":definition}
+                    }}),
+                );
+            } else if format["type"] != "text" {
+                push_lossy(
+                    &mut diagnostics,
+                    policy,
+                    "Converse requires a JSON schema for structured output",
+                )?;
+            }
+        }
+        if let Some(effort) = &request.reasoning.effort {
+            if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
+                    effort.clone().into();
+            } else {
+                push_lossy(
+                    &mut diagnostics,
+                    policy,
+                    format!("Unsupported Converse reasoning effort: {effort}"),
+                )?;
+            }
+        }
+        if policy.preservation == crate::PreservationPolicy::Embed {
+            return Err(TranslationError::LossyConversion(
+                "Converse cannot carry the Switchyard preservation envelope".into(),
+            ));
+        }
+        Ok(EncodedRequest {
+            body: Value::Object(body),
+            diagnostics,
+        })
+    }
+
+    fn decode_response(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedResponse> {
+        let fields = crate::util::object(body, "$")?;
+        let mut native = provider_extensions(fields, &["output", "stopReason", "usage"]);
+        let blocks = &body["output"]["message"]["content"];
+        let content = decode_blocks(blocks, "$.output.message.content", false)?;
+        let mut diagnostics = Vec::new();
+        let url_citations = decode_url_citations(blocks, &mut diagnostics, policy)?;
+        let stop_reason = body["stopReason"].as_str().map(|reason| {
+            let normalized = decode_stop_reason(reason);
+            if encode_stop_reason(normalized) != Some(reason) {
+                // Preserve distinctions that the IR stop reason cannot express.
+                // Specifically stop_sequence maps to StopReason::EndTurn, which is indistinguishable from end_turn in the IR.
+                native.insert("stopReason".into(), reason.into());
+            }
+            normalized
+        });
+        let mut response = AggLlmResponse {
+            outputs: vec![ResponseOutput {
+                role: Role::Assistant,
+                content,
+                url_citations,
+                stop_reason,
+            }],
+            usage: decode_usage(&body["usage"]),
+            preservation: capture_response_preservation(FORMAT, body, policy),
+            ..Default::default()
+        };
+        if !native.is_empty() {
+            response
+                .extensions
+                .fields
+                .insert(CONVERSE_NATIVE_FIELDS_KEY.into(), native.into());
+        }
+        Ok(DecodedResponse {
+            response,
+            diagnostics,
+        })
+    }
+
+    fn encode_response(
+        &self,
+        response: &AggLlmResponse,
+        policy: &TranslationPolicy,
+    ) -> Result<EncodedResponse> {
+        if let Some(body) = exact_preserved_response(&response.preservation, FORMAT, policy) {
+            return Ok(EncodedResponse {
+                body,
+                diagnostics: Vec::new(),
+            });
+        }
+        if policy.preservation == crate::PreservationPolicy::Embed {
+            return Err(TranslationError::LossyConversion(
+                "Converse cannot carry the Switchyard preservation envelope".into(),
+            ));
+        }
+        crate::codecs::responses::validate_response_output(response, FORMAT)?;
+        let mut diagnostics = Vec::new();
+        let output = response.first_output().ok_or_else(|| {
+            TranslationError::LossyConversion(
+                "Converse requires responses to contain at least one output".into(),
+            )
+        })?;
+        if response.outputs.len() > 1 {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "Converse can return only the first response candidate",
+            )?;
+        }
+        let content = encode_blocks(
+            &output.content,
+            "$.output.message.content",
+            Role::Assistant,
+            &output.url_citations,
+            &mut diagnostics,
+            policy,
+        )?;
+        let mut body = response
+            .extensions
+            .fields
+            .get(CONVERSE_NATIVE_FIELDS_KEY)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let reason = output.stop_reason.unwrap_or_else(|| {
+            if output
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+            {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            }
+        });
+        let native = body.get("stopReason").and_then(Value::as_str);
+        let stop_reason = native
+            .filter(|raw| decode_stop_reason(raw) == reason)
+            .or_else(|| encode_stop_reason(reason))
+            .ok_or_else(|| {
+                TranslationError::LossyConversion(format!(
+                    "Cannot represent stop reason {reason:?} without a native Converse stopReason"
+                ))
+            })?;
+        body.insert("stopReason".into(), stop_reason.into());
+        body.insert(
+            "output".into(),
+            json!({"message":{"role":"assistant","content":content}}),
+        );
+        body.insert(
+            "usage".into(),
+            encode_usage(&response.usage, &mut diagnostics, policy)?,
+        );
+        Ok(EncodedResponse {
+            body: Value::Object(body),
+            diagnostics,
+        })
+    }
+}
+
+/// Decodes the JSON body. The model and streaming mode belong to the HTTP route.
+pub fn decode_request(body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
+    AmazonConverseCodec.decode_request(body, policy)
 }
 
 /// Encodes a request body for Converse. The caller supplies the model in the URL.
 pub fn encode_request(request: &LlmRequest, policy: &TranslationPolicy) -> Result<EncodedRequest> {
-    if let Some(body) = exact_preserved_request(&request.preservation, FORMAT, policy) {
-        return Ok(EncodedRequest {
-            body,
-            diagnostics: Vec::new(),
-        });
-    }
-    let mut diagnostics = Vec::new();
-    validate_request_capabilities(request, &mut diagnostics, policy)?;
-    let mut body = request
-        .extensions
-        .fields
-        .get(CONVERSE_NATIVE_FIELDS_KEY)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut system = Vec::new();
-    for (index, instruction) in request.instructions.iter().enumerate() {
-        if instruction.role == Role::Developer {
-            push_lossy(
-                &mut diagnostics,
-                policy,
-                "Converse doesn't support a developer role, mapping messages with a developer role to system role",
-            )?;
-        }
-        system.extend(encode_blocks(
-            &instruction.content,
-            format_args!("$.instructions[{index}].content"),
-            Role::System,
-            &[],
-            &mut diagnostics,
-            policy,
-        )?);
-    }
-    if !system.is_empty() {
-        body.insert("system".into(), system.into());
-    }
-    let mut messages: Vec<Value> = Vec::new();
-    let mut previous_tool_result = false;
-    for (index, message) in request.messages.iter().enumerate() {
-        let role = match message.role {
-            Role::Developer => {
-                push_lossy(
-                    &mut diagnostics,
-                    policy,
-                    "Converse represents developer messages as system messages",
-                )?;
-                Role::System
-            }
-            Role::Tool => Role::User,
-            other => other,
-        };
-        let content = encode_blocks(
-            &message.content,
-            format_args!("$.messages[{index}].content"),
-            role,
-            &[],
-            &mut diagnostics,
-            policy,
-        )?;
-        if content.is_empty() {
-            continue;
-        }
-        let tool_result = content
-            .iter()
-            .all(|block| block.get("toolResult").is_some());
-        // Chat Completions sends a separate tool message for each parallel call.
-        // Merge adjacent results so the next Converse user message answers every
-        // toolUse in the preceding assistant message. Bedrock can reject split results.
-        // https://github.com/crewAIInc/crewAI/issues/4749
-        if tool_result
-            && previous_tool_result
-            && let Some(blocks) = messages
-                .last_mut()
-                .and_then(|m| m["content"].as_array_mut())
-        {
-            blocks.extend(content);
-        } else {
-            messages.push(json!({"role": role, "content": content}));
-        }
-        previous_tool_result = tool_result;
-    }
-    if !messages.is_empty() {
-        body.insert("messages".into(), messages.into());
-    }
-    let mut inference_config = Map::new();
-    if let Some(max) = request.output.max_output_tokens {
-        inference_config.insert("maxTokens".into(), max.into());
-    }
-    if let Some(t) = request.sampling.temperature {
-        inference_config.insert(
-            "temperature".into(),
-            scale_temperature(t, MAX_IR_TEMPERATURE, MAX_TEMPERATURE).into(),
-        );
-    }
-    if let Some(p) = request.sampling.top_p {
-        inference_config.insert("topP".into(), p.into());
-    }
-    let fields = &request.extensions.fields;
-    let stop = if is_anthropic_request(request) {
-        fields.get("stop_sequences")
-    } else {
-        fields.get("stop")
-    };
-    if let Some(stop) = stop {
-        match stop {
-            Value::Array(_) => {
-                inference_config.insert("stopSequences".into(), stop.clone());
-            }
-            Value::String(_) => {
-                inference_config.insert("stopSequences".into(), json!([stop]));
-            }
-            _ => {}
-        }
-    }
-    if !inference_config.is_empty() {
-        body.insert("inferenceConfig".into(), inference_config.into());
-    }
-    if request.sampling.top_k.is_some() {
-        push_lossy(
-            &mut diagnostics,
-            policy,
-            "Converse has no portable top_k setting",
-        )?;
-    }
-    // Responses retains its reasoning object even when effort is its only setting.
-    if let Some(raw) = &request.reasoning.raw
-        && !raw.as_object().is_some_and(|fields| {
-            fields.keys().all(|key| key == "effort")
-                && raw["effort"].as_str() == request.reasoning.effort.as_deref()
-        })
-    {
-        push_lossy(
-            &mut diagnostics,
-            policy,
-            "Converse cannot represent the source-specific reasoning configuration",
-        )?;
-    }
-    if let Some(config) = encode_tools(request, &mut diagnostics, policy)? {
-        body.insert("toolConfig".into(), config);
-    }
-    if let Some(format) = &request.output.response_format {
-        if format["type"] == "json_schema" && format["json_schema"]["schema"].is_object() {
-            if request
-                .output
-                .is_schema_enforced
-                .or(format["json_schema"]["strict"].as_bool())
-                == Some(false)
-            {
-                push_lossy(
-                    &mut diagnostics,
-                    policy,
-                    "Converse enforces the requested JSON schema",
-                )?;
-            }
-            let source = &format["json_schema"];
-            let mut definition = json!({"schema": source["schema"].to_string()});
-            for key in ["name", "description"] {
-                if let Some(value) = source.get(key) {
-                    definition[key] = value.clone();
-                }
-            }
-            body.insert(
-                "outputConfig".into(),
-                json!({"textFormat": {
-                    "type":"json_schema", "structure":{"jsonSchema":definition}
-                }}),
-            );
-        } else if format["type"] != "text" {
-            push_lossy(
-                &mut diagnostics,
-                policy,
-                "Converse requires a JSON schema for structured output",
-            )?;
-        }
-    }
-    if let Some(effort) = &request.reasoning.effort {
-        if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-            body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
-                effort.clone().into();
-        } else {
-            push_lossy(
-                &mut diagnostics,
-                policy,
-                format!("Unsupported Converse reasoning effort: {effort}"),
-            )?;
-        }
-    }
-    if policy.preservation == crate::PreservationPolicy::Embed {
-        return Err(TranslationError::LossyConversion(
-            "Converse cannot carry the Switchyard preservation envelope".into(),
-        ));
-    }
-    Ok(EncodedRequest {
-        body: Value::Object(body),
-        diagnostics,
-    })
+    AmazonConverseCodec.encode_request(request, policy)
 }
 
 /// Decodes a buffered Converse response into a single assistant output.
 pub fn decode_response(body: &Value, policy: &TranslationPolicy) -> Result<DecodedResponse> {
-    let fields = crate::util::object(body, "$")?;
-    let mut native = provider_extensions(fields, &["output", "stopReason", "usage"]);
-    let blocks = &body["output"]["message"]["content"];
-    let content = decode_blocks(blocks, "$.output.message.content", false)?;
-    let mut diagnostics = Vec::new();
-    let url_citations = decode_url_citations(blocks, &mut diagnostics, policy)?;
-    let stop_reason = body["stopReason"].as_str().map(|reason| {
-        let normalized = decode_stop_reason(reason);
-        if encode_stop_reason(normalized) != Some(reason) {
-            // Preserve distinctions that the IR stop reason cannot express.
-            // Specifically stop_sequence maps to StopReason::EndTurn, which is indistinguishable from end_turn in the IR.
-            native.insert("stopReason".into(), reason.into());
-        }
-        normalized
-    });
-    let mut response = AggLlmResponse {
-        outputs: vec![ResponseOutput {
-            role: Role::Assistant,
-            content,
-            url_citations,
-            stop_reason,
-        }],
-        usage: decode_usage(&body["usage"]),
-        preservation: capture_response_preservation(FORMAT, body, policy),
-        ..Default::default()
-    };
-    if !native.is_empty() {
-        response
-            .extensions
-            .fields
-            .insert(CONVERSE_NATIVE_FIELDS_KEY.into(), native.into());
-    }
-    Ok(DecodedResponse {
-        response,
-        diagnostics,
-    })
+    AmazonConverseCodec.decode_response(body, policy)
 }
 
 fn decode_stop_reason(reason: &str) -> StopReason {
@@ -447,79 +551,7 @@ pub fn encode_response(
     response: &AggLlmResponse,
     policy: &TranslationPolicy,
 ) -> Result<EncodedResponse> {
-    if let Some(body) = exact_preserved_response(&response.preservation, FORMAT, policy) {
-        return Ok(EncodedResponse {
-            body,
-            diagnostics: Vec::new(),
-        });
-    }
-    if policy.preservation == crate::PreservationPolicy::Embed {
-        return Err(TranslationError::LossyConversion(
-            "Converse cannot carry the Switchyard preservation envelope".into(),
-        ));
-    }
-    crate::codecs::responses::validate_response_output(response, FORMAT)?;
-    let mut diagnostics = Vec::new();
-    let output = response.first_output().ok_or_else(|| {
-        TranslationError::LossyConversion(
-            "Converse requires responses to contain at least one output".into(),
-        )
-    })?;
-    if response.outputs.len() > 1 {
-        push_lossy(
-            &mut diagnostics,
-            policy,
-            "Converse can return only the first response candidate",
-        )?;
-    }
-    let content = encode_blocks(
-        &output.content,
-        "$.output.message.content",
-        Role::Assistant,
-        &output.url_citations,
-        &mut diagnostics,
-        policy,
-    )?;
-    let mut body = response
-        .extensions
-        .fields
-        .get(CONVERSE_NATIVE_FIELDS_KEY)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let reason = output.stop_reason.unwrap_or_else(|| {
-        if output
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolCall(_)))
-        {
-            StopReason::ToolUse
-        } else {
-            StopReason::EndTurn
-        }
-    });
-    let native = body.get("stopReason").and_then(Value::as_str);
-    let stop_reason = native
-        .filter(|raw| decode_stop_reason(raw) == reason)
-        .or_else(|| encode_stop_reason(reason))
-        .ok_or_else(|| {
-            TranslationError::LossyConversion(format!(
-                "Cannot represent stop reason {reason:?} without a native Converse stopReason"
-            ))
-        })?;
-    body.insert("stopReason".into(), stop_reason.into());
-    body.insert(
-        "output".into(),
-        json!({"message":{"role":"assistant","content":content}}),
-    );
-    body.insert(
-        "usage".into(),
-        encode_usage(&response.usage, &mut diagnostics, policy)?,
-    );
-    Ok(EncodedResponse {
-        body: Value::Object(body),
-        diagnostics,
-    })
+    AmazonConverseCodec.encode_response(response, policy)
 }
 
 fn encode_usage(
