@@ -17,7 +17,12 @@ navbar-links:
   - type: github
     value: https://github.com/NVIDIA-NeMo/Switchyard
 
-products:
-  - display-name: Switchyard
-    slug: /
-    path: navigation.yml
+versions:
+  - display-name: Latest
+    slug: latest
+    availability: stable
+    path: latest.yml
+  - display-name: Dev
+    slug: dev
+    availability: beta
+    path: dev.yml

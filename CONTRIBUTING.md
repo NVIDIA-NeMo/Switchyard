@@ -221,9 +221,14 @@ build artifact contains the same site and Rustdoc output for one day.
 
 ### Fern documentation
 
-Edit the Markdown in `docs/` and the sidebar in `mkdocs.yml`. The Fern build
-uses these sources and the site configuration in `fern/`. From the repository
-root, run the following commands with uv, Node.js 24, and npm installed.
+Edit the Markdown in `docs/` and the sidebar in `mkdocs.yml`. Once merged
+to `main`, guide changes appear in the **Dev** version. **Latest** shows the
+guides from the current stable GitHub release and opens by default.
+
+The local preview builds **Dev** from your working tree and **Latest** from
+the newest stable tag in your checkout. Fetch release tags first if you use a
+shallow clone. Run these commands from the repository root with uv, Node.js 24
+and npm installed.
 
 ```bash
 make -C docs fern-check
@@ -243,10 +248,12 @@ npm exec --yes --ignore-scripts --package=fern-api@latest -- fern login
 npm exec --yes --ignore-scripts --package=fern-api@latest -- fern generate --docs --preview
 ```
 
-The **Fern documentation** workflow validates pull requests without a Fern
-token. It publishes the site on stable release tags such as `v1.2.3` and on
-manual dispatch from `main`, using the organization secret `DOCS_FERN_TOKEN`.
-The Documentation workflow publishes the generated Rust API to GitHub Pages.
+The **Fern documentation** workflow checks both versions on pull requests.
+It publishes the current `main` and the latest published stable release when
+docs changes merge, when a stable release is published, or when a maintainer
+runs the workflow from `main`. The publishing step uses `DOCS_FERN_TOKEN`.
+Released guides link to their crate versions on docs.rs. Dev guides link to
+the Rust API built by the Documentation workflow on GitHub Pages.
 
 ## Questions?
 

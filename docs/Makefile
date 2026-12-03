@@ -3,6 +3,8 @@
 REPO_ROOT := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))..
 FERN_PROJECT := $(abspath $(REPO_ROOT)/build/fern-docs)
 FERN ?= npm exec --yes --ignore-scripts --package=fern-api@latest -- fern
+FERN_RELEASE_ARGS = $(if $(FERN_RELEASE_ROOT),--release-root "$(FERN_RELEASE_ROOT)") \
+                    $(if $(FERN_RELEASE_REF),--release-ref "$(FERN_RELEASE_REF)")
 export FERN_NO_VERSION_REDIRECTION := true
 
 help:
@@ -28,7 +30,7 @@ live: env
 	cd $(REPO_ROOT) && uv run --only-group docs mkdocs serve
 
 fern-prepare:
-	cd "$(REPO_ROOT)" && uv run --locked --only-group docs python scripts/prepare_fern_docs.py --output "$(FERN_PROJECT)"
+	cd "$(REPO_ROOT)" && uv run --locked --only-group docs python scripts/prepare_fern_docs.py --output "$(FERN_PROJECT)" $(FERN_RELEASE_ARGS)
 
 fern-check: fern-prepare
 	cd "$(FERN_PROJECT)" && $(FERN) check

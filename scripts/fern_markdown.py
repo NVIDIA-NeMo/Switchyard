@@ -13,6 +13,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 REPOSITORY = "https://github.com/NVIDIA-NeMo/Switchyard"
 RUSTDOC = "https://nvidia-nemo.github.io/Switchyard/rust/"
+RUSTDOC_LINK = re.compile(rf"(?:{re.escape(RUSTDOC)}|(?:\.\./|\./)*rust/)([^?#]+)(.*)")
 FENCE = re.compile(r"^(?:[ \t>]*)(?:[-+*] |\d+[.)] )?(?P<marker>`{3,}|~{3,})(?P<info>.*)$")
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
 DESTINATION = re.compile(
@@ -97,7 +98,14 @@ def _anchors(text: str, restore: Callable[[str], str]) -> str:
     return re.sub(r"^(?P<level>#{2,6}) +(?P<title>.+)$", heading, text, flags=re.MULTILINE)
 
 
-def convert_page(source: Path, docs_dir: Path, routes: dict[Path, str], source_ref: str) -> str:
+def convert_page(
+    source: Path,
+    docs_dir: Path,
+    routes: dict[Path, str],
+    source_ref: str,
+    *,
+    release_version: str | None = None,
+) -> str:
     """Return Fern Markdown while resolving links against the authored source file."""
     source = source.resolve()
     docs_dir = docs_dir.resolve()
@@ -106,13 +114,23 @@ def convert_page(source: Path, docs_dir: Path, routes: dict[Path, str], source_r
     text, restore = _mask_code(source.read_text(encoding="utf-8"))
 
     def resolve(destination: str) -> str:
+        if rust := RUSTDOC_LINK.fullmatch(destination):
+            rust_path, suffix = rust.groups()
+            if release_version:
+                crate = rust_path.split("/", 1)[0]
+                package = crate.replace("_", "-")
+                return f"https://docs.rs/{package}/{release_version}/{rust_path}{suffix}"
+            return RUSTDOC + rust_path + suffix
+        if release_version:
+            for kind in ("blob", "tree"):
+                start = f"{REPOSITORY}/{kind}/main/"
+                if destination.startswith(start):
+                    return f"{REPOSITORY}/{kind}/{ref}/" + destination.removeprefix(start)
         url = urlsplit(destination)
         if not url.path or url.scheme or url.netloc or url.path.startswith("/"):
             return destination
         suffix = destination[len(url.path) :]
         path = unquote(url.path)
-        if rust := re.fullmatch(r"(?:\.\./|\./)*rust/(.*)", path):
-            return RUSTDOC + rust[1] + suffix
         target = (source.parent / path).resolve()
         if target in routes:
             return routes[target] + suffix
