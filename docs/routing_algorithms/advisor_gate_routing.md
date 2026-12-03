@@ -61,9 +61,11 @@ stamp every request of one evaluation with it, sub-agents included, so the
 budget means "reviews for this task" even behind a gateway shared by many
 tasks — then the session id resolved from harness headers (such as
 `x-switchyard-session-id`), and one scope per server when neither is present.
-A failed consult refunds the review budget and counts toward a separate cap of 3.
-An unparseable verdict also refunds the budget and passes the turn through as
-APPROVE.
+A failed advisor call refunds the review budget. An unparseable verdict also
+refunds the budget and passes the turn through. Both count toward a separate
+limit of three failures in the same scope. After the third failure, later
+requests in that scope return the executor's answer without review, even with
+`fail_open = false`.
 
 Long sessions are truncated middle-out before the consult: the transcript keeps
 the task statement at the start and the most recent work at the end, marked
@@ -111,7 +113,7 @@ gate_min_tool_results = 3
 | `advisor_max_tokens` | `2048` | Output cap for each advisor consult. |
 | `advisor_temperature` | unset | Sampling temperature for consults; omitted when unset. |
 | `transcript_max_chars` | `200000` | Middle-out cap on the serialized transcript (~50k tokens). |
-| `fail_open` | `true` | Failures returned to the core algorithm pass the turn through. The Rust runner stops HTTP client failures regardless of this setting. |
+| `fail_open` | `true` | If an advisor call fails, return the executor's answer (`true`) or a server error (`false`). After three failures in the same scope, both settings skip review. |
 | `reviewer_system_prompt` | built-in | Overrides the APPROVE/REDO reviewer contract. |
 | `redo_feedback_prefix` | built-in | Overrides the prefix injected before a REDO plan. |
 
