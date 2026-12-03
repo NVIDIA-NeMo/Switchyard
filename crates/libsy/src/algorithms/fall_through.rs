@@ -275,18 +275,20 @@ impl FallThrough {
         //    is still the final pick, so a replaced pick does not send the note to a
         //    model it was not written for. Taking the note on every turn, served or not,
         //    keeps it from reaching a later turn.
+        let processed = if served.is_none() && !score.forced {
+            self.post_processors
+                .iter()
+                .try_for_each(|processor| processor.process(state, request, driver, &mut score))
+        } else {
+            Ok(())
+        };
         let note = state.pick_note.take();
-        if served.is_none() {
-            if !score.forced {
-                for post_processor in &self.post_processors {
-                    post_processor.process(state, request, driver, &mut score)?;
-                }
-            }
-            if let Some((target, note)) = note
-                && target == score.target
-            {
-                append_note(&mut request.llm_request, &note);
-            }
+        processed?;
+        if served.is_none()
+            && let Some((target, note)) = note
+            && target == score.target
+        {
+            append_note(&mut request.llm_request, &note);
         }
 
         // 4. Resolve the target.

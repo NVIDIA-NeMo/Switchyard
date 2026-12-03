@@ -159,12 +159,9 @@ pub struct StageRouterConfig {
     pub mode: PickerMode,
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
     pub confidence_threshold: f64,
-    /// Adds the cache-aware post-processor in `util/cache_aware.rs`. For each pick
-    /// that is not a hard override or a hold, it predicts the prefill of the agent's
-    /// next call on the current model and on the destination. The route then keeps
-    /// the agent when a move adds more than 10% of the destination's prompt as
-    /// prefill, and moves the agent off a default pick when a move saves more than
-    /// 10%. Defaults to `false`.
+    /// Checks proposed switches against predicted uncached input. The route
+    /// stays when the switch would add more than 10% of the destination prompt
+    /// as prefill. Holds and recovery overrides take precedence.
     pub cache_aware: bool,
     /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
     pub capable_first_threshold: f64,
@@ -349,14 +346,17 @@ pub(crate) fn build_stage_route(
         judge: None,
         skip_user_turn: false,
     }));
+    if config.cache_aware {
+        router = router.with_post_processor(Arc::new(CacheAware::new(
+            config.capable_system_prompt.clone(),
+            config.efficient_system_prompt.clone(),
+        )));
+    }
     if config.capable_system_prompt.is_some() || config.efficient_system_prompt.is_some() {
         router = router.with_processor(Arc::new(TierPromptProcessor {
             capable: config.capable_system_prompt,
             efficient: config.efficient_system_prompt,
         }));
-    }
-    if config.cache_aware {
-        router = router.with_post_processor(Arc::new(CacheAware));
     }
     Ok(router)
 }

@@ -1,19 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cache-aware routing can keep an agent on its current target when a proposed
-//! switch would add more than 10% of the destination prompt as uncached tokens.
-//! Stage registers this post-processor when `cache_aware` is set. The cascade
-//! runs it on discretionary picks. [`State::session`] supplies the completed
-//! calls used by the cost API to predict prefill on each target.
-//!
-//! Both predictions use the request at routing time. Target prompts, tier
-//! prompts, and classifier notes are added later.
+//! Veto a switch when it would add more than 10% of the destination prompt
+//! as uncached tokens. The routing utility owns estimation and policy. The
+//! Switchyard cost API provides the completed call records and prompt measurements.
+
+mod prefill;
 
 use opentelemetry::KeyValue;
 use switchyard_costs::session::prompt_bytes;
-use switchyard_protocol::{Category, Request};
+use switchyard_protocol::{Category, ModelId, Request};
 
+use self::prefill::{Calibration, predict};
+use super::prompts::{append_note, prepend_system_prompt};
 use crate::Result;
 use crate::core::algorithm::Driver;
 use crate::core::classifier::Score;
@@ -30,7 +29,56 @@ const DECISIONS_METRIC: &str = "switchyard.cache_aware.decisions";
 
 /// Keeps an agent on the model that has its conversation cached when a move adds
 /// too much prefill.
-pub(crate) struct CacheAware;
+#[derive(Default)]
+pub(crate) struct CacheAware {
+    calibration: Calibration,
+    capable_prompt: Option<String>,
+    efficient_prompt: Option<String>,
+}
+
+impl CacheAware {
+    pub(crate) fn new(capable_prompt: Option<String>, efficient_prompt: Option<String>) -> Self {
+        Self {
+            capable_prompt,
+            efficient_prompt,
+            ..Self::default()
+        }
+    }
+
+    fn candidate_bytes(
+        &self,
+        request: &Request,
+        driver: &Driver,
+        state: &State,
+        target: &ModelId,
+        category: Option<&Category>,
+    ) -> u64 {
+        let tier_prompt = match category {
+            Some(Category::Capable) => self.capable_prompt.as_deref(),
+            Some(Category::Efficient) => self.efficient_prompt.as_deref(),
+            _ => None,
+        };
+        let target_prompt = driver.target_prompt(target);
+        let note = state
+            .pick_note
+            .as_ref()
+            .filter(|(recipient, _)| recipient == target);
+        if tier_prompt.is_none() && target_prompt.is_none() && note.is_none() {
+            return prompt_bytes(&request.llm_request);
+        }
+
+        // Mirror the final request edits before using the same cost API byte
+        // measurement that run.rs records for the call that actually served.
+        let mut prepared = request.llm_request.clone();
+        if let Some((_, note)) = note {
+            append_note(&mut prepared, note);
+        }
+        for prompt in [tier_prompt, target_prompt].into_iter().flatten() {
+            prepend_system_prompt(&mut prepared, prompt);
+        }
+        prompt_bytes(&prepared)
+    }
+}
 
 impl PostProcessor for CacheAware {
     /// The check reads the agent's earlier calls from [`State::session`].
@@ -70,17 +118,26 @@ impl PostProcessor for CacheAware {
             return Ok(());
         };
         let destination = &pick.target;
-        let bytes = prompt_bytes(&request.llm_request);
-        let effort = |target| driver.effort(target, &request.llm_request);
-        let Some(comparison) = session.compare_prefill(
-            agent,
-            bytes,
-            (current, effort(current)),
-            (destination, effort(destination)),
-        ) else {
+        let estimate = |target, category| {
+            predict(
+                session,
+                agent,
+                target,
+                self.candidate_bytes(request, driver, state, target, category),
+                driver.effort(target, &request.llm_request),
+                &self.calibration,
+            )
+        };
+        let Some(current_prefill) = estimate(current, Some(&tier)) else {
             return Ok(());
         };
-        let overhead = comparison.overhead;
+        let Some(destination_prefill) =
+            estimate(destination, pick.category.as_ref()).filter(|prediction| prediction.input > 0)
+        else {
+            return Ok(());
+        };
+        let overhead = (destination_prefill.uncached as f64 - current_prefill.uncached as f64)
+            / destination_prefill.input as f64;
 
         let stay = overhead > PREFILL_OVERHEAD;
         let decision = if stay { "cache_stay" } else { "keep_pick" };
@@ -88,8 +145,8 @@ impl PostProcessor for CacheAware {
             "decision": decision,
             "current": driver.provider_model(current),
             "destination": driver.provider_model(destination),
-            "stay": comparison.current,
-            "move": comparison.destination,
+            "stay": current_prefill,
+            "move": destination_prefill,
             "overhead": overhead,
         });
         let session_id = session.session_id();
@@ -124,6 +181,48 @@ mod tests {
 
     use super::*;
     use crate::core::algorithm::RuntimeModels;
+
+    #[test]
+    fn measures_the_instructions_and_note_for_each_candidate() {
+        let mut models = RuntimeModels::default();
+        models.set_target_prompts(Arc::new(
+            [("strong".into(), "target instructions".into())].into(),
+        ));
+        let (driver, _) = Driver::new("cache_test", Arc::new(models));
+        let router = CacheAware::new(Some("tier instructions".into()), None);
+        let request = Request {
+            llm_request: text_request(None, "fix the build"),
+            ..Default::default()
+        };
+        let state = State {
+            pick_note: Some(("strong".into(), "handoff note".into())),
+            ..Default::default()
+        };
+        let mut strong = request.llm_request.clone();
+        append_note(&mut strong, "handoff note");
+        prepend_system_prompt(&mut strong, "tier instructions");
+        prepend_system_prompt(&mut strong, "target instructions");
+        assert_eq!(
+            router.candidate_bytes(
+                &request,
+                &driver,
+                &state,
+                &"strong".into(),
+                Some(&Category::Capable)
+            ),
+            prompt_bytes(&strong)
+        );
+        assert_eq!(
+            router.candidate_bytes(
+                &request,
+                &driver,
+                &state,
+                &"weak".into(),
+                Some(&Category::Efficient)
+            ),
+            prompt_bytes(&request.llm_request)
+        );
+    }
 
     /// The agent is on the efficient model. The check keeps the agent there when a
     /// move to the capable model adds more than a tenth of the capable model's prompt
@@ -215,7 +314,7 @@ mod tests {
                 ..Default::default()
             };
             let mut decided = pick.clone();
-            CacheAware.process(&mut state, &request, &driver, &mut decided)?;
+            CacheAware::default().process(&mut state, &request, &driver, &mut decided)?;
             assert_eq!(
                 decided.target.as_str(),
                 expected,

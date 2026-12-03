@@ -63,6 +63,7 @@ pub async fn run(
 ) -> Result<(ModelId, Response)> {
     let algorithm_name = algorithm.name().to_string();
     let run_started = Instant::now();
+    let models = clients.routing_models(&algorithm, &request, models);
     let routing_clients = clients.clone();
     // This says if we have an observer, put Some(..) in routing_observations.
     // No observer means we don't want any routing_observations.
@@ -309,6 +310,7 @@ pub async fn decide(
     request: Request,
     models: Arc<RuntimeModels>,
 ) -> Result<RoutingOutcome> {
+    let models = clients.routing_models(&algorithm, &request, models);
     let routing_clients = clients.clone();
     let mut outcome = match clients.stored_state_owner(&request) {
         Some(owner) => continue_on(owner, algorithm.name(), request),
@@ -854,7 +856,7 @@ pub struct ClientRouter {
 struct ClientRouting {
     routing: Routing,
     decision_clients: HashMap<ModelId, Arc<dyn RoutedDecisionClient>>,
-    target_prompts: HashMap<ModelId, String>,
+    target_prompts: Arc<HashMap<ModelId, String>>,
     routing_answer_target: Option<ModelId>,
     /// Provider-owned routing pins and materialized cross-format history.
     state_owners: Mutex<StateOwners>,
@@ -939,7 +941,7 @@ impl ClientRouter {
             inner: Arc::new(ClientRouting {
                 routing: Routing::ByModel(by_model),
                 decision_clients,
-                target_prompts,
+                target_prompts: Arc::new(target_prompts),
                 routing_answer_target,
                 state_owners: Mutex::default(),
                 track_provider_state: spans_providers,
@@ -966,7 +968,7 @@ impl ClientRouter {
             inner: Arc::new(ClientRouting {
                 routing: Routing::Single(client),
                 decision_clients,
-                target_prompts: HashMap::new(),
+                target_prompts: Arc::default(),
                 routing_answer_target: None,
                 state_owners: Mutex::default(),
                 track_provider_state: false,
@@ -1238,6 +1240,19 @@ impl ClientRouter {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Give routing the same target instructions used to prepare the completion.
+    fn routing_models(
+        &self,
+        algorithm: &Arc<dyn Algorithm>,
+        request: &Request,
+        mut models: Arc<RuntimeModels>,
+    ) -> Arc<RuntimeModels> {
+        if !self.inner.target_prompts.is_empty() && algorithm.tracks_calls(request) {
+            Arc::make_mut(&mut models).set_target_prompts(Arc::clone(&self.inner.target_prompts));
+        }
+        models
     }
 
     /// Prepare a completion candidate with its configured target prompt.

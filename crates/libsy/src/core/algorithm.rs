@@ -54,6 +54,7 @@ pub struct RuntimeModels {
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
     effort_overrides: HashMap<ModelId, String>,
+    target_prompts: Arc<HashMap<ModelId, String>>,
 }
 
 impl RuntimeModels {
@@ -65,6 +66,7 @@ impl RuntimeModels {
             has_target_restriction: false,
             provider_models: HashMap::new(),
             effort_overrides: HashMap::new(),
+            target_prompts: Arc::default(),
         }
     }
 
@@ -78,6 +80,11 @@ impl RuntimeModels {
     pub fn with_effort_overrides(mut self, efforts: HashMap<ModelId, String>) -> Self {
         self.effort_overrides = efforts;
         self
+    }
+
+    /// Supplies the system prompts the host prepends to completion requests.
+    pub fn set_target_prompts(&mut self, prompts: Arc<HashMap<ModelId, String>>) {
+        self.target_prompts = prompts;
     }
 
     /// Returns the reasoning effort that a request reaches `target` with: the
@@ -649,6 +656,10 @@ impl Driver {
     /// The reasoning effort that a request reaches `target` with.
     pub fn effort<'a>(&'a self, target: &ModelId, request: &'a LlmRequest) -> Option<&'a str> {
         self.models.effort(target, request)
+    }
+
+    pub(crate) fn target_prompt(&self, target: &ModelId) -> Option<&str> {
+        self.models.target_prompts.get(target).map(String::as_str)
     }
 
     /// Narrows stage selection and completion fallbacks for the rest of this request.

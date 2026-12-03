@@ -9,7 +9,7 @@ mod prediction;
 use std::{fmt, ops::RangeInclusive};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
-pub use cache::{PrefillComparison, PrefillPrediction, prompt_bytes};
+pub use cache::prompt_bytes;
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
 pub use switchyard_observability::ModelCallObservation;
 pub use switchyard_protocol::{InputCacheUsage, Metadata, ModelId, ToolCall, Usage};

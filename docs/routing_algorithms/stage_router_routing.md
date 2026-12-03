@@ -270,14 +270,15 @@ Stage binds its handoff note and its capable hold to the final pick. When the
 check keeps the agent on the efficient model, the escalation note does not reach
 that model and no capable hold starts.
 
-The check predicts both calls from the completed calls of the session:
+The routing utility estimates both calls from the completed records in the
+Switchyard cost API:
 
-1. Prompt tokens. Each model counts tokens in its own way. The check takes the
-   model's median number of tokens per byte of prompt and multiplies it by the
-   size of the next prompt.
-2. Reply tokens. The check takes the median reply of the model's calls. When at
-   least three of them used the reasoning effort of the next call, it uses only
-   those. The check reports the reply size but does not use it for the decision.
+1. Prompt tokens. The check multiplies each candidate's prepared prompt size by
+   the median tokens per byte from its target's 32 most recent measured prompts
+   in the session.
+2. Reply tokens. When enough calls report output, the check also reports the
+   median reply size. It uses calls with the candidate's reasoning effort when
+   at least three of the latest samples match that effort.
 3. Reused tokens. The check takes the share of the prompt that the model read
    from its cache on the agent's earlier calls of the same kind, and applies it to
    the next prompt. For the current model, those are the calls that stayed on it.
@@ -285,10 +286,9 @@ The check predicts both calls from the completed calls of the session:
    model had served the agent. The check reads the eight most recent of them.
 4. Uncached tokens. These are the prompt tokens less the reused tokens.
 
-The pick stands whenever the check cannot predict both calls. A prediction needs
-three completed calls of the model with a recorded prompt size and an output
-count, two earlier stays on the current model, and two earlier returns to the
-destination. So the first moves to a model always go through.
+The pick stands when either candidate lacks a prefill estimate. The check
+needs three measured prompts per target, two earlier stays on the current
+target, and two earlier returns to the destination. Reply size is optional.
 
 The check records both predictions, the overhead and its decision (`keep_pick`
 or `cache_stay`) under `cache` in the decision evidence. A veto logs
@@ -311,9 +311,10 @@ The check has these limits:
   records has no limit.
 - A call without reported usage is not a sample.
 - The check compares tokens, not cost. A token counts the same on both models.
-- The check sizes both calls from the request that Stage routed. A target's own
-  `system_prompt`, a tier prompt and a handoff note join the request later, so the
-  prediction leaves them out.
+- The check measures normalized instructions, messages and tool definitions for
+  each candidate, including its tier prompt, target prompt and any handoff note
+  addressed to it. It uses the same byte measurement as the client records at
+  dispatch.
 - The check has no clock. A provider drops its cache after a time without use,
   and the check assumes the reuse that earlier calls of the same kind measured.
 - While one model keeps the agent, the conversation grows, and the other model

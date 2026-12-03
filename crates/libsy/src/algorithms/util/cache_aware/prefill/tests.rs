@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
-use switchyard_costs::session::{
-    Metadata, ModelCallObservation, PrefillPrediction, SessionCall, SessionState, Usage,
-};
+use switchyard_costs::session::{Metadata, ModelCallObservation, SessionCall, SessionState, Usage};
+
+use super::{Calibration, predict};
 
 const K: u64 = 1_000;
 
@@ -19,7 +19,7 @@ struct Call {
     bytes: u64,
     tokens: u64,
     read: Option<u64>,
-    output: u64,
+    output: Option<u64>,
     effort: Option<&'static str>,
     failed: bool,
 }
@@ -32,7 +32,7 @@ fn call(target: &'static str, kilobytes: u64, tokens: u64, read: u64, output: u6
         bytes: kilobytes * K,
         tokens,
         read: Some(read),
-        output,
+        output: Some(output),
         effort: Some("low"),
         failed: false,
     }
@@ -46,7 +46,7 @@ fn session(calls: &[Call]) -> SessionState {
         let fresh = call.tokens * K - read.unwrap_or(0);
         let usage = Usage {
             input_tokens: Some(fresh / 2),
-            output_tokens: Some(call.output),
+            output_tokens: call.output,
             cache: Usage::cache_details(read, Some(fresh - fresh / 2)),
             ..Default::default()
         };
@@ -72,12 +72,8 @@ fn session(calls: &[Call]) -> SessionState {
 
 /// A prediction of `input` prompt tokens, of which the model reads `reused` from
 /// its cache.
-fn next(input: u64, output: u64, reused: u64) -> Option<PrefillPrediction> {
-    Some(PrefillPrediction {
-        input,
-        uncached: input - reused,
-        output,
-    })
+fn next(input: u64, output: u64, reused: u64) -> Option<(u64, u64, Option<u64>)> {
+    Some((input, input - reused, Some(output)))
 }
 
 /// One agent moves between two models. `weak` counts one token for every four
@@ -108,7 +104,15 @@ fn a_trajectory_predicts_the_next_call_on_each_model() {
     // bytes longer than the last one.
     let predict = |calls: usize, target: &str, effort| {
         let bytes = (40 + 4 * calls as u64) * K;
-        session(&trajectory[..calls]).predict_prefill(None, &target.into(), bytes, effort)
+        predict(
+            &session(&trajectory[..calls]),
+            None,
+            &target.into(),
+            bytes,
+            effort,
+            &Calibration::default(),
+        )
+        .map(|call| (call.input, call.uncached, call.output))
     };
     let low = Some("low");
 
@@ -135,25 +139,9 @@ fn a_trajectory_predicts_the_next_call_on_each_model() {
     assert_eq!(stay, next(22_000, 500, 20_308));
     // Strong ran once with low effort, so the reply size comes from all its calls.
     assert_eq!(switch, next(44_000, 2_500, 5_351));
-    // A move to strong adds 38,649 − 1,692 = 36,957 uncached tokens, which is 84% of
-    // its 44,000-token prompt.
-    let (weak, strong) = (&"weak".into(), &"strong".into());
-    let compare = |calls: usize, bytes: u64| {
-        session(&trajectory[..calls]).compare_prefill(None, bytes, (weak, low), (strong, low))
-    };
-    let comparison = compare(12, 88 * K).unwrap();
-    assert_eq!(
-        (comparison.current, comparison.destination),
-        (stay.unwrap(), switch.unwrap())
-    );
-    assert_eq!(comparison.overhead, 36_957.0 / 44_000.0);
-    // Either estimate missing: after call 10, strong has returned only once.
-    assert_eq!(compare(10, 80 * K), None);
-    // An empty prompt has no tokens on the destination, so there is no share.
-    assert_eq!(compare(12, 0), None);
     // It ran four times with high effort, so those replies give the size.
     assert_eq!(
-        predict(12, "strong", Some("high")).map(|call| call.output),
+        predict(12, "strong", Some("high")).and_then(|call| call.2),
         Some(2_550)
     );
     assert_eq!(session(&trajectory).last_model(None), Some(&"weak".into()));
@@ -167,7 +155,15 @@ fn only_reported_usage_of_the_same_agent_counts_as_reuse() {
         call("weak", 40, 10, 9, 500),
     ];
     let predict = |calls: &[Call], agent| {
-        session(calls).predict_prefill(agent, &"weak".into(), 40 * K, Some("low"))
+        predict(
+            &session(calls),
+            agent,
+            &"weak".into(),
+            40 * K,
+            Some("low"),
+            &Calibration::default(),
+        )
+        .map(|call| (call.input, call.uncached, call.output))
     };
     assert_eq!(predict(&stays, None), next(10_000, 500, 9_000));
     let with = |extra: Call| [&stays[..], &[extra]].concat();
@@ -208,4 +204,41 @@ fn only_reported_usage_of_the_same_agent_counts_as_reuse() {
         predict(&[&cold[..], &warm[..]].concat(), None),
         next(10_000, 500, 10_000)
     );
+}
+
+#[test]
+fn sizing_window_and_optional_output_are_independent_of_reuse() {
+    let calls = [
+        call("weak", 40, 10, 0, 500),
+        call("weak", 40, 10, 9, 500),
+        Call {
+            output: None,
+            ..call("weak", 40, 20, 18, 0)
+        },
+        Call {
+            output: None,
+            ..call("weak", 40, 20, 18, 0)
+        },
+    ];
+    let calibration = Calibration {
+        size: super::SampleWindow {
+            minimum: 2,
+            recent: 2,
+        },
+        ..Calibration::default()
+    };
+    let predicted = predict(
+        &session(&calls[1..]),
+        None,
+        &"weak".into(),
+        40 * K,
+        None,
+        &calibration,
+    )
+    .unwrap();
+    assert_eq!(
+        (predicted.input, predicted.uncached, predicted.output),
+        (20_000, 2_000, None)
+    );
+    assert_eq!((predicted.size_samples, predicted.reuse_samples), (2, 2));
 }
