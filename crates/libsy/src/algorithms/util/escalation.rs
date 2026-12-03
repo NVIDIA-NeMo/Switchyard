@@ -18,7 +18,7 @@ use super::llm_judge::{
 };
 use super::transcript::{collect_text, message_text};
 use crate::core::algorithm::Driver;
-use crate::core::classifier::{Classification, Commitment, Score};
+use crate::core::classifier::{Classification, Score};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
 use switchyard_protocol::Request;
@@ -247,13 +247,13 @@ impl JudgePolicy for EscalationPolicy {
                 target: driver.first_model_for(&Category::Capable)?.clone(),
                 confidence: 1.0,
                 category: Some(Category::Capable),
-                commitment: Commitment::Chosen,
+                forced: false,
             }])),
             Some(_) => Ok(Classification::Scores(vec![Score {
                 target: driver.first_model_for(&Category::Efficient)?.clone(),
                 confidence: 1.0,
                 category: Some(Category::Efficient),
-                commitment: Commitment::Chosen,
+                forced: false,
             }])),
             None => Ok(Classification::Ambiguous(Vec::new())),
         }

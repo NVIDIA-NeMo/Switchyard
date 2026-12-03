@@ -19,7 +19,7 @@ pub(crate) mod transcript;
 
 use switchyard_protocol::ModelId;
 
-use crate::core::classifier::{Classification, Commitment, Score};
+use crate::core::classifier::{Classification, Score};
 
 /// A single full-confidence recommendation.
 pub(crate) fn decisive(target: &ModelId) -> Classification {
@@ -27,7 +27,7 @@ pub(crate) fn decisive(target: &ModelId) -> Classification {
         target: target.clone(),
         confidence: 1.0,
         category: None,
-        commitment: Commitment::Chosen,
+        forced: false,
     }])
 }
 

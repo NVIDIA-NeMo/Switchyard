@@ -25,7 +25,7 @@ use super::affinity::has_new_user_turn;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::Result;
 use crate::core::algorithm::Driver;
-use crate::core::classifier::{Classification, Classifier, Commitment, Score};
+use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::{State, StateValue};
 use crate::observability::meter;
@@ -761,7 +761,7 @@ impl Classifier for StageClassifier {
                         category: Some(category),
                         // A hold keeps the tier that an earlier pick started, so a
                         // post-processor must not change it.
-                        commitment: Commitment::Forced,
+                        forced: true,
                     }]),
                     None,
                 ));
@@ -838,11 +838,7 @@ impl Classifier for StageClassifier {
                         // A recovery override must reach the capable tier. A post-processor
                         // may change a scored pick, for example to keep the agent on the
                         // model that has its conversation cached.
-                        commitment: if source == DecisionSource::Override {
-                            Commitment::Forced
-                        } else {
-                            Commitment::Chosen
-                        },
+                        forced: source == DecisionSource::Override,
                     }]),
                     None,
                 ))
@@ -1246,7 +1242,7 @@ mod tests {
                 // An override is maximally certain, not `score.abs() == 0.0`.
                 assert_eq!(scores[0].confidence, 1.0);
                 // A post-processor must not undo a recovery override.
-                assert_eq!(scores[0].commitment, Commitment::Forced);
+                assert!(scores[0].forced);
             }
             _ => panic!("expected a definite classification"),
         }
@@ -1272,7 +1268,7 @@ mod tests {
             // current model.
             Classification::Scores(scores) => {
                 assert_eq!(scores[0].target, "weak");
-                assert_eq!(scores[0].commitment, Commitment::Chosen);
+                assert!(!scores[0].forced);
             }
             _ => panic!("expected a definite classification"),
         }
@@ -1410,7 +1406,7 @@ mod tests {
                 assert_eq!(winner.target, target);
                 assert_eq!(winner.category, Some(category.clone()));
                 assert_eq!(winner.confidence, 1.0);
-                assert_eq!(winner.commitment, Commitment::Forced);
+                assert!(winner.forced);
                 assert_eq!(
                     request.llm_request, original,
                     "held turns must not add handoff notes"

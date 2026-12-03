@@ -2761,8 +2761,8 @@ capable_hold_turns = 0
     };
     // Here Editor keeps the agent for two requests at a time, and Planner answers
     // one crash between them. After Planner's second return the check can predict
-    // both calls. The default pick then goes to Editor once more, which is a
-    // return, and the next default pick would keep the agent on Editor.
+    // both calls. The final default pick stays on Editor even though returning
+    // to Planner would save prefill.
     let clean = (CLEAN, true, EDITOR);
     let crash = (CRASH, false, PLANNER);
     let defaults = vec![
@@ -2775,7 +2775,7 @@ capable_hold_turns = 0
         clean,
         crash,
         clean,
-        (CLEAN, true, PLANNER),
+        clean,
     ];
     let conversations = [
         // Without `cache_aware`, each write goes back to Editor.
@@ -2784,8 +2784,7 @@ capable_hold_turns = 0
         ("on", "held", writes(vec![(WRITE, true, PLANNER); 2])),
         // A composite route passes the history to its Stage profile.
         ("both", "composite", writes(vec![(WRITE, true, PLANNER); 2])),
-        // The last default pick moves the agent to Planner, which saves 20%.
-        ("on", "moved", defaults),
+        ("on", "default-stay", defaults),
     ];
     // The long task text makes every prompt almost the same size in bytes.
     let task = format!("fix the build {}", "x".repeat(20_000));
@@ -2815,12 +2814,11 @@ capable_hold_turns = 0
     // Every test in this process adds to these counts, so this test reads only its own models.
     let response = send(&app, "GET", "/metrics", None).await?;
     let metrics = response.text()?;
-    let decisions = |decision| {
-        let labels = [("decision", decision), ("target_name", PLANNER)];
-        metric_value(metrics, "switchyard_cache_aware_decisions_total", &labels)
-    };
-    assert_eq!(decisions("cache_stay"), Some(4.0));
-    assert_eq!(decisions("cache_switch"), Some(1.0));
+    let labels = [("decision", "cache_stay"), ("target_name", PLANNER)];
+    assert_eq!(
+        metric_value(metrics, "switchyard_cache_aware_decisions_total", &labels),
+        Some(4.0)
+    );
     Ok(())
 }
 

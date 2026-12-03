@@ -9,7 +9,7 @@ pub use core::algorithm::{
     Algorithm, AnswerSummary, Call, CallDecision, CallModel, Driver, RoutingOutcome, RuntimeModels,
     Step, StepStream, drive,
 };
-pub use core::classifier::{Classification, Classifier, Commitment, Score};
+pub use core::classifier::{Classification, Classifier, Score};
 pub use core::processor::{Event, Processor};
 pub use core::state::{State, StateValue};
 pub use switchyard_observability::{JudgeDecision, OutcomeMetadata};

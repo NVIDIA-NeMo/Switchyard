@@ -51,12 +51,8 @@ pub trait Processor: Send + Sync {
 /// Checks the classifier cascade's pick and may replace it, before the processors
 /// see the decision.
 ///
-/// Every routing algorithm gives a post-processor its pick in the same form: a
-/// [`Score`] whose [`commitment`](Score::commitment) says why the classifier picked
-/// the target. A post-processor runs only when the deciding classifier has not
-/// already served the response, and it may replace the target and category of a
-/// pick that is not forced. The processors then receive the final pick in
-/// [`Event::Decision`].
+/// The cascade calls post-processors for unserved, discretionary picks.
+/// The processors then receive the final pick in [`Event::Decision`].
 pub(crate) trait PostProcessor: Send + Sync {
     /// Checks `pick` for `request`, and may replace it.
     fn process(

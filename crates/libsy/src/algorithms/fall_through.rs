@@ -269,9 +269,7 @@ impl FallThrough {
             });
         };
 
-        // 3. Unless the deciding classifier already served the response, post-processors
-        //    check the pick and may replace it. A served response came from the picked
-        //    model, so a new target could not change it.
+        // 3. Post-processors may revise an unserved, discretionary pick.
         //    The deciding classifier may have left a note for the model it picked, such
         //    as Stage's escalation note. The route appends the note only when that model
         //    is still the final pick, so a replaced pick does not send the note to a
@@ -279,8 +277,10 @@ impl FallThrough {
         //    keeps it from reaching a later turn.
         let note = state.pick_note.take();
         if served.is_none() {
-            for post_processor in &self.post_processors {
-                post_processor.process(state, request, driver, &mut score)?;
+            if !score.forced {
+                for post_processor in &self.post_processors {
+                    post_processor.process(state, request, driver, &mut score)?;
+                }
             }
             if let Some((target, note)) = note
                 && target == score.target
@@ -396,10 +396,10 @@ impl Algorithm for FallThrough {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Classification;
     use crate::algorithms::llm_class::DefaultCategoryClassifier;
     use crate::algorithms::util::prompts;
     use crate::core::testing::{Serve, category_models, echo, reply, test_drive_with_models};
-    use crate::{Classification, Commitment};
     use switchyard_protocol::{LlmRequest, Message, Metadata, Role, completion_text, text_request};
 
     #[derive(Debug, thiserror::Error)]
@@ -449,7 +449,7 @@ mod tests {
                             confidence: s.confidence,
                             target: s.target.clone(),
                             category: None,
-                            commitment: Commitment::Chosen,
+                            forced: false,
                         })
                         .collect(),
                 ),
@@ -463,7 +463,7 @@ mod tests {
             confidence,
             target: ModelId::from(target),
             category: None,
-            commitment: Commitment::Chosen,
+            forced: false,
         }
     }
 

@@ -242,11 +242,10 @@ model has to process again. When Stage moves an agent to the other model, that
 model often holds little of the conversation, so the move makes it process most
 of a long prompt again.
 
-Set `cache_aware = true` on a Stage route to check for that. Without the key,
-Stage routes as before. The check is not part of Stage's scoring. It runs after
-Stage's signals, judge and picker default have picked a model, and before the
-route binds the pick. It reads the session's routing history, which records the
-target that served every completed call with the call's agent ID and turn ID.
+Set `cache_aware = true` on a Stage route to check proposed switches. The
+check runs after Stage picks a model and before the route binds the pick. It
+reads the session's routing history, which records the target that served every
+completed call with the call's agent ID and turn ID.
 The agent's latest call names the model that serves the agent now. The check
 compares the prefill of the agent's next call on that model with the prefill on a
 destination:
@@ -259,8 +258,7 @@ overhead = (uncached(destination) − uncached(current)) / input(destination)
 |---|---|---|
 | A hard recovery override or a hold | None | The pick stands. |
 | Moves the agent to another model | The pick | The agent stays when the overhead is more than 10%. The check reports `cache_stay`. |
-| Keeps the agent, and the pick is the picker's default | The other tier | The agent moves when the overhead is less than -10%, which means that the move saves that much. The check reports `cache_switch`. |
-| Keeps the agent for another reason, such as a score or a judge's verdict | None | The pick stands. |
+| Keeps the agent on its current target | None | The pick stands. |
 
 At exactly 10% the pick stands. The share scales with the size of the request, so
 the route sets no threshold. For example, the next prompt has 100,000 tokens on
@@ -292,10 +290,9 @@ three completed calls of the model with a recorded prompt size and an output
 count, two earlier stays on the current model, and two earlier returns to the
 destination. So the first moves to a model always go through.
 
-The check adds both predictions, the overhead and its decision (`keep_pick`,
-`cache_stay` or `cache_switch`) to the decision's evidence under `cache`. It logs
-them as `cache-aware check`: at info level when the check changes the pick, and
-at debug level when it does not. `/metrics` counts the changed picks in
+The check records both predictions, the overhead and its decision (`keep_pick`
+or `cache_stay`) under `cache` in the decision evidence. A veto logs
+`cache-aware check` at info level. An allowed switch logs it at debug level. `/metrics` counts the changed picks in
 `switchyard_cache_aware_decisions_total`, by `decision` and by the `target_name`
 that the agent went to. Stage's own `decision_source` counts Stage's pick before
 the check.
@@ -341,7 +338,7 @@ required columns.
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
-| `cache_aware` | `false` | Checks each pick that is not a hard override or a hold against the prefill of the agent's next call. See [Cache-aware switches](#cache-aware-switches). |
+| `cache_aware` | `false` | Checks proposed switches against the prefill of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |

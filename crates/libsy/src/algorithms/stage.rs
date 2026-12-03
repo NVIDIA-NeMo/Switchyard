@@ -27,7 +27,7 @@ use super::util::stage::{
 };
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
 use crate::core::algorithm::{Algorithm, Driver};
-use crate::core::classifier::{Classification, Classifier, Commitment, Score};
+use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
@@ -132,7 +132,7 @@ impl Classifier for FallOpen {
                 target,
                 confidence: 0.0,
                 category: Some(category),
-                commitment: Commitment::Fallback,
+                forced: false,
             }]),
             None,
         ))
@@ -393,7 +393,7 @@ mod tests {
                     target: ModelId::from(self.0),
                     confidence: 1.0,
                     category: None,
-                    commitment: Commitment::Chosen,
+                    forced: false,
                 }]),
                 None,
             ))
@@ -529,12 +529,9 @@ mod tests {
             // The default pick, weak, would move the agent off strong and add 85% of
             // the prompt as prefill, so the agent stays.
             (None, history("strong", 19_000, "weak", 2_000), "strong"),
-            // The default pick keeps the agent on weak. A move to strong saves 2,001
-            // of 20,000 tokens, so the agent moves.
-            (None, history("weak", 16_999, "strong", 19_000), "strong"),
-            // A move that saves exactly a tenth leaves the default pick alone.
-            (None, history("weak", 17_000, "strong", 19_000), "weak"),
-            // A judge's pick of weak is not a default, so it stands whatever a move saves.
+            // A default pick that stays on weak stands even when a move would save prefill.
+            (None, history("weak", 16_999, "strong", 19_000), "weak"),
+            // A judge's pick that stays on weak also stands.
             (Some(1.0), history("weak", 2_000, "strong", 19_000), "weak"),
             // A judge's pick of strong would move the agent off weak and add 85%, so
             // the agent stays.
@@ -576,7 +573,7 @@ mod tests {
         Ok(())
     }
 
-    /// Replaces every pick with `weak`, whatever its commitment. It stands in for a
+    /// Replaces every pick it receives with `weak`. It stands in for a
     /// post-processor that keeps the agent on the model that has its conversation
     /// cached.
     struct KeepsWeak;
@@ -606,6 +603,7 @@ mod tests {
         );
         for kept in [false, true] {
             let mut config = config();
+            config.confidence_threshold = 0.4;
             config.handoff_notes = Some(HandoffNoteConfig::new("escalated", None, false));
             let mut route = build_stage_route(config, false)?;
             if kept {
@@ -613,7 +611,18 @@ mod tests {
             }
             let mut state = State::default();
             let mut request = turn_request(true);
+            // A scored failure can be reconsidered. The critical failure in
+            // turn_request(true) would trigger a forced override.
+            let switchyard_protocol::ContentBlock::ToolResult(result) =
+                &mut request.llm_request.messages[2].content[0]
+            else {
+                panic!("expected a tool result");
+            };
+            result.content = vec![switchyard_protocol::ContentBlock::Text {
+                text: "command failed with exit code 1".into(),
+            }];
             let (pick, _) = route.route(&mut state, &driver, &mut request).await?;
+            assert!(!pick.forced);
             assert_eq!(pick.target.as_str(), if kept { "weak" } else { "strong" });
             let last = request.llm_request.messages.last();
             let noted = last.and_then(|message| message.text_content("|"));
@@ -623,6 +632,13 @@ mod tests {
                 !kept,
                 "kept {kept}"
             );
+            if !kept {
+                route = route.with_post_processor(Arc::new(KeepsWeak));
+                let mut held_request = turn_request(false);
+                let (held, _) = route.route(&mut state, &driver, &mut held_request).await?;
+                assert!(held.forced);
+                assert_eq!(held.target.as_str(), "strong");
+            }
         }
         Ok(())
     }

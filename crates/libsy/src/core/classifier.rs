@@ -18,24 +18,9 @@ pub struct Score {
     /// that category is what the turn falls through on failure. A decision made without
     /// a category leaves this `None`.
     pub category: Option<Category>,
-    /// Why the classifier picked `target`. A post-processor reads it to decide
-    /// whether it may change the pick.
-    pub commitment: Commitment,
-}
-
-/// Why a classifier picked its target. A post-processor runs after the classifier
-/// cascade and reads this to decide whether it may change the pick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Commitment {
-    /// A rule forced the pick, such as a recovery override, a hold, or the model
-    /// that an earlier turn assigned to the agent. Post-processors must not change it.
-    Forced,
-    /// The classifier chose the pick from evidence, such as a score or a judge's
-    /// verdict.
-    Chosen,
-    /// No classifier had evidence for a target, so the pick is a default, such as
-    /// the picker's default tier or a route's default category.
-    Fallback,
+    /// Whether a routing rule requires this target, such as an active hold or
+    /// a recovery override.
+    pub forced: bool,
 }
 
 /// A classifier's verdict for a request: a set of target [`Score`]s, flagged by how
@@ -131,7 +116,7 @@ mod tests {
             target: ModelId::from(target),
             confidence,
             category: None,
-            commitment: Commitment::Chosen,
+            forced: false,
         }
     }
 
@@ -224,7 +209,7 @@ mod tests {
                     target,
                     confidence: 1.0,
                     category: None,
-                    commitment: Commitment::Chosen,
+                    forced: false,
                 }]),
                 None,
             ))
@@ -270,7 +255,7 @@ mod tests {
                     target: ModelId::from("rewritten"),
                     confidence: 1.0,
                     category: None,
-                    commitment: Commitment::Chosen,
+                    forced: false,
                 }]),
                 None,
             ))

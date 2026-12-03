@@ -29,7 +29,7 @@ use super::util::llm_judge::{
 };
 use super::util::target_selector::TargetSelectorPolicy;
 use crate::core::algorithm::{Algorithm, Driver};
-use crate::core::classifier::{Classification, Classifier, Commitment, Score};
+use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
 use switchyard_protocol::{Request, Response};
@@ -338,7 +338,7 @@ impl JudgePolicy for TaskClassifierPolicy {
             target,
             confidence: 1.0,
             category: Some(category),
-            commitment: Commitment::Chosen,
+            forced: false,
         }]))
     }
 }
@@ -735,7 +735,7 @@ impl Classifier for DefaultCategoryClassifier {
                 category: Some(self.0.clone()),
                 // Every classifier before this one abstained, so the pick is only the
                 // default category, and a post-processor may replace it.
-                commitment: Commitment::Fallback,
+                forced: false,
             }]),
             None,
         ))
