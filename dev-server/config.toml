@@ -48,7 +48,9 @@ decision_client = "decisions"
 [routes.auto]
 id = "switchyard/auto"
 type = "composite"
+context_window = 1048576
 vision = true
+reasoning_levels = ["none", "low", "high", "max"]
 
 [routes.auto.stage]
 capable_target = "kimipro"
@@ -59,12 +61,14 @@ capable_first_threshold = 0.2
 [routes.auto.classifier]
 target = "classifier"
 classify_trigger = "user_turn"
-fail_open = false
+fail_open = true
 
 [routes.auto-openai]
 id = "switchyard/auto-openai"
 type = "composite"
+context_window = 1050000
 vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 
 [routes.auto-openai.stage]
 capable_target = "astra"
@@ -75,7 +79,7 @@ capable_first_threshold = 0.2
 [routes.auto-openai.classifier]
 target = "classifier"
 classify_trigger = "user_turn"
-fail_open = false
+fail_open = true
 
 # The algos
 
@@ -83,48 +87,65 @@ fail_open = false
 id = "switchyard/random"
 type = "random"
 targets = ["astra", "luna", "glm", "glm-flash", "kimipro", "ds1017"]
+context_window = 1048576
 vision = true
+# This are the only levels all models in the list have
+reasoning_levels = ["low", "high", "max"]
 
 [routes.passthrough-ds1017]
 id = "switchyard/passthrough-ds1017"
 type = "passthrough"
 target = "ds1017"
+context_window = 1048576
 vision = true
+reasoning_levels = ["none", "low", "high", "max"]
 
 [routes.passthrough-kimi]
 id = "switchyard/passthrough-kimi"
 type = "passthrough"
 target = "kimipro"
+context_window = 1048576
 vision = true
+reasoning_levels = ["none", "low", "high", "max"]
 
 [routes.passthrough-luna]
 id = "switchyard/passthrough-luna"
 type = "passthrough"
 target = "luna"
+context_window = 1050000
 vision = true
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 
 [routes.passthrough-astra]
 id = "switchyard/passthrough-astra"
 type = "passthrough"
 target = "astra"
+context_window = 1050000
 vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 
 [routes.passthrough-glm]
 id = "switchyard/passthrough-glm"
 type = "passthrough"
 target = "glm"
+context_window = 1048576
 vision = true
+reasoning_levels = ["low", "high", "max"]
 
 [routes.passthrough-glm-flash]
 id = "switchyard/passthrough-glm-flash"
 type = "passthrough"
 target = "glm-flash"
+context_window = 1048576
 vision = true
+reasoning_levels = ["low", "high", "max"]
 
 [routes.noop]
 id = "switchyard/noop"
 type = "noop"
 vision = false
+tool_calling = false
+reasoning_levels = []
 
 # Stage
 
@@ -136,7 +157,9 @@ efficient_target = "ds1017"
 picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 3
+context_window = 1048576
 vision = true
+reasoning_levels = ["none", "low", "high", "max"]
 
 [routes.stage.handoff_notes]
 escalation_note = "[router-guidance] A weaker model was handling this task and showed signs of stalling, looping, or repeated errors on the preceding steps, so control was escalated to you, a stronger model. Re-examine the current state directly and do not simply repeat the previous approach."
@@ -154,6 +177,8 @@ weak_target = "ds1017"
 base_threshold = 0.5
 classify_trigger = "new_session"
 message_hash_fallback = true
+context_window = 1048576
+reasoning_levels = ["none", "low", "high", "max"]
 
 # Advisor
 
@@ -165,6 +190,8 @@ advisor_target = "kimipro"
 max_reviews = 3
 gate_stall_turns = 30
 gate_min_tool_results = 3
+context_window = 1048576
+reasoning_levels = ["none", "low", "high", "max"]
 
 # Codex "Approve for me" reviews
 
@@ -178,4 +205,6 @@ gate_min_tool_results = 3
 id = "codex-auto-review"
 type = "passthrough"
 target = "ds1017"
+context_window = 1048576
+reasoning_levels = ["none", "low", "high", "max"]
 

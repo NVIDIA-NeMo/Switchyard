@@ -1253,13 +1253,27 @@ fn resolve_route(
             "invalid_request_error",
         ));
     }
-    if let Some(capability) =
-        capabilities::unsupported_capability(route.capabilities(), &llm_request, &body)
+    if let Err(message) =
+        capabilities::validate_reasoning_effort(route.capabilities(), &llm_request)
     {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            "invalid_request_error",
+        ));
+    }
+    if let Some(capability) =
+        capabilities::unsupported_capability(route.capabilities(), &llm_request, &body)
+    {
+        let declaration = match capability {
+            "reasoning" => "reasoning_levels = []".to_string(),
+            capability => format!("{capability} = false"),
+        };
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
             format!(
-                "route {requested_model} declares {capability} = false; remove the unsupported input or select another route"
+                "route {requested_model} declares {declaration}; remove the unsupported input or select another route"
             ),
             "invalid_request_error",
             "unsupported_capability",
@@ -1864,7 +1878,7 @@ fn model_list_payload<'a>(
     let last_id = model_ids.last().copied();
     json!({
         "object": "list",
-        "data": entries.iter().map(|(model, caps)| model_entry_json(model, *caps)).collect::<Vec<_>>(),
+        "data": entries.iter().map(|(model, caps)| model_entry_json(model, caps)).collect::<Vec<_>>(),
         // Codex requires this key; an empty list preserves its own catalog and instructions.
         "models": [],
         "first_id": first_id,
@@ -1875,20 +1889,37 @@ fn model_list_payload<'a>(
     })
 }
 
-fn model_entry_json(model: &str, capabilities: ModelCapabilities) -> Value {
+fn model_entry_json(model: &str, capabilities: &ModelCapabilities) -> Value {
     let has_vision = capabilities.vision.unwrap_or(false);
     let input_modalities: &[&'static str] = if has_vision {
         &["text", "image", "video"]
     } else {
         &["text"]
     };
+    let mut supported_parameters = vec![];
+    if capabilities.tool_calling {
+        supported_parameters.push("tools");
+    }
+    if let Some(rl) = capabilities.reasoning_levels.as_ref()
+        && !rl.is_empty()
+    {
+        supported_parameters.push("reasoning");
+    }
+    // TODO: supported_parameters usually has all this too:
+    // tool_choice, structured_outputs, response_format, include_reasoning, temperature, top_p, top_k, min_p, seed, stop, logprobs, and frequency_penalty
     json!({
+        // The model ID
         "id": model,
+        "canonical_slug": model,
+
+        // Ideally this would be free-text later
+        "name": model,
+        "display_name": model,
+
         "object": "model",
         "type": "model",
         "created": 0,
         "owned_by": "switchyard",
-        "display_name": model,
         // OpenAI-compatible clients read the context window from this field.
         "context_length": capabilities.context_window,
         "architecture": {
@@ -1896,6 +1927,8 @@ fn model_entry_json(model: &str, capabilities: ModelCapabilities) -> Value {
             "output_modalities": ["text"]
         },
         "supports_vision": has_vision,
+        "supported_reasoning_efforts": capabilities.reasoning_levels,
+        "supported_parameters": supported_parameters,
         "capabilities": {
             "streaming": true,
             "tool_calling": capabilities.tool_calling,

@@ -2710,7 +2710,7 @@ capable_hold_turns = 0
 recent_turn_window = 3
 context_window = 131072
 tool_calling = true
-reasoning = true
+reasoning_levels = ["low", "medium", "high"]
 "#,
         upstream.base_url.trim_end_matches("/v1")
     ))?);
@@ -4649,8 +4649,8 @@ base_url = "{base_url}"
 [targets]
 shared = {{ id = "model/efficient", llm_client = "upstream" }}
 [routes]
-restricted = {{ id = "restricted", type = "passthrough", target = "shared", vision = false, reasoning = false, tool_calling = false }}
-enabled = {{ id = "enabled", type = "passthrough", target = "shared", vision = true, reasoning = true, tool_calling = true }}
+restricted = {{ id = "restricted", type = "passthrough", target = "shared", vision = false, reasoning_levels = [], tool_calling = false }}
+enabled = {{ id = "enabled", type = "passthrough", target = "shared", vision = true, reasoning_levels = ["low", "medium", "high"], tool_calling = true }}
 undeclared = {{ id = "undeclared", type = "passthrough", target = "shared" }}
 "#,
     ))?))
@@ -4738,11 +4738,15 @@ async fn disabled_route_capabilities_reject_requests_before_calling_upstream() -
         } else {
             assert_eq!(error["error"]["code"], "unsupported_capability");
         }
+        let declaration = match capability {
+            "reasoning" => "reasoning_levels = []".to_string(),
+            capability => format!("{capability} = false"),
+        };
         assert!(
             error["error"]["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains(&format!("{capability} = false"))
+                .contains(&declaration)
         );
     }
     assert!(upstream.calls.lock().await.is_empty());
@@ -4809,6 +4813,119 @@ async fn disabled_route_capabilities_reject_requests_before_calling_upstream() -
                 .any(|message| message["content"][0]["type"] == "image_url")
         }));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reasoning_levels_are_advertised_and_validated() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = capability_app(&upstream.base_url, "openai_chat")?;
+
+    let models = send(&app, "GET", "/v1/models", None).await?.json()?;
+    let entry = |id: &str| -> &Value {
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        entry("enabled")["supported_reasoning_efforts"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(
+        entry("restricted")["supported_reasoning_efforts"],
+        json!([])
+    );
+    assert_eq!(
+        entry("undeclared")["supported_reasoning_efforts"],
+        json!(null)
+    );
+
+    // An effort outside the declared levels returns HTTP 400.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello",
+            "reasoning": {"effort": "max"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let error = response.json()?;
+    assert_eq!(
+        error["error"]["message"],
+        "reasoning effort must be one of: low, medium, high"
+    );
+
+    // An effort on a route with an empty list returns the `unsupported_capability` error code.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "restricted",
+            "input": "hello",
+            "reasoning": {"effort": "high"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let error = response.json()?;
+    assert_eq!(error["error"]["code"], "unsupported_capability");
+    assert_eq!(
+        error["error"]["message"],
+        "route restricted declares reasoning_levels = []; remove the unsupported input or select another route"
+    );
+    assert!(upstream.calls.lock().await.is_empty());
+
+    // A declared effort, an omitted effort, and any effort on an undeclared route are forwarded.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello",
+            "reasoning": {"effort": "medium"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello"
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "undeclared",
+            "input": "hello",
+            "reasoning": {"effort": "xhigh"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let calls = upstream.calls.lock().await;
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["reasoning_effort"], "medium");
+    assert!(calls[1].get("reasoning_effort").is_none());
+    assert_eq!(calls[2]["reasoning_effort"], "xhigh");
     Ok(())
 }
 

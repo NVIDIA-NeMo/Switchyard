@@ -5384,3 +5384,31 @@ fn video_survives_judge_rebuild_and_cross_format_translation() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn openai_chat_decodes_nested_reasoning_effort_fallback() -> TestResult {
+    let nested = json!({
+        "model": "route",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning": {"effort": "high"}
+    });
+    let request = decode_request(WireFormat::OpenAiChat, &nested)?;
+    assert_eq!(request.reasoning.effort.as_deref(), Some("high"));
+
+    let responses = encode_request(&request, WireFormat::OpenAiResponses)?;
+    assert_eq!(responses["reasoning"]["effort"], "high");
+
+    let anthropic = encode_request(&request, WireFormat::AnthropicMessages)?;
+    assert_eq!(anthropic["output_config"]["effort"], "high");
+
+    // Top-level `reasoning_effort` takes precedence when both are present.
+    let both = json!({
+        "model": "route",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "low",
+        "reasoning": {"effort": "high"}
+    });
+    let request = decode_request(WireFormat::OpenAiChat, &both)?;
+    assert_eq!(request.reasoning.effort.as_deref(), Some("low"));
+    Ok(())
+}
