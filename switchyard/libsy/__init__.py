@@ -21,7 +21,6 @@ from switchyard_rust.libsy import (
     RoutingOutcome,
     Step,
     TaskClassifierConfig,
-    decision_categories,
 )
 
 from . import algorithms as algorithms
@@ -45,5 +44,4 @@ __all__ = [
     "Step",
     "TaskClassifierConfig",
     "algorithms",
-    "decision_categories",
 ]

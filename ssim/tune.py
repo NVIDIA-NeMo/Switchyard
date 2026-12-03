@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from switchyard.libsy import decision_categories
 from switchyard.runner import Runner
 
 from .dataset import Task
@@ -117,8 +116,8 @@ def load_route(path: Path, model: str | None) -> tuple[Runner, str, dict[str, st
 
 
 def selections(scores: list[float], cutoff: float, targets: dict[str, str]) -> list[str]:
-    """Apply Switchyard's native cutoff rule without provider calls."""
-    return [targets[category] for category in decision_categories(scores, cutoff=cutoff)]
+    """Apply the capability cutoff to validated scores without provider calls."""
+    return [targets["capable" if score > cutoff else "efficient"] for score in scores]
 
 
 def score_candidate(

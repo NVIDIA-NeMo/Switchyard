@@ -14,7 +14,6 @@ import pytest
 from ssim import tune as tuning
 from ssim.__main__ import main
 from ssim.dataset import Record, pair_baselines
-from switchyard.libsy import decision_categories
 from switchyard.runner import Runner
 from tests.test_ssim import deployment
 from tests.test_ssim import judge as judge
@@ -95,15 +94,8 @@ def test_native_cutoff_parity(decision_route):
             outcome = runner.decide(
                 {"messages": [{"role": "user", "content": [{"type": "text", "text": instruction}]}]}
             )
-            expected = decision_categories([score], cutoff=cutoff)[0]
-            assert outcome.selected_model_ids[0] == TARGETS[expected]
+            assert outcome.selected_model_ids[0] == tuning.selections([score], cutoff, TARGETS)[0]
     assert len(calls) == 9
-    assert decision_categories([0, 0.5, 1], cutoff=0.5) == ["efficient", "efficient", "capable"]
-    assert decision_categories([0.6]) == ["efficient"]
-    with pytest.raises(ValueError):
-        decision_categories([float("nan")])
-    with pytest.raises(ValueError):
-        decision_categories([0.5], cutoff=2)
 
 
 @pytest.mark.parametrize("status", ["selected", "infeasible", "heldout_target_miss", "incomplete"])

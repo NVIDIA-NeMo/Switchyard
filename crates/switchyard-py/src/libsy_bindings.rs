@@ -1328,27 +1328,6 @@ fn stage_router_algorithm(
     })
 }
 
-/// Apply the native decision cutoff to cached probabilities.
-#[pyfunction]
-#[pyo3(signature = (scores, *, cutoff=None))]
-fn decision_categories(scores: Vec<f64>, cutoff: Option<f64>) -> PyResult<Vec<String>> {
-    if cutoff.is_some_and(|value| !(0.0..=1.0).contains(&value))
-        || scores.iter().any(|value| !(0.0..=1.0).contains(value))
-    {
-        return Err(PyValueError::new_err(
-            "scores and cutoff must be between 0 and 1",
-        ));
-    }
-    let config = DecisionJudgeConfig {
-        cutoff,
-        ..Default::default()
-    };
-    Ok(scores
-        .iter()
-        .map(|score| config.category(*score).as_str().to_owned())
-        .collect())
-}
-
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let libsy_module = PyModule::new(module.py(), "libsy")?;
     libsy_module.add_class::<PyAlgorithm>()?;
@@ -1369,7 +1348,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     libsy_module.add_class::<PyStep>()?;
     libsy_module.add_class::<PyTaskClassifierConfig>()?;
     libsy_module.add_function(wrap_pyfunction!(noop_algorithm, &libsy_module)?)?;
-    libsy_module.add_function(wrap_pyfunction!(decision_categories, &libsy_module)?)?;
     libsy_module.add_function(wrap_pyfunction!(random_algorithm, &libsy_module)?)?;
     libsy_module.add_function(wrap_pyfunction!(llm_classifier_algorithm, &libsy_module)?)?;
     libsy_module.add_function(wrap_pyfunction!(

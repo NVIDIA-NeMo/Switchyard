@@ -127,15 +127,6 @@ impl Default for DecisionJudgeConfig {
 }
 
 impl DecisionJudgeConfig {
-    /// Apply the cutoff to a validated choice probability.
-    pub fn category(&self, probability: f64) -> Category {
-        if probability > self.cutoff.unwrap_or(DEFAULT_CUTOFF) {
-            Category::Capable
-        } else {
-            Category::Efficient
-        }
-    }
-
     pub(super) fn validate(&self) -> Result<()> {
         if let Some(cutoff) = self.cutoff
             && !(0.0..=1.0).contains(&cutoff)
@@ -263,11 +254,10 @@ impl Classifier for DecisionClassifier {
             Err(error) => return Err(error),
         };
         let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);
-        let category = self.config.category(score);
-        let target = if category == Category::Capable {
-            capable
+        let (target, category) = if score > cutoff {
+            (capable, Category::Capable)
         } else {
-            efficient
+            (efficient, Category::Efficient)
         };
         let evidence = json!({
             "source": "decision_classifier",
