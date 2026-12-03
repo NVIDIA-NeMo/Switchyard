@@ -207,9 +207,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --locked --group tune
+      - run: uv sync --locked
       - name: pytest
-        run: uv run --group tune pytest tests/ -v -m "not integration"
+        run: uv run pytest tests/ -v -m "not integration"
 
   litellm:
     name: LiteLLM tests (no live providers)

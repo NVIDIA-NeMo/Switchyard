@@ -37,7 +37,6 @@ dependencies = []
 # is installed automatically) or `uv sync --group dev` to be explicit.
 # With pip >= 25.1, use `pip install --group dev .` from a checkout.
 [dependency-groups]
-tune = ["optuna>=4.5,<6", "tomli>=2.0,<3.0 ; python_version < '3.11'"]
 dev = [
     "maturin>=1.9,<2.0",
     "pytest>=9.0.3,<10.0",

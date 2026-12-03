@@ -98,6 +98,8 @@ def judge():
             if self.path.endswith("/decisions"):
                 choice = "capable" if "HARD_TASK" in json.dumps(request) else "efficient"
                 score = 0.5 if "MID_TASK" in json.dumps(request) else float(choice == "capable")
+                if "LOW_TASK" in json.dumps(request):
+                    score = 0.25
                 payload = {
                     "model": request["model"],
                     "answers": [

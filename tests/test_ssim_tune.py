@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from ssim import tune as tuning
 from ssim.__main__ import main
 from ssim.dataset import Record, pair_baselines
 from switchyard.libsy import decision_categories
@@ -18,7 +19,6 @@ from switchyard.runner import Runner
 from tests.test_ssim import deployment
 from tests.test_ssim import judge as judge
 
-tuning = pytest.importorskip("ssim.tune", exc_type=ModuleNotFoundError)
 TARGETS = {"efficient": "a", "capable": "b"}
 
 
@@ -56,8 +56,8 @@ def test_search_objectives_and_split():
         }
     )
     cases = [
-        ({"minimize": "mean_recorded_cost_usd", "constraints": {"mean_reward": {"min": 1}}}, 0.5),
-        ({"maximize": "mean_reward", "constraints": {"mean_recorded_cost_usd": {"max": 2}}}, 0.5),
+        ({"minimize": "mean_recorded_cost_usd", "constraints": {"mean_reward": {"min": 1}}}, 0.6),
+        ({"maximize": "mean_reward", "constraints": {"mean_recorded_cost_usd": {"max": 2}}}, 0.6),
         ({"minimize": "mean_recorded_cost_usd", "constraints": {"mean_reward": {"min": 2}}}, None),
     ]
     for objectives, expected in cases:
@@ -66,10 +66,16 @@ def test_search_objectives_and_split():
         )
         assert selected == expected
         assert count == 6
-    development, heldout = tuning.split_tasks(tasks, 0)
-    assert tuning.split_tasks(list(reversed(tasks)), 0) == (development, heldout)
-    assert len(development) == 2 and len(heldout) == 1
-    assert {task.task_id for task in development}.isdisjoint(task.task_id for task in heldout)
+    # Replace the original when it costs more or misses the reward target.
+    for original in (0.1, 1.0):
+        selected, _ = tuning.search(
+            tasks, [0.1, 0.5, 0.9], TARGETS, original, tuning.Objective.parse(cases[0][0])
+        )
+        assert selected == 0.5
+    train, heldout = tuning.split_tasks(tasks, 0)
+    assert tuning.split_tasks(list(reversed(tasks)), 0) == (train, heldout)
+    assert len(train) == 2 and len(heldout) == 1
+    assert {task.task_id for task in train}.isdisjoint(task.task_id for task in heldout)
     for invalid in (
         {},
         {"minimize": "accuracy"},
@@ -112,12 +118,15 @@ def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
     )
     a = [Record(str(i), "HARD_TASK", 0, 1) for i in range(5)]
     b = [Record(str(i), "HARD_TASK", 1, 3) for i in range(5)]
-    development, heldout = tuning.split_tasks(pair_baselines({"a": a, "b": b}), 0)
-    i = int(heldout[0].task_id)
+    train, heldout = tuning.split_tasks(pair_baselines({"a": a, "b": b}), 0)
+    i = int(train[0].task_id)
     a[i] = Record(str(i), "MID_TASK", 0, 1)
-    b[i] = Record(str(i), "MID_TASK", int(status != "heldout_target_miss"), 3)
+    b[i] = Record(str(i), "MID_TASK", 1, 3)
+    i = int(heldout[0].task_id)
+    a[i] = Record(str(i), "LOW_TASK", 0, 1)
+    b[i] = Record(str(i), "LOW_TASK", int(status != "heldout_target_miss"), 3)
     if status == "incomplete":
-        i = int(development[0].task_id)
+        i = int(train[0].task_id)
         a[i] = Record(str(i), "FAIL_REQUEST", 0, 1)
         b[i] = Record(str(i), "FAIL_REQUEST", 1, 3)
     objectives = {
@@ -151,6 +160,7 @@ def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
     assert result.stdout, result.stderr
     report = json.loads(result.stdout)
     assert report["status"] == status, result.stderr
+    assert set(report["split"]) == {"train", "heldout"}
     assert result.returncode == int(status != "selected")
     assert report["setting_path"] == ["routes", "classifier", "decision", "cutoff"]
     assert "excludes judge cost" in report["cost_scope"]
@@ -177,15 +187,15 @@ def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
     assert "task_id" not in summary
     assert len(summary.splitlines()) < 15
     if status in ("selected", "heldout_target_miss"):
-        assert "0.6 -> 0 (selected on training)" in summary
-        assert "Training" in summary and "Held-out" in summary
+        assert "0.6 -> 0 (selected on train)" in summary
+        assert "Train" in summary and "Held-out" in summary
         assert ("Missed" in summary) == (status == "heldout_target_miss")
         assert report["selected_cutoff"] == 0
-        assert report["candidate_count"] == 3  # Held-out score 0.5 never enters the grid.
+        assert report["candidate_count"] == 4  # Held-out score 0.25 never enters the grid.
         assert report["original_cutoff"] == 0.6
-        assert "MID_TASK" in json.dumps(calls[-1])
+        assert "LOW_TASK" in json.dumps(calls[-1])
         assert report["heldout"]["original"]["routed"]["mean_reward"] == 0
-        assert report["development"]["selected"]["routed"]["mean_reward"] == 1
+        assert report["train"]["selected"]["routed"]["mean_reward"] == 1
         assert report["heldout"]["selected"]["constraints"]["mean_reward"] == (status == "selected")
     elif status == "incomplete":
         assert "Incomplete evaluation" in summary
@@ -194,7 +204,7 @@ def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
         assert report["errors"]
         assert "private-provider-body" not in result.stdout
     else:
-        assert "No cutoff met the training targets" in summary
+        assert "No cutoff met the train targets" in summary
 
 
 def test_tune_preflight_and_missing_score(decision_route, monkeypatch):

@@ -10,8 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
-import optuna
-
 from switchyard.libsy import decision_categories
 from switchyard.runner import Runner
 
@@ -28,7 +26,6 @@ except ModuleNotFoundError:
 @dataclass(frozen=True)
 class Objective:
     direction: Literal["minimize", "maximize"]
-    metric: str
     constraints: dict[str, float]
 
     @classmethod
@@ -63,7 +60,7 @@ class Objective:
             if name == "mean_recorded_cost_usd" and bound < 0:
                 raise ValueError("cost bounds must be non-negative")
             bounds[name] = float(bound)
-        return cls(direction, metric, bounds)
+        return cls(direction, bounds)
 
     def checks(self, metrics: Mapping[str, float | None]) -> dict[str, bool]:
         """Report whether every requested bound is met."""
@@ -138,36 +135,24 @@ def search(
     original: float,
     objective: Objective,
 ) -> tuple[float | None, int]:
-    """Search development score boundaries and select the best feasible cutoff."""
+    """Search train score boundaries and select the best feasible cutoff."""
     candidates = sorted({0.0, 1.0, original, *scores})
 
-    def evaluate_trial(trial: optuna.Trial) -> float:
-        metrics = score_candidate(tasks, scores, trial.suggest_float("cutoff", 0.0, 1.0), targets)
-        trial.set_user_attr("metrics", metrics)
-        return cast(float, metrics[objective.metric])
-
-    study = optuna.create_study(
-        direction=objective.direction,
-        sampler=optuna.samplers.GridSampler({"cutoff": candidates}, seed=0),
-    )
-    study.optimize(evaluate_trial, n_trials=len(candidates))
-    feasible = [
-        trial
-        for trial in study.trials
-        if all(objective.checks(trial.user_attrs["metrics"]).values())
-    ]
-    if not feasible:
-        return None, len(candidates)
-
-    def rank(trial: optuna.trial.FrozenTrial) -> tuple[float, float, float]:
-        metrics = trial.user_attrs["metrics"]
-        cost, reward = metrics["mean_recorded_cost_usd"], metrics["mean_reward"]
+    selected = None
+    best_rank = None
+    for cutoff in candidates:
+        metrics = score_candidate(tasks, scores, cutoff, targets)
+        if not all(objective.checks(metrics).values()):
+            continue
+        cost = cast(float, metrics["mean_recorded_cost_usd"])
+        reward = cast(float, metrics["mean_reward"])
         primary, secondary = (
             (cost, -reward) if objective.direction == "minimize" else (-reward, cost)
         )
-        return primary, secondary, trial.params["cutoff"]
-
-    return min(feasible, key=rank).params["cutoff"], len(candidates)
+        rank = (primary, secondary, cutoff != original, cutoff)
+        if best_rank is None or rank < best_rank:
+            selected, best_rank = cutoff, rank
+    return selected, len(candidates)
 
 
 def candidate_report(
@@ -207,9 +192,9 @@ def tune(
     seed: int = 0,
     progress: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
-    """Select a cutoff on development tasks, then test it once on held-out tasks."""
+    """Select a cutoff on train tasks, then test it once on held-out tasks."""
     objective = Objective.parse(objectives)
-    development, heldout = split_tasks(tasks, seed)
+    train, heldout = split_tasks(tasks, seed)
     runner, route_key, targets = load_route(routing_toml, route)
     validate(tasks, runner, timeout)
     report: dict[str, Any] = {
@@ -221,7 +206,7 @@ def tune(
         "setting_path": ["routes", route_key, "decision", "cutoff"],
         "seed": seed,
         "split": {
-            "development": [t.task_id for t in development],
+            "train": [t.task_id for t in train],
             "heldout": [t.task_id for t in heldout],
         },
         "candidate_count": 0,
@@ -261,24 +246,20 @@ def tune(
             report["routing_seconds"] += row.routing_seconds
         return scores, original
 
-    scores, original = collect_scores(development, 0)
+    scores, original = collect_scores(train, 0)
     if report["errors"]:
         return report
     assert original is not None
     report["original_cutoff"] = original
-    selected, count = search(development, scores, targets, original, objective)
+    selected, count = search(train, scores, targets, original, objective)
     report["candidate_count"] = count
-    report["development"] = {
-        "original": candidate_report(development, scores, original, targets, objective)
-    }
+    report["train"] = {"original": candidate_report(train, scores, original, targets, objective)}
     if selected is None:
         report["status"] = "infeasible"
         return report
     report["selected_cutoff"] = selected
-    report["development"]["selected"] = candidate_report(
-        development, scores, selected, targets, objective
-    )
-    scores, _ = collect_scores(heldout, len(development))
+    report["train"]["selected"] = candidate_report(train, scores, selected, targets, objective)
+    scores, _ = collect_scores(heldout, len(train))
     if report["errors"]:
         return report
     report["heldout"] = {

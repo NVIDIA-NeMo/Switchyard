@@ -21,8 +21,8 @@ def print_tune_summary(report: dict[str, Any]) -> None:
     """Show the selected cutoff and its results on each split."""
     statuses = {
         "selected": "Targets met on both splits",
-        "heldout_target_miss": "Held-out target missed; keeping the training cutoff",
-        "infeasible": "No cutoff met the training targets",
+        "heldout_target_miss": "Held-out target missed; keeping the train cutoff",
+        "infeasible": "No cutoff met the train targets",
         "incomplete": "Incomplete evaluation",
     }
     print(f"\nResult: {statuses[report['status']]}")
@@ -35,10 +35,10 @@ def print_tune_summary(report: dict[str, Any]) -> None:
         print(f"Target: {labels[metric]} {'>=' if bound == 'min' else '<='} {value:g}")
     selected = report["selected_cutoff"]
     if selected is not None:
-        print(f"Cutoff: {report['original_cutoff']:g} -> {selected:g} (selected on training)")
+        print(f"Cutoff: {report['original_cutoff']:g} -> {selected:g} (selected on train)")
         print("\nOriginal -> selected:")
         print(f"{'Split':<12} {'Tasks':>5}  {'Mean reward':>18}  {'Cost/task (USD)':>22}  Targets")
-        for key, label in (("development", "Training"), ("heldout", "Held-out")):
+        for key, label in (("train", "Train"), ("heldout", "Held-out")):
             if key not in report:
                 continue
             before, after = (report[key][name] for name in ("original", "selected"))
@@ -113,16 +113,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 success = report["complete"]
             else:
-                # Tuning dependencies are optional; evaluation does not import them.
                 try:
-                    import optuna
-
                     from .tune import tune
-                except ModuleNotFoundError:
-                    raise ValueError(
-                        "install tuning dependencies with: uv sync --group tune"
-                    ) from None
-                optuna.logging.set_verbosity(optuna.logging.WARNING)
+                except ModuleNotFoundError as error:
+                    if error.name != "tomli":
+                        raise
+                    raise ValueError("install Python 3.10 TOML support with: uv sync") from None
                 report = tune(
                     tasks,
                     args.routing_toml,
