@@ -9,10 +9,9 @@ mod prefill;
 
 use opentelemetry::KeyValue;
 use switchyard_costs::session::prompt_bytes;
-use switchyard_protocol::{Category, ModelId, Request};
+use switchyard_protocol::{Category, Request};
 
 use self::prefill::{Calibration, predict};
-use super::prompts::{append_note, prepend_system_prompt};
 use crate::Result;
 use crate::algorithms::fall_through::PostProcessor;
 use crate::core::algorithm::Driver;
@@ -28,59 +27,20 @@ const DECISIONS_METRIC: &str = "switchyard.cache_aware.decisions";
 
 /// Keeps an agent on the model that has its conversation cached when a move adds
 /// too much prefill.
-#[derive(Default)]
 pub(crate) struct CacheAware {
     /// Bounds the historical evidence used in each prefill estimate.
     calibration: Calibration,
-    /// Stage's system instructions for a capable-tier pick.
-    capable_prompt: Option<String>,
-    /// Stage's system instructions for an efficient-tier pick.
-    efficient_prompt: Option<String>,
+    /// The route's eligible categories in the order used to restore a kept target.
+    categories: &'static [Category],
 }
 
 impl CacheAware {
-    /// Uses Stage's tier prompts and the default session calibration windows.
-    pub(crate) fn new(capable_prompt: Option<String>, efficient_prompt: Option<String>) -> Self {
+    /// Uses the route's eligible categories and the default session calibration windows.
+    pub(crate) fn new(categories: &'static [Category]) -> Self {
         Self {
-            capable_prompt,
-            efficient_prompt,
-            ..Self::default()
+            calibration: Calibration::default(),
+            categories,
         }
-    }
-
-    /// Measures the candidate's normalized prompt without changing the request.
-    fn candidate_bytes(
-        &self,
-        request: &Request,
-        driver: &Driver,
-        state: &State,
-        target: &ModelId,
-        category: Option<&Category>,
-    ) -> u64 {
-        let tier_prompt = match category {
-            Some(Category::Capable) => self.capable_prompt.as_deref(),
-            Some(Category::Efficient) => self.efficient_prompt.as_deref(),
-            _ => None,
-        };
-        let target_prompt = driver.target_prompt(target);
-        let note = state
-            .pick_note
-            .as_ref()
-            .filter(|(recipient, _)| recipient == target);
-        if tier_prompt.is_none() && target_prompt.is_none() && note.is_none() {
-            return prompt_bytes(&request.llm_request);
-        }
-
-        // Mirror the final request edits before using the same cost API byte
-        // measurement that run.rs records for the call that actually served.
-        let mut prepared = request.llm_request.clone();
-        if let Some((_, note)) = note {
-            append_note(&mut prepared, note);
-        }
-        for prompt in [tier_prompt, target_prompt].into_iter().flatten() {
-            prepend_system_prompt(&mut prepared, prompt);
-        }
-        prompt_bytes(&prepared)
     }
 }
 
@@ -104,38 +64,31 @@ impl PostProcessor for CacheAware {
         };
         let metadata = request.metadata.as_ref();
         let agent = metadata.and_then(|metadata| metadata.agent_id.as_deref());
-        let Some(served) = session.last_model(agent) else {
+        let Some(current) = session.last_model(agent) else {
             return Ok(());
         };
 
-        if pick.target == *served {
+        if pick.target == *current {
             return Ok(());
         }
 
-        let Some((tier, current)) = [Category::Capable, Category::Efficient]
-            .into_iter()
-            .find_map(|tier| {
-                let current = driver.models_for(&tier).iter().find(|t| *t == served)?;
-                Some((tier, current))
-            })
+        let Some(category) = self
+            .categories
+            .iter()
+            .find(|category| driver.models_for(category).contains(current))
         else {
             return Ok(());
         };
         let destination = &pick.target;
-        let estimate = |target, category| {
-            predict(
-                session,
-                agent,
-                target,
-                self.candidate_bytes(request, driver, state, target, category),
-                &self.calibration,
-            )
-        };
-        let Some(current_prefill) = estimate(current, Some(&tier)) else {
+        // Use the original prompt for both estimates. We assume the tier and target
+        // instructions and handoff note added later are small relative to the prompt.
+        let bytes = prompt_bytes(&request.llm_request);
+        let estimate = |target| predict(session, agent, target, bytes, &self.calibration);
+        let Some(current_prefill) = estimate(current) else {
             return Ok(());
         };
         let Some(destination_prefill) =
-            estimate(destination, pick.category.as_ref()).filter(|prediction| prediction.input > 0)
+            estimate(destination).filter(|prediction| prediction.input > 0)
         else {
             return Ok(());
         };
@@ -173,7 +126,7 @@ impl PostProcessor for CacheAware {
             ],
         );
         pick.target = current.clone();
-        pick.category = Some(tier);
+        pick.category = Some(category.clone());
         Ok(())
     }
 }
@@ -187,48 +140,6 @@ mod tests {
 
     use super::*;
     use crate::core::algorithm::RuntimeModels;
-
-    #[test]
-    fn measures_the_instructions_and_note_for_each_candidate() {
-        let mut models = RuntimeModels::default();
-        models.set_target_prompts(Arc::new(
-            [("strong".into(), "target instructions".into())].into(),
-        ));
-        let (driver, _) = Driver::new("cache_test", Arc::new(models));
-        let router = CacheAware::new(Some("tier instructions".into()), None);
-        let request = Request {
-            llm_request: text_request(None, "fix the build"),
-            ..Default::default()
-        };
-        let state = State {
-            pick_note: Some(("strong".into(), "handoff note".into())),
-            ..Default::default()
-        };
-        let mut strong = request.llm_request.clone();
-        append_note(&mut strong, "handoff note");
-        prepend_system_prompt(&mut strong, "tier instructions");
-        prepend_system_prompt(&mut strong, "target instructions");
-        assert_eq!(
-            router.candidate_bytes(
-                &request,
-                &driver,
-                &state,
-                &"strong".into(),
-                Some(&Category::Capable)
-            ),
-            prompt_bytes(&strong)
-        );
-        assert_eq!(
-            router.candidate_bytes(
-                &request,
-                &driver,
-                &state,
-                &"weak".into(),
-                Some(&Category::Efficient)
-            ),
-            prompt_bytes(&request.llm_request)
-        );
-    }
 
     /// The agent is on the efficient model. The check keeps the agent there when a
     /// move to the capable model adds more prefill than a tenth of its predicted
@@ -300,6 +211,7 @@ mod tests {
             category: None,
             forced: false,
         };
+        let cache = CacheAware::new(&[Category::Capable, Category::Efficient]);
         for (pick, prompt, reads, output, calls, expected) in [
             // A stay leaves 1,000 tokens uncached. The move leaves 3,051, adding
             // 2,051 against a budget of 2,050.
@@ -323,10 +235,12 @@ mod tests {
         ] {
             let mut state = State {
                 session: Some(session(prompt, reads, output, calls)),
+                // The pending handoff note does not affect the prompt measurement.
+                pick_note: Some(("strong".into(), "handoff note".into())),
                 ..Default::default()
             };
             let mut decided = pick.clone();
-            CacheAware::default().process(&mut state, &request, &driver, &mut decided)?;
+            cache.process(&mut state, &request, &driver, &mut decided)?;
             assert_eq!(
                 decided.target.as_str(),
                 expected,

@@ -273,9 +273,9 @@ that model and no capable hold starts.
 The routing utility estimates both calls from the completed records in the
 Switchyard cost API:
 
-1. Prompt tokens. The check multiplies each candidate's prepared prompt size by
-   the median tokens per byte from its target's 32 most recent measured prompts
-   in the session.
+1. Prompt tokens. For each target, the check multiplies the incoming prompt's
+   byte count by the median tokens per byte from that target's 32 most recent
+   measured prompts in the session.
 2. Output tokens. The check uses the median of the 32 most recent output
    counts reported for the target in the session, with at least three samples.
    It adds this estimate to the full prompt to predict peak KV tokens.
@@ -311,10 +311,10 @@ The check has these limits:
   records has no limit.
 - A call without reported usage is not a sample.
 - The check compares tokens, not cost. A token counts the same on both models.
-- The check measures normalized instructions, messages and tool definitions for
-  each candidate, including its tier prompt, target prompt and any handoff note
-  addressed to it. It uses the same byte measurement as the client records at
-  dispatch.
+- The check uses the same incoming instructions, messages and tools for both
+  estimates. It assumes the instructions and handoff notes added during routing
+  are small relative to the incoming prompt. Call history records the prepared
+  prompt's byte count at dispatch.
 - The check has no clock. A provider drops its cache after a time without use,
   and the check assumes the reuse that earlier calls of the same kind measured.
 - While one model keeps the agent, the conversation grows, and the other model

@@ -348,10 +348,10 @@ pub(crate) fn build_stage_route(
         skip_user_turn: false,
     }));
     if config.cache_aware {
-        router = router.with_post_processor(Arc::new(CacheAware::new(
-            config.capable_system_prompt.clone(),
-            config.efficient_system_prompt.clone(),
-        )));
+        router = router.with_post_processor(Arc::new(CacheAware::new(&[
+            Category::Capable,
+            Category::Efficient,
+        ])));
     }
     if config.capable_system_prompt.is_some() || config.efficient_system_prompt.is_some() {
         router = router.with_processor(Arc::new(TierPromptProcessor {

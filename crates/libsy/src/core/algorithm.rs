@@ -53,8 +53,6 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
-    /// Host-supplied instructions used to size candidate prompts before dispatch.
-    target_prompts: Arc<HashMap<ModelId, String>>,
 }
 
 impl RuntimeModels {
@@ -65,7 +63,6 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
-            target_prompts: Arc::default(),
         }
     }
 
@@ -73,11 +70,6 @@ impl RuntimeModels {
     pub fn with_provider_models(mut self, models: HashMap<ModelId, ModelId>) -> Self {
         self.provider_models = models;
         self
-    }
-
-    /// Supplies the system prompts the host prepends to completion requests.
-    pub fn set_target_prompts(&mut self, prompts: Arc<HashMap<ModelId, String>>) {
-        self.target_prompts = prompts;
     }
 
     /// Returns the provider model for a routing key, or the key for direct library callers.
@@ -622,11 +614,6 @@ impl Driver {
     /// Provider identity for telemetry; algorithms still route on the original target key.
     pub fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
         self.models.provider_model(target)
-    }
-
-    /// Returns the host's system prompt for a completion target.
-    pub(crate) fn target_prompt(&self, target: &ModelId) -> Option<&str> {
-        self.models.target_prompts.get(target).map(String::as_str)
     }
 
     /// Narrows stage selection and completion fallbacks for the rest of this request.
