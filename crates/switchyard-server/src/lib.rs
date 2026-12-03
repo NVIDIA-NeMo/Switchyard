@@ -1876,6 +1876,12 @@ fn model_list_payload<'a>(
 }
 
 fn model_entry_json(model: &str, capabilities: ModelCapabilities) -> Value {
+    let has_vision = capabilities.vision.unwrap_or(false);
+    let input_modalities: &[&'static str] = if has_vision {
+        &["text", "image", "video"]
+    } else {
+        &["text"]
+    };
     json!({
         "id": model,
         "object": "model",
@@ -1885,12 +1891,15 @@ fn model_entry_json(model: &str, capabilities: ModelCapabilities) -> Value {
         "display_name": model,
         // OpenAI-compatible clients read the context window from this field.
         "context_length": capabilities.context_window,
-        "architecture": {"input_modalities": ["text"]},
-        "supports_vision": false,
+        "architecture": {
+            "input_modalities": input_modalities,
+            "output_modalities": ["text"]
+        },
+        "supports_vision": has_vision,
         "capabilities": {
             "streaming": true,
             "tool_calling": capabilities.tool_calling,
-            "vision": capabilities.vision,
+            "vision": has_vision,
             "supported_inbound_formats": [
                 "openai-chat-completions",
                 "openai-responses",
