@@ -58,7 +58,7 @@ pub(crate) struct ServerArgs {
     routing_log_file: Option<PathBuf>,
 
     /// This optional TOML or JSON file replaces the entire bundled table of rates in USD per million tokens.
-    #[arg(long, value_name = "PATH", requires = "routing_log_file")]
+    #[arg(long, value_name = "PATH")]
     pricing_file: Option<PathBuf>,
 
     /// TLS certificate path in PEM format.

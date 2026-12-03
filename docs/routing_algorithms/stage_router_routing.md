@@ -246,25 +246,24 @@ Set `cache_aware = true` on a Stage route to check proposed switches. The
 check runs after Stage picks a model and before the route binds the pick. It
 reads the session's routing history, which records the target that served every
 completed call with the call's agent ID and turn ID.
-The agent's latest call names the model that serves the agent now. The check
-compares the prefill of the agent's next call on that model with the prefill on a
-destination:
+The agent's latest call names the current target. The check estimates the cost
+of the next call on that target and on the proposed destination.
 
 ```text
-peak_kv_tokens(destination) = input(destination) + estimated_output(destination)
-overhead = (uncached(destination) − uncached(current)) / peak_kv_tokens(destination)
+extra_cost = estimated_cost(destination) − estimated_cost(current)
+overhead = extra_cost / estimated_cost(destination)
 ```
 
 | Pick | Destination | Result |
 |---|---|---|
 | A hard recovery override or a hold | None | The pick stands. |
-| Moves the agent to another model | The pick | The agent stays when the overhead is more than 10%. The check reports `cache_stay`. |
+| Moves the agent to another model | The pick | The agent stays when the overhead exceeds `max_switch_cost_overhead`. The check reports `cache_stay`. |
 | Keeps the agent on its current target | None | The pick stands. |
 
-At exactly 10% the pick stands. The budget scales with the predicted peak KV
-tokens on the destination. For example, with a 20,000-token prompt and an
-estimated 1,000 output tokens, the budget is 2,100 tokens. If switching adds
-2,051 uncached input tokens, Stage follows its pick.
+The limit ranges from 0 to 1 and defaults to 0.10. At the limit, Stage follows
+its pick. If staying costs 9¢ and switching costs 10¢, overhead is 10% and
+the switch goes through at the default limit. A cheaper or free destination
+always passes the cost check.
 
 Stage binds its handoff note and its capable hold to the final pick. When the
 check keeps the agent on the efficient model, the escalation note does not reach
@@ -278,21 +277,23 @@ Switchyard cost API:
    measured prompts in the session.
 2. Output tokens. The check uses the median of the 32 most recent output
    counts reported for the target in the session, with at least three samples.
-   It adds this estimate to the full prompt to predict peak KV tokens.
-3. Reused tokens. The check takes the share of the prompt that the model read
-   from its cache on the agent's earlier calls of the same kind, and applies it to
-   the next prompt. For the current model, those are the calls that stayed on it.
+3. Cache reads and writes. The check estimates each as a token-weighted share
+   of the prompt on the agent's earlier calls of the same kind. For the current
+   model, those are the calls that stayed on it.
    For the destination, those are the calls that returned to it after another
    model had served the agent. The check reads the eight most recent of them.
-4. Uncached tokens. These are the prompt tokens less the reused tokens.
+4. Estimated cost. The cost API prices fresh input, cache reads, observed cache
+   writes, and output at each provider model's rates. The server uses bundled
+   prices or the table supplied with `--pricing-file`.
 
-The pick stands when either candidate lacks a prefill estimate. The check
+The pick stands when either candidate lacks a usage estimate or applicable rates. The check
 needs three measured prompts per target, two earlier stays on the current
-target, and two earlier returns to the destination. If the destination has too
-few output samples, the budget uses its predicted prompt tokens alone.
+target, and two earlier returns to the destination. If either target has too
+few output samples, the check compares input cost for both targets.
 
-The `cache-aware check` log carries both predictions, the overhead and the
-decision. It logs a veto at info level and an allowed switch at debug level.
+The `cache-aware check` log carries both predictions, the estimated costs,
+the signed overhead, and the decision. It logs a veto at info level and an
+allowed switch at debug level.
 `/metrics` counts vetoes in
 `switchyard_cache_aware_decisions_total`, by `decision` and by the `target_name`
 that the agent went to. Stage's own `decision_source` counts Stage's pick before
@@ -310,7 +311,6 @@ The check has these limits:
   ID, the turn ID, the target that served it, the usage and the prompt size. It keeps no prompt text and no request headers. The number of
   records has no limit.
 - A call without reported usage is not a sample.
-- The check compares tokens, not cost. A token counts the same on both models.
 - The check uses the same incoming instructions, messages and tools for both
   estimates. It assumes the instructions and handoff notes added during routing
   are small relative to the incoming prompt. Call history records the prepared
@@ -339,7 +339,8 @@ required columns.
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
-| `cache_aware` | `false` | Checks proposed switches against the prefill of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
+| `cache_aware` | `false` | Checks proposed switches against the estimated cost of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
+| `max_switch_cost_overhead` | `0.10` | Maximum extra cost as a fraction of the destination's estimated bill. Applies when `cache_aware` is enabled. |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |

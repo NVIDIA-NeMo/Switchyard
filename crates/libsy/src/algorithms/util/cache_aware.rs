@@ -1,46 +1,51 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Veto a switch when the added prefill exceeds 10% of the destination's
-//! estimated peak KV tokens. The routing utility owns estimation and policy. The
-//! Switchyard cost API provides the completed call records and prompt measurements.
+//! Veto a switch when its extra estimated cost exceeds a share of the
+//! destination's bill. Switchyard's cost API prices both candidates.
 
+mod cost;
 mod prefill;
 
 use opentelemetry::KeyValue;
+use switchyard_costs::Pricing;
 use switchyard_costs::session::prompt_bytes;
 use switchyard_protocol::{Category, Request};
 
-use self::prefill::{Calibration, predict};
-use crate::Result;
+use self::{
+    cost::SwitchCost,
+    prefill::{Calibration, predict},
+};
 use crate::algorithms::fall_through::PostProcessor;
 use crate::core::algorithm::Driver;
 use crate::core::classifier::Score;
 use crate::core::state::State;
 use crate::observability::meter;
-
-/// Maximum extra prefill as a share of the destination's peak KV tokens.
-const PREFILL_OVERHEAD: f64 = 0.10;
+use crate::{LibsyError, Result};
 
 /// Counts vetoes by decision and the provider model that keeps the agent.
 const DECISIONS_METRIC: &str = "switchyard.cache_aware.decisions";
 
-/// Keeps an agent on the model that has its conversation cached when a move adds
-/// too much prefill.
+/// Keeps an agent on its current model when a switch costs too much.
 pub(crate) struct CacheAware {
     /// Bounds the historical evidence used in each prefill estimate.
     calibration: Calibration,
     /// The route's eligible categories in the order used to restore a kept target.
     categories: &'static [Category],
+    max_overhead: f64,
+    /// Used by library callers and hosts that supply no pricing override.
+    bundled_pricing: Pricing,
 }
 
 impl CacheAware {
-    /// Uses the route's eligible categories and the default session calibration windows.
-    pub(crate) fn new(categories: &'static [Category]) -> Self {
-        Self {
+    pub(crate) fn new(categories: &'static [Category], max_overhead: f64) -> Result<Self> {
+        Ok(Self {
             calibration: Calibration::default(),
             categories,
-        }
+            max_overhead,
+            bundled_pricing: Pricing::bundled()
+                .map_err(|message| LibsyError::AlgorithmError { message })?,
+        })
     }
 }
 
@@ -84,36 +89,37 @@ impl PostProcessor for CacheAware {
         // instructions and handoff note added later are small relative to the prompt.
         let bytes = prompt_bytes(&request.llm_request);
         let estimate = |target| predict(session, agent, target, bytes, &self.calibration);
-        let Some(current_prefill) = estimate(current) else {
-            return Ok(());
-        };
-        let Some(destination_prefill) =
-            estimate(destination).filter(|prediction| prediction.input > 0)
+        let (Some(current_usage), Some(destination_usage)) =
+            (estimate(current), estimate(destination))
         else {
             return Ok(());
         };
-        // Use the prompt alone until the destination has enough output samples.
-        let destination_tokens = destination_prefill
-            .peak_kv_tokens
-            .unwrap_or(destination_prefill.input);
-        let overhead = (destination_prefill.uncached as f64 - current_prefill.uncached as f64)
-            / destination_tokens as f64;
-
-        let stay = overhead > PREFILL_OVERHEAD;
+        let current_model = driver.provider_model(current);
+        let destination_model = driver.provider_model(destination);
+        let Some(cost) = SwitchCost::quote(
+            driver.pricing().unwrap_or(&self.bundled_pricing),
+            (current_model.as_str(), &current_usage),
+            (destination_model.as_str(), &destination_usage),
+        ) else {
+            return Ok(());
+        };
+        let stay = cost.exceeds(self.max_overhead);
         let decision = if stay { "cache_stay" } else { "keep_pick" };
         let evidence = serde_json::json!({
             "decision": decision,
-            "current": driver.provider_model(current),
-            "destination": driver.provider_model(destination),
-            "stay": current_prefill,
-            "move": destination_prefill,
-            "overhead": overhead,
+            "current": current_model,
+            "destination": destination_model,
+            "stay": current_usage,
+            "move": destination_usage,
+            "cost": cost,
+            "max_overhead": self.max_overhead,
         });
         let session_id = session.session_id();
+        let turn_id = metadata.and_then(|metadata| metadata.turn_id.as_deref());
         if stay {
-            tracing::info!(session_id, agent_id = agent, decision, cache = %evidence, "cache-aware check");
+            tracing::info!(session_id, agent_id = agent, turn_id, decision, cache = %evidence, "cache-aware check");
         } else {
-            tracing::debug!(session_id, agent_id = agent, cache = %evidence, "cache-aware check");
+            tracing::debug!(session_id, agent_id = agent, turn_id, cache = %evidence, "cache-aware check");
         }
         if !stay {
             return Ok(());
@@ -141,20 +147,25 @@ mod tests {
     use super::*;
     use crate::core::algorithm::RuntimeModels;
 
-    /// The agent is on the efficient model. The check keeps the agent there when a
-    /// move to the capable model adds more prefill than a tenth of its predicted
-    /// peak KV tokens.
     #[test]
-    fn a_pick_follows_the_prefill_of_the_next_call() -> Result<()> {
+    fn cost_veto_includes_output_and_allows_the_boundary() -> Result<()> {
+        let pricing = Pricing::parse(
+            br#"{"prices":[{"models":["weak","strong"],
+            "input":1,"output":1,"cache_read":0,"cache_write":1}]}"#,
+        )
+        .map_err(|message| LibsyError::AlgorithmError { message })?;
         let (driver, _) = Driver::new(
             "cache_test",
-            Arc::new(RuntimeModels::new(
-                [
-                    (Category::Capable, vec![ModelId::from("strong")]),
-                    (Category::Efficient, vec![ModelId::from("weak")]),
-                ]
-                .into(),
-            )),
+            Arc::new(
+                RuntimeModels::new(
+                    [
+                        (Category::Capable, vec![ModelId::from("strong")]),
+                        (Category::Efficient, vec![ModelId::from("weak")]),
+                    ]
+                    .into(),
+                )
+                .with_pricing(Arc::new(pricing)),
+            ),
         );
         let request = Request {
             llm_request: text_request(None, "fix the build"),
@@ -211,19 +222,18 @@ mod tests {
             category: None,
             forced: false,
         };
-        let cache = CacheAware::new(&[Category::Capable, Category::Efficient]);
+        let cache = CacheAware::new(&[Category::Capable, Category::Efficient], 0.10)?;
         for (pick, prompt, reads, output, calls, expected) in [
-            // A stay leaves 1,000 tokens uncached. The move leaves 3,051, adding
-            // 2,051 against a budget of 2,050.
-            (pick("strong"), 20_000, (19_000, 16_949), short, 9, "weak"),
-            // With the same prefill, more output raises the budget above the cost.
-            (pick("strong"), 20_000, (19_000, 16_949), long, 9, "strong"),
-            // An extra 2,050 is exactly 10% of the 20,500 peak KV estimate.
-            (pick("strong"), 20_000, (19_000, 16_950), short, 9, "strong"),
-            // Missing output falls back to the 2,000-token prompt-only budget.
-            (pick("strong"), 20_000, (19_000, 16_950), None, 9, "weak"),
-            // The destination has a longer prompt. The extra 3,000 fits its budget.
-            (pick("strong"), 40_000, (19_000, 36_000), short, 9, "strong"),
+            // A stay costs $0.001800. The move costs $0.002001, above the limit.
+            (pick("strong"), 20_000, (18_700, 18_499), short, 9, "weak"),
+            // A $0.002000 move adds exactly 10% of its bill.
+            (pick("strong"), 20_000, (18_700, 18_500), short, 9, "strong"),
+            // The same input with more destination output costs $0.002500.
+            (pick("strong"), 20_000, (18_700, 18_500), long, 9, "weak"),
+            // With missing output, the check compares $0.0013 with $0.0015.
+            (pick("strong"), 20_000, (18_700, 18_500), None, 9, "weak"),
+            // A better cache hit can make a move cheaper even with a longer prompt.
+            (pick("strong"), 40_000, (18_700, 39_000), short, 9, "strong"),
             // After six calls the capable model has returned once, so its reuse is
             // unknown and the pick stands.
             (pick("strong"), 20_000, (19_000, 2_000), short, 6, "strong"),

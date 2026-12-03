@@ -53,6 +53,8 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
+    /// The host's override for estimated model charges.
+    pricing: Option<Arc<switchyard_costs::Pricing>>,
 }
 
 impl RuntimeModels {
@@ -63,12 +65,19 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
+            pricing: None,
         }
     }
 
     /// Supplies provider identities for telemetry while routing keeps using target keys.
     pub fn with_provider_models(mut self, models: HashMap<ModelId, ModelId>) -> Self {
         self.provider_models = models;
+        self
+    }
+
+    /// Uses the host's rate table when the algorithm estimates call costs.
+    pub fn with_pricing(mut self, pricing: Arc<switchyard_costs::Pricing>) -> Self {
+        self.pricing = Some(pricing);
         self
     }
 
@@ -614,6 +623,10 @@ impl Driver {
     /// Provider identity for telemetry; algorithms still route on the original target key.
     pub fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
         self.models.provider_model(target)
+    }
+
+    pub(crate) fn pricing(&self) -> Option<&switchyard_costs::Pricing> {
+        self.models.pricing.as_deref()
     }
 
     /// Narrows stage selection and completion fallbacks for the rest of this request.

@@ -424,9 +424,12 @@ pub enum AlgorithmSpec {
         efficient_target: String,
         #[serde(default)]
         capable_first_threshold: f64,
-        /// Enables the prefill veto on this standalone Stage route.
+        /// Enables the switch-cost check on this standalone Stage route.
         #[serde(default)]
         cache_aware: bool,
+        /// Maximum extra cost as a fraction of the destination's estimated bill.
+        #[serde(default)]
+        max_switch_cost_overhead: Option<f64>,
         #[serde(flatten)]
         settings: StageSettingsConfig,
         /// Tier to use when the signals are not confident.
@@ -1971,6 +1974,7 @@ fn build_algorithm(
             efficient_target,
             capable_first_threshold,
             cache_aware,
+            max_switch_cost_overhead,
             settings,
             picker,
             classifier,
@@ -1990,6 +1994,9 @@ fn build_algorithm(
             })?;
             let mut config = settings.stage_config(settings, *picker, threshold);
             config.cache_aware = *cache_aware;
+            if let Some(limit) = max_switch_cost_overhead {
+                config.max_switch_cost_overhead = *limit;
+            }
             config.capable_first_threshold = *capable_first_threshold;
             // The judge is called through its own target, so it is not a routing
             // destination and stays out of the tier pair.

@@ -159,10 +159,10 @@ pub struct StageRouterConfig {
     pub mode: PickerMode,
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
     pub confidence_threshold: f64,
-    /// Checks proposed switches against predicted uncached input. The route
-    /// stays when the added prefill exceeds 10% of the destination's predicted
-    /// peak KV tokens. Holds and recovery overrides take precedence.
+    /// Checks discretionary switches against the estimated change in call cost.
     pub cache_aware: bool,
+    /// Maximum extra cost as a share of the destination's predicted bill.
+    pub max_switch_cost_overhead: f64,
     /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
     pub capable_first_threshold: f64,
     /// Trailing tool results the signals are computed over. `None` uses
@@ -200,6 +200,7 @@ impl StageRouterConfig {
             tier_targets: None,
             confidence_threshold,
             cache_aware: false,
+            max_switch_cost_overhead: 0.10,
             capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
@@ -282,6 +283,7 @@ pub(crate) fn build_stage_route(
     }
     for (name, threshold) in [
         ("confidence_threshold", config.confidence_threshold),
+        ("max_switch_cost_overhead", config.max_switch_cost_overhead),
         ("capable_first_threshold", config.capable_first_threshold),
     ] {
         if !(0.0..=1.0).contains(&threshold) {
@@ -348,10 +350,10 @@ pub(crate) fn build_stage_route(
         skip_user_turn: false,
     }));
     if config.cache_aware {
-        router = router.with_post_processor(Arc::new(CacheAware::new(&[
-            Category::Capable,
-            Category::Efficient,
-        ])));
+        router = router.with_post_processor(Arc::new(CacheAware::new(
+            &[Category::Capable, Category::Efficient],
+            config.max_switch_cost_overhead,
+        )?));
     }
     if config.capable_system_prompt.is_some() || config.efficient_system_prompt.is_some() {
         router = router.with_processor(Arc::new(TierPromptProcessor {
@@ -510,7 +512,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pick_follows_the_prefill_of_the_next_call() -> Result<()> {
+    async fn cost_check_can_veto_a_judge_or_default_pick() -> Result<()> {
         // `stayer` serves the agent and read `stayed` of 20,000 prompt tokens each
         // time it kept the agent. Each return to `visitor` read `returned`.
         let history = |stayer: &'static str, stayed, visitor: &'static str, returned| {
@@ -527,15 +529,13 @@ mod tests {
             ]
         };
         for (judge, calls, expected) in [
-            // The default pick, weak, would move the agent off strong and add 85% of
-            // the prompt as prefill, so the agent stays.
+            // The default pick would add more than 10% to the destination's bill.
             (None, history("strong", 19_000, "weak", 2_000), "strong"),
-            // A default pick that stays on weak stands even when a move would save prefill.
+            // A default pick that stays on weak stands even when a move would save money.
             (None, history("weak", 16_999, "strong", 19_000), "weak"),
             // A judge's pick that stays on weak also stands.
             (Some(1.0), history("weak", 2_000, "strong", 19_000), "weak"),
-            // A judge's pick of strong would move the agent off weak and add 85%, so
-            // the agent stays.
+            // A judge's switch would exceed the cost limit.
             (Some(0.0), history("weak", 19_000, "strong", 2_000), "weak"),
         ] {
             let recorder = Arc::new(Recorder::default());
@@ -544,13 +544,20 @@ mod tests {
             config.cache_aware = true;
             config.capable_hold_turns = 0;
             let router = Arc::new(StageRouter::new(config)?);
-            let models = crate::RuntimeModels::new(runtime_models()).with_provider_models(
-                [
-                    ("weak".into(), "cold".into()),
-                    ("strong".into(), "warm".into()),
-                ]
-                .into(),
-            );
+            let pricing = switchyard_costs::Pricing::parse(
+                br#"{"prices":[{"models":["cold","warm"],
+                "input":10,"output":20,"cache_read":0,"cache_write":10}]}"#,
+            )
+            .map_err(|message| LibsyError::AlgorithmError { message })?;
+            let models = crate::RuntimeModels::new(runtime_models())
+                .with_provider_models(
+                    [
+                        ("weak".into(), "cold".into()),
+                        ("strong".into(), "warm".into()),
+                    ]
+                    .into(),
+                )
+                .with_pricing(Arc::new(pricing));
             // A clean tool result gives no signal, so the judge or the default decides.
             let run = |session: &str, agent: Option<&str>| {
                 let mut request = turn_request(false);

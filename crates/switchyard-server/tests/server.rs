@@ -2687,10 +2687,10 @@ confidence_threshold = 0.5
 /// buffered answer, and 7 of 12 on a stream. A call on a model whose earlier calls
 /// were buffered then has 10 prompt tokens and 3 of them uncached, and a call on a
 /// model whose earlier calls were streams has 12 and 5. A move from the first to
-/// the second adds 2 uncached tokens against a peak KV estimate of 17 (12 input
-/// and 5 output). The opposite move saves 2 uncached tokens.
+/// the second adds five paid tokens with the test rates, half of its estimated
+/// bill. The opposite move is cheaper.
 #[tokio::test]
-async fn stage_checks_the_prefill_of_a_move_before_it_follows_its_pick() -> TestResult {
+async fn stage_checks_estimated_switch_cost_using_the_server_pricing_file() -> TestResult {
     const PLANNER: &str = "cache/planner";
     const EDITOR: &str = "cache/editor";
     const START: &[(&str, &str)] = &[];
@@ -2718,7 +2718,14 @@ editor = {{ id = "{EDITOR}", llm_client = "local" }}
 "#,
         upstream.base_url,
     );
-    for (route, cache_aware) in [("off", ""), ("on", "cache_aware = true")] {
+    for (route, cache_aware) in [
+        ("off", ""),
+        ("on", "cache_aware = true"),
+        (
+            "loose",
+            "cache_aware = true\nmax_switch_cost_overhead = 0.6",
+        ),
+    ] {
         config.push_str(&format!(
             r#"
 [routes.{route}]
@@ -2733,7 +2740,18 @@ capable_hold_turns = 0
 "#
         ));
     }
-    let app = build_switchyard_router(load_test_config(&config)?);
+    let pricing = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        pricing.path(),
+        serde_json::to_vec(&json!({
+            "prices": [{
+                "models": [PLANNER, EDITOR], "input": 10, "output": 10,
+                "cache_read": 0, "cache_write": 10
+            }]
+        }))?,
+    )?;
+    let app =
+        build_switchyard_router(load_test_config(&config)?.with_pricing_file(pricing.path())?);
 
     // Each step gives the latest tool results, whether the answer streams, and the
     // model that serves the request. Planner answers buffered and keeps the agent
@@ -2749,7 +2767,7 @@ capable_hold_turns = 0
     // Here Editor keeps the agent for two requests at a time, and Planner answers
     // one crash between them. After Planner's second return the check can predict
     // both calls. The final default pick stays on Editor even though returning
-    // to Planner would save prefill.
+    // to Planner would save money.
     let clean = (CLEAN, true, EDITOR);
     let crash = (CRASH, false, PLANNER);
     let defaults = vec![
@@ -2767,8 +2785,9 @@ capable_hold_turns = 0
     let conversations = [
         // Without `cache_aware`, each write goes back to Editor.
         ("off", "plain", writes(vec![(WRITE, true, EDITOR); 2])),
-        // With it, Planner keeps both writes: a move to Editor adds about 12% of peak KV.
+        // The default 10% limit vetoes both switches.
         ("on", "held", writes(vec![(WRITE, true, PLANNER); 2])),
+        ("loose", "allowed", writes(vec![(WRITE, true, EDITOR); 2])),
         ("on", "default-stay", defaults),
     ];
     // The long task text makes every prompt almost the same size in bytes.
