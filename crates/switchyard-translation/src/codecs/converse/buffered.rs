@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -11,10 +12,13 @@ use crate::codecs::common::{
     allowed_function_tools, is_anthropic_request, provider_extensions, scale_temperature,
     split_base64_data_uri,
 };
-use crate::codecs::{DecodedRequest, DecodedResponse, EncodedRequest, openai_media};
+use crate::codecs::{
+    DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, openai_media,
+};
 use crate::util::{
     capture_request_preservation, capture_response_preservation, exact_preserved_request,
-    json_string, push_lossy, reject_responses_native_input_item, validate_request_capabilities,
+    exact_preserved_response, json_string, push_lossy, reject_responses_native_input_item,
+    validate_request_capabilities,
 };
 use crate::{
     AggLlmResponse, ContentBlock, FileSource, ImageSource, InstructionBlock, LlmRequest,
@@ -207,6 +211,7 @@ pub fn encode_request(request: &LlmRequest, policy: &TranslationPolicy) -> Resul
             &instruction.content,
             format_args!("$.instructions[{index}].content"),
             Role::System,
+            &[],
             &mut diagnostics,
             policy,
         )?);
@@ -233,6 +238,7 @@ pub fn encode_request(request: &LlmRequest, policy: &TranslationPolicy) -> Resul
             &message.content,
             format_args!("$.messages[{index}].content"),
             role,
+            &[],
             &mut diagnostics,
             policy,
         )?;
@@ -384,18 +390,12 @@ pub fn decode_response(body: &Value, policy: &TranslationPolicy) -> Result<Decod
     let mut diagnostics = Vec::new();
     let url_citations = decode_url_citations(blocks, &mut diagnostics, policy)?;
     let stop_reason = body["stopReason"].as_str().map(|reason| {
-        let normalized = match reason {
-            "end_turn" => return StopReason::EndTurn,
-            "tool_use" => return StopReason::ToolUse,
-            "max_tokens" => return StopReason::MaxTokens,
-            "content_filtered" => return StopReason::ContentFilter,
-            "stop_sequence" => StopReason::EndTurn,
-            "guardrail_intervened" => StopReason::ContentFilter,
-            "malformed_model_output" | "malformed_tool_use" => StopReason::Error,
-            _ => StopReason::Unknown,
-        };
-        // Preserve distinctions that the IR stop reason cannot express.
-        native.insert("stopReason".into(), reason.into());
+        let normalized = decode_stop_reason(reason);
+        if encode_stop_reason(normalized) != Some(reason) {
+            // Preserve distinctions that the IR stop reason cannot express.
+            // Specifically stop_sequence maps to StopReason::EndTurn, which is indistinguishable from end_turn in the IR.
+            native.insert("stopReason".into(), reason.into());
+        }
         normalized
     });
     let mut response = AggLlmResponse {
@@ -419,6 +419,159 @@ pub fn decode_response(body: &Value, policy: &TranslationPolicy) -> Result<Decod
         response,
         diagnostics,
     })
+}
+
+fn decode_stop_reason(reason: &str) -> StopReason {
+    match reason {
+        "end_turn" | "stop_sequence" => StopReason::EndTurn,
+        "tool_use" => StopReason::ToolUse,
+        "max_tokens" => StopReason::MaxTokens,
+        "content_filtered" | "guardrail_intervened" => StopReason::ContentFilter,
+        "malformed_model_output" | "malformed_tool_use" => StopReason::Error,
+        _ => StopReason::Unknown,
+    }
+}
+
+fn encode_stop_reason(reason: StopReason) -> Option<&'static str> {
+    match reason {
+        StopReason::EndTurn => Some("end_turn"),
+        StopReason::ToolUse => Some("tool_use"),
+        StopReason::MaxTokens => Some("max_tokens"),
+        StopReason::ContentFilter => Some("content_filtered"),
+        StopReason::Error | StopReason::Unknown => None,
+    }
+}
+
+/// Encodes a buffered assistant response for Converse.
+pub fn encode_response(
+    response: &AggLlmResponse,
+    policy: &TranslationPolicy,
+) -> Result<EncodedResponse> {
+    if let Some(body) = exact_preserved_response(&response.preservation, FORMAT, policy) {
+        return Ok(EncodedResponse {
+            body,
+            diagnostics: Vec::new(),
+        });
+    }
+    if policy.preservation == crate::PreservationPolicy::Embed {
+        return Err(TranslationError::LossyConversion(
+            "Converse cannot carry the Switchyard preservation envelope".into(),
+        ));
+    }
+    crate::codecs::responses::validate_response_output(response, FORMAT)?;
+    let mut diagnostics = Vec::new();
+    let output = response.first_output().ok_or_else(|| {
+        TranslationError::LossyConversion(
+            "Converse requires responses to contain at least one output".into(),
+        )
+    })?;
+    if response.outputs.len() > 1 {
+        push_lossy(
+            &mut diagnostics,
+            policy,
+            "Converse can return only the first response candidate",
+        )?;
+    }
+    let content = encode_blocks(
+        &output.content,
+        "$.output.message.content",
+        Role::Assistant,
+        &output.url_citations,
+        &mut diagnostics,
+        policy,
+    )?;
+    let mut body = response
+        .extensions
+        .fields
+        .get(CONVERSE_NATIVE_FIELDS_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let reason = output.stop_reason.unwrap_or_else(|| {
+        if output
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        }
+    });
+    let native = body.get("stopReason").and_then(Value::as_str);
+    let stop_reason = native
+        .filter(|raw| decode_stop_reason(raw) == reason)
+        .or_else(|| encode_stop_reason(reason))
+        .ok_or_else(|| {
+            TranslationError::LossyConversion(format!(
+                "Cannot represent stop reason {reason:?} without a native Converse stopReason"
+            ))
+        })?;
+    body.insert("stopReason".into(), stop_reason.into());
+    body.insert(
+        "output".into(),
+        json!({"message":{"role":"assistant","content":content}}),
+    );
+    body.insert(
+        "usage".into(),
+        encode_usage(&response.usage, &mut diagnostics, policy)?,
+    );
+    Ok(EncodedResponse {
+        body: Value::Object(body),
+        diagnostics,
+    })
+}
+
+fn encode_usage(
+    usage: &Usage,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Value> {
+    let read = usage.cached_input_tokens();
+    let written = usage.cache_creation_input_tokens();
+    let total = usage.total_tokens.or_else(|| {
+        usage
+            .input_tokens?
+            .checked_add(usage.output_tokens?)?
+            .checked_add(read.unwrap_or(0))?
+            .checked_add(written.unwrap_or(0))
+    });
+    let mut wire = json!({});
+    for (field, count) in [
+        ("inputTokens", usage.input_tokens),
+        ("outputTokens", usage.output_tokens),
+        ("totalTokens", total),
+    ] {
+        if count.is_none() {
+            push_lossy(
+                diagnostics,
+                policy,
+                format!("Using zero for missing Converse usage.{field}"),
+            )?;
+        }
+        wire[field] = count.unwrap_or(0).into();
+    }
+    if let Some(read) = read {
+        wire["cacheReadInputTokens"] = read.into();
+    }
+    if let Some(written) = written {
+        wire["cacheWriteInputTokens"] = written.into();
+    }
+    if let Some(hour) = usage
+        .cache
+        .as_ref()
+        .and_then(|cache| cache.cache_creation_1h_input_tokens)
+    {
+        let mut details = vec![json!({"ttl":"1h", "inputTokens":hour})];
+        if let Some(short) = written
+            .and_then(|total| total.checked_sub(hour))
+            .filter(|short| *short > 0)
+        {
+            details.push(json!({"ttl":"5m", "inputTokens":short}));
+        }
+        wire["cacheDetails"] = details.into();
+    }
+    Ok(wire)
 }
 
 fn decode_usage(value: &Value) -> Usage {
@@ -491,6 +644,100 @@ fn decode_url_citations(
         }
     }
     Ok(citations)
+}
+
+// Converse attaches citations to a whole block. Group sources with identical spans
+// and split only the visible text; tool calls and other intervening blocks stay in order.
+fn encode_url_citations(
+    blocks: Vec<Value>,
+    visible_indices: &[usize],
+    citations: &[UrlCitation],
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Vec<Value>> {
+    let mut spans = BTreeMap::new();
+    for citation in citations {
+        spans
+            .entry((citation.start_index, citation.end_index))
+            .or_insert_with(Vec::new)
+            .push(json!({"location":{"web":{"url":citation.url}}, "title":citation.title}));
+    }
+
+    let mut spans = spans.into_iter().peekable();
+    let mut encoded = Vec::new();
+    let mut blocks = blocks.into_iter();
+    let mut wire_index = 0;
+    let mut offset = 0;
+    for run in visible_indices.chunk_by(|a, b| *a + 1 == *b) {
+        encoded.extend(blocks.by_ref().take(run[0] - wire_index));
+        wire_index = run[0] + run.len();
+        let text_blocks: Vec<_> = blocks.by_ref().take(run.len()).collect();
+        let parts = text_blocks
+            .iter()
+            .map(|block| block["text"].as_str().expect("encoded text block"));
+        let run_end = offset
+            + parts
+                .clone()
+                .map(|part| part.chars().count())
+                .sum::<usize>();
+        if spans.peek().is_none_or(|((start, _), _)| *start >= run_end) {
+            encoded.extend(text_blocks);
+            offset = run_end;
+            continue;
+        }
+        let mut parts = parts.peekable();
+        let mut take_parts = |mut count: usize| {
+            let mut result = Vec::new();
+            while let Some(part) = parts.peek_mut().filter(|_| count > 0) {
+                let end = part
+                    .char_indices()
+                    .nth(count)
+                    .map_or(part.len(), |(byte, _)| byte);
+                let (text, rest) = part.split_at(end);
+                result.push(json!({"text":text}));
+                count -= text.chars().count();
+                if rest.is_empty() {
+                    parts.next();
+                } else {
+                    *part = rest;
+                }
+            }
+            result
+        };
+        while let Some(((start, end), sources)) = spans.next_if(|((start, _), _)| *start < run_end)
+        {
+            if start < offset || end < start || end > run_end {
+                push_lossy(
+                    diagnostics,
+                    policy,
+                    format!(
+                        "Cannot attach URL citation span {start}..{end} to a Converse content block"
+                    ),
+                )?;
+                continue;
+            }
+            encoded.extend(take_parts(start - offset));
+            encoded.push(
+                json!({"citationsContent":{"content":take_parts(end - start),"citations":sources}}),
+            );
+            offset = end;
+        }
+        encoded.extend(take_parts(run_end - offset));
+        offset = run_end;
+    }
+    encoded.extend(blocks);
+    for ((start, end), sources) in spans {
+        if start == offset && end == offset {
+            encoded.push(json!({"citationsContent":{"content":[],"citations":sources}}));
+            continue;
+        }
+        push_lossy(
+            diagnostics,
+            policy,
+            format!("URL citation span {start}..{end} is outside the Converse response text"),
+        )?;
+    }
+    Ok(encoded)
 }
 
 fn encode_tools(
@@ -657,10 +904,12 @@ fn encode_blocks(
     content: &[ContentBlock],
     path: impl Display,
     role: Role,
+    url_citations: &[UrlCitation],
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
+    let mut visible_indices = Vec::new();
     for (index, block) in content.iter().enumerate() {
         let block_path = format_args!("{path}[{index}]");
         let wire = match block {
@@ -769,6 +1018,15 @@ fn encode_blocks(
                 )));
             }
         };
+        if !url_citations.is_empty()
+            && matches!(
+                block,
+                ContentBlock::Text { .. } | ContentBlock::Refusal { .. }
+            )
+        {
+            // Text synthesized from an unknown block is outside the IR citation offsets.
+            visible_indices.push(blocks.len());
+        }
         blocks.push(wire);
     }
     if blocks.iter().any(|block| block.get("document").is_some())
@@ -782,6 +1040,10 @@ fn encode_blocks(
         return Err(TranslationError::LossyConversion(
             "None of the content blocks could be represented in Converse".into(),
         ));
+    }
+    if !url_citations.is_empty() {
+        blocks =
+            encode_url_citations(blocks, &visible_indices, url_citations, diagnostics, policy)?;
     }
     Ok(blocks)
 }

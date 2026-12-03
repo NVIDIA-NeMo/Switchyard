@@ -5,7 +5,7 @@
 
 mod buffered;
 
-pub use buffered::{decode_request, decode_response, encode_request};
+pub use buffered::{decode_request, decode_response, encode_request, encode_response};
 
 pub(crate) const CONVERSE_NATIVE_FIELDS_KEY: &str = "switchyard_converse_fields";
 
