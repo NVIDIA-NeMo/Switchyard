@@ -22,17 +22,29 @@ use crate::eligibility::{EligibilityPolicy, has_target_requirements};
 /// Capabilities declared for one route.
 ///
 /// `GET /v1/models` includes `context_window`, `tool_calling`, and `vision` in each
-/// standard `data` entry, using `null` for unset values. It omits `reasoning`.
+/// standard `data` entry. Unset `context_window` appears as `null`; unset
+/// `tool_calling` and `vision` appear as `true` and `false`. It omits `reasoning`.
 /// The server rejects tool inputs, reasoning controls, or images when the
 /// corresponding declaration is explicitly `false` for the selected route.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct ModelCapabilities {
     pub context_window: Option<u32>,
-    pub tool_calling: Option<bool>,
+    pub tool_calling: bool,
     /// Whether the routed model accepts reasoning controls, as declared in config.
     pub reasoning: Option<bool>,
     /// Whether the routed model accepts image input, as declared in config.
     pub vision: Option<bool>,
+}
+
+impl Default for ModelCapabilities {
+    fn default() -> Self {
+        Self {
+            context_window: None,
+            tool_calling: true,
+            reasoning: None,
+            vision: None,
+        }
+    }
 }
 
 /// Caller credential family required by a forwarded-auth route.

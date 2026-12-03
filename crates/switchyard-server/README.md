@@ -208,7 +208,7 @@ handoff notes, per-tier system prompts, and a capability-judge fallback are docu
 ## Model discovery
 
 `GET /v1/models` returns the standard `data` list and an empty Codex `models` list.
-Each entry reports the route's declared `tool_calling` and `vision` under `capabilities`.
+Each entry reports `tool_calling` and `vision` under `capabilities`. Omitted `tool_calling` appears as `true`; omitted `vision` appears as `false`.
 It reports the route's declared `context_window` as the top-level `context_length` field.
 OpenAI-compatible clients such as Oh My Pi read `context_length` when they build their
 model list from this endpoint. See

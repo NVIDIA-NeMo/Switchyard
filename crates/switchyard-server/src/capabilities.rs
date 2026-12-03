@@ -30,7 +30,7 @@ pub(crate) fn unsupported_capability(
     {
         return Some("reasoning");
     }
-    if capabilities.tool_calling == Some(false)
+    if !capabilities.tool_calling
         && (!request.tools.is_empty()
             || request
                 .tool_choice
@@ -51,7 +51,7 @@ pub(crate) fn unsupported_capability(
     {
         return Some("tool_calling");
     }
-    if capabilities.tool_calling != Some(false) && capabilities.vision != Some(false) {
+    if capabilities.tool_calling && capabilities.vision != Some(false) {
         return None;
     }
     request
@@ -101,7 +101,7 @@ fn unsupported_preserved_content(
         {
             return Some("vision");
         }
-        if capabilities.tool_calling == Some(false)
+        if !capabilities.tool_calling
             && (matches!(
                 kind,
                 "additional_tools"
@@ -132,9 +132,7 @@ fn unsupported_content(
 ) -> Option<&'static str> {
     content.iter().find_map(|block| match block {
         ContentBlock::Image { .. } if capabilities.vision == Some(false) => Some("vision"),
-        ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_)
-            if capabilities.tool_calling == Some(false) =>
-        {
+        ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_) if !capabilities.tool_calling => {
             Some("tool_calling")
         }
         ContentBlock::ToolResult(result) => unsupported_content(capabilities, &result.content),
@@ -164,7 +162,7 @@ mod tests {
             (ModelCapabilities::default(), None),
             (
                 ModelCapabilities {
-                    tool_calling: Some(true),
+                    tool_calling: true,
                     reasoning: Some(true),
                     vision: Some(true),
                     ..Default::default()
@@ -186,7 +184,7 @@ mod tests {
     #[test]
     fn rejects_tool_controls_and_history_preserved_outside_normalized_tools() -> TestResult {
         let capabilities = ModelCapabilities {
-            tool_calling: Some(false),
+            tool_calling: false,
             ..Default::default()
         };
         for body in [
@@ -277,7 +275,7 @@ mod tests {
             AnthropicMessages,
             &body,
             ModelCapabilities {
-                tool_calling: Some(true),
+                tool_calling: true,
                 vision: Some(false),
                 ..Default::default()
             },
