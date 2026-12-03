@@ -1896,13 +1896,30 @@ fn model_entry_json(model: &str, capabilities: &ModelCapabilities) -> Value {
     } else {
         &["text"]
     };
+    let mut supported_parameters = vec![];
+    if capabilities.tool_calling {
+        supported_parameters.push("tools");
+    }
+    if let Some(rl) = capabilities.reasoning_levels.as_ref()
+        && !rl.is_empty()
+    {
+        supported_parameters.push("reasoning");
+    }
+    // TODO: supported_parameters usually has all this too:
+    // tool_choice, structured_outputs, response_format, include_reasoning, temperature, top_p, top_k, min_p, seed, stop, logprobs, and frequency_penalty
     json!({
+        // The model ID
         "id": model,
+        "canonical_slug": model,
+
+        // Ideally this would be free-text later
+        "name": model,
+        "display_name": model,
+
         "object": "model",
         "type": "model",
         "created": 0,
         "owned_by": "switchyard",
-        "display_name": model,
         // OpenAI-compatible clients read the context window from this field.
         "context_length": capabilities.context_window,
         "architecture": {
@@ -1911,6 +1928,7 @@ fn model_entry_json(model: &str, capabilities: &ModelCapabilities) -> Value {
         },
         "supports_vision": has_vision,
         "supported_reasoning_efforts": capabilities.reasoning_levels,
+        "supported_parameters": supported_parameters,
         "capabilities": {
             "streaming": true,
             "tool_calling": capabilities.tool_calling,
