@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use serde_json::json;
+use std::{collections::BTreeMap, time::Duration};
+use switchyard_costs::session::{
+    CostSource, Metadata, ModelCallObservation, RecordedCost, SessionCall, SessionState, ToolCall,
+    Usage,
+};
+use switchyard_protocol::{
+    LlmResponse, Request, Response, slice_to_header_map, text_request, text_response,
+};
+
+fn observed(model: &str) -> ModelCallObservation {
+    ModelCallObservation {
+        selected_model: model.into(),
+        is_success: true,
+        duration: Duration::from_millis(12),
+        usage: Some(Usage {
+            input_tokens: Some(10),
+            ..Usage::default()
+        }),
+    }
+}
+
+#[test]
+fn each_external_call_appends_once_even_when_header_ids_repeat() {
+    let pool = vec!["a".into(), "b".into()];
+    let mut state = SessionState::new("s", pool.clone());
+    assert_eq!(state.last_call_index(), None);
+    assert!(state.snapshot(0..=0).is_none());
+    let headers = slice_to_header_map(&[
+        ("x-switchyard-session-id", "s"),
+        ("x-switchyard-turn-id", "u1"),
+        ("x-stage", "edit"),
+    ]);
+    let request = Request {
+        llm_request: text_request(None, "Fix the parser"),
+        metadata: Some(Metadata {
+            http_headers: Some(headers.clone()),
+            extra_metadata: Some(BTreeMap::from([("stage".into(), "edit".into())])),
+            ..Metadata::from_headers(&headers)
+        }),
+        ..Request::default()
+    };
+    let response = Response {
+        llm_response: LlmResponse::Agg(text_response(None, "Done")),
+        metadata: Some(Metadata {
+            served_model: Some("served-a".into()),
+            ..Metadata::default()
+        }),
+        upstream_headers: Default::default(),
+    };
+    let mut first_call = SessionCall::new(observed("a"));
+    assert_eq!(first_call.call_index(), None);
+    first_call.request_metadata = request.metadata.clone();
+    first_call.response_metadata = response.metadata;
+    let first_call = state.append_call(first_call).unwrap();
+    assert_eq!(first_call.call_index(), Some(0));
+    assert_eq!(
+        first_call.response_metadata.as_ref().unwrap().served_model,
+        Some("served-a".into())
+    );
+    assert_eq!(state.snapshot(0..=0).unwrap().len(), 1);
+
+    let mut outcome = observed("b");
+    outcome.is_success = false;
+    let mut next_call = SessionCall::new(outcome);
+    next_call.request_metadata = request.metadata;
+    let second = state.append_call(next_call).unwrap();
+    assert_eq!(second.call_index(), Some(1));
+    assert!(second.response_metadata.is_none());
+    let third = state.append_call(SessionCall::new(observed("a"))).unwrap();
+    assert_eq!(third.call_index(), Some(2));
+    assert_eq!(state.last_call_index(), Some(2));
+    assert_eq!(state.model_pool, pool);
+    let calls = state.snapshot(0..=1).unwrap();
+    assert_eq!(calls.len(), 2);
+    let second = &calls[1];
+    assert_eq!(second.outcome.selected_model, "b");
+    assert_eq!(
+        second.outcome.usage.as_ref().unwrap().input_tokens,
+        Some(10)
+    );
+    let request = second.request_metadata.as_ref().unwrap();
+    assert_eq!(request.turn_id.as_deref(), Some("u1"));
+    assert_eq!(request.http_headers.as_ref().unwrap()["x-stage"], "edit");
+    assert_eq!(request.extra_metadata.as_ref().unwrap()["stage"], "edit");
+    assert_eq!(state.snapshot(0..=2).unwrap().len(), 3);
+    assert!(state.snapshot(0..=usize::MAX).is_none());
+    let reversed = std::ops::RangeInclusive::new(1, 0);
+    assert!(state.snapshot(reversed).is_none());
+}
+
+#[test]
+fn wrong_session_does_not_change_the_ledger() {
+    let mut state = SessionState::new("one", vec!["m".into()]);
+    let wrong_session = Metadata {
+        session_id: Some("two".into()),
+        ..Metadata::default()
+    };
+    for (request_metadata, response_metadata) in [
+        (Some(wrong_session.clone()), None),
+        (None, Some(wrong_session)),
+    ] {
+        let mut call = SessionCall::new(observed("m"));
+        call.request_metadata = request_metadata;
+        call.response_metadata = response_metadata;
+        let err = state.append_call(call).err().unwrap();
+        assert_eq!(err.expected, "one");
+        assert_eq!(err.actual, "two");
+    }
+    assert_eq!(state.session_id(), "one");
+    assert!(state.calls().is_empty());
+    let call = state.append_call(SessionCall::new(observed("m"))).unwrap();
+    assert_eq!(call.call_index(), Some(0));
+    assert!(call.request_metadata.is_none());
+}
+
+#[test]
+fn snapshots_preserve_partial_measurements_and_reported_zeroes() {
+    let mut state = SessionState::new("s", vec!["a".into()]);
+    let tool = ToolCall {
+        id: "t1".into(),
+        name: "read".into(),
+        arguments: json!({"path": "lib.rs"}),
+    };
+    let mut outcome = observed("a");
+    outcome.usage.as_mut().unwrap().provider_cost = Some(0.0);
+    let mut call = SessionCall::new(outcome);
+    call.response_tool_calls = Some(vec![tool.clone()]);
+    state.append_call(call).unwrap();
+    state.append_call(SessionCall::new(observed("a"))).unwrap();
+    let call = &state.snapshot(0..=0).unwrap()[0];
+    assert_eq!(call.call_index(), Some(0));
+    assert_eq!(call.outcome.duration, Duration::from_millis(12));
+    let spend = call.spend();
+    assert_eq!(
+        spend.cost,
+        Some(RecordedCost {
+            usd: 0.0,
+            source: CostSource::ProviderReported
+        })
+    );
+    assert_eq!((spend.input_usd, spend.output_usd), (None, None));
+    assert_eq!((spend.cache_read_usd, spend.cache_write_usd), (None, None));
+    assert_eq!(call.response_tool_calls.as_deref(), Some([tool].as_slice()));
+    let latest = &state.calls()[1];
+    assert_eq!(latest.call_index(), Some(1));
+    assert!(latest.response_tool_calls.is_none());
+    assert!(latest.spend().cost.is_none());
+}
+
+#[test]
+fn prediction_schema_reserves_binary_labels_for_both_horizons() {
+    use switchyard_costs::session::{
+        CostPrediction,
+        PredictionHorizon::{EndOfTask, NextCall},
+    };
+
+    let mut state = SessionState::new("s", vec!["a".into()]);
+    state.append_call(SessionCall::new(observed("a"))).unwrap();
+    for (horizon, name) in [(NextCall, "next_call"), (EndOfTask, "end_of_task")] {
+        let output = state.predict_cost(horizon);
+        let expected = json!({"horizon": name, "health": null, "derived_complexity": null});
+        assert_eq!(serde_json::to_value(output).unwrap(), expected);
+    }
+    for (health, complexity) in [("healthy", "low"), ("unhealthy", "high")] {
+        let labels =
+            json!({"horizon": "next_call", "health": health, "derived_complexity": complexity});
+        let parsed: CostPrediction = serde_json::from_value(labels.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), labels);
+    }
+}

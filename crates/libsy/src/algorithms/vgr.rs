@@ -39,6 +39,8 @@ mod tests;
 pub struct Vgr {
     route: FallThrough,
     classifier: Arc<runtime::VgrClassifier>,
+    /// The escalation hold, which lives outside the route's per-session state.
+    affinity: Arc<AffinityRouter>,
 }
 
 impl Vgr {
@@ -65,10 +67,14 @@ impl Vgr {
         if classifier.config.mode != ServingMode::Shadow {
             route = route
                 .with_processor(affinity.clone())
-                .with_classifier(Arc::new(runtime::Held(affinity, reason)));
+                .with_classifier(Arc::new(runtime::Held(affinity.clone(), reason)));
         }
         let route = route.with_classifier(classifier.clone());
-        Ok(Self { route, classifier })
+        Ok(Self {
+            route,
+            classifier,
+            affinity,
+        })
     }
 }
 
@@ -85,7 +91,17 @@ impl Algorithm for Vgr {
             .classifier
             .efficient_may_stand_in(&request)
             .then(|| request.clone());
-        let mut outcome = self.route.execute(driver.clone(), request).await?;
+        let ended = request
+            .metadata
+            .as_ref()
+            .filter(|metadata| metadata.session_final == Some(true))
+            .and_then(|metadata| metadata.session_id.clone());
+        let routed = self.route.execute(driver.clone(), request).await;
+        // The route drops its own state for a final request; the hold must go with it.
+        if let Some(session) = ended {
+            self.affinity.release_session(&session);
+        }
+        let mut outcome = routed?;
         // Efficient answers are already buffered and have no fallback.
         outcome.selected_model_ids.truncate(1);
         let config = &self.classifier.config;

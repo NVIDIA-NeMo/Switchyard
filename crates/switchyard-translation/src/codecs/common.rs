@@ -285,19 +285,6 @@ pub(crate) fn encode_usage_metadata(mut value: Value, usage: &crate::llm::Usage)
     value
 }
 
-/// Splits an inline base64 data URI with an explicit media type and unescaped payload.
-pub(super) fn split_base64_data_uri(url: &str) -> Option<(&str, &str)> {
-    let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
-    let parameters = metadata.strip_suffix(";base64")?;
-    let media_type = parameters
-        .split_once(';')
-        .map_or(parameters, |(media_type, _)| media_type);
-    if media_type.is_empty() || data.contains('%') {
-        return None;
-    }
-    Some((media_type, data))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

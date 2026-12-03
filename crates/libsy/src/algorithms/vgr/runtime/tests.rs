@@ -1013,6 +1013,34 @@ async fn an_initiator_header_decides_when_the_turn_latch_releases() -> Result<()
 }
 
 #[tokio::test]
+async fn a_final_request_releases_only_its_own_sessions_hold() -> Result<()> {
+    for latch_escalation in [false, true] {
+        let route = route(|config| config.latch_escalation = latch_escalation)?;
+        let calls = Arc::new(Calls::default());
+        let truncated = || tool_call(json!(r#"{"command":"l"#), StopReason::MaxTokens);
+        let turn = |id: &str, last: bool| {
+            let mut request = session(vec![Message::text(Role::User, "fix the build")]);
+            if let Some(metadata) = request.metadata.as_mut() {
+                metadata.session_id = Some(id.into());
+                metadata.session_final = Some(last);
+            }
+            initiated_by(request, "agent")
+        };
+        for (id, last) in [("session-2", false), ("session-1", true)] {
+            let escalated = drive(&route, turn(id, last), calls.clone(), truncated, 0.0);
+            assert_eq!(escalated.await?, "capable");
+        }
+        // The final request ended session-1, so reusing its ID is verified afresh.
+        for (id, expected) in [("session-1", "efficient"), ("session-2", "capable")] {
+            let routed = drive(&route, turn(id, false), calls.clone(), complete_call, 0.0);
+            assert_eq!(routed.await?, expected, "{id} latch={latch_escalation}");
+        }
+        assert_eq!(calls.0.load(Ordering::Relaxed), 3);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn tool_work_from_an_earlier_user_turn_is_not_handed_off() -> Result<()> {
     let route = route(|config| config.agentic_handoff = true)?;
     let (selected, _) = test_drive_with_models(

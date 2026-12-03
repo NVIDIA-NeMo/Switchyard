@@ -5,6 +5,7 @@
 
 mod buffered;
 
+pub(super) use buffered::inline_image_part;
 pub use buffered::{
     AmazonConverseCodec, decode_request, decode_response, encode_request, encode_response,
 };

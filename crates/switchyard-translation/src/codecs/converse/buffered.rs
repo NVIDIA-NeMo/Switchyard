@@ -10,10 +10,10 @@ use serde_json::{Map, Value, json};
 use super::{CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE};
 use crate::codecs::common::{
     allowed_function_tools, is_anthropic_request, provider_extensions, scale_temperature,
-    split_base64_data_uri,
 };
+use crate::codecs::media::{file_payload, image_payload, split_base64_data_uri};
 use crate::codecs::{
-    DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec, openai_media,
+    DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
 };
 use crate::format::FormatId;
 use crate::util::{
@@ -1226,10 +1226,8 @@ fn encode_media(
             source: ImageSource::Raw(raw),
         } if raw.get("image").is_some() => Ok(raw.clone()),
         ContentBlock::Image { source } => {
-            let payload = openai_media::image_payload(source)
-                .ok_or_else(|| unsupported_media_source("image"))?;
-            let (mime, data) = split_base64_data_uri(&payload.url)
-                .ok_or_else(|| unsupported_media_source("image"))?;
+            let payload = image_payload(source).ok_or_else(|| unsupported_media_source("image"))?;
+            let image = inline_image_part(&payload.url)?;
             if payload.detail.is_some() {
                 push_lossy(
                     diagnostics,
@@ -1237,7 +1235,7 @@ fn encode_media(
                     "Converse does not support image detail levels",
                 )?;
             }
-            Ok(json!({"image":{"format":format_for(IMAGES,mime)?, "source":{"bytes":data}}}))
+            Ok(image)
         }
         ContentBlock::Audio { source } => encode_av("audio", AUDIO, source, path),
         ContentBlock::Video { source } => encode_av("video", VIDEO, source, path),
@@ -1245,8 +1243,7 @@ fn encode_media(
             source: FileSource::Raw(raw),
         } if raw.get("document").is_some() => Ok(raw.clone()),
         ContentBlock::File { source } => {
-            let file = openai_media::file_payload(source)
-                .ok_or_else(|| unsupported_media_source("document"))?;
+            let file = file_payload(source).ok_or_else(|| unsupported_media_source("document"))?;
             let data = file
                 .get("file_data")
                 .and_then(Value::as_str)
@@ -1283,6 +1280,12 @@ fn encode_media(
         }
         _ => unreachable!("expected a media block"),
     }
+}
+
+pub(crate) fn inline_image_part(url: &str) -> Result<Value> {
+    let (mime, data) =
+        split_base64_data_uri(url).ok_or_else(|| unsupported_media_source("image"))?;
+    Ok(json!({"image":{"format":format_for(IMAGES, mime)?, "source":{"bytes":data}}}))
 }
 
 fn unsupported_media_source(kind: &str) -> TranslationError {

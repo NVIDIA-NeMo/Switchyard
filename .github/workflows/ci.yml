@@ -131,6 +131,10 @@ jobs:
         run: cargo test --workspace --locked
       - name: cargo test (prefill-router)
         run: cargo test -p switchyard-runner --features prefill-router --locked
+      - name: cargo clippy (media)
+        run: cargo clippy --workspace --all-targets --features switchyard-py/media --locked -- -D warnings
+      - name: cargo test (media)
+        run: cargo test --workspace --features switchyard-py/media --locked
 
   go:
     name: Go bindings

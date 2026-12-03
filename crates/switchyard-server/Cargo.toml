@@ -17,6 +17,7 @@ keywords = ["llm", "proxy", "routing", "openai", "anthropic"]
 publish = ["crates-io"]
 
 [features]
+media = ["switchyard-runner/media"]
 prefill-router = ["switchyard-runner/prefill-router"]
 
 [dependencies]

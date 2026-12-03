@@ -233,13 +233,14 @@ impl TranslationEngine {
     ) -> Result<TranslationOutput> {
         let mut output = self.encode_response(target, response, policy)?;
         if !request_extensions.fields.is_empty() {
-            crate::codex_namespaces::restore_qualified_tool_names(
-                &mut output.body,
-                &crate::codex_namespaces::qualified_tool_origins(request_extensions),
-            );
+            // Custom tools match the called name, so a namespaced function stays a function.
             crate::codex_custom_tools::restore_custom_tool_calls(
                 &mut output.body,
                 &crate::codex_custom_tools::custom_tool_names(request_extensions),
+            );
+            crate::codex_namespaces::restore_qualified_tool_names(
+                &mut output.body,
+                &crate::codex_namespaces::qualified_tool_origins(request_extensions),
             );
         }
         Ok(output)
@@ -443,19 +444,21 @@ impl TranslationEngine {
                     if let Some(model) = served_model_for_events.as_deref() {
                         codec.stamp_streamed_response_model(value, model);
                     }
-                    crate::codex_namespaces::restore_qualified_tool_names(value, &origins);
                 }
                 // Argument deltas for a freeform tool cannot be expressed on the wire; the
                 // rewritten completed item carries the input instead.
                 let mut encoded: Vec<Value> = encoded
                     .into_iter()
                     .filter_map(|mut value| {
-                        crate::codex_custom_tools::restore_custom_tool_calls_in_event(
+                        if !crate::codex_custom_tools::restore_custom_tool_calls_in_event(
                             &mut value,
                             &custom_tools,
                             &mut custom_state,
-                        )
-                        .then_some(value)
+                        ) {
+                            return None;
+                        }
+                        crate::codex_namespaces::restore_qualified_tool_names(&mut value, &origins);
+                        Some(value)
                     })
                     .collect();
                 let terminal = encoded.pop();
@@ -479,12 +482,12 @@ impl TranslationEngine {
                 if let Some(model) = served_model_for_events.as_deref() {
                     codec.stamp_streamed_response_model(&mut value, model);
                 }
-                crate::codex_namespaces::restore_qualified_tool_names(&mut value, &origins);
                 if crate::codex_custom_tools::restore_custom_tool_calls_in_event(
                     &mut value,
                     &custom_tools,
                     &mut custom_state,
                 ) {
+                    crate::codex_namespaces::restore_qualified_tool_names(&mut value, &origins);
                     yield value;
                 }
             }
