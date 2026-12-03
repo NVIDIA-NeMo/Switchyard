@@ -599,7 +599,6 @@ confidence threshold. Tool signals still drive escalation and recovery. See
 | `stage.efficient_target` | Yes | — | Efficient tier. |
 | `stage.efficient_first_threshold` | No | `0.4` | Signal confidence required after an Efficient classification. In `[0, 1]`. Also accepts `confidence_threshold`. |
 | `stage.capable_first_threshold` | No | `0.0` | Signal confidence required after a Capable classification. In `[0, 1]`. |
-| `stage.cache_aware` | No | `false` | Same prefill check as `stage_router`. Can also be set per `efficient` or `capable` profile. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches). |
 | `stage.recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `stage.compaction_override` | No | `true` | Same compaction override as `stage_router`. Can also be set per `efficient` or `capable` profile. |
 | `stage.capable_hold_turns` | No | CF: `0`, EF: `2` | Same capable hold as `stage_router`: `0` disables; `-1` pins after a switch. |

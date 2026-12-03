@@ -30,7 +30,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::algorithms::util::prompts::{append_note, prepend_system_prompt};
 use crate::core::algorithm::{self, Algorithm, AnswerSummary, Driver};
 use crate::core::classifier::{Classifier, Score};
-use crate::core::processor::{Event, PostProcessor, Processor};
+use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
 use crate::{LibsyError, Result, RoutingOutcome};
 use switchyard_protocol::{Category, ModelId, Request, Response};
@@ -50,6 +50,29 @@ const SESSION_STATE_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// Run the expired session cleanup code this often.
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Checks the classifier cascade's pick and may replace it, before the processors
+/// see the decision.
+///
+/// The cascade calls post-processors for unserved, discretionary picks.
+/// The processors then receive the final pick in [`Event::Decision`].
+pub(crate) trait PostProcessor: Send + Sync {
+    /// Checks `pick` for `request`, and may replace it.
+    fn process(
+        &self,
+        state: &mut State,
+        request: &Request,
+        driver: &Driver,
+        pick: &mut Score,
+    ) -> Result<()>;
+
+    /// Whether the post-processor reads the session's completed calls from
+    /// [`State::session`]. When it does, the route asks the host to report each
+    /// completed call.
+    fn tracks_calls(&self) -> bool {
+        false
+    }
+}
 
 /// Processor chain → classifier cascade → post-processors → routed model call. See the
 /// module docs.
@@ -110,13 +133,6 @@ impl FallThrough {
     pub(crate) fn with_post_processor(mut self, post_processor: Arc<dyn PostProcessor>) -> Self {
         self.post_processors.push(post_processor);
         self
-    }
-
-    /// Whether a post-processor of this route reads the session's completed calls. A
-    /// composite router runs this route on its own state, so it uses this to decide
-    /// whether the host should report calls to the composite.
-    pub(crate) fn reads_calls(&self) -> bool {
-        self.post_processors.iter().any(|post| post.tracks_calls())
     }
 
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
@@ -365,7 +381,7 @@ impl Algorithm for FallThrough {
     /// Asks for calls only when the route keeps per-session state to store them in
     /// and one of its post-processors reads them.
     fn tracks_calls(&self, _request: &Request) -> bool {
-        self.session_states.is_some() && self.reads_calls()
+        self.session_states.is_some() && self.post_processors.iter().any(|post| post.tracks_calls())
     }
 
     /// Appends a completed call to the routing history of its session, which the

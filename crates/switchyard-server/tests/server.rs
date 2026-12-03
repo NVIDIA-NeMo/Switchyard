@@ -2714,20 +2714,6 @@ base_url = "{}"
 [targets]
 planner = {{ id = "{PLANNER}", llm_client = "local" }}
 editor = {{ id = "{EDITOR}", llm_client = "local" }}
-judge = {{ id = "cache/judge", llm_client = "local" }}
-
-# The stub gives the judge no verdict, so the composite route keeps its
-# efficient-first profile, which sets `cache_aware` in the shared Stage settings.
-[routes.both]
-id = "both"
-type = "composite"
-classifier = {{ target = "judge", base_threshold = 0.5, classify_trigger = "user_turn" }}
-[routes.both.stage]
-capable_target = "planner"
-efficient_target = "editor"
-confidence_threshold = 0.5
-capable_hold_turns = 0
-cache_aware = true
 "#,
         upstream.base_url,
     );
@@ -2782,8 +2768,6 @@ capable_hold_turns = 0
         ("off", "plain", writes(vec![(WRITE, true, EDITOR); 2])),
         // With it, Planner keeps both writes: a move to Editor adds 17% of the prompt.
         ("on", "held", writes(vec![(WRITE, true, PLANNER); 2])),
-        // A composite route passes the history to its Stage profile.
-        ("both", "composite", writes(vec![(WRITE, true, PLANNER); 2])),
         ("on", "default-stay", defaults),
     ];
     // The long task text makes every prompt almost the same size in bytes.
@@ -2817,7 +2801,7 @@ capable_hold_turns = 0
     let labels = [("decision", "cache_stay"), ("target_name", PLANNER)];
     assert_eq!(
         metric_value(metrics, "switchyard_cache_aware_decisions_total", &labels),
-        Some(4.0)
+        Some(2.0)
     );
     Ok(())
 }

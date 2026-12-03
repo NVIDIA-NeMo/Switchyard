@@ -276,9 +276,8 @@ Switchyard cost API:
 1. Prompt tokens. The check multiplies each candidate's prepared prompt size by
    the median tokens per byte from its target's 32 most recent measured prompts
    in the session.
-2. Reply tokens. When enough calls report output, the check also reports the
-   median reply size. It uses calls with the candidate's reasoning effort when
-   at least three of the latest samples match that effort.
+2. Reply tokens. When at least three calls on the target report output, the
+   check logs their median reply length.
 3. Reused tokens. The check takes the share of the prompt that the model read
    from its cache on the agent's earlier calls of the same kind, and applies it to
    the next prompt. For the current model, those are the calls that stayed on it.
@@ -290,9 +289,9 @@ The pick stands when either candidate lacks a prefill estimate. The check
 needs three measured prompts per target, two earlier stays on the current
 target, and two earlier returns to the destination. Reply size is optional.
 
-The check records both predictions, the overhead and its decision (`keep_pick`
-or `cache_stay`) under `cache` in the decision evidence. A veto logs
-`cache-aware check` at info level. An allowed switch logs it at debug level. `/metrics` counts the changed picks in
+The `cache-aware check` log carries both predictions, the overhead and the
+decision. It logs a veto at info level and an allowed switch at debug level.
+`/metrics` counts vetoes in
 `switchyard_cache_aware_decisions_total`, by `decision` and by the `target_name`
 that the agent went to. Stage's own `decision_source` counts Stage's pick before
 the check.
@@ -306,8 +305,7 @@ The check has these limits:
   hour without a request, after a config reload, and after a restart. Each
   replica sees only the calls that it served.
 - A session keeps one record for every completed call: the session ID, the agent
-  ID, the turn ID, the target that served it, the usage, and the prompt size and
-  reasoning effort. It keeps no prompt text and no request headers. The number of
+  ID, the turn ID, the target that served it, the usage and the prompt size. It keeps no prompt text and no request headers. The number of
   records has no limit.
 - A call without reported usage is not a sample.
 - The check compares tokens, not cost. A token counts the same on both models.

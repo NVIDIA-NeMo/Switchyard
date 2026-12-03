@@ -43,7 +43,7 @@ impl Default for Calibration {
     }
 }
 
-/// Estimated token counts for one candidate. Included in the routing evidence.
+/// Estimated token counts for one candidate. Included in the cache decision log.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct PrefillPrediction {
     /// Total prompt tokens, including predicted cache reads.
@@ -65,7 +65,6 @@ pub(super) fn predict(
     agent: Option<&str>,
     target: &ModelId,
     prompt_bytes: u64,
-    effort: Option<&str>,
     calibration: &Calibration,
 ) -> Option<PrefillPrediction> {
     if prompt_bytes == 0 {
@@ -88,29 +87,18 @@ pub(super) fn predict(
     let input =
         (prompt_bytes as f64 * median(&mut ratios, calibration.size.minimum)?).round() as u64;
     let (cached, reuse_samples) = predict_reuse(session, agent, target, input, calibration.reuse)?;
-    let mut latest_outputs: Vec<_> = calls
+    let mut outputs: Vec<_> = calls
         .filter_map(|call| {
             let usage = call
                 .outcome
                 .usage
                 .as_ref()
                 .filter(|_| call.outcome.is_success)?;
-            Some((usage.output_tokens? as f64, call.sent_reasoning_effort()))
+            Some(usage.output_tokens? as f64)
         })
         .take(calibration.size.recent)
         .collect();
-    let mut matching: Vec<_> = latest_outputs
-        .iter()
-        .filter_map(|&(output, recorded)| {
-            (effort.is_some() && recorded == effort).then_some(output)
-        })
-        .collect();
-    let output = median(&mut matching, calibration.size.minimum)
-        .or_else(|| {
-            let mut outputs: Vec<_> = latest_outputs.drain(..).map(|(output, _)| output).collect();
-            median(&mut outputs, calibration.size.minimum)
-        })
-        .map(|value| value.round() as u64);
+    let output = median(&mut outputs, calibration.size.minimum).map(|value| value.round() as u64);
     Some(PrefillPrediction {
         input,
         uncached: input - cached,

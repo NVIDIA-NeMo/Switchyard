@@ -3,7 +3,6 @@
 
 use crate::Result;
 use crate::core::algorithm::Driver;
-use crate::core::classifier::Score;
 use crate::core::state::State;
 use async_trait::async_trait;
 use switchyard_protocol::{AggLlmResponse, Category, ModelId, Request};
@@ -46,29 +45,6 @@ pub trait Processor: Send + Sync {
     /// Process an event, accumulating facts into `state`. Request-bearing events
     /// ([`Event::Request`], [`Event::Decision`]) may also be rewritten in place.
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()>;
-}
-
-/// Checks the classifier cascade's pick and may replace it, before the processors
-/// see the decision.
-///
-/// The cascade calls post-processors for unserved, discretionary picks.
-/// The processors then receive the final pick in [`Event::Decision`].
-pub(crate) trait PostProcessor: Send + Sync {
-    /// Checks `pick` for `request`, and may replace it.
-    fn process(
-        &self,
-        state: &mut State,
-        request: &Request,
-        driver: &Driver,
-        pick: &mut Score,
-    ) -> Result<()>;
-
-    /// Whether the post-processor reads the session's completed calls from
-    /// [`State::session`]. When it does, the route asks the host to report each
-    /// completed call.
-    fn tracks_calls(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]

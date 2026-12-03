@@ -25,8 +25,8 @@ use tracing::Instrument;
 /// [`switchyard_protocol::LlmResponse`] carries either a live
 /// [`switchyard_protocol::LlmResponseStream`] or the terminal aggregate.
 use switchyard_protocol::{
-    AggLlmResponse, Category, ContentBlock, DecisionRequest, DecisionResponse, LlmRequest, ModelId,
-    Request, Response, StopReason,
+    AggLlmResponse, Category, ContentBlock, DecisionRequest, DecisionResponse, ModelId, Request,
+    Response, StopReason,
 };
 
 use crate::{DriverError, LibsyError, Result, State, observability};
@@ -53,8 +53,6 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
-    /// Effective effort overrides keyed by routing target.
-    effort_overrides: HashMap<ModelId, String>,
     /// Host-supplied instructions used to size candidate prompts before dispatch.
     target_prompts: Arc<HashMap<ModelId, String>>,
 }
@@ -67,7 +65,6 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
-            effort_overrides: HashMap::new(),
             target_prompts: Arc::default(),
         }
     }
@@ -78,24 +75,9 @@ impl RuntimeModels {
         self
     }
 
-    /// Supplies the reasoning effort that the host forces on requests to a target.
-    pub fn with_effort_overrides(mut self, efforts: HashMap<ModelId, String>) -> Self {
-        self.effort_overrides = efforts;
-        self
-    }
-
     /// Supplies the system prompts the host prepends to completion requests.
     pub fn set_target_prompts(&mut self, prompts: Arc<HashMap<ModelId, String>>) {
         self.target_prompts = prompts;
-    }
-
-    /// Returns the reasoning effort that a request reaches `target` with: the
-    /// effort that the host forces on the target, or else the caller's.
-    pub fn effort<'a>(&'a self, target: &ModelId, request: &'a LlmRequest) -> Option<&'a str> {
-        let forced = self.effort_overrides.get(target);
-        forced
-            .or(request.reasoning.effort.as_ref())
-            .map(String::as_str)
     }
 
     /// Returns the provider model for a routing key, or the key for direct library callers.
@@ -520,19 +502,6 @@ impl Driver {
         }
     }
 
-    /// Adds one field to the current run's evidence, which keeps the fields that an
-    /// earlier component recorded. When the run has no evidence yet, this starts a
-    /// record with this one field.
-    pub(crate) fn add_evidence(&self, key: &str, value: Value) {
-        let mut evidence = self.evidence.lock();
-        let outcome = evidence
-            .outcome
-            .get_or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if let Value::Object(fields) = outcome {
-            fields.insert(key.to_owned(), value);
-        }
-    }
-
     pub(crate) fn record_judgment(&self, selected: Option<crate::Score>, evidence: Option<Value>) {
         let (target, category) = selected
             .map(|score| (Some(score.target), score.category))
@@ -653,11 +622,6 @@ impl Driver {
     /// Provider identity for telemetry; algorithms still route on the original target key.
     pub fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
         self.models.provider_model(target)
-    }
-
-    /// The reasoning effort that a request reaches `target` with.
-    pub fn effort<'a>(&'a self, target: &ModelId, request: &'a LlmRequest) -> Option<&'a str> {
-        self.models.effort(target, request)
     }
 
     /// Returns the host's system prompt for a completion target.
@@ -979,7 +943,7 @@ pub trait Algorithm: Send + Sync + 'static {
 
     /// Receives the model call that answered a request of `session_id`, after the
     /// answer finishes. The call names the route target that answered, carries the
-    /// usage that the answer reported, and records the size and reasoning effort of
+    /// usage that the answer reported, and records the size of
     /// the request that the target received. It keeps the request's session, agent
     /// and turn IDs, but no prompt text and no request headers.
     async fn observe_call(&self, _session_id: &str, _call: switchyard_costs::session::SessionCall) {

@@ -71,7 +71,7 @@ pub async fn run(
     let outcome = match clients.stored_state_owner(&request) {
         Some(owner) => Ok(continue_on(owner, &algorithm_name, request)),
         None => {
-            drive(Arc::clone(&algorithm), request, Arc::clone(&models), {
+            drive(Arc::clone(&algorithm), request, models, {
                 let routing_observations = routing_observations.clone();
                 move |call| serve(routing_clients.clone(), call, routing_observations.clone())
             })
@@ -95,8 +95,8 @@ pub async fn run(
         observer(RunObservation::Outcome(metadata));
     }
     let tracks_calls = algorithm.tracks_calls(&outcome.request);
-    // The request that the answering target received, and the size of its prompt.
-    let mut sent = None;
+    // Prompt size of the target that answered, including a successful fallback.
+    let mut sent_bytes = None;
     let result = if let Some(response) = outcome.response {
         let result = clients.remember_state_owner(&outcome.request, response);
         let served_model = result
@@ -112,22 +112,19 @@ pub async fn run(
                 observer(RunObservation::AnswerCall(observation));
             }
         };
-        let candidates = Candidates {
-            request: &outcome.request,
-            fallback_request: outcome.fallback_request.as_ref(),
-            by_target: &outcome.candidate_requests,
-            targets: &outcome.selected_model_ids,
-        };
         call_first_available(
             &clients,
             &algorithm_name,
-            candidates,
+            &outcome.request,
+            outcome.fallback_request.as_ref(),
+            &outcome.candidate_requests,
+            &outcome.selected_model_ids,
             &observe,
             tracks_calls,
         )
         .await
         .and_then(|(request, response, bytes)| {
-            sent = bytes.map(|bytes| (bytes, request));
+            sent_bytes = bytes;
             clients.remember_state_owner(request, response)
         })
     };
@@ -165,8 +162,8 @@ pub async fn run(
                 ..Default::default()
             });
             // A response that the algorithm produced while routing has no recorded request.
-            if let Some((bytes, request)) = sent {
-                call.record_sent_request(bytes, models.effort(target, &request.llm_request));
+            if let Some(bytes) = sent_bytes {
+                call.record_sent_request(bytes);
             }
             response = report_call(
                 Arc::clone(&algorithm),
@@ -422,40 +419,26 @@ async fn serve(
     .await
 }
 
-/// The targets that a routing outcome selected, best first, and the request that
-/// each one receives.
-struct Candidates<'a> {
-    /// The request for the selected target.
-    request: &'a Request,
-    /// The request for the other targets, when routing rewrote `request` for the
-    /// selected target only.
-    fallback_request: Option<&'a Request>,
-    /// The requests that carry instructions for one target.
-    by_target: &'a HashMap<ModelId, Request>,
-    /// Candidate IDs in dispatch and fallback order.
-    targets: &'a [ModelId],
-}
-
 /// Try candidates in order until one succeeds or a failure stops fallback.
+#[allow(clippy::too_many_arguments)]
 async fn call_first_available<'a>(
     clients: &ClientRouter,
     algorithm: &str,
-    candidates: Candidates<'a>,
+    request: &'a Request,
+    fallback_request: Option<&'a Request>,
+    candidate_requests: &'a HashMap<ModelId, Request>,
+    models: &[ModelId],
     observe: &(dyn Fn(ModelCallObservation) + Send + Sync),
-    // Whether to return the size of the prompt that the answering target received.
+    // Whether to measure the prepared prompt of the target that answers.
     sized: bool,
 ) -> Result<(&'a Request, Response, Option<u64>)> {
-    let Candidates {
-        request,
-        fallback_request,
-        by_target,
-        targets: models,
-    } = candidates;
     for (index, target) in models.iter().enumerate() {
-        let request = by_target.get(target).unwrap_or(match fallback_request {
-            Some(fallback) if index > 0 => fallback,
-            _ => request,
-        });
+        let request = candidate_requests
+            .get(target)
+            .unwrap_or(match fallback_request {
+                Some(fallback) if index > 0 => fallback,
+                _ => request,
+            });
         let prepared = clients.prepare_completion_request(request.clone(), target);
         let bytes = sized.then(|| prompt_bytes(&prepared.llm_request));
         match call_one(
@@ -1899,7 +1882,6 @@ mod tests {
             first: FirstOutcome::ContextWindow,
         });
         let mut req = request();
-        req.llm_request.reasoning.effort = Some("low".into());
         let key = http::HeaderValue::from_static("Bearer secret");
         req.metadata = Some(switchyard_protocol::Metadata {
             session_id: Some("chat".into()),
@@ -1908,7 +1890,7 @@ mod tests {
             http_headers: Some([(http::header::AUTHORIZATION, key)].into_iter().collect()),
             ..Default::default()
         });
-        // The host adds a prompt for `strong` and forces its reasoning effort.
+        // The host adds a prompt for `strong`.
         let routed: Arc<dyn RoutedLlmClient> = client.clone();
         let clients = ClientRouter::new_with_target_prompts(
             HashMap::from([
@@ -1922,8 +1904,7 @@ mod tests {
             None,
         );
         let models =
-            RuntimeModels::new([(Category::Any, vec!["weak".into(), "strong".into()])].into())
-                .with_effort_overrides([("strong".into(), "high".to_string())].into());
+            RuntimeModels::new([(Category::Any, vec!["weak".into(), "strong".into()])].into());
         run(recorder.clone(), clients, req, Arc::new(models), None).await?;
         assert_eq!(&*recorder.calls.lock(), &[("strong".into(), None)]);
         // The cost API learns which target served the turn.
@@ -1936,11 +1917,7 @@ mod tests {
         assert!(sent > prompt_bytes(&request().llm_request));
         assert_eq!(
             recorder.requests.lock()[0],
-            [
-                ("kv_prompt_bytes".to_string(), sent.to_string()),
-                ("kv_reasoning_effort".to_string(), "high".to_string()),
-            ]
-            .into()
+            [("kv_prompt_bytes".to_string(), sent.to_string())].into()
         );
 
         let mut usage = Usage::default();

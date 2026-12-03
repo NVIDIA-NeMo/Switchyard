@@ -128,9 +128,6 @@ pub enum CompositeJudgeConfig {
 /// Runs a stage router with a tier the judge picks.
 pub struct CompositeRouter {
     route: FallThrough,
-    /// Collects call history when either profile needs it, so both profiles
-    /// can use observations after a profile change.
-    tracks_calls: bool,
 }
 
 impl CompositeRouter {
@@ -144,6 +141,8 @@ impl CompositeRouter {
         mut profile_1: StageRouterConfig,
     ) -> Result<Self> {
         for profile in [&mut profile_0, &mut profile_1] {
+            // Only standalone Stage routes collect completed-call history.
+            profile.cache_aware = false;
             if profile.mode == PickerMode::CapableFirst {
                 profile.efficient_hold_turns.get_or_insert(-1);
             }
@@ -154,15 +153,11 @@ impl CompositeRouter {
             build_stage_route(profile_0, reset_on_user_turn)?,
             build_stage_route(profile_1, reset_on_user_turn)?,
         ]);
-        let tracks_calls = profiles.0.iter().any(FallThrough::reads_calls);
         let route = FallThrough::new_with_state()
             .with_name(COMPOSITE)
             .with_processor(Arc::new(setter))
             .with_classifier(Arc::new(profiles));
-        Ok(Self {
-            route,
-            tracks_calls,
-        })
+        Ok(Self { route })
     }
 
     fn tier_setter(judge: CompositeJudgeConfig) -> Result<TierSetter> {
@@ -219,10 +214,8 @@ impl Classifier for StageProfiles {
             Some(Tier::Capable) => (&self.0[1], "composite.profile_1."),
             _ => (&self.0[0], "composite.profile_0."),
         };
-        // Holds belong to the selected profile. Completed-call history belongs to
-        // the session and follows the agent across profiles.
+        // Each profile retains its own holds, including in caller-carried state.
         let mut profile_state = State {
-            session: std::mem::take(&mut state.session),
             extra: state
                 .extra
                 .iter()
@@ -241,7 +234,6 @@ impl Classifier for StageProfiles {
                 .into_iter()
                 .map(|(key, value)| (format!("{prefix}{key}"), value)),
         );
-        state.session = profile_state.session;
         state.tool_signals = profile_state.tool_signals;
         state.target_prompts = profile_state.target_prompts;
         let (score, response) = result?;
@@ -253,17 +245,6 @@ impl Classifier for StageProfiles {
 impl Algorithm for CompositeRouter {
     fn name(&self) -> &str {
         COMPOSITE
-    }
-
-    fn tracks_calls(&self, _request: &Request) -> bool {
-        self.tracks_calls
-    }
-
-    /// Appends the call to the composite's session state. The composite moves that
-    /// history into the state of the profile it runs, where the profile's
-    /// post-processors read it.
-    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
-        self.route.observe_call(session_id, call).await;
     }
 
     async fn route(

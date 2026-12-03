@@ -424,6 +424,9 @@ pub enum AlgorithmSpec {
         efficient_target: String,
         #[serde(default)]
         capable_first_threshold: f64,
+        /// Enables the prefill veto on this standalone Stage route.
+        #[serde(default)]
+        cache_aware: bool,
         #[serde(flatten)]
         settings: StageSettingsConfig,
         /// Tier to use when the signals are not confident.
@@ -665,8 +668,6 @@ pub struct StageTierConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StageSettingsConfig {
-    /// Enables the prefill veto. A profile inherits the shared setting when unset.
-    pub cache_aware: Option<bool>,
     #[serde(alias = "efficient_first_threshold")]
     pub confidence_threshold: Option<f64>,
     pub recent_turn_window: Option<usize>,
@@ -694,7 +695,6 @@ impl StageSettingsConfig {
     fn stage_config(&self, shared: &Self, mode: PickerMode, threshold: f64) -> StageRouterConfig {
         let mut config =
             StageRouterConfig::new(mode, self.confidence_threshold.unwrap_or(threshold));
-        config.cache_aware = self.cache_aware.or(shared.cache_aware).unwrap_or(false);
         config.recent_window = self.recent_turn_window.or(shared.recent_turn_window);
         config.compaction_override = self
             .compaction_override
@@ -1970,6 +1970,7 @@ fn build_algorithm(
             capable_target,
             efficient_target,
             capable_first_threshold,
+            cache_aware,
             settings,
             picker,
             classifier,
@@ -1988,6 +1989,7 @@ fn build_algorithm(
                 ))
             })?;
             let mut config = settings.stage_config(settings, *picker, threshold);
+            config.cache_aware = *cache_aware;
             config.capable_first_threshold = *capable_first_threshold;
             // The judge is called through its own target, so it is not a routing
             // destination and stays out of the tier pair.

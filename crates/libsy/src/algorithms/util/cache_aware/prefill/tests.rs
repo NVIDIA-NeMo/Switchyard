@@ -20,7 +20,6 @@ struct Call {
     tokens: u64,
     read: Option<u64>,
     output: Option<u64>,
-    effort: Option<&'static str>,
     failed: bool,
 }
 
@@ -33,7 +32,6 @@ fn call(target: &'static str, kilobytes: u64, tokens: u64, read: u64, output: u6
         tokens,
         read: Some(read),
         output: Some(output),
-        effort: Some("low"),
         failed: false,
     }
 }
@@ -64,7 +62,7 @@ fn session(calls: &[Call]) -> SessionState {
             served_model: Some(call.target.into()),
             ..Default::default()
         });
-        record.record_sent_request(call.bytes, call.effort);
+        record.record_sent_request(call.bytes);
         session.append_call(record).unwrap();
     }
     session
@@ -82,68 +80,53 @@ fn next(input: u64, output: u64, reused: u64) -> Option<(u64, u64, Option<u64>)>
 /// served the agent, `weak` still reads most of it and `strong` reads little.
 #[test]
 fn a_trajectory_predicts_the_next_call_on_each_model() {
-    let high = |call: Call| Call {
-        effort: Some("high"),
-        ..call
-    };
     let trajectory = [
-        call("weak", 40, 10, 0, 400),           // 1: the first use of weak
-        call("weak", 44, 11, 10, 500),          // 2: a stay
-        call("weak", 48, 12, 11, 600),          // 3: a stay
-        high(call("strong", 52, 26, 0, 2000)),  // 4: the first use of strong
-        high(call("strong", 56, 28, 26, 3000)), // 5: a stay
-        call("weak", 60, 15, 12, 500),          // 6: a return
-        call("weak", 64, 16, 15, 700),          // 7: a stay
-        high(call("strong", 68, 34, 0, 2500)),  // 8: a return
-        call("strong", 72, 36, 34, 1000),       // 9: a stay
-        call("weak", 76, 19, 16, 500),          // 10: a return
-        high(call("strong", 80, 40, 9, 2600)),  // 11: a return
-        call("weak", 84, 21, 19, 450),          // 12: a return
+        call("weak", 40, 10, 0, 400),     // 1: the first use of weak
+        call("weak", 44, 11, 10, 500),    // 2: a stay
+        call("weak", 48, 12, 11, 600),    // 3: a stay
+        call("strong", 52, 26, 0, 2000),  // 4: the first use of strong
+        call("strong", 56, 28, 26, 3000), // 5: a stay
+        call("weak", 60, 15, 12, 500),    // 6: a return
+        call("weak", 64, 16, 15, 700),    // 7: a stay
+        call("strong", 68, 34, 0, 2500),  // 8: a return
+        call("strong", 72, 36, 34, 1000), // 9: a stay
+        call("weak", 76, 19, 16, 500),    // 10: a return
+        call("strong", 80, 40, 9, 2600),  // 11: a return
+        call("weak", 84, 21, 19, 450),    // 12: a return
     ];
     // Each row is the prediction after that many calls, for a prompt four thousand
     // bytes longer than the last one.
-    let predict = |calls: usize, target: &str, effort| {
+    let predict = |calls: usize, target: &str| {
         let bytes = (40 + 4 * calls as u64) * K;
         predict(
             &session(&trajectory[..calls]),
             None,
             &target.into(),
             bytes,
-            effort,
             &Calibration::default(),
         )
         .map(|call| (call.input, call.uncached, call.output))
     };
-    let low = Some("low");
 
     // Two calls give too few prompt sizes for weak.
-    assert_eq!(predict(2, "weak", low), None);
+    assert_eq!(predict(2, "weak"), None);
     // Three calls give its token count per byte, and two of them were stays, which
     // read 21,000 of 23,000 tokens.
-    assert_eq!(predict(3, "weak", low), next(13_000, 500, 11_870));
+    assert_eq!(predict(3, "weak"), next(13_000, 500, 11_870));
     // No call of strong yet, then too few.
-    assert_eq!(predict(3, "strong", low), None);
-    assert_eq!(predict(5, "strong", low), None);
+    assert_eq!(predict(3, "strong"), None);
+    assert_eq!(predict(5, "strong"), None);
     // Strong has four calls, and only one of them was a return.
-    assert_eq!(predict(10, "strong", low), None);
+    assert_eq!(predict(10, "strong"), None);
     // After call 11 strong serves the agent, so its next call is a stay: its stays
     // read 60,000 of 64,000 tokens. A return to weak reads 28,000 of 34,000.
-    assert_eq!(
-        predict(11, "strong", Some("high")),
-        next(42_000, 2_550, 39_375)
-    );
-    assert_eq!(predict(11, "weak", low), next(21_000, 500, 17_294));
+    assert_eq!(predict(11, "strong"), next(42_000, 2_500, 39_375));
+    assert_eq!(predict(11, "weak"), next(21_000, 500, 17_294));
     // After call 12 weak serves the agent. Its three stays read 36,000 of 39,000
     // tokens. The two returns to strong read 9,000 of 74,000.
-    let (stay, switch) = (predict(12, "weak", low), predict(12, "strong", low));
+    let (stay, switch) = (predict(12, "weak"), predict(12, "strong"));
     assert_eq!(stay, next(22_000, 500, 20_308));
-    // Strong ran once with low effort, so the reply size comes from all its calls.
     assert_eq!(switch, next(44_000, 2_500, 5_351));
-    // It ran four times with high effort, so those replies give the size.
-    assert_eq!(
-        predict(12, "strong", Some("high")).and_then(|call| call.2),
-        Some(2_550)
-    );
     assert_eq!(session(&trajectory).last_model(None), Some(&"weak".into()));
 }
 
@@ -160,7 +143,6 @@ fn only_reported_usage_of_the_same_agent_counts_as_reuse() {
             agent,
             &"weak".into(),
             40 * K,
-            Some("low"),
             &Calibration::default(),
         )
         .map(|call| (call.input, call.uncached, call.output))
@@ -232,7 +214,6 @@ fn sizing_window_and_optional_output_are_independent_of_reuse() {
         None,
         &"weak".into(),
         40 * K,
-        None,
         &calibration,
     )
     .unwrap();

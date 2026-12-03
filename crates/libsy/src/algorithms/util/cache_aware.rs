@@ -14,9 +14,9 @@ use switchyard_protocol::{Category, ModelId, Request};
 use self::prefill::{Calibration, predict};
 use super::prompts::{append_note, prepend_system_prompt};
 use crate::Result;
+use crate::algorithms::fall_through::PostProcessor;
 use crate::core::algorithm::Driver;
 use crate::core::classifier::Score;
-use crate::core::processor::PostProcessor;
 use crate::core::state::State;
 use crate::observability::meter;
 
@@ -128,7 +128,6 @@ impl PostProcessor for CacheAware {
                 agent,
                 target,
                 self.candidate_bytes(request, driver, state, target, category),
-                driver.effort(target, &request.llm_request),
                 &self.calibration,
             )
         };
@@ -159,7 +158,6 @@ impl PostProcessor for CacheAware {
         } else {
             tracing::debug!(session_id, agent_id = agent, cache = %evidence, "cache-aware check");
         }
-        driver.add_evidence("cache", evidence);
         if !stay {
             return Ok(());
         }
@@ -285,7 +283,7 @@ mod tests {
                     served_model: Some((*target).into()),
                     ..Default::default()
                 });
-                call.record_sent_request(bytes, None);
+                call.record_sent_request(bytes);
                 session.append_call(call).unwrap();
             }
             session

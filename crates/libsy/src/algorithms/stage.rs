@@ -371,10 +371,10 @@ mod tests {
     use async_trait::async_trait;
     use parking_lot::Mutex;
 
+    use super::super::fall_through::PostProcessor;
     use super::*;
     use crate::algorithms::util::stage::{clear_fall_open, set_fall_open};
     use crate::algorithms::util::tier_fixtures::{JUDGE, Recorder, turn_request};
-    use crate::core::processor::PostProcessor;
     use crate::core::testing::test_drive_with_models;
     use switchyard_protocol::{Category, ModelId};
 
@@ -505,7 +505,7 @@ mod tests {
         });
         // Every recorded prompt has the size of the request that the test routes.
         let bytes = switchyard_costs::session::prompt_bytes(&turn_request(false).llm_request);
-        call.record_sent_request(bytes, None);
+        call.record_sent_request(bytes);
         call
     }
 

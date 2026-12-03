@@ -11,9 +11,6 @@ use super::{ModelId, SessionCall, SessionState};
 
 /// Metadata key for the normalized prompt measurement taken at dispatch.
 const PROMPT_BYTES: &str = "kv_prompt_bytes";
-/// Metadata key for the reasoning effort applied to the dispatched request.
-const REASONING_EFFORT: &str = "kv_reasoning_effort";
-
 /// Returns the size in bytes of a request's prompt: its instructions, messages and
 /// tool definitions as JSON. The host records this size for the request that it
 /// sends, and a router passes it for the request that it routes, so that both
@@ -37,14 +34,11 @@ pub fn prompt_bytes(request: &LlmRequest) -> u64 {
 }
 
 impl SessionCall {
-    /// Records the prepared prompt size and effective reasoning effort.
-    pub fn record_sent_request(&mut self, prompt_bytes: u64, effort: Option<&str>) {
+    /// Records the prepared prompt size.
+    pub fn record_sent_request(&mut self, prompt_bytes: u64) {
         let metadata = self.request_metadata.get_or_insert_default();
         let extra = metadata.extra_metadata.get_or_insert_default();
         extra.insert(PROMPT_BYTES.to_owned(), prompt_bytes.to_string());
-        if let Some(effort) = effort {
-            extra.insert(REASONING_EFFORT.to_owned(), effort.to_owned());
-        }
     }
 
     fn recorded(&self, key: &str) -> Option<&str> {
@@ -62,11 +56,6 @@ impl SessionCall {
             .parse::<u64>()
             .ok()
             .filter(|bytes| *bytes > 0)
-    }
-
-    /// The effective reasoning effort recorded by the host.
-    pub fn sent_reasoning_effort(&self) -> Option<&str> {
-        self.recorded(REASONING_EFFORT)
     }
 
     /// Total input tokens for a successful call, including cache reads and writes.
