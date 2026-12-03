@@ -665,6 +665,7 @@ pub struct StageTierConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StageSettingsConfig {
+    /// Enables the prefill veto. A profile inherits the shared setting when unset.
     pub cache_aware: Option<bool>,
     #[serde(alias = "efficient_first_threshold")]
     pub confidence_threshold: Option<f64>,

@@ -9,7 +9,9 @@ use switchyard_protocol::LlmRequest;
 
 use super::{ModelId, SessionCall, SessionState};
 
+/// Metadata key for the normalized prompt measurement taken at dispatch.
 const PROMPT_BYTES: &str = "kv_prompt_bytes";
+/// Metadata key for the reasoning effort applied to the dispatched request.
 const REASONING_EFFORT: &str = "kv_reasoning_effort";
 
 /// Returns the size in bytes of a request's prompt: its instructions, messages and
@@ -18,6 +20,7 @@ const REASONING_EFFORT: &str = "kv_reasoning_effort";
 /// sides measure a prompt in the same way. A prompt that does not serialize has a size
 /// of zero, which is not a sample.
 pub fn prompt_bytes(request: &LlmRequest) -> u64 {
+    // Count serialized bytes without allocating a second copy of the prompt.
     struct Count(u64);
     impl io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

@@ -6,9 +6,8 @@
 //!
 //! Each turn: request-side [`Processor`]s fold facts into the composition's state; the
 //! [`Classifier`] cascade is consulted in order and the first to score decides the target
-//! (its `argmax`); unless that classifier already served the response, [`PostProcessor`]s
-//! check the pick and may replace it; the final pick is replayed to the processors so
-//! stateful ones (latch, affinity) can bind it.
+//! (its `argmax`). [`PostProcessor`]s can revise an unserved, discretionary pick.
+//! The processors then receive the final pick and can bind state such as affinity.
 //!
 //! The default `FallThrough` carries no session registry. Stateful compositions share one
 //! private [`State`] across turns with the same session ID. Requests without a session ID run
@@ -58,6 +57,7 @@ pub struct FallThrough {
     name: String,
     processors: Vec<Arc<dyn Processor>>,
     classifiers: Vec<Arc<dyn Classifier>>,
+    /// Revises eligible picks in registration order before decision hooks run.
     post_processors: Vec<Arc<dyn PostProcessor>>,
     session_states: Option<Arc<SessionStates>>,
     cleanup_started: Once,
@@ -216,6 +216,7 @@ impl FallThrough {
         }
     }
 
+    /// Looks up live state for feedback without creating or renewing the session.
     fn existing_session(&self, session_id: &str) -> Option<Arc<AsyncMutex<State>>> {
         self.session_states
             .as_ref()?

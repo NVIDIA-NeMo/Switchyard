@@ -18,8 +18,8 @@ pub struct Score {
     /// that category is what the turn falls through on failure. A decision made without
     /// a category leaves this `None`.
     pub category: Option<Category>,
-    /// Whether a routing rule requires this target, such as an active hold or
-    /// a recovery override.
+    /// Skips target-changing post-processors for rules such as a hold or
+    /// recovery override. Completion fallback still follows the route policy.
     pub forced: bool,
 }
 

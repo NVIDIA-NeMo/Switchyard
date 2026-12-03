@@ -432,6 +432,7 @@ struct Candidates<'a> {
     fallback_request: Option<&'a Request>,
     /// The requests that carry instructions for one target.
     by_target: &'a HashMap<ModelId, Request>,
+    /// Candidate IDs in dispatch and fallback order.
     targets: &'a [ModelId],
 }
 
@@ -856,6 +857,7 @@ pub struct ClientRouter {
 struct ClientRouting {
     routing: Routing,
     decision_clients: HashMap<ModelId, Arc<dyn RoutedDecisionClient>>,
+    /// Shared instructions used for dispatch and candidate sizing in routing.
     target_prompts: Arc<HashMap<ModelId, String>>,
     routing_answer_target: Option<ModelId>,
     /// Provider-owned routing pins and materialized cross-format history.

@@ -23,20 +23,23 @@ use crate::observability::meter;
 /// Maximum extra prefill as a share of the destination prompt.
 const PREFILL_OVERHEAD: f64 = 0.10;
 
-/// Counts the picks that the check changed, by decision and by the provider model
-/// of the new target.
+/// Counts vetoes by decision and the provider model that keeps the agent.
 const DECISIONS_METRIC: &str = "switchyard.cache_aware.decisions";
 
 /// Keeps an agent on the model that has its conversation cached when a move adds
 /// too much prefill.
 #[derive(Default)]
 pub(crate) struct CacheAware {
+    /// Bounds the historical evidence used in each prefill estimate.
     calibration: Calibration,
+    /// Stage's system instructions for a capable-tier pick.
     capable_prompt: Option<String>,
+    /// Stage's system instructions for an efficient-tier pick.
     efficient_prompt: Option<String>,
 }
 
 impl CacheAware {
+    /// Uses Stage's tier prompts and the default session calibration windows.
     pub(crate) fn new(capable_prompt: Option<String>, efficient_prompt: Option<String>) -> Self {
         Self {
             capable_prompt,
@@ -45,6 +48,7 @@ impl CacheAware {
         }
     }
 
+    /// Measures the candidate's normalized prompt without changing the request.
     fn candidate_bytes(
         &self,
         request: &Request,

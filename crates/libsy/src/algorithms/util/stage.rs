@@ -22,6 +22,7 @@ use opentelemetry::KeyValue;
 use serde::Deserialize;
 
 use super::affinity::has_new_user_turn;
+use super::prompts::append_note;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::Result;
 use crate::core::algorithm::Driver;
@@ -522,9 +523,8 @@ impl HandoffNoteConfig {
 /// tiers from tool-result signals, via the configured picker mode and the
 /// confidence the scorer must reach before it acts on the signal alone.
 ///
-/// With [`with_handoff_notes`](Self::with_handoff_notes) it also leaves a note for
-/// the model it picks, explaining why the signals sent the turn there. The route
-/// appends the note to the request only if that model is still the final pick.
+/// With [`with_handoff_notes`](Self::with_handoff_notes) it adds a note to the
+/// request explaining why the signals picked the model.
 pub struct StageClassifier {
     mode: PickerMode,
     confidence_threshold: f64,
@@ -533,6 +533,9 @@ pub struct StageClassifier {
     capable_hold_turns: i64,
     efficient_hold_turns: Option<i64>,
     pub(crate) reset_on_user_turn: bool,
+    /// Lets the route attach the note after a cache-aware decision. Direct
+    /// classifier callers get the note on their request during scoring.
+    pub(crate) defer_handoff_notes: bool,
     pub(crate) tier_targets: Option<[switchyard_protocol::ModelId; 2]>,
     signals: ToolSignalProcessor,
     handoff_notes: Option<HandoffNoteConfig>,
@@ -550,6 +553,7 @@ impl StageClassifier {
             capable_hold_turns: 2,
             efficient_hold_turns: None,
             reset_on_user_turn: false,
+            defer_handoff_notes: false,
             tier_targets: None,
             signals: ToolSignalProcessor::default(),
             handoff_notes: None,
@@ -816,7 +820,12 @@ impl Classifier for StageClassifier {
                 // is the only branch whose tier the signals actually chose — an
                 // ambiguous turn is decided further down the cascade.
                 if let Some(note) = self.handoff_note(tier, source) {
-                    state.pick_note = Some((target.clone(), note.to_owned()));
+                    if self.defer_handoff_notes {
+                        // A routing post-processor may still change the target.
+                        state.pick_note = Some((target.clone(), note.to_owned()));
+                    } else {
+                        append_note(&mut request.llm_request, note);
+                    }
                 }
                 let evidence = match (source, confidence) {
                     (DecisionSource::Dimensions, Some(confidence)) => serde_json::json!({
@@ -1502,15 +1511,13 @@ mod tests {
         }
     }
 
-    /// Takes the note that the classifier left, and the target it left it for. The
-    /// route appends that note to the request only if that target is the final pick.
-    fn note(state: &mut State) -> Option<(String, String)> {
-        let (target, note) = state.pick_note.take()?;
-        Some((target.to_string(), note))
-    }
-
-    fn noted(target: &str, note: &str) -> Option<(String, String)> {
-        Some((target.to_string(), note.to_string()))
+    /// The trailing user turn's text, note included.
+    fn trailing_text(request: &Request) -> Option<String> {
+        request
+            .llm_request
+            .messages
+            .last()
+            .and_then(|message| message.text_content("|"))
     }
 
     /// The signal that forces an escalation on the override path.
@@ -1531,7 +1538,7 @@ mod tests {
             .score(&mut state, &mut request, &driver)
             .await?;
 
-        assert_eq!(note(&mut state), noted("strong", ESCALATION));
+        assert_eq!(trailing_text(&request), Some(ESCALATION.to_string()));
         Ok(())
     }
 
@@ -1543,12 +1550,12 @@ mod tests {
 
         let mut first = request();
         classifier.score(&mut state, &mut first, &driver).await?;
-        assert_eq!(note(&mut state), noted("strong", ESCALATION));
+        assert_eq!(trailing_text(&first), Some(ESCALATION.to_string()));
 
         for _ in 0..2 {
             let mut held = request();
             classifier.score(&mut state, &mut held, &driver).await?;
-            assert_eq!(note(&mut state), None);
+            assert_eq!(trailing_text(&held), Some("hi".to_string()));
         }
         Ok(())
     }
@@ -1569,7 +1576,7 @@ mod tests {
             .score(&mut state, &mut request, &driver)
             .await?;
 
-        assert_eq!(note(&mut state), noted("weak", DEESCALATION));
+        assert_eq!(trailing_text(&request), Some(DEESCALATION.to_string()));
         Ok(())
     }
 
@@ -1585,7 +1592,7 @@ mod tests {
             .await?;
 
         assert!(matches!(classification.0, Classification::Ambiguous(_)));
-        assert_eq!(note(&mut state), None);
+        assert_eq!(trailing_text(&request), Some("hi".to_string()));
         Ok(())
     }
 
@@ -1599,7 +1606,7 @@ mod tests {
             .score(&mut state, &mut request, &driver)
             .await?;
 
-        assert_eq!(note(&mut state), None);
+        assert_eq!(trailing_text(&request), Some("hi".to_string()));
         Ok(())
     }
 }

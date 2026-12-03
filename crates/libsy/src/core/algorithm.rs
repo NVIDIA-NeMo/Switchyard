@@ -53,7 +53,9 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
+    /// Effective effort overrides keyed by routing target.
     effort_overrides: HashMap<ModelId, String>,
+    /// Host-supplied instructions used to size candidate prompts before dispatch.
     target_prompts: Arc<HashMap<ModelId, String>>,
 }
 
@@ -658,6 +660,7 @@ impl Driver {
         self.models.effort(target, request)
     }
 
+    /// Returns the host's system prompt for a completion target.
     pub(crate) fn target_prompt(&self, target: &ModelId) -> Option<&str> {
         self.models.target_prompts.get(target).map(String::as_str)
     }

@@ -60,9 +60,8 @@ impl SessionCall {
 
     /// The route target that answered this call, from the response metadata. With the
     /// agent ID and turn ID of `request_metadata`, it records which model served each
-    /// turn, which is the routing history that a router reads. A call whose response
-    /// does not name the target falls back to the provider model ID, which matches no
-    /// target of a route.
+    /// turn. When the host supplies only the provider model ID, this returns that
+    /// ID as a fallback.
     pub fn served_model(&self) -> &ModelId {
         let served = self.response_metadata.as_ref();
         served

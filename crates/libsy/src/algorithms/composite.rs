@@ -128,9 +128,8 @@ pub enum CompositeJudgeConfig {
 /// Runs a stage router with a tier the judge picks.
 pub struct CompositeRouter {
     route: FallThrough,
-    /// Whether a post-processor of either profile reads the session's completed
-    /// calls. The composite's own route has no post-processors, so it cannot answer
-    /// this itself.
+    /// Collects call history when either profile needs it, so both profiles
+    /// can use observations after a profile change.
     tracks_calls: bool,
 }
 
@@ -220,7 +219,8 @@ impl Classifier for StageProfiles {
             Some(Tier::Capable) => (&self.0[1], "composite.profile_1."),
             _ => (&self.0[0], "composite.profile_0."),
         };
-        // Each profile retains its own holds, including in caller-carried state.
+        // Holds belong to the selected profile. Completed-call history belongs to
+        // the session and follows the agent across profiles.
         let mut profile_state = State {
             session: std::mem::take(&mut state.session),
             extra: state

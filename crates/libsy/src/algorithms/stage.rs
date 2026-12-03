@@ -313,6 +313,7 @@ pub(crate) fn build_stage_route(
         .with_compaction_override(config.compaction_override)
         .with_capable_hold_turns(config.capable_hold_turns);
     classifier.reset_on_user_turn = reset_on_user_turn;
+    classifier.defer_handoff_notes = config.cache_aware;
     classifier.tier_targets = config.tier_targets;
     if let Some(turns) = config.efficient_hold_turns {
         classifier = classifier.with_efficient_hold_turns(turns);
@@ -603,6 +604,7 @@ mod tests {
         );
         for kept in [false, true] {
             let mut config = config();
+            config.cache_aware = true;
             config.confidence_threshold = 0.4;
             config.handoff_notes = Some(HandoffNoteConfig::new("escalated", None, false));
             let mut route = build_stage_route(config, false)?;

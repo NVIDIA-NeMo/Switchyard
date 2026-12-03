@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use serde::Serialize;
 use switchyard_costs::session::{ModelId, SessionState, Usage};
 
+/// Evidence requirements for one part of the estimator.
 #[derive(Clone, Copy)]
 pub(super) struct SampleWindow {
     /// Minimum number of usable observations needed to make a prediction.
@@ -18,8 +19,12 @@ pub(super) struct SampleWindow {
     recent: usize,
 }
 
+/// Separate windows let a target learn prompt size before it has enough returns
+/// to estimate reuse.
 pub(super) struct Calibration {
+    /// Target-level sizing samples from the session.
     pub(super) size: SampleWindow,
+    /// Agent-level cache-read samples for the same transition type.
     pub(super) reuse: SampleWindow,
 }
 
@@ -38,16 +43,23 @@ impl Default for Calibration {
     }
 }
 
+/// Estimated token counts for one candidate. Included in the routing evidence.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct PrefillPrediction {
+    /// Total prompt tokens, including predicted cache reads.
     pub(super) input: u64,
+    /// Prompt tokens the target would need to process again.
     pub(super) uncached: u64,
     /// Optional output estimate for capacity and diagnostics.
     pub(super) output: Option<u64>,
+    /// Number of measured prompts used for the input estimate.
     size_samples: usize,
+    /// Number of matching stays or returns used for the cache estimate.
     reuse_samples: usize,
 }
 
+/// Estimates input and reuse from cost API call records. Both need enough
+/// samples for a veto. Output is estimated independently for diagnostics.
 pub(super) fn predict(
     session: &SessionState,
     agent: Option<&str>,
@@ -108,6 +120,9 @@ pub(super) fn predict(
     })
 }
 
+/// Projects the weighted cache-read share of prior stays or returns onto the
+/// next prompt. Weighting by tokens avoids giving a short call equal influence
+/// to a long one.
 fn predict_reuse(
     session: &SessionState,
     agent: Option<&str>,
@@ -156,6 +171,7 @@ fn predict_reuse(
     ))
 }
 
+/// Returns a median only when the sample set supports an estimate.
 fn median(values: &mut [f64], minimum: usize) -> Option<f64> {
     if values.is_empty() || values.len() < minimum {
         return None;

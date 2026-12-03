@@ -38,9 +38,8 @@ pub struct State {
     /// Per-model prompts for this routing outcome, cleared after routing.
     #[serde(skip)]
     pub target_prompts: HashMap<switchyard_protocol::ModelId, String>,
-    /// A note that the deciding classifier left for the target it picked. The route
-    /// appends the note to the request only if that target is still the final pick
-    /// after the post-processors run.
+    /// Per-request handoff note deferred by a classifier. The target lets the
+    /// route apply it only if that pick survives post-processing.
     #[serde(skip)]
     pub pick_note: Option<(switchyard_protocol::ModelId, String)>,
     /// Algorithm-specific state keyed by stable internal names.

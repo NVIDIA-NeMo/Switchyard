@@ -116,6 +116,7 @@ impl Algorithm for SubagentRouter {
         self.parent.name()
     }
 
+    /// Only the parent lane contributes observations to the parent's history.
     fn tracks_calls(&self, request: &Request) -> bool {
         !request
             .metadata
@@ -124,6 +125,7 @@ impl Algorithm for SubagentRouter {
             && self.parent.tracks_calls(request)
     }
 
+    /// Forwards feedback for the parent calls admitted by `tracks_calls`.
     async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
         self.parent.observe_call(session_id, call).await;
     }
