@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Estimates prefill from completed Switchyard cost API records. Prompt size
+//! Estimates prefill and peak KV tokens from completed Switchyard cost API records. Prompt size
 //! calibration uses the target's calls in this session. Cache reuse is specific
 //! to the agent and to whether it stays on a target or returns to it.
 
@@ -50,16 +50,18 @@ pub(super) struct PrefillPrediction {
     pub(super) input: u64,
     /// Prompt tokens the target would need to process again.
     pub(super) uncached: u64,
-    /// Optional output estimate for capacity and diagnostics.
+    /// Estimated generated tokens, when the target has enough reported output.
     pub(super) output: Option<u64>,
+    /// Full prompt plus generated tokens. Cache reads still occupy KV slots.
+    pub(super) peak_kv_tokens: Option<u64>,
     /// Number of measured prompts used for the input estimate.
     size_samples: usize,
     /// Number of matching stays or returns used for the cache estimate.
     reuse_samples: usize,
 }
 
-/// Estimates input and reuse from cost API call records. Both need enough
-/// samples for a veto. Output is estimated independently for diagnostics.
+/// Estimates input, cache reuse, and output from cost API call records.
+/// The veto requires input and reuse estimates. Output sizes its budget.
 pub(super) fn predict(
     session: &SessionState,
     agent: Option<&str>,
@@ -103,6 +105,7 @@ pub(super) fn predict(
         input,
         uncached: input - cached,
         output,
+        peak_kv_tokens: output.map(|output| input.saturating_add(output)),
         size_samples,
         reuse_samples,
     })

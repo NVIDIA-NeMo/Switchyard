@@ -2687,7 +2687,8 @@ confidence_threshold = 0.5
 /// buffered answer, and 7 of 12 on a stream. A call on a model whose earlier calls
 /// were buffered then has 10 prompt tokens and 3 of them uncached, and a call on a
 /// model whose earlier calls were streams has 12 and 5. A move from the first to
-/// the second adds 2 of 12 tokens as prefill, and the opposite move saves 2 of 10.
+/// the second adds 2 uncached tokens against a peak KV estimate of 17 (12 input
+/// and 5 output). The opposite move saves 2 uncached tokens.
 #[tokio::test]
 async fn stage_checks_the_prefill_of_a_move_before_it_follows_its_pick() -> TestResult {
     const PLANNER: &str = "cache/planner";
@@ -2766,7 +2767,7 @@ capable_hold_turns = 0
     let conversations = [
         // Without `cache_aware`, each write goes back to Editor.
         ("off", "plain", writes(vec![(WRITE, true, EDITOR); 2])),
-        // With it, Planner keeps both writes: a move to Editor adds 17% of the prompt.
+        // With it, Planner keeps both writes: a move to Editor adds about 12% of peak KV.
         ("on", "held", writes(vec![(WRITE, true, PLANNER); 2])),
         ("on", "default-stay", defaults),
     ];

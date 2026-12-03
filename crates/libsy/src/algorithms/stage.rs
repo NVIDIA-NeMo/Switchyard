@@ -160,8 +160,8 @@ pub struct StageRouterConfig {
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
     pub confidence_threshold: f64,
     /// Checks proposed switches against predicted uncached input. The route
-    /// stays when the switch would add more than 10% of the destination prompt
-    /// as prefill. Holds and recovery overrides take precedence.
+    /// stays when the added prefill exceeds 10% of the destination's predicted
+    /// peak KV tokens. Holds and recovery overrides take precedence.
     pub cache_aware: bool,
     /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
     pub capable_first_threshold: f64,

@@ -251,7 +251,8 @@ compares the prefill of the agent's next call on that model with the prefill on 
 destination:
 
 ```text
-overhead = (uncached(destination) − uncached(current)) / input(destination)
+peak_kv_tokens(destination) = input(destination) + estimated_output(destination)
+overhead = (uncached(destination) − uncached(current)) / peak_kv_tokens(destination)
 ```
 
 | Pick | Destination | Result |
@@ -260,11 +261,10 @@ overhead = (uncached(destination) − uncached(current)) / input(destination)
 | Moves the agent to another model | The pick | The agent stays when the overhead is more than 10%. The check reports `cache_stay`. |
 | Keeps the agent on its current target | None | The pick stands. |
 
-At exactly 10% the pick stands. The share scales with the size of the request, so
-the route sets no threshold. For example, the next prompt has 100,000 tokens on
-the destination, a stay leaves 10,000 tokens uncached and a move leaves 35,000.
-The move adds 25,000 tokens, which is 25% of the destination's prompt, so the
-agent stays.
+At exactly 10% the pick stands. The budget scales with the predicted peak KV
+tokens on the destination. For example, with a 20,000-token prompt and an
+estimated 1,000 output tokens, the budget is 2,100 tokens. If switching adds
+2,051 uncached input tokens, Stage follows its pick.
 
 Stage binds its handoff note and its capable hold to the final pick. When the
 check keeps the agent on the efficient model, the escalation note does not reach
@@ -276,8 +276,9 @@ Switchyard cost API:
 1. Prompt tokens. The check multiplies each candidate's prepared prompt size by
    the median tokens per byte from its target's 32 most recent measured prompts
    in the session.
-2. Reply tokens. When at least three calls on the target report output, the
-   check logs their median reply length.
+2. Output tokens. The check uses the median of the 32 most recent output
+   counts reported for the target in the session, with at least three samples.
+   It adds this estimate to the full prompt to predict peak KV tokens.
 3. Reused tokens. The check takes the share of the prompt that the model read
    from its cache on the agent's earlier calls of the same kind, and applies it to
    the next prompt. For the current model, those are the calls that stayed on it.
@@ -287,7 +288,8 @@ Switchyard cost API:
 
 The pick stands when either candidate lacks a prefill estimate. The check
 needs three measured prompts per target, two earlier stays on the current
-target, and two earlier returns to the destination. Reply size is optional.
+target, and two earlier returns to the destination. If the destination has too
+few output samples, the budget uses its predicted prompt tokens alone.
 
 The `cache-aware check` log carries both predictions, the overhead and the
 decision. It logs a veto at info level and an allowed switch at debug level.
