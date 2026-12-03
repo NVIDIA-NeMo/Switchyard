@@ -29,6 +29,7 @@ _EXPORTS = frozenset(
         "RoutingOutcome",
         "Step",
         "TaskClassifierConfig",
+        "decision_categories",
         "llm_classifier",
         "llm_task_classifier",
         "noop",
@@ -345,6 +346,10 @@ if TYPE_CHECKING:
             returned candidates.
             """
             ...
+
+    def decision_categories(scores: list[float], *, cutoff: float | None = None) -> list[str]:
+        """Apply the native decision cutoff to cached probabilities."""
+        ...
 
     def noop() -> Algorithm: ...
 

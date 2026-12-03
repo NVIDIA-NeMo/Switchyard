@@ -1,0 +1,229 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Cutoff selection, native parity, and held-out evaluation without live providers."""
+
+import json
+import subprocess
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+
+from ssim.__main__ import main
+from ssim.dataset import Record, pair_baselines
+from switchyard.libsy import decision_categories
+from switchyard.runner import Runner
+from tests.test_ssim import deployment
+from tests.test_ssim import judge as judge
+
+tuning = pytest.importorskip("ssim.tune", exc_type=ModuleNotFoundError)
+TARGETS = {"efficient": "a", "capable": "b"}
+
+
+@pytest.fixture
+def decision_route(judge, tmp_path, monkeypatch):
+    url, calls = judge
+    monkeypatch.setenv("SSIM_TEST_KEY", "test")
+    source = (
+        deployment(url)
+        .replace('classifier_target = "judge"', 'classifier_target = "decision"')
+        .replace("base_threshold = 0.5\n", "")
+    )
+    source += f'''
+[routes.classifier.decision]
+cutoff = 0.5
+[decision_clients.test]
+format = "openai_decisions"
+endpoint = "{url}/decisions"
+api_key_env = "SSIM_TEST_KEY"
+timeout_ms = 1000
+[decision_targets.decision]
+id = "judge/model"
+decision_client = "test"
+'''
+    path = tmp_path / "route.toml"
+    path.write_text(source, encoding="utf-8")
+    return path, calls
+
+
+def test_search_objectives_and_split():
+    tasks = pair_baselines(
+        {
+            "a": [Record(str(i), "task", reward, 1) for i, reward in enumerate([1, 1, 0])],
+            "b": [Record(str(i), "task", 1, 3) for i in range(3)],
+        }
+    )
+    cases = [
+        ({"minimize": "mean_recorded_cost_usd", "constraints": {"mean_reward": {"min": 1}}}, 0.5),
+        ({"maximize": "mean_reward", "constraints": {"mean_recorded_cost_usd": {"max": 2}}}, 0.5),
+        ({"minimize": "mean_recorded_cost_usd", "constraints": {"mean_reward": {"min": 2}}}, None),
+    ]
+    for objectives, expected in cases:
+        selected, count = tuning.search(
+            tasks, [0.1, 0.5, 0.9], TARGETS, 0.6, tuning.Objective.parse(objectives)
+        )
+        assert selected == expected
+        assert count == 6
+    development, heldout = tuning.split_tasks(tasks, 0)
+    assert tuning.split_tasks(list(reversed(tasks)), 0) == (development, heldout)
+    assert len(development) == 2 and len(heldout) == 1
+    assert {task.task_id for task in development}.isdisjoint(task.task_id for task in heldout)
+    for invalid in (
+        {},
+        {"minimize": "accuracy"},
+        {"maximize": "mean_reward", "constraints": {"mean_reward": {"min": float("nan")}}},
+    ):
+        with pytest.raises(ValueError):
+            tuning.Objective.parse(invalid)
+
+
+def test_native_cutoff_parity(decision_route):
+    path, calls = decision_route
+    source = path.read_text(encoding="utf-8")
+    for cutoff in (0, 0.5, 1):
+        path.write_text(source.replace("cutoff = 0.5", f"cutoff = {cutoff}"), encoding="utf-8")
+        runner = Runner.load(path)
+        for score, instruction in ((0, "easy"), (0.5, "MID_TASK"), (1, "HARD_TASK")):
+            outcome = runner.decide(
+                {"messages": [{"role": "user", "content": [{"type": "text", "text": instruction}]}]}
+            )
+            expected = decision_categories([score], cutoff=cutoff)[0]
+            assert outcome.selected_model_ids[0] == TARGETS[expected]
+    assert len(calls) == 9
+    assert decision_categories([0, 0.5, 1], cutoff=0.5) == ["efficient", "efficient", "capable"]
+    assert decision_categories([0.6]) == ["efficient"]
+    with pytest.raises(ValueError):
+        decision_categories([float("nan")])
+    with pytest.raises(ValueError):
+        decision_categories([0.5], cutoff=2)
+
+
+@pytest.mark.parametrize("status", ["selected", "infeasible", "heldout_target_miss", "incomplete"])
+def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
+    path, calls = decision_route
+    # Infer the decision judge and its default cutoff from the target.
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "[routes.classifier.decision]\ncutoff = 0.5\n", ""
+        ),
+        encoding="utf-8",
+    )
+    a = [Record(str(i), "HARD_TASK", 0, 1) for i in range(5)]
+    b = [Record(str(i), "HARD_TASK", 1, 3) for i in range(5)]
+    development, heldout = tuning.split_tasks(pair_baselines({"a": a, "b": b}), 0)
+    i = int(heldout[0].task_id)
+    a[i] = Record(str(i), "MID_TASK", 0, 1)
+    b[i] = Record(str(i), "MID_TASK", int(status != "heldout_target_miss"), 3)
+    if status == "incomplete":
+        i = int(development[0].task_id)
+        a[i] = Record(str(i), "FAIL_REQUEST", 0, 1)
+        b[i] = Record(str(i), "FAIL_REQUEST", 1, 3)
+    objectives = {
+        "minimize": "mean_recorded_cost_usd",
+        "constraints": {"mean_reward": {"min": 2 if status == "infeasible" else 1}},
+    }
+    for name, records in (("a", a), ("b", b)):
+        (tmp_path / f"{name}.json").write_text(
+            json.dumps([asdict(record) for record in records]), encoding="utf-8"
+        )
+    original = path.read_bytes()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ssim",
+            "tune",
+            f"b={tmp_path / 'b.json'}",
+            f"a={tmp_path / 'a.json'}",
+            str(path),
+            "--mode",
+            "threshold",
+            "--json",
+            "--objectives",
+            json.dumps(objectives),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    assert result.stdout, result.stderr
+    report = json.loads(result.stdout)
+    assert report["status"] == status, result.stderr
+    assert result.returncode == int(status != "selected")
+    assert report["setting_path"] == ["routes", "classifier", "decision", "cutoff"]
+    assert "excludes judge cost" in report["cost_scope"]
+    assert len(calls) == (4 if status in ("infeasible", "incomplete") else 5)
+    assert all(call["model"] == "judge/model" for call in calls)
+    assert path.read_bytes() == original
+    assert "Trial" not in result.stderr
+    monkeypatch.setattr(tuning, "tune", lambda *args, **kwargs: report)
+    assert (
+        main(
+            [
+                "tune",
+                f"a={tmp_path / 'a.json'}",
+                f"b={tmp_path / 'b.json'}",
+                str(path),
+                "--objectives",
+                json.dumps(objectives),
+            ]
+        )
+        == result.returncode
+    )
+    summary = capsys.readouterr().out
+    assert "Routing TOML unchanged" in summary
+    assert "task_id" not in summary
+    assert len(summary.splitlines()) < 15
+    if status in ("selected", "heldout_target_miss"):
+        assert "0.6 -> 0 (selected on training)" in summary
+        assert "Training" in summary and "Held-out" in summary
+        assert ("Missed" in summary) == (status == "heldout_target_miss")
+        assert report["selected_cutoff"] == 0
+        assert report["candidate_count"] == 3  # Held-out score 0.5 never enters the grid.
+        assert report["original_cutoff"] == 0.6
+        assert "MID_TASK" in json.dumps(calls[-1])
+        assert report["heldout"]["original"]["routed"]["mean_reward"] == 0
+        assert report["development"]["selected"]["routed"]["mean_reward"] == 1
+        assert report["heldout"]["selected"]["constraints"]["mean_reward"] == (status == "selected")
+    elif status == "incomplete":
+        assert "Incomplete evaluation" in summary
+        assert "Errors: 1" in summary
+        assert report["selected_cutoff"] is None
+        assert report["errors"]
+        assert "private-provider-body" not in result.stdout
+    else:
+        assert "No cutoff met the training targets" in summary
+
+
+def test_tune_preflight_and_missing_score(decision_route, monkeypatch):
+    path, calls = decision_route
+    tasks = pair_baselines(
+        {name: [Record(str(i), "easy", 1, 1) for i in range(2)] for name in ("a", "b")}
+    )
+    source = path.read_text(encoding="utf-8")
+    for invalid in (
+        source.replace('classifier_target = "decision"', 'classifier_target = "judge"').replace(
+            "[routes.classifier.decision]\ncutoff = 0.5\n", "base_threshold = 0.5\n"
+        ),
+        source.replace("[targets.b]", '[targets.b]\nsystem_prompt = "changed"'),
+    ):
+        path.write_text(invalid, encoding="utf-8")
+        with pytest.raises(ValueError):
+            tuning.tune(tasks, path, objectives={"maximize": "mean_reward"})
+    assert calls == []
+    path.write_text(source, encoding="utf-8")
+    collect = tuning.collect
+
+    def missing_score(*args, **kwargs):
+        rows, signals = collect(*args, **kwargs)
+        signals[0].pop("capable_score")
+        return rows, signals
+
+    monkeypatch.setattr(tuning, "collect", missing_score)
+    report = tuning.tune(tasks, path, objectives={"maximize": "mean_reward"})
+    assert report["status"] == "incomplete"
+    assert report["selected_cutoff"] is None
+    assert report["errors"][0]["error"] == "decision model returned no valid probability/cutoff"
+    assert len(calls) == 1

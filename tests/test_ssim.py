@@ -97,6 +97,7 @@ def judge():
             }
             if self.path.endswith("/decisions"):
                 choice = "capable" if "HARD_TASK" in json.dumps(request) else "efficient"
+                score = 0.5 if "MID_TASK" in json.dumps(request) else float(choice == "capable")
                 payload = {
                     "model": request["model"],
                     "answers": [
@@ -108,11 +109,11 @@ def judge():
                             "probabilities": [
                                 {
                                     "value": "capable",
-                                    "probability": float(choice == "capable"),
+                                    "probability": score,
                                 },
                                 {
                                     "value": "efficient",
-                                    "probability": float(choice == "efficient"),
+                                    "probability": 1 - score,
                                 },
                             ],
                         }

@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from typing import Any
 
 from switchyard.runner import Runner
 
@@ -26,15 +27,8 @@ class Result:
     error: str | None = None
 
 
-def evaluate(
-    tasks: list[Task],
-    runner: Runner,
-    *,
-    oracle: str = "reward_then_cost",
-    timeout: float = 60.0,
-    progress: Callable[[int], None] | None = None,
-) -> dict[str, object]:
-    """Score native routing decisions against recorded outcomes and an oracle."""
+def validate(tasks: list[Task], runner: Runner, timeout: float) -> None:
+    """Validate a complete paired cohort before provider calls."""
     if not tasks or len({task.task_id for task in tasks}) != len(tasks):
         raise ValueError("evaluation requires non-empty, unique tasks")
     targets = set(tasks[0].outcomes)
@@ -48,14 +42,28 @@ def evaluate(
         raise ValueError("evaluation cannot use escalation routes: they generate new answers")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
+
+
+def collect(
+    tasks: list[Task],
+    runner: Runner,
+    *,
+    oracle: str = "reward_then_cost",
+    timeout: float = 60.0,
+    progress: Callable[[int], None] | None = None,
+) -> tuple[list[Result], list[dict[str, Any]]]:
+    """Collect validated native decisions and their classifier evidence."""
+    validate(tasks, runner, timeout)
     choose = ORACLES[oracle]
     run_id = uuid.uuid4().hex
     results = []
+    signals = []
     if progress is not None:
         progress(0)
     for index, task in enumerate(tasks):
         row = Result(task.task_id, sorted(choose(task.outcomes)))
         messages = [{"role": "user", "content": [{"type": "text", "text": task.task_instruction}]}]
+        evidence: dict[str, Any] = {}
         started = time.monotonic()
         try:
             decision = runner.decide(
@@ -90,22 +98,30 @@ def evaluate(
             row.error = str(error)
         row.routing_seconds = time.monotonic() - started
         results.append(row)
+        signals.append(evidence)
         if progress is not None:
             progress(index + 1)
 
+    return results, signals
+
+
+def means(records: list[Record]) -> dict[str, float | None]:
+    """Average reward and cost, returning None for an empty cohort."""
+    return {
+        "mean_reward": sum(r.observed_reward for r in records) / len(records) if records else None,
+        "mean_recorded_cost_usd": sum(r.observed_cost for r in records) / len(records)
+        if records
+        else None,
+    }
+
+
+def summarize(
+    tasks: list[Task], results: list[Result], *, oracle: str = "reward_then_cost"
+) -> dict[str, Any]:
+    """Report paired outcomes over the successfully scored cohort."""
+    targets = set(tasks[0].outcomes)
     scored = [(task, row) for task, row in zip(tasks, results, strict=True) if row.error is None]
     labeled = [row for _, row in scored if len(row.oracle_targets) == 1]
-
-    def means(records: list[Record]) -> dict[str, float | None]:
-        """Average reward and cost, returning None for an empty cohort."""
-        return {
-            "mean_reward": sum(r.observed_reward for r in records) / len(records)
-            if records
-            else None,
-            "mean_recorded_cost_usd": sum(r.observed_cost for r in records) / len(records)
-            if records
-            else None,
-        }
 
     return {
         "oracle": oracle,
@@ -140,3 +156,16 @@ def evaluate(
         "routing_cost_usd": None,
         "results": [asdict(row) for row in results],
     }
+
+
+def evaluate(
+    tasks: list[Task],
+    runner: Runner,
+    *,
+    oracle: str = "reward_then_cost",
+    timeout: float = 60.0,
+    progress: Callable[[int], None] | None = None,
+) -> dict[str, object]:
+    """Score native routing decisions against recorded outcomes and an oracle."""
+    results, _ = collect(tasks, runner, oracle=oracle, timeout=timeout, progress=progress)
+    return summarize(tasks, results, oracle=oracle)
