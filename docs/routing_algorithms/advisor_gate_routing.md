@@ -65,7 +65,8 @@ A failed advisor call refunds the review budget. An unparseable verdict also
 refunds the budget and passes the turn through. Both count toward a separate
 limit of three failures in the same scope. After the third failure, later
 requests in that scope return the executor's answer without review, even with
-`fail_open = false`.
+`fail_open = false`. If the gate evicts that scope at its 1,024-scope limit,
+the failure count resets and reviews can resume.
 
 Long sessions are truncated middle-out before the consult: the transcript keeps
 the task statement at the start and the most recent work at the end, marked
