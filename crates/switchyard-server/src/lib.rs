@@ -1253,13 +1253,27 @@ fn resolve_route(
             "invalid_request_error",
         ));
     }
-    if let Some(capability) =
-        capabilities::unsupported_capability(route.capabilities(), &llm_request, &body)
+    if let Err(message) =
+        capabilities::validate_reasoning_effort(route.capabilities(), &llm_request)
     {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            "invalid_request_error",
+        ));
+    }
+    if let Some(capability) =
+        capabilities::unsupported_capability(route.capabilities(), &llm_request, &body)
+    {
+        let declaration = match capability {
+            "reasoning" => "reasoning_levels = []".to_string(),
+            capability => format!("{capability} = false"),
+        };
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
             format!(
-                "route {requested_model} declares {capability} = false; remove the unsupported input or select another route"
+                "route {requested_model} declares {declaration}; remove the unsupported input or select another route"
             ),
             "invalid_request_error",
             "unsupported_capability",
@@ -1864,7 +1878,7 @@ fn model_list_payload<'a>(
     let last_id = model_ids.last().copied();
     json!({
         "object": "list",
-        "data": entries.iter().map(|(model, caps)| model_entry_json(model, *caps)).collect::<Vec<_>>(),
+        "data": entries.iter().map(|(model, caps)| model_entry_json(model, caps)).collect::<Vec<_>>(),
         // Codex requires this key; an empty list preserves its own catalog and instructions.
         "models": [],
         "first_id": first_id,
@@ -1875,7 +1889,7 @@ fn model_list_payload<'a>(
     })
 }
 
-fn model_entry_json(model: &str, capabilities: ModelCapabilities) -> Value {
+fn model_entry_json(model: &str, capabilities: &ModelCapabilities) -> Value {
     let has_vision = capabilities.vision.unwrap_or(false);
     let input_modalities: &[&'static str] = if has_vision {
         &["text", "image", "video"]
@@ -1896,6 +1910,7 @@ fn model_entry_json(model: &str, capabilities: ModelCapabilities) -> Value {
             "output_modalities": ["text"]
         },
         "supports_vision": has_vision,
+        "supported_reasoning_efforts": capabilities.reasoning_levels,
         "capabilities": {
             "streaming": true,
             "tool_calling": capabilities.tool_calling,

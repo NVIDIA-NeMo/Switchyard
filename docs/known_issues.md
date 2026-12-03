@@ -6,7 +6,7 @@
   `previous_response_id` can start a new conversation without an error.
   Send the full conversation history when the previous response is unavailable,
   for example after a server restart.
-- A route with `reasoning = false` rejects Anthropic requests that explicitly
+- A route with `reasoning_levels = []` rejects Anthropic requests that explicitly
   set thinking to disabled. Omit the `thinking` field for text-only requests.
 - The translation API supports one Chat completion choice. Requests that ask
   for more than one choice return an error. Supply single-choice responses
