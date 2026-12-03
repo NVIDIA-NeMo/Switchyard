@@ -890,7 +890,11 @@ impl DeploymentConfig {
                 .filter_map(|name| self.decision_target(name))
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
-                .with_infra(config.infra.clone());
+                .with_infra(config.infra.clone())
+                .with_classifier_mode(match &config.algorithm {
+                    AlgorithmSpec::LlmClassifier { config, .. } => Some(config.classifier_mode()),
+                    _ => None,
+                });
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,

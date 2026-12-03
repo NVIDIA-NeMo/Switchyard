@@ -154,6 +154,7 @@ pub struct Route {
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
+    classifier_mode: Option<crate::ClassifierMode>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -212,6 +213,7 @@ impl Route {
             caller_auth,
             capabilities,
             infra: None,
+            classifier_mode: None,
         }
     }
 
@@ -259,6 +261,16 @@ impl Route {
     /// Returns model-list capability metadata.
     pub fn capabilities(&self) -> ModelCapabilities {
         self.capabilities
+    }
+
+    /// Returns the selected classifier mode, if configured by deployment TOML.
+    pub fn classifier_mode(&self) -> Option<crate::ClassifierMode> {
+        self.classifier_mode
+    }
+
+    pub(crate) fn with_classifier_mode(mut self, mode: Option<crate::ClassifierMode>) -> Self {
+        self.classifier_mode = mode;
+        self
     }
 
     /// Returns the forwarded caller credential family.
