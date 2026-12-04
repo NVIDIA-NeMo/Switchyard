@@ -267,6 +267,18 @@ pub(crate) fn cache_usage_details(
     cache
 }
 
+/// Uses the reported total or sums the available counts. Returns `None` on overflow.
+pub(crate) fn total_tokens(usage: &crate::llm::Usage) -> Option<u64> {
+    usage.total_tokens.or_else(|| {
+        usage
+            .input_tokens
+            .unwrap_or(0)
+            .checked_add(usage.cached_input_tokens().unwrap_or(0))?
+            .checked_add(usage.cache_creation_input_tokens().unwrap_or(0))?
+            .checked_add(usage.output_tokens.unwrap_or(0))
+    })
+}
+
 /// These fields preserve provider charges and cache duration across response formats.
 pub(crate) fn encode_usage_metadata(mut value: Value, usage: &crate::llm::Usage) -> Value {
     if let Some(cost) = usage

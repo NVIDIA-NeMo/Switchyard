@@ -561,18 +561,11 @@ fn encode_usage(
 ) -> Result<Value> {
     let read = usage.cached_input_tokens();
     let written = usage.cache_creation_input_tokens();
-    let total = usage.total_tokens.or_else(|| {
-        usage
-            .input_tokens?
-            .checked_add(usage.output_tokens?)?
-            .checked_add(read.unwrap_or(0))?
-            .checked_add(written.unwrap_or(0))
-    });
     let mut wire = json!({});
     for (field, count) in [
         ("inputTokens", usage.input_tokens),
         ("outputTokens", usage.output_tokens),
-        ("totalTokens", total),
+        ("totalTokens", crate::codecs::common::total_tokens(usage)),
     ] {
         if count.is_none() {
             push_lossy(
@@ -1173,14 +1166,20 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
     }
     for (kind, formats) in [("audio", AUDIO), ("video", VIDEO)] {
         if let Some(media) = block.get(kind) {
+            // Keep ambiguous audio formats raw so rebuilding preserves the original format.
+            // A filename or extension on MediaSource::Base64 would let it retain that distinction.
+            let unique_audio_format =
+                |mime: &str| AUDIO.iter().filter(|(_, ty)| *ty == mime).count() == 1;
             let source = match (
                 media.pointer("/source/bytes").and_then(Value::as_str),
                 media["format"].as_str().and_then(|f| mime(formats, f)),
             ) {
-                (Some(data), Some(mime)) => MediaSource::Base64 {
-                    media_type: Some(mime.into()),
-                    data: data.into(),
-                },
+                (Some(data), Some(mime)) if kind != "audio" || unique_audio_format(mime) => {
+                    MediaSource::Base64 {
+                        media_type: Some(mime.into()),
+                        data: data.into(),
+                    }
+                }
                 _ => MediaSource::Raw(block.clone()),
             };
             return Ok(Some(if kind == "audio" {
@@ -1196,8 +1195,10 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
         let format = doc["format"]
             .as_str()
             .or_else(|| source.get("text").map(|_| "txt"));
-        let file = if let Some((format, mime)) =
-            format.and_then(|f| mime(DOCUMENTS, f).map(|m| (f, m)))
+        // Keep citation-enabled documents raw until FileData can carry per-document metadata.
+        let citations_enabled = doc["citations"]["enabled"].as_bool() == Some(true);
+        let file = if !citations_enabled
+            && let Some((format, mime)) = format.and_then(|f| mime(DOCUMENTS, f).map(|m| (f, m)))
             && let Some(data) = source["bytes"]
                 .as_str()
                 .map(String::from)

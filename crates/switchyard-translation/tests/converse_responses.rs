@@ -332,7 +332,6 @@ fn reconstructs_cache_details_and_handles_missing_usage() -> Result<()> {
     ir.usage.total_tokens = None;
     assert_eq!(encode_response(&ir, &policy)?.body["usage"], body["usage"]);
     ir.usage.input_tokens = None;
-    ir.usage.total_tokens = Some(37);
     assert!(matches!(
         encode_response(&ir, &policy),
         Err(TranslationError::LossyConversion(_))
@@ -340,6 +339,11 @@ fn reconstructs_cache_details_and_handles_missing_usage() -> Result<()> {
     let allowed = encode_response(&ir, &TranslationPolicy::default())?;
     assert_eq!(allowed.body["usage"], body["usage"]);
     assert_eq!(allowed.diagnostics.len(), 1);
+    ir.usage.total_tokens = Some(0);
+    assert_eq!(
+        encode_response(&ir, &TranslationPolicy::default())?.body["usage"]["totalTokens"],
+        0
+    );
     Ok(())
 }
 

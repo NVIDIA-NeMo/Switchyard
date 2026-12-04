@@ -2191,10 +2191,7 @@ pub(super) fn encode_responses_usage(usage: &Usage) -> Value {
         json!({
             "input_tokens": input_tokens,
             "output_tokens": usage.output_tokens.unwrap_or(0),
-            "total_tokens": usage
-                .total_tokens
-                .or_else(|| Some(input_tokens + usage.output_tokens.unwrap_or(0)))
-                .unwrap_or(0),
+            "total_tokens": crate::codecs::common::total_tokens(usage).unwrap_or(0),
             "input_tokens_details": {
                 "cached_tokens": usage.cached_input_tokens().unwrap_or(0),
                 "cache_write_tokens": usage.cache_creation_input_tokens().unwrap_or(0),

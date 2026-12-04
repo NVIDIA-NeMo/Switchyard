@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 use switchyard_translation::codecs::converse::{decode_request, encode_request};
 use switchyard_translation::{
-    ContentBlock, ImageSource, LossyConversionPolicy, PreservationPolicy, Result,
-    TranslationEngine, TranslationPolicy, WireFormat,
+    ContentBlock, FileSource, ImageSource, LossyConversionPolicy, MediaSource, PreservationPolicy,
+    Result, TranslationEngine, TranslationPolicy, WireFormat,
 };
 
 const TARGETS: [WireFormat; 3] = [
@@ -226,6 +226,40 @@ fn model_fields_remain_opaque_and_schema_and_sampling_are_portable() -> Result<(
 }
 
 #[test]
+fn inline_documents_keep_enabled_citations_on_rebuild() -> Result<()> {
+    let policy = normalized();
+    let plain = json!({"document":{"name":"report","format":"pdf","source":{"bytes":"JVBERg=="}}});
+    for enabled in [None, Some(false), Some(true)] {
+        let mut block = plain.clone();
+        if let Some(enabled) = enabled {
+            block["document"]["citations"] = json!({"enabled": enabled});
+        }
+        let request =
+            decode_request(&user(json!([{"text":"Read the report."}, block])), &policy)?.request;
+        let content = &request.messages[0].content[1];
+        let expected = if enabled == Some(true) {
+            assert!(
+                matches!(content, ContentBlock::File { source: FileSource::Raw(raw) } if raw == &block)
+            );
+            &block
+        } else {
+            assert!(matches!(
+                content,
+                ContentBlock::File {
+                    source: FileSource::FileData { .. }
+                }
+            ));
+            &plain
+        };
+        assert_eq!(
+            &encode_request(&request, &policy)?.body["messages"][0]["content"][1],
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn citations_expose_visible_text_alongside_redacted_reasoning() -> Result<()> {
     let body = json!({"messages":[{"role":"assistant","content":[
         {"reasoningContent":{"redactedContent":"c2VjcmV0"}},
@@ -330,17 +364,29 @@ fn guardrail_field_names_in_tool_payloads_are_ordinary_data() -> Result<()> {
 fn inline_audio_and_video_map_to_media_blocks() -> Result<()> {
     let body = user(json!([
         {"audio":{"format":"wav","source":{"bytes":"YQ=="}}},
-        {"video":{"format":"webm","source":{"bytes":"Yg=="}}}
+        {"video":{"format":"webm","source":{"bytes":"Yg=="}}},
+        {"audio":{"format":"mp3","source":{"bytes":"YQ=="}}},
+        {"audio":{"format":"mka","source":{"bytes":"YQ=="}}}
     ]));
     let request = decode_request(&body, &normalized())?.request;
     assert!(matches!(
         &request.messages[0].content[0],
-        ContentBlock::Audio { .. }
+        ContentBlock::Audio {
+            source: MediaSource::Base64 { .. }
+        }
     ));
     assert!(matches!(
         &request.messages[0].content[1],
         ContentBlock::Video { .. }
     ));
+    for block in &request.messages[0].content[2..] {
+        assert!(matches!(
+            block,
+            ContentBlock::Audio {
+                source: MediaSource::Raw(_)
+            }
+        ));
+    }
     assert_eq!(encode_request(&request, &normalized())?.body, body);
     Ok(())
 }
