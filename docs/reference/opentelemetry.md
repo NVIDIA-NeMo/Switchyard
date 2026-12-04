@@ -107,6 +107,8 @@ Metrics use the `switchyard` meter scope. The tables use OTel instrument names.
 The HTTP server also records `switchyard.first_stream_event_latency_ms` with a
 `model` label. It measures from arrival of a streaming request to the first
 framed downstream SSE event being ready, including routing and translation.
+Both pre-answer latency histograms use the configured target ID as their `model`
+label, even when the provider model ID differs.
 Error frames count. A stream with no event beyond Chat's `[DONE]` sentinel has
 no sample. For a streaming request abandoned before a response is returned,
 the server's 499 log records `preanswer_wait_ms` and

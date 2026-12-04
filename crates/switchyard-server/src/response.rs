@@ -19,11 +19,13 @@ type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Encodes a libsy response into the endpoint's wire format, reporting
 /// `served_model` as the response model so the body names the model that
-/// answered rather than the route the caller addressed.
+/// answered rather than the route the caller addressed. `metric_model` remains
+/// the configured target ID so latency metrics match the upstream client.
 pub(crate) fn into_http_response(
     response: AlgorithmResponse,
     target_format: WireFormat,
     served_model: Option<String>,
+    metric_model: String,
     request_extensions: ProviderExtensions,
     redactor: Arc<crate::redaction::Redactor>,
     started: Instant,
@@ -39,9 +41,6 @@ pub(crate) fn into_http_response(
             Ok(Json(body).into_response())
         }
         LlmResponse::Stream(stream) => {
-            let observed_model = served_model
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string());
             let events = encode_stream_with_extensions(
                 stream,
                 target_format,
@@ -52,7 +51,7 @@ pub(crate) fn into_http_response(
                 events,
                 target_format,
                 redactor,
-                Some((started, observed_model)),
+                Some((started, metric_model)),
             )
             .into_response())
         }

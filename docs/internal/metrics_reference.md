@@ -55,6 +55,9 @@ Each histogram emits `_bucket`, `_sum`, and `_count` series. Use
 | `switchyard_upstream_headers_latency_ms{model}` | histogram | Time from dispatching one upstream HTTP attempt until its response headers arrive. Includes non-2xx responses and retries. Attempts that never receive headers have no sample. |
 | `switchyard_first_stream_event_latency_ms{model}` | histogram | Time from accepting a streaming client request until its first framed downstream SSE event is ready. Includes routing, upstream header wait, and first-event wait. Error events count; an empty stream with only the Chat `[DONE]` sentinel does not. |
 
+Both pre-answer histograms label `model` with the configured target ID, even when
+the upstream request and response body use a different provider model ID.
+
 An abandoned upstream attempt logs its pending `phase` as `upstream_headers` or
 `upstream_first_event`, with elapsed time, model, and any caller correlation ID. This can be correlated with
 the server's 499 request log to identify where a client disconnected before a

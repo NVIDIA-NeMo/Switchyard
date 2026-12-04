@@ -1385,10 +1385,14 @@ async fn handle_llm_request(
 
     let upstream_headers = std::mem::take(&mut response.upstream_headers);
     let response_model = provider_model.clone();
+    let metric_model = served_model
+        .as_ref()
+        .map_or_else(|| "unknown".to_string(), ToString::to_string);
     let mut response = match into_http_response(
         response,
         wire_format,
         response_model,
+        metric_model,
         request_extensions,
         redactor,
         started.0,
