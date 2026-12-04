@@ -636,7 +636,7 @@ PY
         fi
     else
         verify_method="patch-reverse-dry-run"
-        if verify_error="$(cd "${patch_root}" && patch --dry-run --reverse --batch --fuzz=0 -p1 < "${PATCH_FILE}" 2>&1)"; then
+        if verify_error="$(cd "${patch_root}" && patch --dry-run --reverse --force --fuzz=0 -p1 < "${PATCH_FILE}" 2>&1)"; then
             verify_status="applied"
         fi
     fi
