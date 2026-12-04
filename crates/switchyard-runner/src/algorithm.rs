@@ -347,7 +347,7 @@ pub struct LlmClassifierRouteConfig {
 }
 
 /// Routing policy applied only to delegated sub-agent work, nested inside a
-/// `passthrough` or `stage_router` route.
+/// `passthrough`, `llm_classifier`, `stage_router` or `composite` route.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubagentRouteConfig {
@@ -417,6 +417,9 @@ pub enum AlgorithmSpec {
         /// Judge and tier settings, written directly in the route table.
         #[serde(flatten)]
         config: LlmClassifierRouteConfig,
+        /// Separate policy for delegated sub-agent work.
+        #[serde(default)]
+        subagents: Option<SubagentRouteConfig>,
     },
     /// Picks a tier per turn by scoring signals from recent tool results.
     StageRouter {
@@ -918,7 +921,7 @@ impl AlgorithmSpec {
                     ));
                 }
             }
-            Self::LlmClassifier { config } => {
+            Self::LlmClassifier { config, .. } => {
                 if let Some(models) = &mut config.models {
                     models.restrict_to(allowed);
                 }
@@ -927,6 +930,7 @@ impl AlgorithmSpec {
         }
         let subagents = match &mut restricted {
             Self::Passthrough { subagents, .. }
+            | Self::LlmClassifier { subagents, .. }
             | Self::StageRouter { subagents, .. }
             | Self::Composite { subagents, .. } => subagents.as_mut(),
             _ => None,
@@ -1004,7 +1008,7 @@ impl AlgorithmSpec {
             }
         };
         match self {
-            Self::LlmClassifier { config }
+            Self::LlmClassifier { config, .. }
                 if matches!(config.classifier_mode(), ClassifierMode::Capability) =>
             {
                 infer(&config.classifier_target, &mut config.decision);
@@ -1073,25 +1077,33 @@ impl AlgorithmSpec {
                 }
                 names
             }
-            Self::LlmClassifier { config, .. } => match config.classifier_mode() {
-                ClassifierMode::Capability => config
-                    .weak_target
-                    .iter()
-                    .chain(&config.strong_target)
-                    .map(String::as_str)
-                    .collect(),
-                ClassifierMode::Escalation => config
-                    .strong_target
-                    .iter()
-                    .chain(&config.weak_target)
-                    .map(String::as_str)
-                    .collect(),
-                ClassifierMode::Custom | ClassifierMode::Direct => config
-                    .models
-                    .as_ref()
-                    .map(CategoryModelConfig::routing_names)
-                    .unwrap_or_default(),
-            },
+            Self::LlmClassifier {
+                config, subagents, ..
+            } => {
+                let mut names: Vec<&str> = match config.classifier_mode() {
+                    ClassifierMode::Capability => config
+                        .weak_target
+                        .iter()
+                        .chain(&config.strong_target)
+                        .map(String::as_str)
+                        .collect(),
+                    ClassifierMode::Escalation => config
+                        .strong_target
+                        .iter()
+                        .chain(&config.weak_target)
+                        .map(String::as_str)
+                        .collect(),
+                    ClassifierMode::Custom | ClassifierMode::Direct => config
+                        .models
+                        .as_ref()
+                        .map(CategoryModelConfig::routing_names)
+                        .unwrap_or_default(),
+                };
+                if let Some(subagents) = subagents {
+                    names.extend(subagents.routing_target_names());
+                }
+                names
+            }
             Self::StageRouter {
                 capable_target,
                 efficient_target,
@@ -1186,6 +1198,10 @@ impl AlgorithmSpec {
             subagents: Some(subagents),
             ..
         }
+        | Self::LlmClassifier {
+            subagents: Some(subagents),
+            ..
+        }
         | Self::StageRouter {
             subagents: Some(subagents),
             ..
@@ -1210,7 +1226,7 @@ impl AlgorithmSpec {
             Self::Passthrough { target, .. } => {
                 category_models([(Category::Any, vec![target.clone()])])
             }
-            Self::LlmClassifier { config } => {
+            Self::LlmClassifier { config, .. } => {
                 classifier_runtime_model_names(config.validated_classifier_mode(route_name)?)
             }
             Self::StageRouter {
@@ -1296,6 +1312,7 @@ impl AlgorithmSpec {
 
         let subagents = match self {
             Self::Passthrough { subagents, .. }
+            | Self::LlmClassifier { subagents, .. }
             | Self::StageRouter { subagents, .. }
             | Self::Composite { subagents, .. } => subagents.as_ref(),
             _ => None,
@@ -1899,7 +1916,7 @@ fn build_algorithm(
         }
         AlgorithmSpec::LlmClassifier {
             config: classifier_config,
-            ..
+            subagents,
         } => {
             let mode = classifier_config.validated_classifier_mode(route_name)?;
             let algorithm = match mode {
@@ -1961,7 +1978,8 @@ fn build_algorithm(
                     error,
                 )
             })?;
-            Ok(Arc::new(algorithm))
+            let parent: Arc<dyn Algorithm> = Arc::new(algorithm);
+            attach_subagent_router(route_name, parent, subagents.as_ref(), targets)
         }
         AlgorithmSpec::StageRouter {
             capable_target,
@@ -2490,6 +2508,7 @@ capable_system_prompt = ""
         ]);
         let parent = AlgorithmSpec::LlmClassifier {
             config: custom_classifier(),
+            subagents: None,
         };
         let child = AlgorithmSpec::Passthrough {
             target: "private".into(),
@@ -2497,7 +2516,13 @@ capable_system_prompt = ""
                 custom_classifier(),
             ))),
         };
-        for algorithm in [parent, child] {
+        let classifier_child = AlgorithmSpec::LlmClassifier {
+            config: custom_classifier(),
+            subagents: Some(SubagentRouteConfig::LlmClassifier(Box::new(
+                custom_classifier(),
+            ))),
+        };
+        for algorithm in [parent, child, classifier_child] {
             let restricted = algorithm.restricted_to(&allowed)?;
             let groups = restricted.runtime_model_names("test")?;
             let groups = groups.subagent.unwrap_or(groups.parent);
