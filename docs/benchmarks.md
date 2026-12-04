@@ -25,14 +25,10 @@ Stage started on Luna and could switch to Astra after tool errors or when
 Codex compacted context. [Plan/Execute via Stage](routing_algorithms/stage_router_routing.md#plan-and-execute)
 used Astra to plan and Luna to execute.
 
-Composite and Astra alone each solved 245 of 339 attempts. Across the 338
+Composite and Astra alone each solved 245 of 339 attempts. The Composite
+result includes measured Plan/Execute reruns. Across the 338
 attempts with matched usage, Composite cost an estimated $5.45 per attempt
 versus $7.65 for Astra alone, including selector calls and cache writes.
-
-Luna Decisions selected a profile once per session. It chose Plan/Execute when
-the score for that profile exceeded 0.89 and Stage otherwise. The result combines
-the original Stage outcomes with OpenRouter reruns of all 111 attempts assigned
-to Plan/Execute.
 
 ### Open models on OpenRouter
 
