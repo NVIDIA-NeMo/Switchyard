@@ -19,18 +19,19 @@ pub(super) struct Facts {
     pub measurement: bool,
 }
 
+enum Node<'a> {
+    Assignment(usize, &'a ast::StmtAssign),
+    Call(&'a ast::ExprCall),
+}
+
 #[derive(Default)]
 struct Calls<'a> {
     depth: usize,
-    assignments: Vec<(usize, &'a ast::StmtAssign)>,
-    calls: Vec<&'a ast::ExprCall>,
+    nodes: Vec<Node<'a>>,
 }
 
 impl<'a> Visitor<'a> for Calls<'a> {
     fn visit_stmt(&mut self, node: &'a Stmt) {
-        if let Stmt::Assign(assignment) = node {
-            self.assignments.push((self.depth, assignment));
-        }
         let depth = self.depth;
         self.depth += 1;
         if let Stmt::If(stmt) = node {
@@ -48,6 +49,9 @@ impl<'a> Visitor<'a> for Calls<'a> {
             visitor::walk_stmt(self, node);
         }
         self.depth = depth;
+        if let Stmt::Assign(assignment) = node {
+            self.nodes.push(Node::Assignment(depth, assignment));
+        }
     }
 
     fn visit_except_handler(&mut self, node: &'a ast::ExceptHandler) {
@@ -63,10 +67,10 @@ impl<'a> Visitor<'a> for Calls<'a> {
     }
 
     fn visit_expr(&mut self, node: &'a Expr) {
-        if let Expr::Call(call) = node {
-            self.calls.push(call);
-        }
         visitor::walk_expr(self, node);
+        if let Expr::Call(call) = node {
+            self.nodes.push(Node::Call(call));
+        }
     }
 }
 
@@ -164,17 +168,25 @@ pub(super) fn facts(source: &str) -> Facts {
     for stmt in &tree.syntax().body {
         nodes.visit_stmt(stmt);
     }
-    // ast.walk visits outer assignments before nested assignments.
-    nodes.assignments.sort_by_key(|(depth, _)| *depth);
     let mut names = HashMap::new();
-    for (_, assignment) in nodes.assignments {
-        if let [Expr::Name(target)] = assignment.targets.as_slice()
-            && let Some(value) = literal(&assignment.value, &names)
-        {
-            names.insert(target.id.as_str(), value);
-        }
-    }
-    for call in nodes.calls {
+    for node in nodes.nodes {
+        let call = match node {
+            Node::Assignment(depth, assignment) => {
+                for target in &assignment.targets {
+                    if let Expr::Name(target) = target {
+                        if depth == 0
+                            && let Some(value) = literal(&assignment.value, &names)
+                        {
+                            names.insert(target.id.as_str(), value);
+                        } else {
+                            names.remove(target.id.as_str());
+                        }
+                    }
+                }
+                continue;
+            }
+            Node::Call(call) => call,
+        };
         let name = name(&call.func);
         let args = call.arguments.args.as_ref();
         let receiver = match &*call.func {
@@ -225,4 +237,27 @@ pub(super) fn facts(source: &str) -> Facts {
         }
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::facts;
+
+    #[test]
+    fn paths_use_preceding_unambiguous_bindings() {
+        for (source, expected) in [
+            (
+                "p='report.txt'; open(p, 'w'); p='/tmp/report.txt'",
+                vec!["report.txt"],
+            ),
+            ("open(p, 'w'); p='report.txt'", vec![]),
+            ("p='report.txt'; p=unknown; open(p, 'w')", vec![]),
+            (
+                "p='report.txt'\nif flag:\n p='/tmp/report.txt'\nopen(p, 'w')",
+                vec![],
+            ),
+        ] {
+            assert_eq!(facts(source).writes, expected, "{source}");
+        }
+    }
 }
