@@ -105,6 +105,11 @@ impl AgentHistory {
             .count();
         let prompt_start = if call.observed.request.is_compaction {
             None
+        } else if self.previous_request.is_some()
+            && history_prefix == blocks(previous).count()
+            && history_prefix < blocks(current).count()
+        {
+            Some(history_prefix)
         } else if is_new_turn || self.previous_request.is_none() {
             Some(
                 current

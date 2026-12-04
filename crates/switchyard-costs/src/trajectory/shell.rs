@@ -646,7 +646,17 @@ fn command(words: &[String], depth: usize) -> Option<Category> {
             "-O --output-document"
         };
         for (i, arg) in args.iter().enumerate() {
-            let (flag, value) = arg.split_once('=').unwrap_or((arg, ""));
+            let attached = flags
+                .split_whitespace()
+                .filter(|flag| flag.len() == 2)
+                .find_map(|flag| {
+                    arg.strip_prefix(flag)
+                        .filter(|value| !value.is_empty())
+                        .map(|value| (flag, value))
+                });
+            let (flag, value) = attached
+                .or_else(|| arg.split_once('='))
+                .unwrap_or((arg, ""));
             if member(flag, flags)
                 && let Some(target) = if value.is_empty() {
                     args.get(i + 1).map(String::as_str)
@@ -731,9 +741,11 @@ struct Token {
 
 fn balanced(bytes: &[u8], start: usize) -> Result<usize, ()> {
     let (mut level, mut quote, mut i) = (1, 0, start);
+    let mut word_start = true;
     while i < bytes.len() {
         let c = bytes[i];
         if c == b'\\' && quote != b'\'' {
+            word_start = false;
             i += 2;
             continue;
         }
@@ -741,6 +753,11 @@ fn balanced(bytes: &[u8], start: usize) -> Result<usize, ()> {
             if c == quote {
                 quote = 0;
             }
+        } else if c == b'#' && word_start {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
         } else if c == b'\'' || c == b'"' {
             quote = c;
         } else if c == b'(' {
@@ -751,6 +768,7 @@ fn balanced(bytes: &[u8], start: usize) -> Result<usize, ()> {
                 return Ok(i);
             }
         }
+        word_start = quote == 0 && (c.is_ascii_whitespace() || b";&|()<>".contains(&c));
         i += 1;
     }
     Err(())
@@ -981,13 +999,7 @@ impl Shell<'_> {
             None => command(&record.words, self.depth),
         };
         record.category = priority(record.category, category);
-        if !record.outputs.is_empty()
-            && (category.is_none()
-                || record
-                    .words
-                    .first()
-                    .is_some_and(|w| member(w, "cat tee diff")))
-        {
+        if !record.outputs.is_empty() {
             record.category = priority(record.category, Some(ArtifactEditing));
         }
         if let Some(begin) = self.start.take() {
@@ -1035,6 +1047,9 @@ fn instructions(text: &str, depth: usize) -> Vec<Instruction> {
     let mut i = 0;
     while let Some(t) = tokens.get(i) {
         i += 1;
+        if function_header.is_some() && t.kind == Kind::Op && t.value == "\n" {
+            continue;
+        }
         if let Some(name) = function_header.take()
             && t.kind == Kind::Word
             && t.value == "{"
@@ -1169,6 +1184,7 @@ pub(super) fn operations_in(text: &str, cwd: &str, root: &str) -> Vec<Operation>
             .iter()
             .enumerate()
             .skip(1)
+            .take_while(|(_, w)| w.starts_with('-') && *w != "--")
             .find(|(_, w)| regex!(r"^-[a-zA-Z]*c[a-zA-Z]*$").is_match(w))
             .and_then(|(i, _)| words.get(i + 1))
             .map(String::as_str)
@@ -1301,11 +1317,7 @@ fn refine(
     let mut category = record.category;
     if category == Some(Verification) && (record.words.iter().any(|w| regex!(r"(?i)^(?:(REFRESH|UPDATE|REGENERATE)_?(GOLDEN|SNAPSHOTS?|EXPECT\w*|FIXTURES?)=|(GOLDEN|SNAPSHOTS?)_?(UPDATE|REFRESH)=)").is_match(w)) || contains(args, "-update -update-golden --update-snapshots --snapshot-update") || member(base, "jest vitest") && contains(args, "-u --update")) { category = Some(ArtifactEditing); }
     let mut paths = record.outputs.clone();
-    let mut writes = if category == Some(ArtifactEditing) {
-        record.outputs.clone()
-    } else {
-        Vec::new()
-    };
+    let mut writes = record.outputs.clone();
     if regex!(r"^python[\d.]*$").is_match(base) {
         let source = if let Some(source) = args
             .iter()
@@ -1441,7 +1453,7 @@ fn refine(
         category = Some(EnvironmentSetupRepair);
     }
     record.category = scratch_category(category, &writes, root);
-    remember_script(record, &resolved(&record.outputs), scripts);
+    remember_script(record, &writes, scripts);
 }
 
 fn remember_script(
@@ -1497,6 +1509,10 @@ fn remember_script(
             } else if let Some(previous) = scripts.get_mut(target) {
                 previous.push_str(&content);
             }
+        }
+    } else {
+        for target in targets {
+            scripts.remove(target);
         }
     }
 }
@@ -1632,4 +1648,25 @@ fn executable_words(words: &[String]) -> Vec<String> {
         }
     }
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::balanced;
+
+    #[test]
+    fn substitution_comments_start_at_word_boundaries() {
+        for source in [
+            "ls # )\ngit status\n)",
+            "echo '#)'\n)",
+            "echo word#)",
+            "echo ''#)",
+        ] {
+            assert_eq!(
+                balanced(source.as_bytes(), 0),
+                Ok(source.len() - 1),
+                "{source}"
+            );
+        }
+    }
 }

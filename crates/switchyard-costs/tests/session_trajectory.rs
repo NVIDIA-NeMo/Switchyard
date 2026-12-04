@@ -710,6 +710,36 @@ fn live_native_tools_use_normalized_arguments_and_working_directories() {
 fn live_tool_results_preserve_status_output_and_process_sessions() {
     for (text, is_error, status, process_session) in [
         (
+            "Process running with session ID 42\nOutput:\n",
+            Some(false),
+            "Running",
+            Some("42"),
+        ),
+        (
+            "Process running with session ID 42\nOutput:\n",
+            Some(true),
+            "Failure",
+            Some("42"),
+        ),
+        (
+            "Process exited with code 0\nOutput:\nProcess running with session ID 42",
+            None,
+            "Success",
+            None,
+        ),
+        (
+            "Process exited with code 0\nOutput:\nExit code: 1",
+            None,
+            "Success",
+            None,
+        ),
+        (
+            "plain output\nProcess running with session ID 42",
+            None,
+            "Unknown",
+            None,
+        ),
+        (
             "Process exited with code 0\nOutput:\nhello",
             None,
             "Success",
@@ -769,4 +799,97 @@ fn live_tool_results_preserve_status_output_and_process_sessions() {
         assert_eq!(event.origin_call_index, Some(0));
         assert_eq!(event.session_id.as_deref(), process_session);
     }
+}
+
+#[test]
+fn extended_turn_keeps_all_new_prompts() {
+    let mut state = SessionState::new("session", Vec::new());
+    let mut request = LlmRequest {
+        messages: vec![Message::text(Role::User, "Initial")],
+        ..LlmRequest::default()
+    };
+    state
+        .append_call(call(request.clone(), None, Some("first")))
+        .unwrap();
+    request.messages.extend([
+        Message::text(Role::User, "A"),
+        Message::text(Role::User, "B"),
+    ]);
+    let appended = state
+        .append_call(call(request, None, Some("second")))
+        .unwrap();
+    assert_eq!(prompts(appended), vec!["A", "B"]);
+}
+
+#[test]
+fn shell_regressions_preserve_all_operations() {
+    for (command, expected) in [
+        ("f()\n{ cargo test; }", vec![]),
+        (
+            "f()\n{ cargo test; }; f",
+            vec![("f", Category::Verification)],
+        ),
+        (
+            "rg needle src > matches.txt",
+            vec![("rg needle src > matches.txt", Category::ArtifactEditing)],
+        ),
+        (
+            "curl -oreport.txt https://example.com",
+            vec![(
+                "curl -oreport.txt https://example.com",
+                Category::ArtifactEditing,
+            )],
+        ),
+        (
+            "bash ./task.sh -c 'ls'",
+            vec![("bash ./task.sh -c 'ls'", Category::UnclassifiedTool)],
+        ),
+        (
+            "bash -- ./task.sh -c 'ls'",
+            vec![("bash -- ./task.sh -c 'ls'", Category::UnclassifiedTool)],
+        ),
+        (
+            "rg needle src > /dev/null",
+            vec![("rg needle src > /dev/null", Category::Exploration)],
+        ),
+        (
+            "rg needle src 1>&2",
+            vec![("rg needle src 1>&2", Category::Exploration)],
+        ),
+        (
+            "curl -o- https://example.com",
+            vec![("curl -o- https://example.com", Category::Exploration)],
+        ),
+        (
+            "curl -o/dev/null https://example.com",
+            vec![(
+                "curl -o/dev/null https://example.com",
+                Category::Exploration,
+            )],
+        ),
+        ("bash -c 'ls'", vec![("ls", Category::Exploration)]),
+        (
+            "echo \"$(ls # )\ncargo test\n)\"",
+            vec![("echo \"$(ls # )\ncargo test\n)\"", Category::Verification)],
+        ),
+    ] {
+        let annotations = classify("exec_command", json!({"cmd":command}));
+        let actual: Vec<_> = operations(&annotations)
+            .iter()
+            .map(|op| (op.command.as_str(), op.category.unwrap()))
+            .collect();
+        assert_eq!(actual, expected, "{command}");
+    }
+}
+
+#[test]
+fn overwritten_script_drops_remembered_content() {
+    let annotations = classify(
+        "exec_command",
+        json!({"cmd":"cat > /tmp/script.py <<EOF\nopen('report.txt', 'w')\nEOF\nprintf 'print(1)' > /tmp/script.py\npython /tmp/script.py"}),
+    );
+    assert_eq!(
+        operations(&annotations).last().unwrap().category,
+        Some(Category::ExperimentMeasurement)
+    );
 }

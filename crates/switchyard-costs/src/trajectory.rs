@@ -209,27 +209,21 @@ pub(crate) fn result_status(result: &ToolResult) -> (String, Option<String>) {
         .filter_map(block_text)
         .collect::<Vec<_>>()
         .join("\n");
-    let session_id = result
-        .is_error
-        .is_none()
-        .then(|| running_session(&text))
-        .flatten();
+    let (parsed_status, session_id) = text_status(&text);
     let status = match result.is_error {
+        Some(false) if session_id.is_some() => "Running".into(),
         Some(false) => "Success".into(),
         Some(true) => {
-            let header = text.split('\n').next().unwrap_or_default();
-            if let Some(code) = exit_code(header, &["Exit code "]) {
+            let first_line = text.split('\n').next().unwrap_or_default();
+            if let Some(code) = exit_code(first_line, &["Exit code "]) {
                 format!("Failure, exit code {code}")
+            } else if parsed_status.starts_with("Failure") {
+                parsed_status
             } else {
-                let status = text_status(&text);
-                if status.starts_with("Failure") {
-                    status
-                } else {
-                    "Failure".into()
-                }
+                "Failure".into()
             }
         }
-        None => text_status(&text),
+        None => parsed_status,
     };
     (status, session_id)
 }
@@ -305,12 +299,10 @@ fn patch_label(text: &str) -> String {
     }
 }
 
-fn running_session(text: &str) -> Option<String> {
-    text.split('\n').find_map(|line| {
-        line.strip_prefix("Process running with session ID ")
-            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-            .map(str::to_owned)
-    })
+fn running_session(line: &str) -> Option<String> {
+    line.strip_prefix("Process running with session ID ")
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_owned)
 }
 
 fn exit_code<'a>(line: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -322,10 +314,14 @@ fn exit_code<'a>(line: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     })
 }
 
-fn text_status(text: &str) -> String {
+fn text_status(text: &str) -> (String, Option<String>) {
     let mut status = "Unknown".to_owned();
+    let mut session_id = None;
     let mut body_start = 0;
     for line in text.split('\n') {
+        if line == "Output:" {
+            break;
+        }
         if let Some(code) = exit_code(line, &["Process exited with code ", "Exit code: "]) {
             let magnitude = code.trim_start_matches('-').trim_start_matches('0');
             status = if magnitude.is_empty() {
@@ -336,18 +332,18 @@ fn text_status(text: &str) -> String {
                     if code.starts_with('-') { "-" } else { "" }
                 )
             };
-        } else if running_session(line).is_some() {
+        } else if let Some(id) = running_session(line) {
             status = "Running".into();
-        } else if !(line == "Output:"
-            || [
-                "Chunk ID:",
-                "Wall time:",
-                "Original token count:",
-                "Warning: truncated output",
-                "Total output lines:",
-            ]
-            .iter()
-            .any(|p| line.starts_with(p)))
+            session_id = Some(id);
+        } else if ![
+            "Chunk ID:",
+            "Wall time:",
+            "Original token count:",
+            "Warning: truncated output",
+            "Total output lines:",
+        ]
+        .iter()
+        .any(|p| line.starts_with(p))
         {
             break;
         }
@@ -356,5 +352,5 @@ fn text_status(text: &str) -> String {
     if body_start == 0 && shell::regex!(r"^\S+ (?:verification )?failed:").is_match(text) {
         status = "Failure".into();
     }
-    status
+    (status, session_id)
 }

@@ -3219,6 +3219,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shlex",
+ "switchyard-costs",
  "switchyard-observability",
  "switchyard-protocol",
  "switchyard-translation",
