@@ -35,7 +35,7 @@ def print_tune_summary(report: dict[str, Any]) -> None:
         print(f"Target: {labels[metric]} {'>=' if bound == 'min' else '<='} {value:g}")
     selected = report["selected_cutoff"]
     if selected is not None:
-        print(f"Cutoff: {report['original_cutoff']:g} -> {selected:g} (selected on train)")
+        print(f"Cutoff: {report['original_cutoff']} -> {selected} (selected on train)")
         print("\nOriginal -> selected:")
         print(f"{'Split':<12} {'Tasks':>5}  {'Mean reward':>18}  {'Cost/task (USD)':>22}  Targets")
         for key, label in (("train", "Train"), ("heldout", "Held-out")):

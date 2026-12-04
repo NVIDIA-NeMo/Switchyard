@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from ssim import tune as tuning
-from ssim.__main__ import main
+from ssim.__main__ import main, print_tune_summary
 from ssim.dataset import Record, pair_baselines
 from switchyard.runner import Runner
 from tests.test_ssim import deployment
@@ -98,6 +98,24 @@ def test_native_cutoff_parity(decision_route):
     assert len(calls) == 9
 
 
+def test_summary_cutoff_round_trip(capsys):
+    original, selected = 0.987654321, 0.1234564
+    print_tune_summary(
+        {
+            "status": "selected",
+            "objectives": {"maximize": "mean_reward"},
+            "original_cutoff": original,
+            "selected_cutoff": selected,
+            "errors": [],
+        }
+    )
+    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Cutoff:"))
+    assert float(line.split()[1]) == original
+    copied = float(line.split()[3])
+    assert copied == selected
+    assert tuning.selections([selected], copied, TARGETS) == [TARGETS["efficient"]]
+
+
 @pytest.mark.parametrize("status", ["selected", "infeasible", "heldout_target_miss", "incomplete"])
 def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
     path, calls = decision_route
@@ -179,7 +197,7 @@ def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
     assert "task_id" not in summary
     assert len(summary.splitlines()) < 15
     if status in ("selected", "heldout_target_miss"):
-        assert "0.6 -> 0 (selected on train)" in summary
+        assert "0.6 -> 0.0 (selected on train)" in summary
         assert "Train" in summary and "Held-out" in summary
         assert ("Missed" in summary) == (status == "heldout_target_miss")
         assert report["selected_cutoff"] == 0
@@ -215,6 +233,16 @@ def test_tune_preflight_and_missing_score(decision_route, monkeypatch):
         (
             source.replace("[targets.b]", '[targets.b]\nsystem_prompt = "changed"'),
             "recorded outcomes cannot score target prompt or tool rewrites",
+        ),
+        (
+            source.replace(
+                'classify_trigger = "new_session"', 'classify_trigger = "every_request"'
+            ),
+            'whole-task baselines require classify_trigger = "new_session"',
+        ),
+        (
+            source.replace('classify_trigger = "new_session"\n', ""),
+            'whole-task baselines require classify_trigger = "new_session"',
         ),
     ):
         path.write_text(invalid, encoding="utf-8")

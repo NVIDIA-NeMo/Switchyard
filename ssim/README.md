@@ -50,7 +50,8 @@ tie, it keeps the original cutoff when possible. To maximize reward
 under a budget, use `"maximize":"mean_reward"` with a
 `"mean_recorded_cost_usd":{"max":0.10}` constraint. Costs exclude judge calls.
 
-Tuning supports decision-model capability routes with two fixed targets. It
+Tuning supports decision-model capability routes with two fixed targets and
+requires `classify_trigger = "new_session"` to match whole-task baselines. It
 collects scores once, searches cutoffs on 80% of tasks, then checks the selected
 cutoff on the remaining 20%. Results use `train` and `heldout` split names.
 The split uses task IDs and `--seed` (default `0`).

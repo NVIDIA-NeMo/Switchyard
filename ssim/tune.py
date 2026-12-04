@@ -102,6 +102,8 @@ def load_route(path: Path, model: str | None) -> tuple[Runner, str, dict[str, st
             "ssim tune supports only decision-model capability routes with fixed targets; "
             "LLM-as-judge tuning is not supported yet"
         )
+    if route.get("classify_trigger") != "new_session":
+        raise ValueError('whole-task baselines require classify_trigger = "new_session"')
     targets = {"capable": route["strong_target"], "efficient": route["weak_target"]}
     input_fields = {"messages", "input", "prompt", "instructions", "system", "tools"}
     for target in targets.values():
