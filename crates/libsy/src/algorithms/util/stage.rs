@@ -24,13 +24,14 @@ use serde::Deserialize;
 use super::affinity::has_new_user_turn;
 use super::cache_aware::CacheAware;
 use super::prompts::append_note;
+use super::target_pool::TargetPool;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
-use crate::Result;
 use crate::core::algorithm::Driver;
 use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::{State, StateValue};
 use crate::observability::meter;
+use crate::{LibsyError, Result};
 use switchyard_protocol::{Category, Request};
 
 /// Turn depth below which stall signals stay quiet — early no-write turns are
@@ -58,6 +59,7 @@ const SEVERITY_CRITICAL: f32 = 1.0;
 const CAPABLE_HOLD_KEY: &str = "capable_hold_turns";
 const EFFICIENT_HOLD_KEY: &str = "efficient_hold_turns";
 const PREVIOUS_TIER_KEY: &str = "stage_previous_tier";
+const INTERMEDIATE_TIER_LABEL: &str = "intermediate";
 
 /// Counts final stage-router choices by decision source and semantic target.
 const ROUTING_DECISIONS_METRIC: &str = "switchyard.stage_router.routing_decisions";
@@ -285,23 +287,7 @@ pub(crate) fn record_routing_decision(source: DecisionSource, target_name: &str)
 }
 
 /// Records the scorer's bounded inputs and output as six explicit histograms.
-fn record_score_metrics(signal: &ToolSignals, outcome: &PickOutcome) {
-    let (probability, confidence) = match outcome {
-        PickOutcome::Resolved {
-            probability,
-            confidence,
-            ..
-        } => (
-            *probability,
-            // Distance from 0.5, doubled onto [0, 1] — probability's `score.abs()`.
-            confidence.unwrap_or_else(|| 2.0 * (probability - 0.5).abs()),
-        ),
-        PickOutcome::ConsultClassifier {
-            probability,
-            confidence,
-            ..
-        } => (*probability, *confidence),
-    };
+fn record_score_metrics(signal: &ToolSignals, probability: f64, confidence: f64) {
     let dimensions = dimensions_from_signal(signal);
     let meter = meter();
     for (name, value, boundaries) in [
@@ -536,6 +522,7 @@ pub struct StageClassifier {
     pub(crate) reset_on_user_turn: bool,
     pub(crate) cache_aware: Option<CacheAware>,
     pub(crate) tier_targets: Option<[switchyard_protocol::ModelId; 2]>,
+    pool: Option<TargetPool>,
     signals: ToolSignalProcessor,
     handoff_notes: Option<HandoffNoteConfig>,
 }
@@ -554,9 +541,16 @@ impl StageClassifier {
             reset_on_user_turn: false,
             cache_aware: None,
             tier_targets: None,
+            pool: None,
             signals: ToolSignalProcessor::default(),
             handoff_notes: None,
         }
+    }
+
+    /// Resolves clear non-override scores across an ordered target pool.
+    pub fn with_pool(mut self, pool: TargetPool) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     /// Threshold used when an outer classifier selects capable-first.
@@ -608,6 +602,25 @@ impl StageClassifier {
     /// turn there.
     fn handoff_note(&self, tier: Tier, source: DecisionSource) -> Option<&str> {
         self.handoff_notes.as_ref()?.note_for(tier, source)
+    }
+
+    fn record_handoff_note(
+        &self,
+        state: &mut State,
+        request: &mut Request,
+        target: &switchyard_protocol::ModelId,
+        tier: Tier,
+        source: DecisionSource,
+    ) {
+        let Some(note) = self.handoff_note(tier, source) else {
+            return;
+        };
+        if self.cache_aware.is_some() {
+            // Price the original prompt before adding the final target's note.
+            state.pick_note = Some((target.clone(), note.to_owned()));
+        } else {
+            append_note(&mut request.llm_request, note);
+        }
     }
 
     fn agent_key(request: &Request, key: &str) -> String {
@@ -672,6 +685,20 @@ impl Processor for StageClassifier {
             if let Some(pair) = &self.tier_targets {
                 driver.select_tier_targets(pair)?;
             }
+            if let Some(pool) = &self.pool {
+                pool.validate_targets(driver.models_for(&Category::Any))?;
+                let efficient = driver.first_model_for(&Category::Efficient)?;
+                let capable = driver.first_model_for(&Category::Capable)?;
+                if pool.targets().first() != Some(efficient)
+                    || pool.targets().last() != Some(capable)
+                {
+                    return Err(LibsyError::AlgorithmError {
+                        message: format!(
+                            "pool endpoints must match runtime efficient ({efficient}) and capable ({capable}) targets"
+                        ),
+                    });
+                }
+            }
             if self.reset_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
                 for key in [CAPABLE_HOLD_KEY, EFFICIENT_HOLD_KEY, PREVIOUS_TIER_KEY] {
                     state.extra.remove(&Self::agent_key(request, key));
@@ -722,7 +749,18 @@ impl Processor for StageClassifier {
                         }
                     }),
                 ),
-                _ => return Ok(()),
+                _ => {
+                    if self.pool.is_some() {
+                        state.extra.insert(
+                            Self::agent_key(request, PREVIOUS_TIER_KEY),
+                            StateValue::String(INTERMEDIATE_TIER_LABEL.to_string()),
+                        );
+                        for key in [CAPABLE_HOLD_KEY, EFFICIENT_HOLD_KEY] {
+                            state.extra.remove(&Self::agent_key(request, key));
+                        }
+                    }
+                    return Ok(());
+                }
             };
             // A cost veto can cancel the capable hold set during scoring even
             // when the final tier matches the previous turn.
@@ -787,8 +825,80 @@ impl Classifier for StageClassifier {
             Some(Tier::Efficient) => (PickerMode::EfficientFirst, self.confidence_threshold),
             None => (self.mode, self.confidence_threshold),
         };
+        if let Some(pool) = &self.pool
+            && override_reason(&signal).is_none()
+        {
+            let value = score_signal(&signal).probability();
+            let confidence = pool.confidence(value)?;
+            let clear = pool.is_clear(value, threshold)?;
+            tracing::debug!(
+                score = value,
+                confidence,
+                threshold,
+                ambiguous = !clear,
+                "Stage pool score classified"
+            );
+            record_score_metrics(&signal, value, confidence);
+            if !clear {
+                return Ok((Self::abstain(), None));
+            }
+            let target = pool.resolve(value)?.clone();
+            let category = pool.category_for(&target);
+            record_routing_decision(DecisionSource::Dimensions, driver.provider_model(&target));
+            driver.set_evidence(serde_json::json!({
+                "source": DecisionSource::Dimensions.as_str(),
+                "score": value,
+                "confidence": confidence,
+                "threshold": threshold,
+            }));
+            if category == Some(Category::Capable) {
+                if self.capable_hold_turns > 0 {
+                    Self::set_hold(state, &capable_hold_key, self.capable_hold_turns);
+                }
+                self.record_handoff_note(
+                    state,
+                    request,
+                    &target,
+                    Tier::Capable,
+                    DecisionSource::Dimensions,
+                );
+            } else if category == Some(Category::Efficient) {
+                self.record_handoff_note(
+                    state,
+                    request,
+                    &target,
+                    Tier::Efficient,
+                    DecisionSource::Dimensions,
+                );
+            }
+            return Ok((
+                Classification::Scores(vec![Score {
+                    target,
+                    confidence,
+                    category,
+                    target_locked: false,
+                }]),
+                None,
+            ));
+        }
         let outcome = pick_tier(&signal, mode, threshold);
-        record_score_metrics(&signal, &outcome);
+        let (probability, confidence) = match &outcome {
+            PickOutcome::Resolved {
+                probability,
+                confidence,
+                ..
+            } => (
+                *probability,
+                // Distance from 0.5, doubled onto [0, 1] — probability's `score.abs()`.
+                confidence.unwrap_or_else(|| 2.0 * (probability - 0.5).abs()),
+            ),
+            PickOutcome::ConsultClassifier {
+                probability,
+                confidence,
+                ..
+            } => (*probability, *confidence),
+        };
+        record_score_metrics(&signal, probability, confidence);
         match outcome {
             PickOutcome::Resolved {
                 tier,
@@ -824,14 +934,7 @@ impl Classifier for StageClassifier {
                 // Only a resolved turn routes on this classifier's target, so it
                 // is the only branch whose tier the signals actually chose — an
                 // ambiguous turn is decided further down the cascade.
-                if let Some(note) = self.handoff_note(tier, source) {
-                    if self.cache_aware.is_some() {
-                        // Price the original prompt before adding the final target's note.
-                        state.pick_note = Some((target.clone(), note.to_owned()));
-                    } else {
-                        append_note(&mut request.llm_request, note);
-                    }
-                }
+                self.record_handoff_note(state, request, target, tier, source);
                 let evidence = match (source, confidence) {
                     (DecisionSource::Dimensions, Some(confidence)) => serde_json::json!({
                         "source": source.as_str(),

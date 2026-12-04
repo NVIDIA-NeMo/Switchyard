@@ -81,7 +81,15 @@ def expected_keys() -> set[str]:
     signals = LIBSY_TOOL_SIGNALS.read_text()
     keys: set[str] = set()
     for key in toml_keys(block(runner, "StageRouter {")):
-        keys.update(key.split("|"))
+        field = key.split("|")[0]
+        if field == "pool":
+            keys.add("pool")
+            keys.update(
+                f"pool.{name}"
+                for name in toml_keys(block(runner, "pub struct TargetPoolConfig {"))
+            )
+        else:
+            keys.update(key.split("|"))
     for key in toml_keys(block(runner, "pub struct StageSettingsConfig {")):
         field = key.split("|")[0]
         if field == "tool_semantics":
@@ -138,6 +146,8 @@ def test_derived_keys_include_the_known_shape() -> None:
     keys = expected_keys()
     assert {
         "picker",
+        "pool.targets",
+        "pool.positions",
         "confidence_threshold",
         "efficient_first_threshold",
         "tool_semantics.observe",

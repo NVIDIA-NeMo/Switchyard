@@ -35,6 +35,14 @@ llm_client = "openrouter"
 id = "openai/gpt-6-luna"
 llm_client = "openrouter"
 
+[targets.terra]
+id = "openai/gpt-6.1-terra"
+llm_client = "openrouter"
+
+[targets.sol]
+id = "openai/gpt-6.2-sol"
+llm_client = "openrouter"
+
 [targets.astra]
 id = "openai/gpt-6.2-astra"
 llm_client = "openrouter"
@@ -80,6 +88,26 @@ capable_first_threshold = 0.2
 target = "classifier"
 classify_trigger = "user_turn"
 fail_open = true
+
+[routes.auto-openai-pool]
+id = "switchyard/auto-openai-pool"
+type = "composite"
+vision = true
+
+[routes.auto-openai-pool.stage]
+capable_target = "astra"
+efficient_target = "luna"
+# Shrink the ambiguous band between pool models to a single point
+efficient_first_threshold = 0.0
+capable_first_threshold = 0.2
+
+[routes.auto-openai-pool.stage.pool]
+targets = ["luna", "terra", "sol", "astra"]
+
+[routes.auto-openai-pool.classifier]
+target = "classifier"
+classify_trigger = "user_turn"
+fail_open = false
 
 # The algos
 

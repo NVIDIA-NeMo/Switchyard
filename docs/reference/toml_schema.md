@@ -476,6 +476,7 @@ the signals work and for tuning.
 | `capable_target` | Yes | — | Capable tier. |
 | `efficient_target` | Yes | — | Efficient tier. |
 | `picker` | Yes | — | `efficient_first`, or `capable_first` (experimental, unbenchmarked). Tier used when the signals are not confident. |
+| `pool` | No | unset | Optional ordered score pool for routing across two or more completion targets. Keys below. |
 | `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. `efficient_first_threshold` is accepted as an alias. |
 | `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
@@ -494,6 +495,13 @@ the signals work and for tuning.
 | `classifier` | No | unset | Table for the optional capability judge consulted on ambiguous turns. Keys below. |
 | `subagents` | No | unset | Nested `passthrough` or custom `llm_classifier` policy used only for delegated sub-agent work. See [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md). |
 
+#### `pool` keys
+
+| Key | Required | Default | Meaning |
+|---|:---:|---|---|
+| `pool.targets` | Yes, when the table is present | — | Ordered list of at least two unique completion target names, starting with `efficient_target` and ending with `capable_target`. |
+| `pool.positions` | No | evenly spaced | Optional anchor positions in `[0, 1]`, matching `pool.targets`, starting at `0.0`, ending at `1.0`, and strictly increasing with distinct midpoints. |
+
 #### `handoff_notes` keys
 
 | Key | Required | Default | Meaning |
@@ -511,7 +519,7 @@ so it is consulted on every ambiguous turn and never retains a verdict.
 | Key | Required | Default | Meaning |
 |---|:---:|---|---|
 | `classifier.target` | Yes, when the table is present | — | Target the judge is called through. Not a routing destination. |
-| `classifier.base_threshold` | For LLM judges | — | Lowest `p_solve` that still routes to the efficient tier. In `[0, 1]`. Omit with `classifier.decision`. |
+| `classifier.base_threshold` | For two-target LLM judges | — | Lowest `p_solve` that still routes to the efficient tier. In `[0, 1]`. Omit with `classifier.decision` or when `pool.targets` has more than two targets. |
 | `classifier.threshold_step` | No | `0.0` | Finite, non-negative amount added once for uncertain or unmatched verdicts and twice for unsupported verdicts. `base_threshold + 2 * threshold_step` must be at most `1`. |
 | `classifier.fail_open` | No | `true` | When `true`, judge client failures and deadlines let the turn fall open to the picker default and record fail-open evidence. When `false`, they stop the request. |
 | `classifier.decision` | No | defaults for a decision target | Decision model settings. A classifier target in `decision_targets` uses the defaults when this table is absent. It cannot be combined with `base_threshold`, `threshold_step`, `prompt`, `response_format_type`, or `max_output_tokens`; the load error is `decision cannot use LLM judge settings`. See [Decision model classifier](../routing_algorithms/composite_routing.md#decision-model-classifier). |
@@ -598,6 +606,7 @@ confidence threshold. Tool signals still drive escalation and recovery. See
 | `classifier.judge_deadline_ms` | No | unset | Bounds the whole judge consultation in milliseconds, the model call and the response drain included. On expiry, error handling follows `classifier.fail_open`. Must be at least `1`. Unset leaves the consultation unbounded. |
 | `stage.capable_target` | Yes | — | Capable tier. |
 | `stage.efficient_target` | Yes | — | Efficient tier. |
+| `stage.pool` | No | unset | Optional ordered target pool (`targets` and optional `positions`) shared by both profiles. Cannot be combined with profile `capable_target` or `efficient_target` overrides. |
 | `stage.efficient_first_threshold` | No | `0.4` | Signal confidence required after an Efficient classification. In `[0, 1]`. Also accepts `confidence_threshold`. |
 | `stage.capable_first_threshold` | No | `0.0` | Signal confidence required after a Capable classification. In `[0, 1]`. |
 | `stage.recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
