@@ -8,7 +8,8 @@
 
 use std::sync::LazyLock;
 
-use futures::Stream;
+use async_stream::try_stream;
+use futures::{Stream, StreamExt};
 use serde_json::Value;
 use switchyard_protocol::LlmClientError;
 
@@ -85,14 +86,77 @@ pub fn encode_stream_with_extensions(
 /// The decoder tracks the source format's protocol-specific terminal event. If
 /// EOF arrives without that required event, the stream yields a deferred
 /// [`LlmClientError::ResponseTranslation`] error after any valid decoded events.
+/// The byte limit applies to each event, not to the complete stream.
 pub fn decode_stream<S>(
     bytes: S,
     source: WireFormat,
+    max_event_bytes: usize,
 ) -> std::result::Result<LlmResponseStream, LlmClientError>
 where
     S: Stream<Item = std::result::Result<Vec<u8>, LlmClientError>> + Send + 'static,
 {
-    DEFAULT_TRANSLATION_ENGINE.decode_stream(source, bytes)
+    if max_event_bytes == 0 {
+        return Err(LlmClientError::Configuration {
+            message: "max_response_bytes must be at least 1".to_string(),
+        });
+    }
+    DEFAULT_TRANSLATION_ENGINE.decode_stream(source, bounded_sse_bytes(bytes, max_event_bytes))
+}
+
+// Checks each event before the translation engine's line reader can buffer it.
+fn bounded_sse_bytes<S>(
+    bytes: S,
+    limit: usize,
+) -> impl Stream<Item = std::result::Result<Vec<u8>, LlmClientError>> + Send
+where
+    S: Stream<Item = std::result::Result<Vec<u8>, LlmClientError>> + Send + 'static,
+{
+    try_stream! {
+        futures::pin_mut!(bytes);
+        let mut frame = Vec::new();
+        let mut line_start = 0;
+        while let Some(chunk) = bytes.next().await {
+            let chunk = chunk?;
+            let mut offset = 0;
+            while offset < chunk.len() {
+                let Some(relative_newline) = chunk[offset..].iter().position(|byte| *byte == b'\n') else {
+                    append_sse_bytes(&mut frame, &chunk[offset..], limit, line_start)?;
+                    yield chunk[offset..].to_vec();
+                    break;
+                };
+                let newline = offset + relative_newline;
+                append_sse_bytes(&mut frame, &chunk[offset..newline], limit, line_start)?;
+                let line = std::str::from_utf8(&frame[line_start..]).map_err(|source| {
+                    LlmClientError::InvalidResponse { source: Box::new(source) }
+                })?;
+                if line.trim_end().is_empty() {
+                    frame.clear();
+                    line_start = 0;
+                } else {
+                    append_sse_bytes(&mut frame, b"\n", limit, line_start)?;
+                    line_start = frame.len();
+                }
+                yield chunk[offset..=newline].to_vec();
+                offset = newline + 1;
+            }
+        }
+    }
+}
+
+// A CR at the start of a new line may be the blank CRLF separator. It is
+// discarded at the newline, so do not charge it against the event limit.
+fn append_sse_bytes(
+    frame: &mut Vec<u8>,
+    bytes: &[u8],
+    limit: usize,
+    line_start: usize,
+) -> std::result::Result<(), LlmClientError> {
+    let possible_separator = frame.len() == line_start && bytes == b"\r";
+    if bytes.len() > limit.saturating_sub(frame.len()) && !possible_separator {
+        return Err(LlmClientError::UpstreamResponseTooLarge { limit });
+    }
+    frame.extend_from_slice(bytes);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -117,7 +181,17 @@ mod tests {
         bytes: impl Stream<Item = Result<Vec<u8>, LlmClientError>> + Send + 'static,
         source: WireFormat,
     ) -> Result<Vec<LlmResponseStreamEvent>, LlmClientError> {
-        block_on(decode_stream(bytes, source)?.collect::<Vec<_>>())
+        block_on(decode_stream(bytes, source, usize::MAX)?.collect::<Vec<_>>())
+            .into_iter()
+            .collect()
+    }
+
+    fn decode_all_with_limit(
+        bytes: impl Stream<Item = Result<Vec<u8>, LlmClientError>> + Send + 'static,
+        source: WireFormat,
+        max_event_bytes: usize,
+    ) -> Result<Vec<LlmResponseStreamEvent>, LlmClientError> {
+        block_on(decode_stream(bytes, source, max_event_bytes)?.collect::<Vec<_>>())
             .into_iter()
             .collect()
     }
@@ -465,7 +539,7 @@ mod tests {
             let frame = format!("data: {provider_event}\n\n").into_bytes();
             async move { Ok::<Vec<u8>, LlmClientError>(frame) }
         });
-        let decoded = decode_stream(bytes, WireFormat::OpenAiChat)?;
+        let decoded = decode_stream(bytes, WireFormat::OpenAiChat, usize::MAX)?;
         let replayed =
             block_on(encode_stream(decoded, WireFormat::OpenAiChat, None)?.collect::<Vec<_>>())
                 .into_iter()
@@ -504,6 +578,124 @@ mod tests {
     }
 
     #[test]
+    fn limited_stream_accepts_an_event_at_the_exact_boundary() -> Result<(), BoxError> {
+        let payload = json!({"choices": [{"delta": {"content": "exact"}}]});
+        let event = format!("data: {payload}\n");
+        let limit = event.len();
+        let bytes = stream::once({
+            let sse = format!("{event}\ndata: [DONE]\n\n").into_bytes();
+            async move { Ok::<Vec<u8>, LlmClientError>(sse) }
+        });
+
+        let events = decode_all_with_limit(bytes, WireFormat::OpenAiChat, limit)?;
+        assert_eq!(text_of(&events), "exact");
+        Ok(())
+    }
+
+    #[test]
+    fn limited_stream_accepts_crlf_event_at_the_exact_boundary() -> Result<(), BoxError> {
+        let payload = json!({"choices": [{"delta": {"content": "exact"}}]});
+        let event = format!("data: {payload}\r\n");
+        let limit = event.len();
+        let sse = format!("{event}\r\ndata: [DONE]\r\n\r\n");
+        let bytes = stream::iter(
+            sse.into_bytes()
+                .into_iter()
+                .map(|byte| Ok::<Vec<u8>, LlmClientError>(vec![byte])),
+        );
+
+        let events = decode_all_with_limit(bytes, WireFormat::OpenAiChat, limit)?;
+        assert_eq!(text_of(&events), "exact");
+        Ok(())
+    }
+
+    #[test]
+    fn limited_stream_rejects_crlf_event_one_byte_over() -> Result<(), BoxError> {
+        let payload = json!({"choices": [{"delta": {"content": "large"}}]});
+        let event = format!("data: {payload}\r\n");
+        let limit = event.len() - 1;
+        let bytes = stream::iter(
+            format!("{event}\r\n")
+                .into_bytes()
+                .into_iter()
+                .map(|byte| Ok::<Vec<u8>, LlmClientError>(vec![byte])),
+        );
+
+        let error = decode_all_with_limit(bytes, WireFormat::OpenAiChat, limit)
+            .expect_err("CRLF event above the configured limit must fail");
+        assert!(matches!(
+            error,
+            LlmClientError::UpstreamResponseTooLarge { limit: actual } if actual == limit
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn limited_stream_rejects_an_event_one_byte_over() -> Result<(), BoxError> {
+        let payload = json!({"choices": [{"delta": {"content": "large"}}]});
+        let event = format!("data: {payload}\n");
+        let limit = event.len() - 1;
+        let bytes = stream::once({
+            let sse = format!("{event}\n").into_bytes();
+            async move { Ok::<Vec<u8>, LlmClientError>(sse) }
+        });
+
+        let error = decode_all_with_limit(bytes, WireFormat::OpenAiChat, limit)
+            .expect_err("event above the configured limit must fail");
+        assert!(matches!(
+            error,
+            LlmClientError::UpstreamResponseTooLarge { limit: actual } if actual == limit
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn limited_stream_rejects_an_oversized_event_split_across_chunks() -> Result<(), BoxError> {
+        let payload = json!({"choices": [{"delta": {"content": "split"}}]});
+        let event = format!("data: {payload}\n\n");
+        let limit = event.len() - 2;
+        let bytes = stream::iter(
+            event
+                .into_bytes()
+                .into_iter()
+                .map(|byte| Ok::<Vec<u8>, LlmClientError>(vec![byte])),
+        );
+
+        let error = decode_all_with_limit(bytes, WireFormat::OpenAiChat, limit)
+            .expect_err("split event above the configured limit must fail");
+        assert!(matches!(
+            error,
+            LlmClientError::UpstreamResponseTooLarge { limit: actual } if actual == limit
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn limited_stream_does_not_cap_the_complete_stream() -> Result<(), BoxError> {
+        let event = format!(
+            "data: {}\n",
+            json!({"choices": [{"delta": {"content": "x"}}]})
+        );
+        let limit = event.len();
+        let mut sse = format!("{event}\n").repeat(100);
+        sse.push_str("data: [DONE]\n\n");
+        let bytes = stream::once(async move { Ok::<Vec<u8>, LlmClientError>(sse.into_bytes()) });
+
+        let events = decode_all_with_limit(bytes, WireFormat::OpenAiChat, limit)?;
+        assert_eq!(text_of(&events), "x".repeat(100));
+        Ok(())
+    }
+
+    #[test]
+    fn limited_stream_rejects_zero_before_reading() {
+        let bytes = stream::empty::<Result<Vec<u8>, LlmClientError>>();
+        let Err(error) = decode_stream(bytes, WireFormat::OpenAiChat, 0) else {
+            panic!("zero must not disable the limit");
+        };
+        assert!(matches!(error, LlmClientError::Configuration { .. }));
+    }
+
+    #[test]
     fn decode_stream_decodes_trailing_frame_without_blank_line() -> Result<(), BoxError> {
         // A non-standard upstream omits the final blank line; the last frame
         // must still be decoded rather than dropped.
@@ -520,7 +712,8 @@ mod tests {
         // Preserve valid content before surfacing premature EOF as the terminal stream error.
         let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n".to_vec();
         let bytes = stream::once(async move { Ok::<Vec<u8>, LlmClientError>(sse) });
-        let results = block_on(decode_stream(bytes, WireFormat::OpenAiChat)?.collect::<Vec<_>>());
+        let results =
+            block_on(decode_stream(bytes, WireFormat::OpenAiChat, usize::MAX)?.collect::<Vec<_>>());
 
         let Some(Ok(first)) = results.first() else {
             return Err("expected the partial event".into());
@@ -593,7 +786,8 @@ mod tests {
                 source: Box::new(std::io::Error::other("upstream exploded")),
             }),
         ]);
-        let results = block_on(decode_stream(bytes, WireFormat::OpenAiChat)?.collect::<Vec<_>>());
+        let results =
+            block_on(decode_stream(bytes, WireFormat::OpenAiChat, usize::MAX)?.collect::<Vec<_>>());
         let Some(Err(error)) = results.last() else {
             panic!("expected the source error");
         };
@@ -605,7 +799,8 @@ mod tests {
     fn decode_stream_classifies_invalid_sse_json() -> Result<(), BoxError> {
         let bytes =
             stream::once(async { Ok::<Vec<u8>, LlmClientError>(b"data: {invalid}\n\n".to_vec()) });
-        let results = block_on(decode_stream(bytes, WireFormat::OpenAiChat)?.collect::<Vec<_>>());
+        let results =
+            block_on(decode_stream(bytes, WireFormat::OpenAiChat, usize::MAX)?.collect::<Vec<_>>());
         let Some(Err(error)) = results.last() else {
             panic!("expected invalid SSE JSON to fail");
         };
