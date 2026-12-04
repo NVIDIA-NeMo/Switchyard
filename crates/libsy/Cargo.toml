@@ -36,6 +36,7 @@ switchyard-observability.workspace = true
 switchyard-costs.workspace = true
 switchyard-protocol.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 tokio-stream = "0.1"
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
