@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Buffered translation for the Amazon Bedrock Runtime Converse operation (2023-09-30).
+//! Translation for the Amazon Bedrock Runtime Converse operation (2023-09-30).
 
 mod buffered;
+pub(crate) mod eventstream;
 
 pub(super) use buffered::inline_image_part;
 pub use buffered::{
