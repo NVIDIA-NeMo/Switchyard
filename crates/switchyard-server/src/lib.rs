@@ -1688,6 +1688,7 @@ impl ApiError {
                     "code": self.code,
                 }
             }),
+            WireFormat::AmazonConverse => unreachable!("the server has no Converse endpoint"),
         };
         let mut response = (self.status, Json(body)).into_response();
         forward_upstream_headers(response.headers_mut(), &self.upstream_headers);

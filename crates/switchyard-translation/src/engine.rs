@@ -15,6 +15,7 @@ use switchyard_protocol::LlmClientError;
 
 use crate::codecs::FormatCodec;
 use crate::codecs::anthropic::AnthropicMessagesCodec;
+use crate::codecs::converse::AmazonConverseCodec;
 use crate::codecs::openai_chat::OpenAiChatCodec;
 use crate::codecs::responses::OpenAiResponsesCodec;
 use crate::codecs::stream::{
@@ -73,6 +74,7 @@ impl FormatRegistry {
         registry.register(OpenAiChatCodec);
         registry.register(AnthropicMessagesCodec);
         registry.register(OpenAiResponsesCodec);
+        registry.register(AmazonConverseCodec);
         registry
     }
 

@@ -75,7 +75,11 @@ fn responses_assistant_phase_is_dropped_for_other_formats() -> TestResult {
     let request = engine
         .decode_request(WireFormat::OpenAiResponses, &body, &strict)?
         .request;
-    for target in [WireFormat::OpenAiChat, WireFormat::AnthropicMessages] {
+    for target in [
+        WireFormat::OpenAiChat,
+        WireFormat::AnthropicMessages,
+        WireFormat::AmazonConverse,
+    ] {
         let output = engine.encode_request(target, &request, &strict)?;
         assert!(output.body["messages"][0].get("phase").is_none());
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
@@ -211,7 +215,11 @@ fn anthropic_server_tools_are_rejected_for_other_formats() -> TestResult {
             lossy_conversion_policy,
             ..normalized_policy()
         };
-        for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+        for target in [
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AmazonConverse,
+        ] {
             assert!(matches!(
                 engine.translate_request(WireFormat::AnthropicMessages, target, &body, &policy),
                 Err(TranslationError::LossyConversion(_))
@@ -298,7 +306,11 @@ fn responses_allowed_tools_is_translated_or_rejected() -> TestResult {
             }
         });
         for policy in [TranslationPolicy::default(), normalized_policy()] {
-            for target in [WireFormat::OpenAiChat, WireFormat::AnthropicMessages] {
+            for target in [
+                WireFormat::OpenAiChat,
+                WireFormat::AnthropicMessages,
+                WireFormat::AmazonConverse,
+            ] {
                 let output = engine.translate_request(
                     WireFormat::OpenAiResponses,
                     target,
@@ -312,17 +324,31 @@ fn responses_allowed_tools_is_translated_or_rejected() -> TestResult {
                             "parameters": {"type": "object"}
                         }
                     }),
+                    WireFormat::AmazonConverse => json!({"toolSpec": {
+                        "name": "safe_lookup", "description": "Read a record",
+                        "inputSchema": {"json": {"type": "object"}}
+                    }}),
                     _ => json!({
                         "name": "safe_lookup", "description": "Read a record",
                         "input_schema": {"type": "object"}
                     }),
                 };
-                assert_eq!(output.body["tools"], json!([expected_tool]));
+                let (tools, choice) = if target == WireFormat::AmazonConverse {
+                    (
+                        &output.body["toolConfig"]["tools"],
+                        &output.body["toolConfig"]["toolChoice"],
+                    )
+                } else {
+                    (&output.body["tools"], &output.body["tool_choice"])
+                };
+                assert_eq!(*tools, json!([expected_tool]));
                 let expected_choice = match target {
                     WireFormat::OpenAiChat => json!(mode),
+                    WireFormat::AmazonConverse if mode == "required" => json!({"any": {}}),
+                    WireFormat::AmazonConverse => json!({"auto": {}}),
                     _ => json!({"type": if mode == "required" { "any" } else { "auto" }}),
                 };
-                assert_eq!(output.body["tool_choice"], expected_choice);
+                assert_eq!(*choice, expected_choice);
 
                 for allowed in [
                     json!([]),
@@ -396,7 +422,8 @@ fn responses_allowed_tools_is_translated_or_rejected() -> TestResult {
 #[test]
 fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
     use WireFormat::{
-        AnthropicMessages as Anthropic, OpenAiChat as Chat, OpenAiResponses as Responses,
+        AmazonConverse as Converse, AnthropicMessages as Anthropic, OpenAiChat as Chat,
+        OpenAiResponses as Responses,
     };
     let engine = TranslationEngine::default();
     let untitled = json!({
@@ -421,7 +448,8 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
     for (source, target, block, expected) in [
         (Responses, Responses, image.clone(), Some(image.clone())),
         (Responses, Chat, image.clone(), None),
-        (Responses, Anthropic, image, None),
+        (Responses, Anthropic, image.clone(), None),
+        (Responses, Converse, image, None),
         (
             Responses,
             Anthropic,
@@ -442,6 +470,13 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
                 json!({"type": "document", "source": {"type": "file", "file_id": "file_anthropic"}}),
             ),
         ),
+        (
+            Chat,
+            Converse,
+            audio.clone(),
+            Some(json!({"audio":{"format":"wav","source":{"bytes":"UklGRg=="}}})),
+        ),
+        (Responses, Converse, file.clone(), None),
         (Chat, Chat, audio.clone(), Some(audio.clone())),
         (Chat, Responses, audio.clone(), Some(audio.clone())),
         (Responses, Chat, audio.clone(), Some(audio.clone())),
@@ -519,6 +554,29 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
             );
         }
     }
+    for (role, block) in [
+        (
+            "user",
+            json!({"type":"image_url","image_url":{"url":"https://example.org/image.png"}}),
+        ),
+        (
+            "assistant",
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}}),
+        ),
+        (
+            "user",
+            json!({"type":"file","file":{"filename":"guide.pdf","file_data":"data:application/pdf;base64,YQ=="}}),
+        ),
+    ] {
+        let body = json!({"messages":[{"role":role,"content":[block]}]});
+        assert!(
+            matches!(
+                engine.translate_request(Chat, Converse, &body, &normalized_policy()),
+                Err(TranslationError::LossyConversion(_))
+            ),
+            "{role}: {block}"
+        );
+    }
     Ok(())
 }
 
@@ -526,6 +584,7 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
 fn native_abuse_identity_is_preserved_but_not_mapped() -> TestResult {
     let engine = TranslationEngine::default();
     let formats = [
+        WireFormat::AmazonConverse,
         WireFormat::OpenAiChat,
         WireFormat::OpenAiResponses,
         WireFormat::AnthropicMessages,
@@ -539,6 +598,10 @@ fn native_abuse_identity_is_preserved_but_not_mapped() -> TestResult {
                 None,
             ] {
                 let mut body = match source {
+                    WireFormat::AmazonConverse => json!({
+                        "messages":[{"role":"user","content":[{"text":"hi"}]}],
+                        "requestMetadata":{"user_id":"logging-label"}
+                    }),
                     WireFormat::OpenAiChat => json!({
                         "messages": [{"role": "user", "content": "hi"}]
                     }),
@@ -552,7 +615,7 @@ fn native_abuse_identity_is_preserved_but_not_mapped() -> TestResult {
                     if let Some(identity) = identity {
                         body["metadata"] = json!({"user_id": identity});
                     }
-                } else {
+                } else if source != WireFormat::AmazonConverse {
                     // OpenAI metadata is not an abuse-attribution identifier.
                     body["metadata"] = json!({"user_id": "unrelated", "label": "keep"});
                     if let Some(identity) = identity {
@@ -569,6 +632,17 @@ fn native_abuse_identity_is_preserved_but_not_mapped() -> TestResult {
                     } else {
                         output.get("safety_identifier")
                     };
+                    if source == WireFormat::AmazonConverse || target == WireFormat::AmazonConverse
+                    {
+                        assert!(actual.is_none(), "{source:?} -> {target:?}");
+                        assert!(output.pointer("/metadata/user_id").is_none());
+                        if source == target {
+                            assert_eq!(output["requestMetadata"], body["requestMetadata"]);
+                        } else {
+                            assert!(output.get("requestMetadata").is_none());
+                        }
+                        continue;
+                    }
                     let crosses_anthropic = (source == WireFormat::AnthropicMessages)
                         != (target == WireFormat::AnthropicMessages);
                     let expected = if crosses_anthropic { None } else { identity };
@@ -768,6 +842,14 @@ fn responses_previous_response_id_survives_target_prompt() -> TestResult {
 
     assert_eq!(output["instructions"], "target prompt");
     assert_eq!(output["previous_response_id"], "resp_1");
+    let converse = engine.encode_request(WireFormat::AmazonConverse, &request, &policy)?;
+    assert_eq!(
+        converse.body,
+        json!({
+            "system":[{"text":"target prompt"}],
+            "messages":[{"role":"user","content":[{"text":"hi"}]}]
+        })
+    );
     Ok(())
 }
 
@@ -868,7 +950,11 @@ fn responses_builtin_tool_history_survives_target_prompt() -> TestResult {
         "target prompt\n\ncaller instructions"
     );
 
-    for target in [WireFormat::OpenAiChat, WireFormat::AnthropicMessages] {
+    for target in [
+        WireFormat::OpenAiChat,
+        WireFormat::AnthropicMessages,
+        WireFormat::AmazonConverse,
+    ] {
         let error = engine
             .encode_request(target, &request, &policy)
             .expect_err("built-in Responses tool history must not become target text");
@@ -1508,6 +1594,7 @@ fn anthropic_parallel_multimodal_tool_results_preserve_order_and_policy() -> Tes
     let engine = TranslationEngine::default();
     let body = json!({
         "model": "claude-sonnet-4-20250514",
+        "tools": [{"name": "fetch", "input_schema": {"type": "object"}}],
         "messages": [{
             "role": "user",
             "content": [
@@ -1597,28 +1684,33 @@ fn anthropic_parallel_multimodal_tool_results_preserve_order_and_policy() -> Tes
 
     assert_eq!(error.kind(), "LossyConversion");
 
-    // Capability checks must reach media nested inside tool results.
-    policy.lossy_conversion_policy = LossyConversionPolicy::AllowWithDiagnostics;
-    policy.target_capabilities.supports_images = Some(false);
-    policy.target_capabilities.supports_files = Some(false);
-    let output = engine.translate_request(
+    let converse = engine.translate_request(
         WireFormat::AnthropicMessages,
-        WireFormat::OpenAiResponses,
+        WireFormat::AmazonConverse,
         &body,
         &policy,
     )?;
-    assert_eq!(output.diagnostics.len(), 2);
-
-    policy.lossy_conversion_policy = LossyConversionPolicy::Reject;
-    let error = engine
-        .translate_request(
-            WireFormat::AnthropicMessages,
-            WireFormat::OpenAiResponses,
-            &body,
-            &policy,
-        )
-        .expect_err("nested media should be rejected by the target capability profile");
-    assert_eq!(error.kind(), "LossyConversion");
+    assert_eq!(
+        converse.body["messages"],
+        json!([{"role":"user","content":[
+            {"toolResult":{"toolUseId":"toolu_image","content":[{"text":"image ready"},{"image":{"format":"png","source":{"bytes":"aW1hZ2U="}}}]}},
+            {"toolResult":{"toolUseId":"toolu_document","content":[{"text":"document ready"},{"document":{"name":"report","format":"pdf","source":{"bytes":"ZG9jdW1lbnQ="}}}]}}
+        ]}])
+    );
+    // Capability checks must reach media nested inside tool results.
+    policy.target_capabilities.supports_images = Some(false);
+    policy.target_capabilities.supports_files = Some(false);
+    for target in [WireFormat::OpenAiResponses, WireFormat::AmazonConverse] {
+        policy.lossy_conversion_policy = LossyConversionPolicy::AllowWithDiagnostics;
+        let output =
+            engine.translate_request(WireFormat::AnthropicMessages, target, &body, &policy)?;
+        assert_eq!(output.diagnostics.len(), 2, "{target:?}");
+        policy.lossy_conversion_policy = LossyConversionPolicy::Reject;
+        let error = engine
+            .translate_request(WireFormat::AnthropicMessages, target, &body, &policy)
+            .expect_err("nested media should be rejected by the target capability profile");
+        assert_eq!(error.kind(), "LossyConversion");
+    }
     Ok(())
 }
 
@@ -1676,9 +1768,8 @@ fn anthropic_tool_without_name_is_dropped_before_openai_chat() -> TestResult {
     Ok(())
 }
 
-// Verifies Anthropic tool strictness survives translation into both OpenAI formats.
 #[test]
-fn anthropic_tool_strictness_is_preserved_for_openai_formats() -> TestResult {
+fn anthropic_tool_strictness_survives_translation() -> TestResult {
     let engine = TranslationEngine::default();
     let body = json!({
         "model": "claude-sonnet-4-20250514",
@@ -1714,6 +1805,18 @@ fn anthropic_tool_strictness_is_preserved_for_openai_formats() -> TestResult {
     assert_eq!(responses["tools"][0]["strict"], true);
     assert_eq!(responses["tools"][1]["strict"], false);
     assert!(responses["tools"][2].get("strict").is_none());
+    let converse = engine
+        .translate_request(
+            WireFormat::AnthropicMessages,
+            WireFormat::AmazonConverse,
+            &body,
+            &normalized_policy(),
+        )?
+        .body;
+    let tools = &converse["toolConfig"]["tools"];
+    assert_eq!(tools[0]["toolSpec"]["strict"], true);
+    assert_eq!(tools[1]["toolSpec"]["strict"], false);
+    assert!(tools[2]["toolSpec"].get("strict").is_none());
     Ok(())
 }
 
@@ -2063,6 +2166,28 @@ fn chat_rebuild_preserves_inline_instructions() -> TestResult {
     );
     assert_eq!(anthropic["messages"].as_array().map(Vec::len), Some(2));
 
+    let converse = engine.encode_request(WireFormat::AmazonConverse, &request, &policy)?;
+    assert_eq!(
+        converse.body["system"],
+        json!([{"text":"Initial system."},{"text":"Initial developer."}])
+    );
+    assert_eq!(
+        converse.body["messages"],
+        json!([
+            {"role":"user","content":[{"text":"Hello."}]},
+            {"role":"system","content":[{"text":"Later system."}]},
+            {"role":"system","content":[{"text":"Later developer."}]},
+            {"role":"system","content":[{"text":"Separate message."}]},
+            {"role":"user","content":[{"text":"Original suffix."}]}
+        ])
+    );
+    assert_eq!(converse.diagnostics.len(), 3);
+    assert!(
+        converse
+            .diagnostics
+            .iter()
+            .all(|d| d.message.contains("developer"))
+    );
     // A suffix-only edit leaves earlier messages unchanged.
     request.messages.last_mut().ok_or("missing suffix")?.content = vec![ContentBlock::Text {
         text: "Edited suffix.".into(),
@@ -2550,6 +2675,31 @@ fn parallel_tool_policy_survives_anthropic_translations() -> TestResult {
             }
         }
     }
+    let body = json!({
+        "messages":[{"role":"user","content":"Use the tool."}],
+        "tools":[{"name":"marker","input_schema":{"type":"object"}}],
+        "tool_choice":{"type":"any","disable_parallel_tool_use":true}
+    });
+    let translate = |policy: &TranslationPolicy| {
+        engine.translate_request(
+            WireFormat::AnthropicMessages,
+            WireFormat::AmazonConverse,
+            &body,
+            policy,
+        )
+    };
+    let output = translate(&policy)?;
+    assert_eq!(output.body["toolConfig"]["toolChoice"], json!({"any":{}}));
+    assert_eq!(output.diagnostics.len(), 1);
+    assert!(output.diagnostics[0].message.contains("parallel"));
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..policy
+    };
+    assert!(matches!(
+        translate(&strict),
+        Err(TranslationError::LossyConversion(_))
+    ));
     Ok(())
 }
 
@@ -3288,7 +3438,30 @@ fn structured_output_enforcement_survives_translation_or_is_diagnosed() -> TestR
                 (!is_compatible).then_some("LossyConversion")
             );
         }
+        let strict_policy = TranslationPolicy {
+            lossy_conversion_policy: LossyConversionPolicy::Reject,
+            ..normalized_policy()
+        };
+        let converse =
+            engine.encode_request(WireFormat::AmazonConverse, &decoded.request, &strict_policy)?;
+        let wire_schema =
+            &converse.body["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"];
+        assert_eq!(
+            serde_json::from_str::<Value>(wire_schema.as_str().ok_or("missing Converse schema")?)?,
+            schema
+        );
         decoded.request.output.is_schema_enforced = Some(false);
+        assert!(matches!(
+            engine.encode_request(WireFormat::AmazonConverse, &decoded.request, &strict_policy),
+            Err(TranslationError::LossyConversion(_))
+        ));
+        let converse = engine.encode_request(
+            WireFormat::AmazonConverse,
+            &decoded.request,
+            &normalized_policy(),
+        )?;
+        assert_eq!(converse.diagnostics.len(), 1);
+        assert!(converse.diagnostics[0].message.contains("enforces"));
         let encoded = engine.encode_request(
             WireFormat::OpenAiChat,
             &decoded.request,
@@ -3590,7 +3763,11 @@ fn anthropic_output_schema_preserves_keyword_names_and_literal_values() -> TestR
         "required": ["minimum", "maximum", "minLength", "maxLength"],
         "additionalProperties": false
     });
-    for source in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+    for source in [
+        WireFormat::OpenAiChat,
+        WireFormat::OpenAiResponses,
+        WireFormat::AmazonConverse,
+    ] {
         let body = if source == WireFormat::OpenAiChat {
             json!({
                 "model": "route", "messages": [{"role": "user", "content": "Return JSON."}],
@@ -3598,6 +3775,11 @@ fn anthropic_output_schema_preserves_keyword_names_and_literal_values() -> TestR
                     "name": "result", "strict": true, "schema": schema
                 }}
             })
+        } else if source == WireFormat::AmazonConverse {
+            json!({"messages":[{"role":"user","content":[{"text":"Return JSON."}]}],
+            "outputConfig":{"textFormat":{"type":"json_schema","structure":{"jsonSchema":{
+                "name":"result","schema":schema.to_string()
+            }}}}})
         } else {
             json!({
                 "model": "route", "input": "Return JSON.",
@@ -4027,6 +4209,42 @@ fn malformed_request_fields_are_rejected() {
         match engine.decode_request(format, &body, &TranslationPolicy::default()) {
             Ok(_) => panic!("{case} should be rejected"),
             Err(error) => assert_eq!(error.to_string(), expected, "{case}"),
+        }
+    }
+
+    for (body, expected) in [
+        (
+            json!({"messages":[{"role":"user","content":[]},{"role":"tool","content":[]}]}),
+            "$.messages[1].role",
+        ),
+        (
+            json!({"system":[{"text":"first"},{"text":"second"},{"citationsContent":{"content":[{"text":"ok"},{"text":3}]}}]}),
+            "$.system[2].citationsContent.content[1].text",
+        ),
+        (
+            json!({"messages":[
+                {"role":"user","content":[{"text":"Check."}]},
+                {"role":"assistant","content":[{"toolUse":{"toolUseId":"t","name":"check","input":{}}}]},
+                {"role":"user","content":[{"toolResult":{"toolUseId":"t","content":[{"document":{"name":null}}]}}]}
+            ]}),
+            "$.messages[2].content[0].toolResult.content[0].document.name",
+        ),
+        (
+            json!({"toolConfig":{"tools":[{},{"toolSpec":{"name":null}}]}}),
+            "$.toolConfig.tools[1].toolSpec.name",
+        ),
+        (
+            json!({"outputConfig":{"textFormat":{"structure":{"jsonSchema":{"schema":"{"}}}}}),
+            "$.outputConfig.textFormat.structure.jsonSchema.schema",
+        ),
+    ] {
+        let error = engine
+            .decode_request(WireFormat::AmazonConverse, &body, &normalized_policy())
+            .expect_err("expected a decode error");
+        match error {
+            TranslationError::InvalidType { path, .. }
+            | TranslationError::InvalidValue { path, .. } => assert_eq!(path, expected),
+            other => panic!("expected a field error at {expected}, got {other}"),
         }
     }
 
@@ -4554,7 +4772,11 @@ fn responses_codex_compaction_trigger_survives_round_trip() -> TestResult {
         assert!(!request.has_compaction);
         let output = engine.encode_request(WireFormat::OpenAiResponses, &request, &policy)?;
         assert_eq!(output.body["input"][1], body["input"][1]);
-        for target in [WireFormat::OpenAiChat, WireFormat::AnthropicMessages] {
+        for target in [
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+            WireFormat::AmazonConverse,
+        ] {
             assert!(matches!(
                 engine.encode_request(target, &request, &policy),
                 Err(TranslationError::UnsupportedTranslation { .. })
@@ -4659,6 +4881,10 @@ fn forced_custom_tool_choice_translates_to_named_tool() -> TestResult {
         });
         for (target, expected) in [
             (
+                WireFormat::AmazonConverse,
+                json!({"tool":{"name":"required_lookup"}}),
+            ),
+            (
                 WireFormat::OpenAiChat,
                 json!({"type": "function", "function": {"name": "required_lookup"}}),
             ),
@@ -4673,8 +4899,13 @@ fn forced_custom_tool_choice_translates_to_named_tool() -> TestResult {
                 &body,
                 &TranslationPolicy::default(),
             )?;
-            assert_eq!(output.body["tool_choice"], expected, "{target:?}");
-            assert_eq!(output.body["stream"].as_bool().unwrap_or(false), stream);
+            if target == WireFormat::AmazonConverse {
+                assert_eq!(output.body["toolConfig"]["toolChoice"], expected);
+                assert!(output.body.get("stream").is_none());
+            } else {
+                assert_eq!(output.body["tool_choice"], expected, "{target:?}");
+                assert_eq!(output.body["stream"].as_bool().unwrap_or(false), stream);
+            }
         }
     }
     Ok(())
@@ -4963,7 +5194,7 @@ fn openai_chat_image_and_file_parts_translate_to_valid_responses_input() -> Test
 
 // Verifies Anthropic base64 media becomes valid OpenAI image and file parts.
 #[test]
-fn anthropic_base64_media_translates_to_openai_formats() -> TestResult {
+fn inline_image_and_pdf_survive_translation_between_formats() -> TestResult {
     let engine = TranslationEngine::default();
     let body = json!({
         "model": "claude-sonnet-4-20250514",
@@ -4993,6 +5224,33 @@ fn anthropic_base64_media_translates_to_openai_formats() -> TestResult {
         }]
     });
 
+    let converse = json!({"messages":[{"role":"user","content":[
+        {"text":"What is this?"},
+        {"image":{"format":"png","source":{"bytes":"aW1hZ2U="}}},
+        {"document":{"format":"pdf","name":"report","source":{"bytes":"ZG9jdW1lbnQ="}}}
+    ]}]});
+    for target in [
+        WireFormat::OpenAiChat,
+        WireFormat::OpenAiResponses,
+        WireFormat::AnthropicMessages,
+    ] {
+        let wire = engine.translate_request(
+            WireFormat::AmazonConverse,
+            target,
+            &converse,
+            &normalized_policy(),
+        )?;
+        if target == WireFormat::AnthropicMessages {
+            assert_eq!(wire.body["messages"], body["messages"]);
+        }
+        let rebuilt = engine.translate_request(
+            target,
+            WireFormat::AmazonConverse,
+            &wire.body,
+            &normalized_policy(),
+        )?;
+        assert_eq!(rebuilt.body["messages"], converse["messages"], "{target:?}");
+    }
     for policy in [TranslationPolicy::default(), normalized_policy()] {
         let mut files = Vec::new();
         for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {

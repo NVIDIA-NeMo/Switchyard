@@ -20,6 +20,9 @@ pub enum WireFormat {
     /// OpenAI Responses API.
     #[serde(rename = "openai_responses")]
     OpenAiResponses,
+    /// Amazon Bedrock Converse API.
+    #[serde(rename = "amazon_converse")]
+    AmazonConverse,
 }
 
 impl WireFormat {
@@ -29,6 +32,7 @@ impl WireFormat {
             Self::OpenAiChat => "openai_chat",
             Self::AnthropicMessages => "anthropic_messages",
             Self::OpenAiResponses => "openai_responses",
+            Self::AmazonConverse => "amazon_converse",
         }
     }
 }

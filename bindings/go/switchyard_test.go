@@ -150,17 +150,24 @@ func TestSelectionAndTranslation(t *testing.T) {
 	if err := json.Unmarshal(wire, &encoded); err != nil || encoded.Model != "actual-target" || encoded.Store == nil || *encoded.Store {
 		t.Fatalf("wire=%s err=%v", wire, err)
 	}
-	response, err := DecodeResponse("openai_chat", json.RawMessage(`{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded struct {
-		Outputs []struct {
-			Content []struct{ Text string }
-		}
-	}
-	if err := json.Unmarshal(response, &decoded); err != nil || len(decoded.Outputs) != 1 || len(decoded.Outputs[0].Content) != 1 || decoded.Outputs[0].Content[0].Text != "hello" {
-		t.Fatalf("response=%s err=%v", response, err)
+	for _, tc := range []struct{ format, body string }{
+		{"openai_chat", `{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`},
+		{"amazon_converse", `{"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3},"metrics":{"latencyMs":1}}`},
+	} {
+		t.Run(tc.format, func(t *testing.T) {
+			response, err := DecodeResponse(tc.format, json.RawMessage(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded struct {
+				Outputs []struct {
+					Content []struct{ Text string }
+				}
+			}
+			if err := json.Unmarshal(response, &decoded); err != nil || len(decoded.Outputs) != 1 || len(decoded.Outputs[0].Content) != 1 || decoded.Outputs[0].Content[0].Text != "hello" {
+				t.Fatalf("response=%s err=%v", response, err)
+			}
+		})
 	}
 }
 
