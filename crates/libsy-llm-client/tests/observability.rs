@@ -40,7 +40,7 @@ use switchyard_libsy::{
     StageRouterConfig, Step, TaskClassifierConfig,
 };
 use switchyard_llm_client::{
-    Backend, ClientRouter, HttpBackendConfig, ModelConfig, RawResponse, RunObservation,
+    Backend, ClientRouter, HttpBackendConfig, ModelConfig, RunObservation,
     RunObserver, TranslatingLlmClient,
 };
 use switchyard_protocol::{Category, ModelId};
@@ -1061,26 +1061,19 @@ async fn pre_answer_stream_error_records_provider_status()
             }),
             None,
         )])?;
+        let mut llm_request = text_request(Some(model.to_string()), "hello");
+        llm_request.stream = true;
         let response = client
-            .call_rewrite_model_raw(
-                json!({
-                    "model": model,
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "stream": true
-                }),
-                None,
-                None,
-                WireFormat::OpenAiChat,
-            )
+            .call_rewrite_model(Request { llm_request, ..Request::default() }, None)
             .await;
         let expected_status = if model == "obs-valid-stream-200" {
-            match response? {
-                RawResponse::Stream(mut stream) => {
+            match response?.llm_response {
+                LlmResponse::Stream(mut stream) => {
                     while let Some(event) = stream.next().await {
                         event?;
                     }
                 }
-                RawResponse::Buffered(_) => panic!("expected a stream"),
+                LlmResponse::Agg(_) => panic!("expected a stream"),
             }
             "200"
         } else {

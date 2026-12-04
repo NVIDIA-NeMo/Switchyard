@@ -668,23 +668,23 @@ impl TranslatingLlmClient {
                 let upstream_headers = response.headers().clone();
                 let chunks =
                     match prepare_response_stream(response, backend, metadata, target_name).await {
-                    Ok(chunks) => chunks,
-                    Err(error) => {
-                        // An in-band provider rejection can follow HTTP 200; record its status.
-                        let provider_status = match &error {
-                            LlmClientError::UpstreamHttp { status, .. } => Some(*status),
-                            _ => None,
-                        };
-                        metrics::record_upstream_attempt(
-                            provider_status.as_ref().map(StatusCode::as_u16),
-                        );
-                        return Err(AttemptFailure {
-                            error,
-                            status: Some(provider_status.unwrap_or(status)),
-                            retry_after: None,
-                        });
-                    }
-                };
+                        Ok(chunks) => chunks,
+                        Err(error) => {
+                            // An in-band provider rejection can follow HTTP 200; record its status.
+                            let provider_status = match &error {
+                                LlmClientError::UpstreamHttp { status, .. } => Some(*status),
+                                _ => None,
+                            };
+                            metrics::record_upstream_attempt(
+                                provider_status.as_ref().map(StatusCode::as_u16),
+                            );
+                            return Err(AttemptFailure {
+                                error,
+                                status: Some(provider_status.unwrap_or(status)),
+                                retry_after: None,
+                            });
+                        }
+                    };
                 metrics::record_upstream_attempt(Some(status.as_u16()));
                 return Ok(EncodedResponse::Streaming {
                     status: status.as_u16(),
@@ -3246,7 +3246,7 @@ mod tests {
         let Err(error) = client.call_rewrite_model(request, None).await else {
             panic!("expected an upstream stream error");
         };
-        let LlmClientError::UpstreamHttp { status, body } = error else {
+        let LlmClientError::UpstreamHttp { status, body, .. } = error else {
             panic!("expected the upstream stream error, got {error:?}");
         };
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
