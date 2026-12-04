@@ -37,17 +37,20 @@ capable model. Both used high reasoning effort. Composite used Luna Decisions
 to choose between starting on DeepSeek with Stage and having Kimi plan before
 handing execution to DeepSeek.
 
+Each run used the same 113 tasks. Accuracy is the percentage of attempts that
+passed. Execution errors count as failures.
+
 ![DeepSWE accuracy versus estimated OpenRouter cost per 113-task run for DeepSeek, Kimi, Composite, and Stage.](assets/deepswe-open-model-cost-accuracy.svg)
 
-| Strategy | Full runs | Accuracy | Estimated cost per run |
-| --- | ---: | ---: | ---: |
-| DeepSeek only | 3 | 68% | ≈$11 |
-| Composite | 3 | 74.5% | ≈$75 |
-| Stage | 1 | 72.5% | ≈$88 |
-| Kimi only | 3 | 77% | ≈$110 |
+| Strategy | Full runs | Solved / attempts | Accuracy | Estimated cost per run |
+| --- | ---: | ---: | ---: | ---: |
+| DeepSeek only | 3 | 228/339 | 67.26% | ≈$11 |
+| Composite | 3 | 252/339 | 74.34% | ≈$75 |
+| Stage | 1 | 82/113 | 72.57% | ≈$88 |
+| Kimi only | 3 | 259/339 | 76.40% | ≈$110 |
 
-Composite scored 76%, 72.5%, and 75% across its three runs. On average, it
-cost about $35 less per run than Kimi alone and scored 2.5 percentage points
+Composite passed 85, 82, and 85 of 113 tasks across its three runs. It cost
+about $35 less per run than Kimi alone and scored 2.1 percentage points
 lower. Costs use prices from the evaluation. The DeepSeek-only estimate ranged
 from $6.50 to $22 depending on provider and pricing date.
 
