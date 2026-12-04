@@ -5,9 +5,10 @@ and agent progress. Configure it with `type = "stage_router"`.
 
 Stage-router routing sends each request to either a **capable** model or a
 typically cheaper **efficient** one, depending on where the agent is in its run.
-The goal is to spend the capable model on turns that need exploration or error
-recovery and let the efficient model carry routine, mechanical work. Choose a
-required `picker` for ambiguous turns, tune the split with
+You can also add optional intermediate targets with a `[routes.<name>.pool]`
+table. The goal is to spend the capable model on turns that need exploration or
+error recovery and let the efficient model carry routine, mechanical work.
+Choose a required `picker` for ambiguous turns, tune the split with
 `confidence_threshold`, and optionally add an LLM classifier.
 
 Model-call fallback happens after the routing decision. Eligible context-window
@@ -341,6 +342,9 @@ required columns.
 | `capable_target` | required | Capable tier. |
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
+| `pool` | unset | Optional score pool table for routing across two or more ordered targets. Keys below. |
+| `pool.targets` | required in the table | Completion target names ordered from `efficient_target` (`0.0`) to `capable_target` (`1.0`). At least two unique targets. |
+| `pool.positions` | even spacing | Optional anchor positions in `[0.0, 1.0]`, starting at `0.0`, ending at `1.0`, and strictly increasing with distinct midpoints. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
 | `cache_aware` | `false` | Checks proposed switches against the estimated cost of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
 | `max_switch_cost_overhead` | `0.10` | Maximum extra cost as a fraction of the destination's estimated bill. Applies when `cache_aware` is enabled. |
@@ -359,7 +363,7 @@ required columns.
 | `handoff_notes.deescalation_note` | unset | Note handed to the efficient tier whenever the signals select it, with or without a capable turn before. |
 | `handoff_notes.only_on_wrong_signal_escalation` | `true` | When `true`, restricts escalation notes to signal-driven capable decisions. Held turns receive no notes with either setting. |
 | `classifier.target` | required in the table | Judge target. Not a routing destination. |
-| `classifier.base_threshold` | required for LLM judges | Lowest `p_solve` that still routes efficient. |
+| `classifier.base_threshold` | required for two-target LLM judges | Lowest `p_solve` that still routes efficient. Rejected when `pool.targets` has more than two targets. |
 | `classifier.threshold_step` | `0.0` | Added once for uncertain or unmatched verdicts, twice for unsupported. |
 | `classifier.fail_open` | `true` | On judge failure, fall open to the picker default instead of failing the request. |
 | `classifier.decision` | unset | Use a decision model instead of an LLM judge. Excludes the LLM judge keys below. |
@@ -455,6 +459,64 @@ When migrating from the removed `plan_execute` type, use this recipe and replace
 `planning_prompt` with `capable_system_prompt`. Stage has no exact equivalent
 for the old judged handoff or reasoning-to-text conversion; keep the plan in
 ordinary conversation text so the executor receives it.
+
+### Optional: more than two targets
+
+Add a `[routes.<name>.pool]` table to route across two or more ordered targets
+using the same tool-signal score:
+
+```toml
+[routes.stage]
+id = "switchyard/stage"
+type = "stage_router"
+efficient_target = "small"
+capable_target = "large"
+picker = "efficient_first"
+confidence_threshold = 0.5
+
+[routes.stage.pool]
+targets = ["small", "medium", "large"]
+positions = [0.0, 0.4, 1.0]   # optional; omit for even spacing
+```
+
+`pool.targets` must list at least two distinct targets, starting with
+`efficient_target` and ending with `capable_target`. When `positions` is
+omitted, `[0.0, 1.0]` is split into `N` equal cells of width `1 / N` so every
+target has the same clear band width `(1 - confidence_threshold) / N`.
+When `positions` is set, Stage places boundaries at the midpoints between
+adjacent anchors. Boundary ties resolve to the lower target.
+
+Around each interior boundary `m` between adjacent target anchors `a` and `b`,
+the closed ambiguity band is `[m - confidence_threshold * (m - a), m + confidence_threshold * (b - m)]`.
+Scores inside any band abstain and go to the optional classifier, then to the
+`picker` default. At `confidence_threshold = 1.0`, every score is ambiguous.
+
+Worked example for `positions = [0.0, 0.4, 1.0]` and `confidence_threshold = 0.5`:
+
+| Interval | Midpoint | Ambiguity band | Clear scores route to |
+|---|---|---|---|
+| `small` (`0.0`) to `medium` (`0.4`) | `0.2` | `[0.1, 0.3]` | `< 0.1` -> `small`; `(0.3, 0.55)` -> `medium` |
+| `medium` (`0.4`) to `large` (`1.0`) | `0.7` | `[0.55, 0.85]` | `(0.3, 0.55)` -> `medium`; `> 0.85` -> `large` |
+
+A neutral tool signal scores `0.5`. In an evenly spaced three-target pool, `0.5`
+lands on the middle anchor, so neutral turns resolve straight to the middle
+target. Reaching the efficient target requires a clearly low score, and the
+fallback classifier and `picker` default see fewer turns. Shift `positions` if
+you want `0.5` to land inside an ambiguity band instead.
+
+Holds, hard overrides, handoff notes, endpoint system prompts, and the fall-open
+picker keep working on the two endpoints. Intermediate targets receive no hold
+and no endpoint prompt. Moving to an intermediate target clears active holds;
+switching from an intermediate target to an endpoint arms that endpoint's hold.
+
+When `pool.targets` has more than two targets and a `[routes.<name>.classifier]`
+table is present, Stage generates an N-choice JSON Schema judge over the pool
+targets. Set `classifier.target` and optionally `classifier.prompt`,
+`classifier.recent_turn_window`, `classifier.judge_max_images`,
+`classifier.max_output_tokens`, `classifier.judge_deadline_ms`, and
+`classifier.fail_open`. Binary settings (`base_threshold`, `threshold_step`,
+`decision`), `response_format_type = "json_object"`, and custom schema fields
+are rejected at load time.
 
 ### Optional: custom tool semantics
 

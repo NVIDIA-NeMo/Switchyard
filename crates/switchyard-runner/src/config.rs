@@ -220,23 +220,35 @@ fn callable_targets(algorithm: &AlgorithmSpec) -> BTreeSet<&str> {
     algorithm.callable_target_names().into_iter().collect()
 }
 
-fn check_random_targets(
+fn check_distinct_pool_targets(
     algorithm: &AlgorithmSpec,
     targets: &LaneTargets<'_>,
     has_overrides: bool,
 ) -> RunnerResult<()> {
-    if matches!(algorithm, AlgorithmSpec::Random { .. }) && has_overrides {
-        let mut models = BTreeSet::new();
-        for name in algorithm.routing_target_names() {
-            let target = targets[name].name;
-            if !models.insert(target) {
-                return Err(LlmClientError::InvalidRequest {
-                    message: format!(
-                        "random route alternatives map multiple pool entries to target {target}; use distinct targets"
-                    ),
-                }
-                .into());
+    if !has_overrides {
+        return Ok(());
+    }
+    let (kind, pool_names): (&str, &[String]) = match algorithm {
+        AlgorithmSpec::Random { targets, .. } => ("random", targets),
+        AlgorithmSpec::StageRouter {
+            pool: Some(pool), ..
+        } => ("stage_router", &pool.targets),
+        AlgorithmSpec::Composite { stage, .. } => match &stage.pool {
+            Some(pool) => ("composite", &pool.targets),
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let mut models = BTreeSet::new();
+    for name in pool_names {
+        let target = targets[name.as_str()].name;
+        if !models.insert(target) {
+            return Err(LlmClientError::InvalidRequest {
+                message: format!(
+                    "{kind} route alternatives map multiple pool entries to target {target}; use distinct targets"
+                ),
             }
+            .into());
         }
     }
     Ok(())
@@ -305,7 +317,7 @@ impl EligibleLanes {
         let targets = self
             .deployment
             .resolve_lane_targets(&algorithm, &overrides)?;
-        check_random_targets(
+        check_distinct_pool_targets(
             &algorithm,
             &targets,
             key.iter().any(|(name, target)| name != target),
@@ -570,7 +582,7 @@ impl DeploymentConfig {
             .map(|(name, target)| (name.as_str(), target.as_str()))
             .collect();
         let targets = self.resolve_lane_targets(&algorithm, &overrides)?;
-        check_random_targets(
+        check_distinct_pool_targets(
             &algorithm,
             &targets,
             bindings.iter().any(|(name, target)| name != target),

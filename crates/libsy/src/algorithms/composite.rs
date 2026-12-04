@@ -855,4 +855,90 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn composite_with_three_target_pool_routes_neutral_signals_to_middle() -> Result<()> {
+        let pool = crate::TargetPool::new(
+            vec![
+                ModelId::from("weak"),
+                ModelId::from("middle"),
+                ModelId::from("strong"),
+            ],
+            vec![],
+        )?;
+        let mut ef = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        ef.pool = Some(pool.clone());
+        let mut cf = StageRouterConfig::new(PickerMode::CapableFirst, 0.5);
+        cf.pool = Some(pool);
+        let router = Arc::new(CompositeRouter::new(
+            CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::UserTurn,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig::default()),
+                ..TaskClassifierConfig::default()
+            }),
+            ef,
+            cf,
+        )?);
+        let mut models = runtime_models();
+        models.insert(
+            Category::Any,
+            vec![
+                ModelId::from("weak"),
+                ModelId::from("middle"),
+                ModelId::from("strong"),
+            ],
+        );
+        let recorder = Arc::new(Recorder::default());
+        *recorder.judge_p_solve.lock() = 0.9;
+
+        // First request is a user turn -> outer judge picks EF profile, resets signals -> fall open to weak.
+        let (first, _) = test_drive_with_models(
+            router.clone(),
+            user_turn_request(),
+            models.clone(),
+            recorder.serve(),
+        )
+        .await?;
+        assert_eq!(first.as_str(), "weak");
+
+        // Second request is a neutral tool step -> pool resolves 0.5 to middle.
+        let (second, _) =
+            test_drive_with_models(router, turn_request(false), models, recorder.serve()).await?;
+        assert_eq!(second.as_str(), "middle");
+        assert_eq!(recorder.judge_calls(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn composite_rejects_three_target_pool_with_binary_profile_fallback_at_construction() {
+        let pool = crate::TargetPool::new(
+            vec![
+                ModelId::from("weak"),
+                ModelId::from("middle"),
+                ModelId::from("strong"),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let mut ef = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        ef.pool = Some(pool.clone());
+        let mut cf = StageRouterConfig::new(PickerMode::CapableFirst, 0.5);
+        cf.pool = Some(pool);
+        cf.llm_fallback = Some(crate::LlmFallback {
+            target: None,
+            config: TaskClassifierConfig::default(),
+        });
+        assert!(
+            CompositeRouter::new(
+                CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                    classify_trigger: ClassifyTrigger::UserTurn,
+                    judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig::default()),
+                    ..TaskClassifierConfig::default()
+                }),
+                ef,
+                cf,
+            )
+            .is_err()
+        );
+    }
 }

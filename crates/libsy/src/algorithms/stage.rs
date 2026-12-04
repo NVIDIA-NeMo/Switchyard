@@ -18,13 +18,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::fall_through::FallThrough;
-use super::llm_class::{LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig};
+use super::llm_class::{
+    CustomClassifierConfig, LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig,
+};
 use super::util::affinity::{ClassifyTrigger, has_new_user_turn};
 use super::util::cache_aware::CacheAware;
 use super::util::stage::{
     DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, Tier, fall_open_tier,
     record_routing_decision,
 };
+use super::util::target_pool::TargetPool;
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
 use crate::core::algorithm::{Algorithm, Driver};
 use crate::core::classifier::{Classification, Classifier, Score};
@@ -78,6 +81,7 @@ struct SourceStamp {
     source: DecisionSource,
     judge: Option<switchyard_protocol::ModelId>,
     skip_user_turn: bool,
+    pool: Option<TargetPool>,
 }
 
 #[async_trait]
@@ -96,13 +100,27 @@ impl Classifier for SourceStamp {
             .as_ref()
             .map(|judge| driver.for_judge(judge.clone()));
         let driver = scoped.as_ref().unwrap_or(driver);
-        let (classification, served) = self.inner.score(state, request, driver).await?;
+        let (mut classification, served) = self.inner.score(state, request, driver).await?;
         // An abstaining classifier passes the turn on, so it is not its to claim.
-        if let Some(winner) = classification.argmax(false)? {
+        if let Some(mut winner) = classification.argmax(false)? {
+            if let Some(pool) = &self.pool {
+                if !pool.contains(&winner.target) {
+                    return Err(LibsyError::AlgorithmError {
+                        message: format!(
+                            "classifier selected target {} outside the target pool",
+                            winner.target
+                        ),
+                    });
+                }
+                winner.category = pool.category_for(&winner.target);
+            }
             record_routing_decision(self.source, driver.provider_model(&winner.target));
             driver.set_evidence_if_empty(serde_json::json!({
                 "source": self.source.as_str(),
             }));
+            if self.pool.is_some() {
+                classification = Classification::Scores(vec![winner]);
+            }
         }
         Ok((classification, served))
     }
@@ -151,10 +169,27 @@ pub struct LlmFallback {
     pub config: TaskClassifierConfig,
 }
 
+/// Categorical JSON Schema judge for pools with more than two targets.
+///
+/// The judge's target-selector policy looks up the chosen label as a named
+/// category in [`crate::RuntimeModels`]. When using labels `target_0` through
+/// `target_{n-1}`, runtime models must map `Category::Named("target_{i}")` to
+/// `pool.targets()[i]`.
+pub struct CategoricalFallback {
+    /// Overrides the runtime judge for this stage configuration.
+    pub target: Option<switchyard_protocol::ModelId>,
+    /// Custom schema and target-selector contract.
+    pub config: CustomClassifierConfig,
+    /// Whether judge call errors fall open to the picker default.
+    pub fail_open: bool,
+}
+
 /// How a stage router scores turns, and what it hands the model it picks.
 pub struct StageRouterConfig {
     /// Optional capable and efficient targets for this stage profile.
     pub tier_targets: Option<[switchyard_protocol::ModelId; 2]>,
+    /// Optional ordered target pool for multi-target score resolution.
+    pub pool: Option<TargetPool>,
     /// Tier a turn falls open to when the scorer is not confident.
     pub mode: PickerMode,
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
@@ -189,6 +224,8 @@ pub struct StageRouterConfig {
     /// Capability judge consulted on turns the signals leave undecided. It uses
     /// the runtime judge model and the standalone capability route's settings.
     pub llm_fallback: Option<LlmFallback>,
+    /// Categorical JSON Schema judge consulted on undecided turns for N-target pools.
+    pub categorical_fallback: Option<CategoricalFallback>,
 }
 
 impl StageRouterConfig {
@@ -198,6 +235,7 @@ impl StageRouterConfig {
         Self {
             mode,
             tier_targets: None,
+            pool: None,
             confidence_threshold,
             cache_aware: false,
             max_switch_cost_overhead: 0.10,
@@ -211,6 +249,7 @@ impl StageRouterConfig {
             capable_system_prompt: None,
             efficient_system_prompt: None,
             llm_fallback: None,
+            categorical_fallback: None,
         }
     }
 }
@@ -261,22 +300,70 @@ impl Algorithm for StageRouter {
     }
 }
 
+fn reject_fallback_retention(
+    classify_trigger: ClassifyTrigger,
+    message_hash_fallback: bool,
+) -> Result<()> {
+    if classify_trigger != ClassifyTrigger::EveryRequest || message_hash_fallback {
+        return Err(LibsyError::AlgorithmError {
+            message: "classify_trigger and message_hash_fallback have no effect on the \
+                      stage fallback judge, which runs on every ambiguous turn. Remove \
+                      them, or use a composite route to judge once per user turn"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Wires the cascade the wrapper drives. Exposed so a composition above can
 /// stack a prelude onto it.
 pub(crate) fn build_stage_route(
     config: StageRouterConfig,
     reset_on_user_turn: bool,
 ) -> Result<FallThrough> {
-    if let Some(fallback) = &config.llm_fallback
-        && (fallback.config.classify_trigger != ClassifyTrigger::EveryRequest
-            || fallback.config.message_hash_fallback)
+    if config.pool.is_some() && config.tier_targets.is_some() {
+        return Err(LibsyError::AlgorithmError {
+            message: "tier target overrides cannot be combined with a target pool".to_string(),
+        });
+    }
+    if config.llm_fallback.is_some() && config.categorical_fallback.is_some() {
+        return Err(LibsyError::AlgorithmError {
+            message: "configure only one stage fallback judge".to_string(),
+        });
+    }
+    if config.categorical_fallback.is_some()
+        && !config
+            .pool
+            .as_ref()
+            .is_some_and(|pool| pool.target_count() > 2)
     {
         return Err(LibsyError::AlgorithmError {
-            message: "classify_trigger and message_hash_fallback have no effect on the \
-                          stage fallback judge, which runs on every ambiguous turn. Remove \
-                          them, or use a composite route to judge once per user turn"
+            message: "categorical stage fallback requires a target pool with more than 2 targets"
                 .to_string(),
         });
+    }
+    if let Some(pool) = &config.pool
+        && pool.target_count() > 2
+        && config.llm_fallback.is_some()
+    {
+        return Err(LibsyError::AlgorithmError {
+            message: format!(
+                "binary stage fallback supports at most 2 pool targets, but {} are configured; use a categorical fallback",
+                pool.target_count()
+            ),
+        });
+    }
+    if let Some(fallback) = &config.llm_fallback {
+        reject_fallback_retention(
+            fallback.config.classify_trigger,
+            fallback.config.message_hash_fallback,
+        )?;
+    }
+    if let Some(fallback) = &config.categorical_fallback {
+        reject_fallback_retention(
+            fallback.config.classify_trigger,
+            fallback.config.message_hash_fallback,
+        )?;
     }
     for (name, threshold) in [
         ("confidence_threshold", config.confidence_threshold),
@@ -316,6 +403,10 @@ pub(crate) fn build_stage_route(
         classifier.cache_aware = Some(CacheAware::new(config.max_switch_cost_overhead)?);
     }
     classifier.tier_targets = config.tier_targets;
+    if let Some(pool) = config.pool.clone() {
+        tracing::debug!(pool = ?pool, "Stage target pool configured");
+        classifier = classifier.with_pool(pool);
+    }
     if let Some(turns) = config.efficient_hold_turns {
         classifier = classifier.with_efficient_hold_turns(turns);
     }
@@ -339,6 +430,15 @@ pub(crate) fn build_stage_route(
             source: DecisionSource::LlmClassifier,
             judge: fallback.target,
             skip_user_turn: reset_on_user_turn,
+            pool: config.pool,
+        }));
+    } else if let Some(fallback) = config.categorical_fallback {
+        router = router.with_classifier(Arc::new(SourceStamp {
+            inner: LlmTaskClassifier::custom_classifier(&fallback.config, fallback.fail_open)?,
+            source: DecisionSource::LlmClassifier,
+            judge: fallback.target,
+            skip_user_turn: reset_on_user_turn,
+            pool: config.pool,
         }));
     }
     // Nothing behind this, so no turn is left unrouted.
@@ -347,6 +447,7 @@ pub(crate) fn build_stage_route(
         source: DecisionSource::FallOpen,
         judge: None,
         skip_user_turn: false,
+        pool: None,
     }));
     if config.capable_system_prompt.is_some() || config.efficient_system_prompt.is_some() {
         router = router.with_processor(Arc::new(TierPromptProcessor {
@@ -416,6 +517,7 @@ mod tests {
             source: DecisionSource::LlmClassifier,
             judge: None,
             skip_user_turn: false,
+            pool: None,
         };
         let (driver, mut rx) = Driver::new("test", Arc::new(crate::RuntimeModels::default()));
         stamp
@@ -1189,5 +1291,331 @@ mod tests {
             "the judge should see the opening task: {judged}"
         );
         Ok(())
+    }
+
+    fn pool_models() -> HashMap<Category, Vec<ModelId>> {
+        [
+            (Category::Judge, vec![ModelId::from(JUDGE)]),
+            (Category::Efficient, vec![ModelId::from("weak")]),
+            (Category::Capable, vec![ModelId::from("strong")]),
+            (
+                Category::Any,
+                vec![
+                    ModelId::from("weak"),
+                    ModelId::from("middle"),
+                    ModelId::from("strong"),
+                ],
+            ),
+            (
+                Category::Named("target_0".into()),
+                vec![ModelId::from("weak")],
+            ),
+            (
+                Category::Named("target_1".into()),
+                vec![ModelId::from("middle")],
+            ),
+            (
+                Category::Named("target_2".into()),
+                vec![ModelId::from("strong")],
+            ),
+        ]
+        .into()
+    }
+
+    fn three_target_pool() -> TargetPool {
+        TargetPool::new(
+            vec![
+                ModelId::from("weak"),
+                ModelId::from("middle"),
+                ModelId::from("strong"),
+            ],
+            vec![],
+        )
+        .expect("valid 3-target pool")
+    }
+
+    fn categorical_fallback_config() -> CustomClassifierConfig {
+        CustomClassifierConfig::new(
+            "Choose target_0, target_1, or target_2.",
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": ["target_0", "target_1", "target_2"]
+                    },
+                    "reason": { "type": "string" }
+                },
+                "required": ["target", "reason"]
+            }),
+            crate::CustomClassifierPolicy::target_selector("/target"),
+        )
+    }
+
+    fn first_instruction(outcome: &crate::RoutingOutcome) -> Option<&str> {
+        outcome
+            .request
+            .llm_request
+            .instructions
+            .first()
+            .and_then(|block| block.content.first())
+            .and_then(|block| match block {
+                switchyard_protocol::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    #[tokio::test]
+    async fn three_target_pool_routes_intermediate_overrides_holds_and_prompts() -> Result<()> {
+        let recorder = Arc::new(Recorder::default());
+        let mut config = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        config.pool = Some(three_target_pool());
+        config.capable_hold_turns = 2;
+        config.capable_system_prompt = Some("CAPABLE PROMPT".to_string());
+        config.efficient_system_prompt = Some("EFFICIENT PROMPT".to_string());
+        let router = Arc::new(StageRouter::new(config)?);
+
+        // Turn 1: neutral signal -> middle (intermediate, no endpoint prompt).
+        // Turn 2: hard failure -> strong (override, capable prompt, arms 2-turn hold).
+        // Turns 3-4: held on strong.
+        // Turn 5: hold expired, neutral signal -> middle again.
+        let turns = [
+            (false, "middle", None),
+            (true, "strong", Some("CAPABLE PROMPT")),
+            (false, "strong", Some("CAPABLE PROMPT")),
+            (false, "strong", Some("CAPABLE PROMPT")),
+            (false, "middle", None),
+        ];
+        for (failed, expected_target, expected_prompt) in turns {
+            let outcome = crate::core::testing::test_drive_with_state(
+                router.clone(),
+                turn_request(failed),
+                pool_models(),
+                State::default(),
+                recorder.serve(),
+            )
+            .await?;
+            let selected = outcome.selected_model_id()?.clone();
+            assert_eq!(selected.as_str(), expected_target);
+            assert_eq!(
+                first_instruction(&outcome),
+                expected_prompt,
+                "target={expected_target}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn categorical_fallback_normalizes_endpoints_and_keeps_intermediate_category_none()
+    -> Result<()> {
+        for (choice, expected_target, expected_prompt) in [
+            ("target_0", "weak", Some("EFFICIENT PROMPT")),
+            ("target_1", "middle", None),
+            ("target_2", "strong", Some("CAPABLE PROMPT")),
+        ] {
+            let mut config = StageRouterConfig::new(PickerMode::EfficientFirst, 1.0);
+            config.pool = Some(three_target_pool());
+            config.capable_hold_turns = 0;
+            config.capable_system_prompt = Some("CAPABLE PROMPT".to_string());
+            config.efficient_system_prompt = Some("EFFICIENT PROMPT".to_string());
+            config.categorical_fallback = Some(CategoricalFallback {
+                target: Some(ModelId::from(JUDGE)),
+                config: categorical_fallback_config(),
+                fail_open: false,
+            });
+            let router = Arc::new(StageRouter::new(config)?);
+            let serve = move |target: ModelId, _request: Request| async move {
+                if target == JUDGE {
+                    return Ok(crate::core::testing::reply(
+                        serde_json::json!({
+                            "target": choice,
+                            "reason": "picked"
+                        })
+                        .to_string(),
+                    ));
+                }
+                Ok(crate::core::testing::reply(target.to_string()))
+            };
+
+            let outcome = crate::core::testing::test_drive_with_state(
+                router,
+                turn_request(false),
+                pool_models(),
+                State::default(),
+                serve,
+            )
+            .await?;
+            let selected = outcome.selected_model_id()?.clone();
+            assert_eq!(selected.as_str(), expected_target);
+            assert_eq!(
+                first_instruction(&outcome),
+                expected_prompt,
+                "choice={choice}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn source_stamp_rejects_target_outside_pool() {
+        let stamp = SourceStamp {
+            inner: Arc::new(Fixed("outsider")),
+            source: DecisionSource::LlmClassifier,
+            judge: None,
+            skip_user_turn: false,
+            pool: Some(three_target_pool()),
+        };
+        let (driver, _rx) = Driver::new("test", Arc::new(crate::RuntimeModels::default()));
+        let Err(err) = stamp
+            .score(&mut State::default(), &mut Request::default(), &driver)
+            .await
+        else {
+            panic!("out-of-pool target must return an error");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("outsider") && msg.contains("outside the target pool"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_endpoints_must_match_runtime_tier_targets() -> Result<()> {
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.pool = Some(three_target_pool());
+        let router = Arc::new(StageRouter::new(cfg)?);
+        let mut models = pool_models();
+        // Swap Capable and Efficient so they disagree with pool endpoints.
+        models.insert(Category::Efficient, vec![ModelId::from("strong")]);
+        models.insert(Category::Capable, vec![ModelId::from("weak")]);
+        let recorder = Arc::new(Recorder::default());
+        let Err(err) =
+            test_drive_with_models(router, turn_request(false), models, recorder.serve()).await
+        else {
+            panic!("mismatched pool endpoints must fail");
+        };
+        assert!(err.to_string().contains("pool endpoints must match"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_pool_and_fallback_combinations() {
+        let expect_err = |cfg: StageRouterConfig, expected: &str| {
+            let Err(err) = StageRouter::new(cfg) else {
+                panic!("expected error containing {expected:?}");
+            };
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?} in {err}"
+            );
+        };
+
+        // pool + tier_targets
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.pool = Some(three_target_pool());
+        cfg.tier_targets = Some([ModelId::from("strong"), ModelId::from("weak")]);
+        expect_err(
+            cfg,
+            "tier target overrides cannot be combined with a target pool",
+        );
+
+        // both fallbacks set
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.llm_fallback = Some(LlmFallback {
+            target: None,
+            config: TaskClassifierConfig::default(),
+        });
+        cfg.categorical_fallback = Some(CategoricalFallback {
+            target: None,
+            config: categorical_fallback_config(),
+            fail_open: true,
+        });
+        expect_err(cfg, "configure only one stage fallback judge");
+
+        // categorical_fallback requires a pool with more than 2 targets
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.categorical_fallback = Some(CategoricalFallback {
+            target: None,
+            config: categorical_fallback_config(),
+            fail_open: true,
+        });
+        expect_err(
+            cfg,
+            "categorical stage fallback requires a target pool with more than 2 targets",
+        );
+
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.pool = Some(
+            TargetPool::new(vec![ModelId::from("weak"), ModelId::from("strong")], vec![]).unwrap(),
+        );
+        cfg.categorical_fallback = Some(CategoricalFallback {
+            target: None,
+            config: categorical_fallback_config(),
+            fail_open: true,
+        });
+        expect_err(
+            cfg,
+            "categorical stage fallback requires a target pool with more than 2 targets",
+        );
+
+        // N > 2 pool + binary llm_fallback
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.pool = Some(three_target_pool());
+        cfg.llm_fallback = Some(LlmFallback {
+            target: None,
+            config: TaskClassifierConfig::default(),
+        });
+        expect_err(cfg, "binary stage fallback supports at most 2 pool targets");
+
+        // categorical_fallback retention settings rejected
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.pool = Some(three_target_pool());
+        let mut custom = categorical_fallback_config();
+        custom.classify_trigger = ClassifyTrigger::UserTurn;
+        cfg.categorical_fallback = Some(CategoricalFallback {
+            target: None,
+            config: custom,
+            fail_open: true,
+        });
+        expect_err(cfg, "have no effect on the stage fallback judge");
+
+        // invalid custom contracts (blank prompt, invalid schema, bad selector)
+        for (bad_config, expected) in [
+            (
+                CustomClassifierConfig::new(
+                    "   ",
+                    serde_json::json!({"type": "object"}),
+                    crate::CustomClassifierPolicy::target_selector("/target"),
+                ),
+                "classifier prompt must not be empty",
+            ),
+            (
+                CustomClassifierConfig::new(
+                    "pick",
+                    serde_json::json!({"json_schema": {}}),
+                    crate::CustomClassifierPolicy::target_selector("/target"),
+                ),
+                "response_schema must be the inner JSON Schema",
+            ),
+            (
+                CustomClassifierConfig::new(
+                    "pick",
+                    serde_json::json!({"type": "object"}),
+                    crate::CustomClassifierPolicy::target_selector("no-leading-slash"),
+                ),
+                "valid JSON Pointer",
+            ),
+        ] {
+            let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+            cfg.pool = Some(three_target_pool());
+            cfg.categorical_fallback = Some(CategoricalFallback {
+                target: None,
+                config: bad_config,
+                fail_open: true,
+            });
+            expect_err(cfg, expected);
+        }
     }
 }

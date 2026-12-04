@@ -70,7 +70,10 @@ signals and known summary wrappers, then sets `is_compaction` in the IR. Stage r
 nor a second `classifier`. The outer classifier supplies the default tier.
 `confidence_threshold` remains an alias for `efficient_first_threshold`.
 Custom `tool_semantics` remain stage-local and have the same additive behavior as
-on a standalone stage route.
+on a standalone stage route. You can also add an optional
+`[routes.switchyard.stage.pool]` table (`targets` and optional `positions`) so
+both stage profiles score across more than two targets. `stage.pool` cannot be
+combined with per-profile `capable_target` or `efficient_target` overrides.
 
 ### Independent stage profiles
 
