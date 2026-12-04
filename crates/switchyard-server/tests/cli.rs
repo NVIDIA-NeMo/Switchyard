@@ -8,6 +8,25 @@ use std::process::Command;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[test]
+fn version_flags_include_the_build_git_sha() -> TestResult {
+    let sha = env!("SWITCHYARD_GIT_SHA");
+    assert_eq!(sha.len(), 40, "expected a full Git SHA, got {sha:?}");
+    assert!(sha.bytes().all(|byte| byte.is_ascii_hexdigit()), "{sha:?}");
+    let expected = format!(
+        "switchyard-server {} (git {sha})",
+        env!("CARGO_PKG_VERSION")
+    );
+    for flag in ["--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_switchyard-server"))
+            .arg(flag)
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
+    }
+    Ok(())
+}
+
 fn dry_run_error(client_config: &str, env: Option<(&str, &str)>) -> TestResult<String> {
     let directory = tempfile::tempdir()?;
     let config = directory.path().join("routes.toml");
