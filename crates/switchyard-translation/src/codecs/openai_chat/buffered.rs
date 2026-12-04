@@ -85,6 +85,11 @@ impl FormatCodec for OpenAiChatCodec {
                 effort: body
                     .get("reasoning_effort")
                     .and_then(Value::as_str)
+                    .or_else(|| {
+                        body.get("reasoning")
+                            .and_then(|reasoning| reasoning.get("effort"))
+                            .and_then(Value::as_str)
+                    })
                     .map(ToOwned::to_owned),
                 raw: None,
             },

@@ -712,9 +712,13 @@ impl ServerConfig {
             };
             let (name, moved_from) =
                 choose_target(&mut doc, &mut users, route, role, &choice, existing, place)?;
-            if let Some(old) = moved_from
-                && let Some(note) = kept_settings_note(&doc, &clients, &name, &old, &choice)
-            {
+            let settings_note = match moved_from {
+                Some(old) => kept_settings_note(&doc, &clients, &name, &old, &choice),
+                None => existing
+                    .filter(|previous| *previous != name)
+                    .and_then(|previous| reused_settings_note(&doc, previous, &name)),
+            };
+            if let Some(note) = settings_note {
                 notes.push(note);
             }
             let mut others: Vec<&str> = users
@@ -990,6 +994,22 @@ fn choose_target<'a>(
     Ok((name, old))
 }
 
+fn reused_settings_note(doc: &DocumentMut, previous: &str, name: &str) -> Option<String> {
+    let targets = doc.get("targets")?.as_table_like()?;
+    let old = targets.get(previous)?.as_table_like()?;
+    let new = targets.get(name)?.as_table_like()?;
+    let changed: Vec<_> = REQUEST_SETTINGS
+        .into_iter()
+        .filter(|key| setting(old, key) != setting(new, key))
+        .collect();
+    (!changed.is_empty()).then(|| {
+        format!(
+            "Switching from [targets.{previous}] to [targets.{name}] changes {}. Review the new target's request settings before saving.",
+            changed.join(", ")
+        )
+    })
+}
+
 /// This function returns a note about the request settings that a target kept when the
 /// edit moved it from `old` to `new`, a model of another family or on a
 /// client with another request format. A setting meant for the old model can
@@ -1052,8 +1072,7 @@ fn family(model: &str) -> String {
 /// This function returns another target that names `choice` and that a role whose target
 /// is `current` may use. The role takes on that target's settings. So it
 /// uses a target with the same settings as `current`, or else a target whose
-/// request settings differ from `current`, because the server would reject a
-/// second target for this model with other request settings.
+/// request settings differ from `current` but keep the same Chat reasoning format.
 fn reusable<'t>(
     targets: &'t dyn TableLike,
     current: Option<&dyn TableLike>,
@@ -1074,9 +1093,9 @@ fn reusable<'t>(
         .iter()
         .find(|(_, target)| same(*target, &TARGET_SETTINGS))
         .or_else(|| {
-            candidates
-                .iter()
-                .find(|(_, target)| !same(*target, &REQUEST_SETTINGS))
+            candidates.iter().find(|(_, target)| {
+                same(*target, &["reasoning_format"]) && !same(*target, &REQUEST_SETTINGS)
+            })
         })
         .map(|(name, _)| *name)
 }
@@ -1351,32 +1370,64 @@ mod tests {
 
     #[test]
     fn reassigning_a_route_reuses_the_target_with_matching_reasoning_format() {
-        let config = ServerConfig::parse(
-            r#"
+        let source = r#"
 schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "https://example.test/v1"
-[targets]
-old = { id = "old-model", llm_client = "primary", reasoning_format = "deepseek" }
-openai = { id = "new-model", llm_client = "primary", reasoning_format = "openai" }
-deepseek = { id = "new-model", llm_client = "primary", reasoning_format = "deepseek" }
+[targets.old]
+id = "old-model"
+llm_client = "primary"
+reasoning_format = "deepseek"
+omit_body_fields = ["metadata"]
+[targets.openai]
+id = "new-model"
+llm_client = "primary"
+reasoning_format = "openai"
+omit_body_fields = ["metadata"]
 [routes.main]
 id = "main"
 type = "passthrough"
 target = "old"
-"#,
-        )
-        .expect("config");
-        let choice = Choice {
-            client: "primary".into(),
-            model: "new-model".into(),
-        };
-        let edited = config
-            .edit("main", config.algorithm("main").unwrap(), &[choice])
-            .expect("edit");
-        let doc: DocumentMut = edited.text.parse().unwrap();
-        assert_eq!(doc["routes"]["main"]["target"].as_str(), Some("deepseek"));
+"#;
+        for (extra_settings, expected, warns_about_filter) in [
+            (None, "old", false),
+            (Some("omit_body_fields = ['metadata']"), "deepseek", false),
+            (Some(""), "deepseek", true),
+            (
+                Some("extra_body = { service_tier = 'priority' }"),
+                "deepseek",
+                true,
+            ),
+        ] {
+            let mut source = source.to_string();
+            if let Some(settings) = extra_settings {
+                source.push_str(&format!(
+                    "[targets.deepseek]\nid = 'new-model'\nllm_client = 'primary'\nreasoning_format = 'deepseek'\n{settings}\n"
+                ));
+            }
+            let config = ServerConfig::parse(&source).expect("config");
+            let choice = Choice {
+                client: "primary".into(),
+                model: "new-model".into(),
+            };
+            let edited = config
+                .edit("main", config.algorithm("main").unwrap(), &[choice])
+                .expect("edit");
+            assert_eq!(
+                edited.notes.iter().any(|note| note.contains(
+                    "Switching from [targets.old] to [targets.deepseek] changes omit_body_fields"
+                )),
+                warns_about_filter
+            );
+            let doc: DocumentMut = edited.text.parse().unwrap();
+            assert_eq!(doc["routes"]["main"]["target"].as_str(), Some(expected));
+            assert_eq!(doc["targets"][expected]["id"].as_str(), Some("new-model"));
+            assert_eq!(
+                doc["targets"][expected]["reasoning_format"].as_str(),
+                Some("deepseek")
+            );
+        }
     }
 
     #[test]

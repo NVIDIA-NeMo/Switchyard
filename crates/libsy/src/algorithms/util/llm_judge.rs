@@ -329,36 +329,41 @@ where
         tracing::info!(target = judge_model, "consulting llm judge");
         let judge_request = self.judge.build_request(state, request);
         let consult = async {
-            let response = driver
+            let response = match driver
                 .call_model_with_error_recovery(
                     judge_request,
                     judge_models.to_vec(),
                     self.recover_errors,
                 )
                 .await
-                .map_err(|error| {
-                    self.report_fail_open(
+            {
+                Ok(response) => response,
+                Err(error) if !self.recover_errors => return Err(error),
+                Err(error) => {
+                    return Ok(Err(self.report_fail_open(
                         driver,
                         safe_error_summary(&error),
                         libsy_error_reason(&error),
-                    )
-                })?;
-            let aggregate = response.llm_response.into_agg().await.map_err(|error| {
-                self.report_fail_open(
+                    )));
+                }
+            };
+            let verdict = match response.llm_response.into_agg().await {
+                Ok(aggregate) => self.judge.parse(&aggregate).map_err(|error| {
+                    self.report_fail_open(driver, safe_error_summary(&error), "parse_error")
+                }),
+                Err(error) => Err(self.report_fail_open(
                     driver,
                     safe_client_error(&error),
                     client_error_reason(&error),
-                )
-            })?;
-            self.judge.parse(&aggregate).map_err(|error| {
-                self.report_fail_open(driver, safe_error_summary(&error), "parse_error")
-            })
+                )),
+            };
+            Ok(verdict)
         };
         let verdict = match self.judge.deadline_ms() {
-            None => consult.await,
+            None => consult.await?,
             Some(deadline_ms) => {
                 match tokio::time::timeout(Duration::from_millis(deadline_ms), consult).await {
-                    Ok(verdict) => verdict,
+                    Ok(verdict) => verdict?,
                     Err(_) => {
                         let error = format!(
                             "judge consultation exceeded judge_deadline_ms of {deadline_ms}ms"
@@ -673,7 +678,9 @@ mod tests {
         let models = RuntimeModels::new([(Category::Judge, vec![ModelId::from("judge")])].into());
         let (driver, step_rx) = Driver::new("test", Arc::new(models));
         let mut steps = tokio_stream::wrappers::ReceiverStream::new(step_rx);
-        let classifier = classifier().with_evidence(|_, _| None);
+        let classifier = classifier()
+            .with_error_recovery(true)
+            .with_evidence(|_, _| None);
         driver.set_evidence(serde_json::json!({"reason_code": "earlier"}));
         let mut state = State::default();
         let mut request = request();

@@ -80,7 +80,7 @@ fn header_map_from_python(headers: &HashMap<String, String>) -> PyResult<http::H
 }
 
 /// Attach normalized host metadata to a provider-neutral request.
-fn request_from_python(
+pub(crate) fn request_from_python(
     request: &Bound<'_, PyAny>,
     headers: Option<HashMap<String, String>>,
 ) -> PyResult<Request> {
@@ -819,7 +819,7 @@ impl PyOutcomeMetadata {
 
 /// The terminal routing selection, rewritten request, optional response, and metadata.
 #[pyclass(name = "RoutingOutcome", module = "switchyard.libsy", frozen)]
-struct PyRoutingOutcome {
+pub(crate) struct PyRoutingOutcome {
     selected_model_ids: Vec<String>,
     request: Py<PyAny>,
     fallback_request: Option<Py<PyAny>>,
@@ -1155,48 +1155,50 @@ fn step_to_python(step: RustStep) -> PyResult<PyStep> {
                 call: Py::new(py, PyModelCall::new(py, *call)?)?,
             })
         }),
-        RustStep::Done(outcome) => {
-            let RoutingOutcome {
-                selected_model_ids,
-                request,
-                fallback_request,
-                candidate_requests,
-                response,
-                metadata,
-                state: _,
-            } = *outcome;
-            Python::attach(|py| {
-                Ok(PyStep::Done {
-                    outcome: Py::new(
-                        py,
-                        PyRoutingOutcome {
-                            metadata: metadata
-                                .map(|inner| Py::new(py, PyOutcomeMetadata { inner }))
-                                .transpose()?,
-                            selected_model_ids: selected_model_ids
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect(),
-                            request: to_python(py, &request.llm_request)?,
-                            candidate_requests: to_python(
-                                py,
-                                &candidate_requests
-                                    .into_iter()
-                                    .map(|(id, request)| (id.to_string(), request.llm_request))
-                                    .collect::<std::collections::HashMap<_, _>>(),
-                            )?,
-                            fallback_request: fallback_request
-                                .map(|request| to_python(py, &request.llm_request))
-                                .transpose()?,
-                            response: response
-                                .map(|response| response_to_python(py, response.llm_response))
-                                .transpose()?,
-                        },
-                    )?,
-                })
+        RustStep::Done(outcome) => Python::attach(|py| {
+            Ok(PyStep::Done {
+                outcome: outcome_to_python(py, *outcome)?,
             })
-        }
+        }),
     }
+}
+
+pub(crate) fn outcome_to_python(
+    py: Python<'_>,
+    outcome: RoutingOutcome,
+) -> PyResult<Py<PyRoutingOutcome>> {
+    let RoutingOutcome {
+        selected_model_ids,
+        request,
+        fallback_request,
+        candidate_requests,
+        response,
+        metadata,
+        state: _,
+    } = outcome;
+    Py::new(
+        py,
+        PyRoutingOutcome {
+            metadata: metadata
+                .map(|inner| Py::new(py, PyOutcomeMetadata { inner }))
+                .transpose()?,
+            selected_model_ids: selected_model_ids.iter().map(ToString::to_string).collect(),
+            request: to_python(py, &request.llm_request)?,
+            candidate_requests: to_python(
+                py,
+                &candidate_requests
+                    .into_iter()
+                    .map(|(id, request)| (id.to_string(), request.llm_request))
+                    .collect::<std::collections::HashMap<_, _>>(),
+            )?,
+            fallback_request: fallback_request
+                .map(|request| to_python(py, &request.llm_request))
+                .transpose()?,
+            response: response
+                .map(|response| response_to_python(py, response.llm_response))
+                .transpose()?,
+        },
+    )
 }
 
 /// Construct the no-op reference algorithm.

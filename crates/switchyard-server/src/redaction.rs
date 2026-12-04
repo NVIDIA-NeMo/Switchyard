@@ -3,6 +3,8 @@
 
 //! Removes configured provider credentials from client-facing responses.
 
+use std::sync::Arc;
+
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
@@ -15,11 +17,14 @@ pub(crate) use switchyard_runner::ProviderKeyRedactor as Redactor;
 
 pub(crate) async fn redact_response(
     State(state): State<ServerState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    // One snapshot serves the whole request, so a reload cannot change the keys mid-request.
+    let deployment = state.deployment();
+    let redactor = Arc::clone(&deployment.redactor);
+    request.extensions_mut().insert(deployment);
     let mut response = next.run(request).await;
-    let redactor = &state.redactor;
     if redactor.is_empty() {
         return response;
     }
@@ -71,8 +76,6 @@ pub(crate) async fn redact_response(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use axum::Json;
     use axum::response::IntoResponse;
     use axum::routing::get;
@@ -128,7 +131,7 @@ mod tests {
                     let mut response = crate::sse::frame_stream(
                         Box::pin(events),
                         WireFormat::OpenAiChat,
-                        Arc::clone(&state.redactor),
+                        state.deployment().redactor,
                     )
                     .into_response();
                     response.headers_mut().insert("x-upstream-debug", header);

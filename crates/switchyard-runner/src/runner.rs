@@ -121,7 +121,7 @@ impl Runner {
         self.routes.iter().map(|(id, route)| ModelInfo {
             id,
             algorithm: route.algorithm_name(),
-            capabilities: route.capabilities(),
+            capabilities: route.capabilities().clone(),
         })
     }
 

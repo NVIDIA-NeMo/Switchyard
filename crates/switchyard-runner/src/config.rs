@@ -162,7 +162,7 @@ pub(crate) struct RouteConfig {
     pub(crate) id: ModelId,
     context_window: Option<u32>,
     tool_calling: Option<bool>,
-    reasoning: Option<bool>,
+    reasoning_levels: Option<Vec<String>>,
     vision: Option<bool>,
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
@@ -351,7 +351,21 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let id = take_required(&mut table, "id")?;
         let context_window = take_optional(&mut table, "context_window")?;
         let tool_calling = take_optional(&mut table, "tool_calling")?;
-        let reasoning = take_optional(&mut table, "reasoning")?;
+        if table.contains_key("reasoning") {
+            return Err(serde::de::Error::custom(
+                "`reasoning` was replaced by `reasoning_levels`; use a list of efforts, or [] to reject reasoning",
+            ));
+        }
+        let reasoning_levels: Option<Vec<String>> = take_optional(&mut table, "reasoning_levels")?;
+        if let Some(level) = reasoning_levels
+            .iter()
+            .flatten()
+            .find(|level| level.is_empty() || level.trim() != level.as_str())
+        {
+            return Err(serde::de::Error::custom(format!(
+                "invalid reasoning_levels value {level:?}: values must be non-empty with no surrounding whitespace"
+            )));
+        }
         let vision = take_optional(&mut table, "vision")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
@@ -361,7 +375,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
             id,
             context_window,
             tool_calling,
-            reasoning,
+            reasoning_levels,
             vision,
             algorithm,
             infra,
@@ -394,8 +408,9 @@ impl RouteConfig {
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             context_window: self.context_window,
-            tool_calling: self.tool_calling,
-            reasoning: self.reasoning,
+            // Tool calling is so essential to modern LLMs, we default to true
+            tool_calling: self.tool_calling.unwrap_or(true),
+            reasoning_levels: self.reasoning_levels.clone(),
             vision: self.vision,
         }
     }
@@ -891,7 +906,11 @@ impl DeploymentConfig {
                 .filter_map(|name| self.decision_target(name))
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
-                .with_infra(config.infra.clone());
+                .with_infra(config.infra.clone())
+                .with_classifier_mode(match &config.algorithm {
+                    AlgorithmSpec::LlmClassifier { config, .. } => Some(config.classifier_mode()),
+                    _ => None,
+                });
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,
@@ -1730,7 +1749,7 @@ type = "random"
 id = "switchyard/random"
 context_window = 128000
 tool_calling = true
-reasoning = false
+reasoning_levels = ["low", "high"]
 targets = ["fast", "strong"]
 weights = [1.0, 2.0]
 seed = 7
@@ -1741,8 +1760,36 @@ seed = 7
         assert_eq!(route.id, "switchyard/random");
         assert_eq!(route.context_window, Some(128_000));
         assert_eq!(route.tool_calling, Some(true));
-        assert_eq!(route.reasoning, Some(false));
+        assert_eq!(
+            route.reasoning_levels.as_deref(),
+            Some(["low".to_string(), "high".to_string()].as_slice())
+        );
         assert_eq!(route.algorithm.routing_target_names(), ["fast", "strong"]);
+
+        let default_route: RouteConfig = toml::from_str(
+            r#"
+type = "passthrough"
+id = "switchyard/default"
+target = "fast"
+"#,
+        )
+        .expect("route without reasoning_levels should deserialize");
+        assert_eq!(default_route.reasoning_levels, None);
+
+        for (field, message) in [
+            ("reasoning = true", "replaced by `reasoning_levels`"),
+            (
+                "reasoning_levels = [\" high\"]",
+                "invalid reasoning_levels value",
+            ),
+        ] {
+            let Err(error) = toml::from_str::<RouteConfig>(&format!(
+                "type = \"passthrough\"\nid = \"r\"\ntarget = \"fast\"\n{field}\n"
+            )) else {
+                panic!("{field} should be rejected");
+            };
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[test]
@@ -2865,7 +2912,7 @@ target = "judge"
     }
 
     #[test]
-    fn composite_custom_judge_builds_and_rejects_capability_settings() -> RunnerResult<()> {
+    fn composite_custom_judge_validates_settings() -> RunnerResult<()> {
         let source = composite_config().replace(
             "base_threshold = 0.5\nclassify_trigger",
             r#"mode = "custom"
@@ -2875,9 +2922,10 @@ policy = { type = "target_selector", selector = "/decision/target" }
 classify_trigger"#,
         );
         runner_from_toml(&source)?;
-        runner_from_toml(
-            &source.replace("mode = \"custom\"", "mode = \"custom\"\nfail_open = true"),
-        )?;
+        runner_from_toml(&source.replace(
+            "mode = \"custom\"",
+            "mode = \"custom\"\nfail_open = true\njudge_deadline_ms = 25",
+        ))?;
         for (setting, expected) in [
             (
                 "base_threshold = 0.5",
@@ -2886,6 +2934,10 @@ classify_trigger"#,
             (
                 "fail_open = false",
                 "composite custom classifiers always fail open",
+            ),
+            (
+                "judge_deadline_ms = 0",
+                "judge_deadline_ms must be at least 1",
             ),
         ] {
             let invalid = source.replace(
@@ -4067,7 +4119,7 @@ advisor_target = "advisor"
                 "fail_open = false\n",
                 "context_window = 200000\n",
                 "tool_calling = true\n",
-                "reasoning = true",
+                "reasoning_levels = [\"low\", \"high\"]",
             ),
         );
         runner_from_toml(&tuned)?;
