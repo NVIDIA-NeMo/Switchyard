@@ -6,8 +6,8 @@
 
 ### GPT-6 Astra and GPT-6 Luna
 
-Codex CLI 0.158.0 ran all 113 coding tasks three times per configuration at max
-reasoning effort. Accuracy counts every attempt, including execution errors.
+Codex CLI 0.158.0 ran each of the 113 coding tasks at max reasoning effort.
+Accuracy counts three attempts per task, including execution errors.
 Savings compare estimated model costs with Astra alone and exclude benchmark
 grading and infrastructure.
 
@@ -17,7 +17,7 @@ grading and infrastructure.
 | --- | ---: | ---: | ---: |
 | Luna only | 212/339 | 62.54% | 96.4% |
 | [Plan/Execute via Stage](../benchmark/DEEPSWE_V11_QUALIFICATION.md#astra-planner-and-luna-executor) | 235/339 | 69.32% | 82.1% |
-| [Composite](routing_algorithms/composite_routing.md) | 246/339 | 72.57% | 25.2% |
+| [Composite](routing_algorithms/composite_routing.md) | 245/339 | 72.27% | 28.7% |
 | Stage | 247/339 | 72.86% | 22.6% |
 | Astra only | 245/339 | 72.27% | 0% |
 
@@ -25,10 +25,14 @@ Stage started on Luna and could switch to Astra after tool errors or when
 Codex compacted context. [Plan/Execute via Stage](routing_algorithms/stage_router_routing.md#plan-and-execute)
 used Astra to plan and Luna to execute.
 
-Composite used Luna Decisions once per session. It chose Plan/Execute when the
-score for that profile exceeded 0.89 and Stage otherwise. Its 25.2% savings
-include selector calls and cache writes across the 338 attempts with matched
-usage. All 339 attempts count toward accuracy.
+Composite and Astra alone each solved 245 of 339 attempts. Across the 338
+attempts with matched usage, Composite cost an estimated $5.45 per attempt
+versus $7.65 for Astra alone, including selector calls and cache writes.
+
+Luna Decisions selected a profile once per session. It chose Plan/Execute when
+the score for that profile exceeded 0.89 and Stage otherwise. The result combines
+the original Stage outcomes with OpenRouter reruns of all 111 attempts assigned
+to Plan/Execute.
 
 ### Open models on OpenRouter
 
@@ -63,17 +67,18 @@ attempts. The 18 execution errors count as failures.
 
 ![SWE-Atlas-QnA accuracy versus cost savings relative to Astra only, from higher savings on the left to zero on the right.](assets/swe-atlas-astra-luna-cost-accuracy.svg)
 
-| Strategy | Tasks solved across 3 runs | Accuracy | Cost Savings vs. Astra Only |
+| Strategy | Solved / attempts | Accuracy | Cost Savings vs. Astra Only |
 | --- | ---: | ---: | ---: |
 | Luna only | 131/372 | 35.22% | 98.4% |
 | Plan/Execute via Stage | 177/372 | 47.58% | 73.8% |
+| Composite (offline replay) | 217/372 | 58.33% | 11.4% |
 | Stage | 218/372 | 58.60% | 9.2% |
 | Astra only | 223/372 | 59.95% | 0% |
 
-An offline replay applied the same 0.89 Composite cutoff to these tasks. It
-selected the recorded Stage or Plan/Execute result for each task and scored
-217/372 (58.33%). Its estimated solver cost was 11.4% below Astra alone,
-excluding selector calls.
+The Composite replay applied the 0.89 cutoff to each task and used the
+recorded outcomes of the selected profile, Stage or Plan/Execute. Estimated
+solver cost averaged $4.14 per attempt versus $4.67 for Astra alone.
+The replay estimate excludes selector calls.
 
 ## Earlier benchmarks
 
