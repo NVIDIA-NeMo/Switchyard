@@ -6,7 +6,8 @@ For field mappings, use **[LLM Requests](llm_requests.md)** and
 
 <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html"><code>TranslationEngine</code></a> converts between provider JSON and Switchyard protocol
 types. It makes no network calls. <a href="../../../rust/switchyard_protocol/format/enum.WireFormat.html"><code>WireFormat</code></a> identifies the built-in Chat
-Completions, Responses, and Anthropic Messages formats. <a href="../../../rust/switchyard_protocol/format/struct.FormatId.html"><code>FormatId</code></a> can also
+Completions, Responses, Anthropic Messages, and Amazon Bedrock Converse formats.
+Converse (`amazon_converse`) supports requests and buffered responses. <a href="../../../rust/switchyard_protocol/format/struct.FormatId.html"><code>FormatId</code></a> can also
 identify custom formats registered through the codec interfaces.
 
 ## Engine operations

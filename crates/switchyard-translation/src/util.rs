@@ -230,7 +230,7 @@ pub fn validate_request_capabilities(
 }
 
 // Detects whether any message carries tool calls or tool results.
-fn messages_have_tools(messages: &[Message]) -> bool {
+pub(crate) fn messages_have_tools(messages: &[Message]) -> bool {
     messages_have_block(messages, |block| {
         matches!(
             block,

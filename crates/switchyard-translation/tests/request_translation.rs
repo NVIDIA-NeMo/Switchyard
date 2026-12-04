@@ -1594,6 +1594,7 @@ fn anthropic_parallel_multimodal_tool_results_preserve_order_and_policy() -> Tes
     let engine = TranslationEngine::default();
     let body = json!({
         "model": "claude-sonnet-4-20250514",
+        "tools": [{"name": "fetch", "input_schema": {"type": "object"}}],
         "messages": [{
             "role": "user",
             "content": [

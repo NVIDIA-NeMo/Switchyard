@@ -3,8 +3,8 @@
 An LLM request describes a conversation, the tools available to the model, and
 generation settings. Switchyard represents these in
 <a href="../../rust/switchyard_protocol/llm/struct.LlmRequest.html"><code>LlmRequest</code></a>.
-The same type works whether the next call goes to Anthropic Messages, OpenAI
-Responses, or Chat Completions.
+The same type represents requests for Anthropic Messages, OpenAI Responses,
+Chat Completions, and Amazon Bedrock Converse.
 
 !!! info "Fields, API mappings, and conversion rules"
 

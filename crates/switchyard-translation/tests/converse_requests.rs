@@ -289,7 +289,7 @@ fn citations_expose_visible_text_alongside_redacted_reasoning() -> Result<()> {
 
 #[test]
 fn parallel_calls_share_one_user_turn_and_keep_their_ids() -> Result<()> {
-    let body = json!({
+    let mut body = json!({
         "messages":[{"role":"user","content":"Check jobs."},{"role":"assistant",
             "tool_calls":[{"id":"a","type":"function","function":{"name":"check","arguments":"{}"}},
                           {"id":"b","type":"function","function":{"name":"check","arguments":"{}"}}]},
@@ -298,7 +298,8 @@ fn parallel_calls_share_one_user_turn_and_keep_their_ids() -> Result<()> {
         "tools":[{"type":"function","function":{"name":"check","parameters":{"type":"object"}}}],
         "tool_choice":"required"
     });
-    let request = TranslationEngine::default()
+    let engine = TranslationEngine::default();
+    let request = engine
         .decode_request(WireFormat::OpenAiChat, &body, &normalized())?
         .request;
     let output = encode_request(&request, &normalized())?.body;
@@ -311,6 +312,30 @@ fn parallel_calls_share_one_user_turn_and_keep_their_ids() -> Result<()> {
         ]})
     );
     assert_eq!(output["toolConfig"]["toolChoice"], json!({"any":{}}));
+    for (choice, tools) in [("none", body["tools"].clone()), ("auto", json!([]))] {
+        body["tool_choice"] = json!(choice);
+        body["tools"] = tools;
+        for policy in [normalized(), strict()] {
+            let result = engine.translate_request(
+                WireFormat::OpenAiChat,
+                WireFormat::AmazonConverse,
+                &body,
+                &policy,
+            );
+            assert!(
+                matches!(result, Err(switchyard_translation::TranslationError::LossyConversion(message)) if message.contains("toolConfig"))
+            );
+        }
+    }
+    body["messages"] = json!([{"role":"user","content":"Hello"}]);
+    body["tool_choice"] = json!("none");
+    let plain = engine.translate_request(
+        WireFormat::OpenAiChat,
+        WireFormat::AmazonConverse,
+        &body,
+        &strict(),
+    )?;
+    assert!(plain.body.get("toolConfig").is_none());
     Ok(())
 }
 

@@ -236,10 +236,10 @@ fn rebuilds_native_response_with_zero_latency_and_specific_stop_reason() -> Resu
     );
     for reason in [StopReason::Unknown, StopReason::Error] {
         ir.outputs[0].stop_reason = Some(reason);
-        assert!(matches!(
-            encode_response(&ir, &policy),
-            Err(TranslationError::LossyConversion(_))
-        ));
+        assert_eq!(
+            encode_response(&ir, &policy)?.body["stopReason"],
+            "end_turn"
+        );
     }
     body["stopReason"] = json!("future_reason");
     assert_eq!(

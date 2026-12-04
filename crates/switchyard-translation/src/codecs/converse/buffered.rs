@@ -260,7 +260,6 @@ impl FormatCodec for AmazonConverseCodec {
             // Chat Completions sends a separate tool message for each parallel call.
             // Merge adjacent results so the next Converse user message answers every
             // toolUse in the preceding assistant message. Bedrock can reject split results.
-            // https://github.com/crewAIInc/crewAI/issues/4749
             if tool_result
                 && previous_tool_result
                 && let Some(blocks) = messages
@@ -399,7 +398,7 @@ impl FormatCodec for AmazonConverseCodec {
         let url_citations = decode_url_citations(blocks, &mut diagnostics, policy)?;
         let stop_reason = body["stopReason"].as_str().map(|reason| {
             let normalized = decode_stop_reason(reason);
-            if encode_stop_reason(normalized) != Some(reason) {
+            if encode_stop_reason(normalized) != reason {
                 // Preserve distinctions that the IR stop reason cannot express.
                 // Specifically stop_sequence maps to StopReason::EndTurn, which is indistinguishable from end_turn in the IR.
                 native.insert("stopReason".into(), reason.into());
@@ -488,12 +487,7 @@ impl FormatCodec for AmazonConverseCodec {
         let native = body.get("stopReason").and_then(Value::as_str);
         let stop_reason = native
             .filter(|raw| decode_stop_reason(raw) == reason)
-            .or_else(|| encode_stop_reason(reason))
-            .ok_or_else(|| {
-                TranslationError::LossyConversion(format!(
-                    "Cannot represent stop reason {reason:?} without a native Converse stopReason"
-                ))
-            })?;
+            .unwrap_or_else(|| encode_stop_reason(reason));
         body.insert("stopReason".into(), stop_reason.into());
         body.insert(
             "output".into(),
@@ -510,17 +504,14 @@ impl FormatCodec for AmazonConverseCodec {
     }
 }
 
-/// Decodes the JSON body. The model and streaming mode belong to the HTTP route.
 pub fn decode_request(body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
     AmazonConverseCodec.decode_request(body, policy)
 }
 
-/// Encodes a request body for Converse. The caller supplies the model in the URL.
 pub fn encode_request(request: &LlmRequest, policy: &TranslationPolicy) -> Result<EncodedRequest> {
     AmazonConverseCodec.encode_request(request, policy)
 }
 
-/// Decodes a buffered Converse response into a single assistant output.
 pub fn decode_response(body: &Value, policy: &TranslationPolicy) -> Result<DecodedResponse> {
     AmazonConverseCodec.decode_response(body, policy)
 }
@@ -536,17 +527,17 @@ fn decode_stop_reason(reason: &str) -> StopReason {
     }
 }
 
-fn encode_stop_reason(reason: StopReason) -> Option<&'static str> {
+fn encode_stop_reason(reason: StopReason) -> &'static str {
     match reason {
-        StopReason::EndTurn => Some("end_turn"),
-        StopReason::ToolUse => Some("tool_use"),
-        StopReason::MaxTokens => Some("max_tokens"),
-        StopReason::ContentFilter => Some("content_filtered"),
-        StopReason::Error | StopReason::Unknown => None,
+        // Converse has no generic error or unknown reason. Without a native reason,
+        // use end_turn to return the response without guessing why generation stopped.
+        StopReason::EndTurn | StopReason::Error | StopReason::Unknown => "end_turn",
+        StopReason::ToolUse => "tool_use",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::ContentFilter => "content_filtered",
     }
 }
 
-/// Encodes a buffered assistant response for Converse.
 pub fn encode_response(
     response: &AggLlmResponse,
     policy: &TranslationPolicy,
@@ -775,7 +766,12 @@ fn encode_tools(
         (request.tools.as_slice(), request.tool_choice.as_ref()),
         |(tools, choice)| (tools.as_slice(), Some(choice)),
     );
-    if choice == Some(&ToolChoice::None) {
+    if tools.is_empty() || choice == Some(&ToolChoice::None) {
+        if crate::util::messages_have_tools(&request.messages) {
+            return Err(TranslationError::LossyConversion(
+                "Converse requires toolConfig for messages containing toolUse or toolResult. Provide tool definitions and allow tool use.".into(),
+            ));
+        }
         return Ok(None);
     }
     let mut definitions = Vec::new();
@@ -800,9 +796,6 @@ fn encode_tools(
                 ));
             }
         }
-    }
-    if definitions.is_empty() {
-        return Ok(None);
     }
     if request
         .extensions
