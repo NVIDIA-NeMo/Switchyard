@@ -244,6 +244,18 @@ pub(crate) fn provider_cost(value: &Map<String, Value>) -> Option<f64> {
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
 }
 
+/// Reads `cost_details.upstream_inference_cost` when reported as a finite nonnegative USD amount.
+pub(crate) fn cost_details(value: &Map<String, Value>) -> Option<crate::llm::CostDetails> {
+    let upstream_inference_cost = value
+        .get("cost_details")
+        .and_then(|details| details.get("upstream_inference_cost"))
+        .and_then(Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)?;
+    Some(crate::llm::CostDetails {
+        upstream_inference_cost: Some(upstream_inference_cost),
+    })
+}
+
 /// Cache duration must survive decoding because one-hour writes can have a different rate.
 pub(crate) fn cache_usage_details(
     value: &Map<String, Value>,
@@ -270,6 +282,19 @@ pub(crate) fn encode_usage_metadata(mut value: Value, usage: &crate::llm::Usage)
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
     {
         value["cost"] = serde_json::json!(cost);
+    }
+    if let Some(cost) = usage
+        .upstream_inference_cost()
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    {
+        if let Some(details) = value.get_mut("cost_details").and_then(Value::as_object_mut) {
+            details.insert(
+                "upstream_inference_cost".to_string(),
+                serde_json::json!(cost),
+            );
+        } else {
+            value["cost_details"] = serde_json::json!({"upstream_inference_cost": cost});
+        }
     }
     if let Some(tokens) = usage
         .cache
@@ -309,5 +334,33 @@ mod tests {
             Some("rs_2")
         );
         assert_eq!(encrypted_reasoning_data(&[json!({"type": "other"})]), None);
+    }
+
+    #[test]
+    fn cost_details_preserves_zero_ignores_malformed_and_emits_independently() {
+        let decode = |value: Value| cost_details(value.as_object().unwrap());
+
+        assert_eq!(
+            decode(json!({"cost_details": {"upstream_inference_cost": 0}}))
+                .and_then(|d| d.upstream_inference_cost),
+            Some(0.0)
+        );
+        for invalid in [
+            json!({}),
+            json!({"cost_details": null}),
+            json!({"cost_details": {"upstream_inference_cost": -0.01}}),
+            json!({"cost_details": {"upstream_inference_cost": "0.01"}}),
+        ] {
+            assert_eq!(decode(invalid), None);
+        }
+
+        let mut usage = crate::llm::Usage::default();
+        usage.set_upstream_inference_cost(0.0);
+        let encoded = encode_usage_metadata(json!({"prompt_tokens": 9}), &usage);
+        assert_eq!(encoded.get("cost"), None);
+        assert_eq!(
+            encoded["cost_details"],
+            json!({"upstream_inference_cost": 0.0})
+        );
     }
 }

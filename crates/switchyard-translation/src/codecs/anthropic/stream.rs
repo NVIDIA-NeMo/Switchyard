@@ -661,6 +661,11 @@ fn capture_anthropic_usage(state: &mut StreamTranslationState, usage: &Value) {
     if let Some(cost) = crate::codecs::common::provider_cost(usage) {
         state.usage.provider_cost = Some(cost);
     }
+    if let Some(cost) = crate::codecs::common::cost_details(usage)
+        .and_then(|details| details.upstream_inference_cost)
+    {
+        state.usage.set_upstream_inference_cost(cost);
+    }
     if let Some(tokens) = usage
         .get("cache_creation")
         .and_then(|details| details.get("ephemeral_1h_input_tokens"))

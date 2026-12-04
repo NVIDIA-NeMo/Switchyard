@@ -2155,6 +2155,7 @@ fn decode_responses_usage(value: Option<&Value>) -> Usage {
         .and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens,
         cache: crate::codecs::common::cache_usage_details(
             value,
