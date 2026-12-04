@@ -21,18 +21,32 @@ use crate::eligibility::{EligibilityPolicy, has_target_requirements};
 
 /// Capabilities declared for one route.
 ///
-/// `GET /v1/models` includes `context_window`, `tool_calling`, and `vision` in each
-/// standard `data` entry, using `null` for unset values. It omits `reasoning`.
+/// `GET /v1/models` includes `context_window`, `tool_calling`, `vision`, and
+/// `supported_reasoning_efforts` in each standard `data` entry. Unset
+/// `context_window` appears as `null`; unset `tool_calling` and `vision`
+/// appear as `true` and `false`; unset `reasoning_levels` appears as `null`.
 /// The server rejects tool inputs, reasoning controls, or images when the
-/// corresponding declaration is explicitly `false` for the selected route.
-#[derive(Clone, Copy, Default)]
+/// corresponding declaration disables them for the selected route.
+#[derive(Clone)]
 pub struct ModelCapabilities {
     pub context_window: Option<u32>,
-    pub tool_calling: Option<bool>,
-    /// Whether the routed model accepts reasoning controls, as declared in config.
-    pub reasoning: Option<bool>,
+    pub tool_calling: bool,
+    /// Reasoning efforts the route accepts. `None` accepts any effort; an empty list
+    /// rejects all reasoning controls.
+    pub reasoning_levels: Option<Vec<String>>,
     /// Whether the routed model accepts image input, as declared in config.
     pub vision: Option<bool>,
+}
+
+impl Default for ModelCapabilities {
+    fn default() -> Self {
+        Self {
+            context_window: None,
+            tool_calling: true,
+            reasoning_levels: None,
+            vision: None,
+        }
+    }
 }
 
 /// Caller credential family required by a forwarded-auth route.
@@ -154,6 +168,7 @@ pub struct Route {
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
+    classifier_mode: Option<crate::ClassifierMode>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -212,6 +227,7 @@ impl Route {
             caller_auth,
             capabilities,
             infra: None,
+            classifier_mode: None,
         }
     }
 
@@ -257,8 +273,18 @@ impl Route {
     }
 
     /// Returns model-list capability metadata.
-    pub fn capabilities(&self) -> ModelCapabilities {
-        self.capabilities
+    pub fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    /// Returns the selected classifier mode, if configured by deployment TOML.
+    pub fn classifier_mode(&self) -> Option<crate::ClassifierMode> {
+        self.classifier_mode
+    }
+
+    pub(crate) fn with_classifier_mode(mut self, mode: Option<crate::ClassifierMode>) -> Self {
+        self.classifier_mode = mode;
+        self
     }
 
     /// Returns the forwarded caller credential family.

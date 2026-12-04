@@ -116,6 +116,7 @@ struct CapabilityClassifierRouteConfig {
     classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
+    judge_max_images: Option<usize>,
 }
 
 impl CapabilityClassifierRouteConfig {
@@ -138,6 +139,7 @@ impl CapabilityClassifierRouteConfig {
             classify_trigger: self.classify_trigger,
             message_hash_fallback: self.message_hash_fallback,
             recent_turn_window: self.recent_turn_window,
+            judge_max_images: self.judge_max_images,
         }
     }
 }
@@ -170,6 +172,7 @@ struct CustomClassifierRouteConfig {
     classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
+    judge_max_images: Option<usize>,
     max_output_tokens: u64,
     judge_deadline_ms: Option<u64>,
 }
@@ -311,6 +314,9 @@ pub struct LlmClassifierRouteConfig {
     /// How many trailing turns the judge sees. Unset shows it the opening task
     /// and the latest user follow-up only.
     pub recent_turn_window: Option<usize>,
+    /// Image cap for the latest user instruction message; zero omits its images from the judge.
+    #[serde(default)]
+    pub judge_max_images: Option<usize>,
     /// Replaces the packaged judge prompt. Required in custom mode.
     pub prompt: Option<String>,
     /// How the judge is asked for structured output. Use `json_object` when the
@@ -622,6 +628,9 @@ pub struct StageClassifierConfig {
     /// and the latest user follow-up only.
     #[serde(default)]
     pub recent_turn_window: Option<usize>,
+    /// Image cap for the latest user instruction message; zero omits its images from the judge.
+    #[serde(default)]
+    pub judge_max_images: Option<usize>,
     /// Replaces the packaged judge prompt.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -671,6 +680,8 @@ pub struct StageSettingsConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageProfileConfig {
+    pub capable_target: Option<String>,
+    pub efficient_target: Option<String>,
     pub classifier: Option<StageClassifierConfig>,
     pub picker: Option<PickerMode>,
     #[serde(flatten)]
@@ -866,6 +877,7 @@ impl StageClassifierConfig {
             classify_trigger: self.classify_trigger,
             message_hash_fallback: self.message_hash_fallback,
             recent_turn_window: self.recent_turn_window,
+            judge_max_images: self.judge_max_images,
             prompt: self.prompt.clone(),
             response_format_type: self.response_format_type,
             max_output_tokens: self.max_output_tokens,
@@ -934,7 +946,9 @@ impl StageClassifierConfig {
         config.classify_trigger = self.classify_trigger;
         config.message_hash_fallback = self.message_hash_fallback;
         config.recent_turn_window = self.recent_turn_window;
+        config.judge_max_images = self.judge_max_images;
         config.max_output_tokens = self.max_output_tokens;
+        config.judge_deadline_ms = self.judge_deadline_ms;
         Ok(config)
     }
 }
@@ -1098,6 +1112,19 @@ impl AlgorithmSpec {
         names
     }
 
+    fn profile_targets(&self) -> impl Iterator<Item = &String> {
+        let profiles = match self {
+            Self::Composite {
+                efficient, capable, ..
+            } => [efficient.as_deref(), capable.as_deref()],
+            _ => [None, None],
+        };
+        profiles
+            .into_iter()
+            .flatten()
+            .flat_map(|p| p.capable_target.iter().chain(&p.efficient_target))
+    }
+
     /// Completion targets in algorithm order; judge-only targets are excluded.
     pub fn routing_target_names(&self) -> Vec<&str> {
         match self {
@@ -1154,6 +1181,7 @@ impl AlgorithmSpec {
                     stage.capable_target.as_str(),
                     stage.efficient_target.as_str(),
                 ];
+                names.extend(self.profile_targets().map(String::as_str));
                 if let Some(subagents) = subagents {
                     names.extend(subagents.routing_target_names());
                 }
@@ -1293,7 +1321,10 @@ impl AlgorithmSpec {
                 (Category::Efficient, vec![stage.efficient_target.clone()]),
                 (
                     Category::Any,
-                    vec![stage.capable_target.clone(), stage.efficient_target.clone()],
+                    [stage.capable_target.clone(), stage.efficient_target.clone()]
+                        .into_iter()
+                        .chain(self.profile_targets().cloned())
+                        .collect(),
                 ),
             ]),
             Self::Advisor {
@@ -1471,7 +1502,7 @@ fn subagent_runtime_model_names(
     }
 }
 impl LlmClassifierRouteConfig {
-    fn classifier_mode(&self) -> ClassifierMode {
+    pub(crate) fn classifier_mode(&self) -> ClassifierMode {
         let default = if self.escalation.is_some() {
             ClassifierMode::Escalation
         } else {
@@ -1496,6 +1527,7 @@ impl LlmClassifierRouteConfig {
             classify_trigger,
             message_hash_fallback,
             recent_turn_window,
+            judge_max_images,
             prompt,
             response_format_type,
             max_output_tokens,
@@ -1594,10 +1626,18 @@ impl LlmClassifierRouteConfig {
                         classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
+                        judge_max_images: *judge_max_images,
                     },
                 ))
             }
             ClassifierMode::Escalation => {
+                if judge_max_images.is_some() {
+                    return Err(classifier_field_error(
+                        route_name,
+                        "judge_max_images",
+                        "escalation",
+                    ));
+                }
                 reject_custom_fields(
                     route_name,
                     "escalation",
@@ -1682,6 +1722,7 @@ impl LlmClassifierRouteConfig {
                         classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
+                        judge_max_images: *judge_max_images,
                         max_output_tokens: *max_output_tokens,
                         judge_deadline_ms: *judge_deadline_ms,
                     },
@@ -1701,6 +1742,7 @@ impl LlmClassifierRouteConfig {
                     || *response_format_type != ClassifierResponseFormat::JsonSchema
                     || *max_output_tokens != default_classifier_max_output_tokens()
                     || judge_deadline_ms.is_some()
+                    || judge_max_images.is_some()
                 {
                     return Err(AlgorithmConfigError::new(format!(
                         "llm_classifier route {route_name} mode direct cannot use capability, escalation, or LLM judge fields"
@@ -1832,6 +1874,7 @@ fn build_subagent_router_config(
                 config.policy.into_libsy(),
             );
             classifier_config.recent_turn_window = config.recent_turn_window;
+            classifier_config.judge_max_images = config.judge_max_images;
             classifier_config.max_output_tokens = config.max_output_tokens;
             classifier_config.judge_deadline_ms = config.judge_deadline_ms;
             let classifier = Arc::new(
@@ -1961,6 +2004,7 @@ fn build_algorithm(
                     classifier_config.classify_trigger = config.classify_trigger;
                     classifier_config.message_hash_fallback = config.message_hash_fallback;
                     classifier_config.recent_turn_window = config.recent_turn_window;
+                    classifier_config.judge_max_images = config.judge_max_images;
                     classifier_config.max_output_tokens = config.max_output_tokens;
                     classifier_config.judge_deadline_ms = config.judge_deadline_ms;
                     LlmTaskClassifier::new(LlmClassifierConfig::Custom {
@@ -1997,7 +2041,7 @@ fn build_algorithm(
         } => {
             if matches!(picker, PickerMode::CapableFirst) {
                 tracing::warn!(
-                    "stage_router route {route_name} uses picker \"capable_first\", which is experimental: published thresholds and routing results all come from \"efficient_first\", so there is no calibrated confidence_threshold for it and no measured accuracy or cost. Use \"efficient_first\" unless you are running your own calibration."
+                    "stage_router route {route_name} uses the experimental \"capable_first\" picker. Use \"efficient_first\" by default or calibrate confidence_threshold for your model pair and workload."
                 );
             }
             warn_identical_tiers(route_name, capable_target, efficient_target);
@@ -2052,6 +2096,7 @@ fn build_algorithm(
                 &stage.capable_target,
                 &stage.efficient_target,
             )?;
+            let has_overrides = config.profile_targets().next().is_some();
             let defaults = StageProfileConfig::default();
             let profiles = [
                 (efficient, PickerMode::EfficientFirst),
@@ -2060,16 +2105,22 @@ fn build_algorithm(
             .map(|(profile, picker)| -> AlgorithmResult<_> {
                 let profile = profile.as_deref().unwrap_or(&defaults);
                 let mut config = stage.profile_config(profile, picker);
+                let [capable, efficient] = [
+                    (&profile.capable_target, &stage.capable_target),
+                    (&profile.efficient_target, &stage.efficient_target),
+                ]
+                .map(|(target, shared)| target.as_ref().unwrap_or(shared));
+                if has_overrides {
+                    config.tier_targets = Some([
+                        resolve_target_model_id(route_name, capable, targets)?,
+                        resolve_target_model_id(route_name, efficient, targets)?,
+                    ]);
+                }
                 config.llm_fallback = profile
                     .classifier
                     .as_ref()
                     .map(|classifier| {
-                        classifier.stage_fallback(
-                            route_name,
-                            &stage.capable_target,
-                            &stage.efficient_target,
-                            targets,
-                        )
+                        classifier.stage_fallback(route_name, capable, efficient, targets)
                     })
                     .transpose()?;
                 Ok(config)

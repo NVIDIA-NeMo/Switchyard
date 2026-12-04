@@ -10,9 +10,9 @@ pub use core::algorithm::{
     Step, StepStream, drive,
 };
 pub use core::classifier::{Classification, Classifier, Score};
-pub use core::outcome_metadata::{JudgeDecision, OutcomeMetadata};
 pub use core::processor::{Event, Processor};
 pub use core::state::{State, StateValue};
+pub use switchyard_observability::{JudgeDecision, OutcomeMetadata};
 
 mod error;
 pub use error::{DriverError, LibsyError, Result};

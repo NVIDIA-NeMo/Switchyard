@@ -8,9 +8,10 @@ pub mod common;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use switchyard_translation::{
-    ContentBlock, FormatId, ImageSource, InstructionBlock, LlmRequest, LossyConversionPolicy,
-    Message, Role, TranslationEngine, TranslationError, TranslationPolicy, WireFormat,
-    prepare_request_for_target, sanitize_anthropic_tool_use_id,
+    ContentBlock, FileSource, FormatId, ImageSource, InstructionBlock, LlmRequest,
+    LossyConversionPolicy, MediaSource, Message, Role, TranslationEngine, TranslationError,
+    TranslationPolicy, WireFormat, decode_request, encode_request, prepare_request_for_target,
+    sanitize_anthropic_tool_use_id,
 };
 
 use common::{REASONING_MODEL, normalized_policy, shell_tool_call};
@@ -5282,5 +5283,132 @@ fn anthropic_pdf_titles_produce_openai_pdf_filenames() -> TestResult {
             assert_eq!(native["messages"], body["messages"]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn video_survives_judge_rebuild_and_cross_format_translation() -> TestResult {
+    for (format, part, source) in [
+        (
+            WireFormat::OpenAiChat,
+            json!({"type":"video_url","video_url":{"url":"https://example.com/clip.mp4"}}),
+            MediaSource::Url {
+                url: "https://example.com/clip.mp4".into(),
+                media_type: None,
+            },
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"type":"file","file":{"file_data":"https://example.com/opaque","format":"video/webm"}}),
+            MediaSource::Url {
+                url: "https://example.com/opaque".into(),
+                media_type: Some("video/webm".into()),
+            },
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"type":"file","file":{"file_data":"AQID","format":"video/mp4"}}),
+            MediaSource::Base64 {
+                data: "AQID".into(),
+                media_type: Some("video/mp4".into()),
+            },
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"type":"file","file":{"file_data":"data:video/webm;base64,AQID","format":"video/webm"}}),
+            MediaSource::Base64 {
+                data: "AQID".into(),
+                media_type: Some("video/webm".into()),
+            },
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({"type":"input_video","video_url":"https://example.com/opaque","media_type":"video/webm"}),
+            MediaSource::Url {
+                url: "https://example.com/opaque".into(),
+                media_type: Some("video/webm".into()),
+            },
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            json!({"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"AQID"}}),
+            MediaSource::Base64 {
+                data: "AQID".into(),
+                media_type: Some("video/mp4".into()),
+            },
+        ),
+    ] {
+        let key = if format == WireFormat::OpenAiResponses {
+            "input"
+        } else {
+            "messages"
+        };
+        let body =
+            json!({"model":"video", "max_tokens":100, key:[{"role":"user","content":[part]}]});
+        let mut request = decode_request(format, &body)?;
+        assert_eq!(
+            request.messages[0].content[0],
+            ContentBlock::Video { source }
+        );
+        // Judges rebuild requests from normalized content without the original wire body.
+        request.preservation = Default::default();
+        let chat = encode_request(&request, WireFormat::OpenAiChat)?;
+        assert_eq!(chat["messages"][0]["content"][0]["type"], "video_url");
+        let rebuilt = decode_request(WireFormat::OpenAiChat, &chat)?;
+        assert_eq!(rebuilt.messages, request.messages);
+        for target in [WireFormat::OpenAiResponses, WireFormat::AnthropicMessages] {
+            let output = encode_request(&rebuilt, target)?;
+            assert_eq!(decode_request(target, &output)?.messages, request.messages);
+        }
+    }
+    for id in ["file-123", "https://example.com/opaque"] {
+        let body = json!({"model":"video", "messages":[{"role":"user","content":[
+            {"type":"file","file":{"file_id":id,"format":"video/mp4"}}
+        ]}]});
+        let mut request = decode_request(WireFormat::OpenAiChat, &body)?;
+        assert_eq!(
+            request.messages[0].content[0],
+            ContentBlock::File {
+                source: FileSource::FileId(id.into())
+            }
+        );
+        request.preservation = Default::default();
+        for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+            let output = encode_request(&request, target)?;
+            assert_eq!(decode_request(target, &output)?.messages, request.messages);
+        }
+        assert!(matches!(
+            encode_request(&request, WireFormat::AnthropicMessages),
+            Err(TranslationError::LossyConversion(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn openai_chat_decodes_nested_reasoning_effort_fallback() -> TestResult {
+    let nested = json!({
+        "model": "route",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning": {"effort": "high"}
+    });
+    let request = decode_request(WireFormat::OpenAiChat, &nested)?;
+    assert_eq!(request.reasoning.effort.as_deref(), Some("high"));
+
+    let responses = encode_request(&request, WireFormat::OpenAiResponses)?;
+    assert_eq!(responses["reasoning"]["effort"], "high");
+
+    let anthropic = encode_request(&request, WireFormat::AnthropicMessages)?;
+    assert_eq!(anthropic["output_config"]["effort"], "high");
+
+    // Top-level `reasoning_effort` takes precedence when both are present.
+    let both = json!({
+        "model": "route",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "low",
+        "reasoning": {"effort": "high"}
+    });
+    let request = decode_request(WireFormat::OpenAiChat, &both)?;
+    assert_eq!(request.reasoning.effort.as_deref(), Some("low"));
     Ok(())
 }

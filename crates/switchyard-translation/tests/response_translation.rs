@@ -29,8 +29,20 @@ fn responses_tool_arguments_are_not_double_encoded() -> TestResult {
         (json!("not JSON"), json!("not JSON")),
         (json!({"city": "Paris"}), json!({"city": "Paris"})),
     ] {
-        let body = json!({"output": [{"type": "function_call", "call_id": "call_1",
-            "name": "lookup", "arguments": arguments}]});
+        let item = json!({"type": "function_call", "call_id": "call_1",
+            "name": "lookup", "arguments": arguments});
+        let body = json!({"model": "fixture", "input": [item]});
+        let request = engine.decode_request(format, &body, &policy)?.request;
+        assert_eq!(engine.encode_request(format, &request, &policy)?.body, body);
+        let output = engine
+            .encode_request(format, &request, &normalized_policy())?
+            .body;
+        let request_wire = expected
+            .as_str()
+            .map_or_else(|| expected.to_string(), str::to_owned);
+        assert_eq!(output["input"][0]["arguments"], request_wire);
+
+        let body = json!({"output": [item]});
         let response = engine.decode_response(format, &body, &policy)?.response;
         assert_eq!(
             engine.encode_response(format, &response, &policy)?.body,
@@ -1109,6 +1121,107 @@ fn openai_chat_response_with_tool_call_translates_to_responses_output_item() -> 
         assert_eq!(&translated.body, expected, "{name}");
         assert!(translated.diagnostics.is_empty(), "{name}");
     }
+    Ok(())
+}
+
+// Custom tools match before namespaces are restored, buffered and streamed.
+#[test]
+fn namespaced_function_sharing_a_custom_tool_name_stays_a_function() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let request = engine.decode_request(
+        WireFormat::OpenAiResponses,
+        &json!({
+            "input": "Patch the file",
+            "tools": [
+                {"type": "custom", "name": "apply_patch", "format": {"type": "text"}},
+                {"type": "namespace", "name": "workspace", "tools": [
+                    {"type": "function", "name": "apply_patch", "parameters": {}}
+                ]}
+            ]
+        }),
+        &policy,
+    )?;
+    let extensions = &request.request.extensions;
+    let calls = [
+        ("call_1", "apply_patch", r#"{"input": "*** Begin Patch"}"#),
+        ("call_2", "workspace__apply_patch", "{}"),
+    ];
+    let expected = [
+        json!(["custom_tool_call", "apply_patch", null]),
+        json!(["function_call", "apply_patch", "workspace"]),
+    ];
+    let items = |output: &[Value]| -> Vec<Value> {
+        output
+            .iter()
+            .map(|item| json!([item["type"], item["name"], item["namespace"]]))
+            .collect()
+    };
+
+    let body = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "model": "m",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": calls.map(|(id, name, arguments)| json!({
+                    "id": id, "type": "function", "function": {"name": name, "arguments": arguments}
+                }))
+            }
+        }],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+    });
+    let buffered = engine
+        .translate_response_with_extensions(
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            &body,
+            extensions,
+            &policy,
+        )?
+        .body;
+    let output = buffered["output"]
+        .as_array()
+        .ok_or("output should be an array")?;
+    assert_eq!(items(output), expected, "buffered");
+
+    let mut sse = String::new();
+    for (index, (id, name, arguments)) in calls.iter().enumerate() {
+        let chunk = json!({"id": "chatcmpl-1", "model": "m", "choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": index, "id": id, "type": "function",
+                "function": {"name": name, "arguments": arguments}}]
+        }}]});
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let finish = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    sse.push_str(&format!("data: {finish}\n\ndata: [DONE]\n\n"));
+    let decoded = engine.decode_stream(
+        WireFormat::OpenAiChat,
+        futures::stream::iter([Ok(sse.into_bytes())]),
+    )?;
+    let events = block_on(
+        engine
+            .encode_stream_with_extensions(WireFormat::OpenAiResponses, decoded, None, extensions)?
+            .try_collect::<Vec<_>>(),
+    )?;
+    let done: Vec<Value> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .map(|event| event["item"].clone())
+        .collect();
+    assert_eq!(items(&done), expected, "streamed items");
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "response.completed")
+        .ok_or("expected response.completed")?;
+    let output = completed["response"]["output"]
+        .as_array()
+        .ok_or("completed output should be an array")?;
+    assert_eq!(items(output), expected, "streamed response.completed");
     Ok(())
 }
 
