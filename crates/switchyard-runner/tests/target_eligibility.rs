@@ -686,3 +686,79 @@ labels = ["private", "customer_data"]
     primary.verify().await;
     approved.verify().await;
 }
+
+#[tokio::test]
+async fn stage_pool_eligibility_collision_is_an_invalid_request() {
+    let server = MockServer::start().await;
+
+    // Duplicate entries in the original pool remain a configuration error at load.
+    let dup_algorithm = r#"
+type = "stage_router"
+efficient_target = "fast"
+capable_target = "capable"
+picker = "efficient_first"
+confidence_threshold = 0.5
+[routes.chat.pool]
+targets = ["fast", "fast", "capable"]
+"#;
+    let dup_err = match Runner::from_toml(&config(&server.uri(), dup_algorithm, "")) {
+        Ok(_) => panic!("duplicate pool entries must fail at load"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(dup_err, RunnerError::Configuration { .. }),
+        "expected configuration error, got {dup_err:?}"
+    );
+
+    // A valid pool whose eligibility alternatives collapse two entries onto one target
+    // works for standard requests and rejects the colliding request as InvalidRequest.
+    let algorithm = r#"
+type = "stage_router"
+efficient_target = "fast"
+capable_target = "capable"
+picker = "efficient_first"
+confidence_threshold = 0.5
+[routes.chat.pool]
+targets = ["fast", "private_fast", "capable"]
+"#;
+    let policy = r#"
+target_alternatives = { fast = ["both_fast"], private_fast = ["both_fast"], capable = ["both_capable"] }
+"#;
+    let runner =
+        Runner::from_toml(&config(&server.uri(), algorithm, policy)).expect("valid stage pool");
+    respond(
+        &server,
+        "private/fast",
+        completion("private/fast", "standard answer"),
+        1,
+    )
+    .await;
+
+    let route = runner.route("chat").expect("route");
+    let standard = route
+        .execute(request("standard", None), None)
+        .await
+        .expect("standard request uses original pool");
+    assert_eq!(standard.selected_model, "private_fast");
+
+    let err = match route
+        .execute(
+            request("collision", Some(&["private", "customer_data"])),
+            None,
+        )
+        .await
+    {
+        Ok(_) => panic!("colliding alternatives must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            RunnerError::Client(LlmClientError::InvalidRequest { ref message })
+                if message.contains("multiple pool entries") && message.contains("both_fast")
+        ),
+        "expected InvalidRequest for pool collision, got {err:?}"
+    );
+    assert_eq!(models_called(&server).await, ["private/fast"]);
+    server.verify().await;
+}
