@@ -3,16 +3,21 @@
 
 //! Cost queries over a host-owned session history.
 
+mod cache;
 mod prediction;
+mod prefill;
 
 use std::{fmt, ops::RangeInclusive};
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
+pub use cache::prompt_bytes;
 pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
+pub use prefill::UsagePrediction;
 pub use switchyard_observability::ModelCallObservation;
 pub use switchyard_protocol::{InputCacheUsage, Metadata, ModelId, ToolCall, Usage};
 
 /// A completed harness call and the evidence retained for it.
+#[derive(Clone)]
 pub struct SessionCall {
     // Assigned by the session on append, in completion order.
     call_index: Option<usize>,
@@ -54,10 +59,22 @@ impl SessionCall {
     pub fn call_index(&self) -> Option<usize> {
         self.call_index
     }
+
+    /// The route target that answered this call, from the response metadata. With the
+    /// agent ID and turn ID of `request_metadata`, it records which model served each
+    /// turn. When the host supplies only the provider model ID, this returns that
+    /// ID as a fallback.
+    pub fn served_model(&self) -> &ModelId {
+        let served = self.response_metadata.as_ref();
+        served
+            .and_then(|metadata| metadata.served_model.as_ref())
+            .unwrap_or(&self.outcome.selected_model)
+    }
 }
 
 /// The model pool is the ordered list declared by the host at session creation.
 /// Each observed call retains the model actually selected.
+#[derive(Clone)]
 pub struct SessionState {
     session_id: String,
     /// Models offered to the router.
@@ -140,3 +157,13 @@ impl fmt::Display for SessionMismatch {
     }
 }
 impl std::error::Error for SessionMismatch {}
+
+impl fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionState")
+            .field("session_id", &self.session_id)
+            .field("model_pool", &self.model_pool)
+            .field("call_count", &self.calls.len())
+            .finish_non_exhaustive()
+    }
+}

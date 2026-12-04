@@ -552,6 +552,7 @@ mod tests {
                 target: ModelId::from(target),
                 confidence: 1.0,
                 category: None,
+                target_locked: false,
             }]))
         }
     }

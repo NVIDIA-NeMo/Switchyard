@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use libsy::{Algorithm, LibsyError, RoutingOutcome, RuntimeModels};
 use serde_json::Value;
+use switchyard_costs::Pricing;
 use switchyard_llm_client::{AuxiliaryOperation, ClientRouter, RunObserver, TranslatingLlmClient};
 use switchyard_protocol::{
     LlmClientError, ModelId, Request, Response, RoutedLlmClient, WireFormat,
@@ -169,6 +170,8 @@ pub struct Route {
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
     classifier_mode: Option<crate::ClassifierMode>,
+    /// Shared override for this route and any of its eligible lanes.
+    pricing: Option<Arc<Pricing>>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -228,6 +231,7 @@ impl Route {
             capabilities,
             infra: None,
             classifier_mode: None,
+            pricing: None,
         }
     }
 
@@ -316,6 +320,19 @@ impl Route {
         &self.standard.models
     }
 
+    pub(crate) fn set_pricing(&mut self, pricing: Arc<Pricing>) {
+        self.pricing = Some(pricing);
+    }
+
+    fn routing_models(&self, lane: &ExecutionLane, request: &Request) -> Arc<RuntimeModels> {
+        if let Some(pricing) = &self.pricing
+            && lane.algorithm.tracks_calls(request)
+        {
+            return Arc::new((*lane.models).clone().with_pricing(Arc::clone(pricing)));
+        }
+        Arc::clone(&lane.models)
+    }
+
     /// Rejects a caller format incompatible with forwarded credentials.
     pub fn check_caller_format(&self, input_format: WireFormat) -> Result<(), RunnerError> {
         if let Some(kind) = self.caller_auth
@@ -333,11 +350,12 @@ impl Route {
         observer: Option<RunObserver>,
     ) -> Result<RunOutput, RunnerError> {
         let lane = self.select_lane(&request)?;
+        let models = self.routing_models(&lane, &request);
         let (selected_model, response) = switchyard_llm_client::run(
             Arc::clone(&lane.algorithm),
             lane.clients.clone(),
             request,
-            Arc::clone(&lane.models),
+            models,
             observer,
         )
         .await?;
@@ -350,11 +368,12 @@ impl Route {
     /// Completes routing-time calls without serving a post-routing completion.
     pub async fn decide(&self, request: Request) -> Result<RoutingOutcome, RunnerError> {
         let lane = self.select_lane(&request)?;
+        let models = self.routing_models(&lane, &request);
         switchyard_llm_client::decide(
             Arc::clone(&lane.algorithm),
             lane.clients.clone(),
             request,
-            Arc::clone(&lane.models),
+            models,
         )
         .await
         .map_err(RunnerError::from)

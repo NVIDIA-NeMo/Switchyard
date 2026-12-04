@@ -141,6 +141,8 @@ impl CompositeRouter {
         mut profile_1: StageRouterConfig,
     ) -> Result<Self> {
         for profile in [&mut profile_0, &mut profile_1] {
+            // Only standalone Stage routes collect completed-call history.
+            profile.cache_aware = false;
             if profile.mode == PickerMode::CapableFirst {
                 profile.efficient_hold_turns.get_or_insert(-1);
             }

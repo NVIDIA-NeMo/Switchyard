@@ -327,6 +327,7 @@ impl Classifier for AffinityRouter {
                     confidence: 1.0,
                     target: target.clone(),
                     category: category.clone(),
+                    target_locked: true,
                 }],
                 None => Vec::new(),
             }),

@@ -2683,6 +2683,149 @@ confidence_threshold = 0.5
     Ok(())
 }
 
+/// The stub reports 7 input tokens read from cache on every answer: 7 of 10 on a
+/// buffered answer, and 7 of 12 on a stream. A call on a model whose earlier calls
+/// were buffered then has 10 prompt tokens and 3 of them uncached, and a call on a
+/// model whose earlier calls were streams has 12 and 5. A move from the first to
+/// the second adds five paid tokens with the test rates, half of its estimated
+/// bill. The opposite move is cheaper.
+#[tokio::test]
+async fn stage_checks_estimated_switch_cost_using_the_server_pricing_file() -> TestResult {
+    const PLANNER: &str = "cache/planner";
+    const EDITOR: &str = "cache/editor";
+    const START: &[(&str, &str)] = &[];
+    // A crash is a hard override to Planner.
+    const CRASH: &[(&str, &str)] = &[("Bash", "fatal runtime error: out of memory")];
+    // The score of a write picks Editor.
+    const WRITE: &[(&str, &str)] = &[
+        ("read_file", "contents"),
+        ("read_file", "contents"),
+        ("write_file", "file written"),
+    ];
+    // A clean result gives no signal, so the route picks its default, Editor.
+    const CLEAN: &[(&str, &str)] = &[("Bash", "ok")];
+
+    let upstream = MockUpstream::start().await?;
+    let mut config = format!(
+        r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "{}"
+[targets]
+planner = {{ id = "{PLANNER}", llm_client = "local" }}
+editor = {{ id = "{EDITOR}", llm_client = "local" }}
+"#,
+        upstream.base_url,
+    );
+    for (route, cache_aware) in [
+        ("off", ""),
+        ("on", "cache_aware = true"),
+        (
+            "loose",
+            "cache_aware = true\nmax_switch_cost_overhead = 0.6",
+        ),
+    ] {
+        config.push_str(&format!(
+            r#"
+[routes.{route}]
+id = "{route}"
+type = "stage_router"
+capable_target = "planner"
+efficient_target = "editor"
+picker = "efficient_first"
+confidence_threshold = 0.5
+capable_hold_turns = 0
+{cache_aware}
+"#
+        ));
+    }
+    let pricing = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        pricing.path(),
+        serde_json::to_vec(&json!({
+            "prices": [{
+                "models": [PLANNER, EDITOR], "input": 10, "output": 10,
+                "cache_read": 0, "cache_write": 10
+            }]
+        }))?,
+    )?;
+    let app =
+        build_switchyard_router(load_test_config(&config)?.with_pricing_file(pricing.path())?);
+
+    // Each step gives the latest tool results, whether the answer streams, and the
+    // model that serves the request. Planner answers buffered and keeps the agent
+    // for two requests at a time. Editor answers on a stream.
+    let writes = |last_writes| {
+        let crash = (CRASH, false, PLANNER);
+        let write = (WRITE, true, EDITOR);
+        let visits = [crash, crash, write, crash, crash, write, crash];
+        // Planner has now stayed twice and Editor has returned twice, so the check
+        // can predict both calls from here.
+        [vec![(START, false, EDITOR)], visits.into(), last_writes].concat()
+    };
+    // Here Editor keeps the agent for two requests at a time, and Planner answers
+    // one crash between them. After Planner's second return the check can predict
+    // both calls. The final default pick stays on Editor even though returning
+    // to Planner would save money.
+    let clean = (CLEAN, true, EDITOR);
+    let crash = (CRASH, false, PLANNER);
+    let defaults = vec![
+        (START, true, EDITOR),
+        crash,
+        clean,
+        clean,
+        crash,
+        clean,
+        clean,
+        crash,
+        clean,
+        clean,
+    ];
+    let conversations = [
+        // Without `cache_aware`, each write goes back to Editor.
+        ("off", "plain", writes(vec![(WRITE, true, EDITOR); 2])),
+        // The default 10% limit vetoes both switches.
+        ("on", "held", writes(vec![(WRITE, true, PLANNER); 2])),
+        ("loose", "allowed", writes(vec![(WRITE, true, EDITOR); 2])),
+        ("on", "default-stay", defaults),
+    ];
+    // The long task text makes every prompt almost the same size in bytes.
+    let task = format!("fix the build {}", "x".repeat(20_000));
+    for (route, session, steps) in conversations {
+        for (step, (tools, stream, model)) in steps.into_iter().enumerate() {
+            let mut messages = vec![json!({"role":"user","content":task})];
+            for (index, (name, result)) in tools.iter().enumerate() {
+                let id = format!("call-{index}");
+                messages.push(json!({"role":"assistant","tool_calls":[{"id":id,
+                    "type":"function","function":{"name":name,"arguments":"{}"}}]}));
+                messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+            }
+            let response = send_with_headers(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                Some(json!({"model":route,"messages":messages,"stream":stream})),
+                &[("x-switchyard-session-id", session)],
+            )
+            .await?;
+            assert_eq!(response.status, StatusCode::OK);
+            let selected = response.headers["x-model-router-selected-model"].to_str()?;
+            assert_eq!(selected, model, "{route} {session} step {step}");
+        }
+    }
+
+    // Every test in this process adds to these counts, so this test reads only its own models.
+    let response = send(&app, "GET", "/metrics", None).await?;
+    let metrics = response.text()?;
+    let labels = [("decision", "cache_stay"), ("target_name", PLANNER)];
+    assert_eq!(
+        metric_value(metrics, "switchyard_cache_aware_decisions_total", &labels),
+        Some(2.0)
+    );
+    Ok(())
+}
+
 /// Anthropic failure flags must affect routing before translating to Responses.
 #[tokio::test]
 async fn stage_route_honors_anthropic_tool_result_errors() -> TestResult {
