@@ -856,7 +856,7 @@ fn decode_blocks(
             media
         } else if let Some(call) = block
             .get("toolUse")
-            .filter(|call| call.get("type").is_none())
+            .filter(|call| call.get("type").is_none_or(|kind| kind == "tool_use"))
         {
             ContentBlock::ToolCall(ToolCall {
                 id: string_field(

@@ -25,7 +25,7 @@ fn decodes_one_ordered_output_including_parallel_tool_calls() -> Result<()> {
         {"reasoningContent":{"reasoningText":{"text":"Check both.","signature":"sig"}}},
         redacted, {"text":"Checking."},
         {"toolUse":{"toolUseId":"a","name":"check","input":{"job":1}}},
-        {"toolUse":{"toolUseId":"b","name":"check","input":{"job":2}}},
+        {"toolUse":{"type":"tool_use","toolUseId":"b","name":"check","input":{"job":2}}},
         future
     ]));
     body["stopReason"] = json!("tool_use");
