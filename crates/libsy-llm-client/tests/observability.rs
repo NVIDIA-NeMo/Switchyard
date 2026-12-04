@@ -999,6 +999,7 @@ async fn successful_run_records_metrics_spans_and_outcome_metadata() -> switchya
         reasoning_tokens: Some(2),
         cache: Usage::cache_details(Some(3), Some(4)),
         provider_cost: None,
+        cost_details: None,
     };
     usage
         .cache
