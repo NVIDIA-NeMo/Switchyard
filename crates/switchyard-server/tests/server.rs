@@ -169,6 +169,17 @@ async fn upstream_chat(
         )
             .into_response();
     }
+    if prompt == "response-limit-error-privacy" {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [("retry-after", "0")],
+            Json(json!({"error": {
+                "diagnostic": "private diagnostic".repeat(5_000),
+                "message": "provider selected message"
+            }})),
+        )
+            .into_response();
+    }
 
     let model = body["model"].as_str().unwrap_or("unknown").to_string();
     if model == "model/rate-limited" {
@@ -6043,6 +6054,29 @@ async fn upstream_response_limits_cover_buffered_and_streaming_calls() -> TestRe
     let body = response.text()?;
     assert!(body.contains("upstream response exceeded the configured limit of 256 bytes"));
     assert!(!body.contains("data: [DONE]"));
+
+    let response = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": ROUTE_MODEL,
+            "messages": [{"role": "user", "content": "response-limit-error-privacy"}]
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response.headers.get("retry-after"),
+        Some(&HeaderValue::from_static("0"))
+    );
+    let body = response.json()?;
+    assert_eq!(body["error"]["code"], "upstream_error_body_truncated");
+    assert_eq!(
+        body["error"]["message"],
+        "upstream error body exceeded the diagnostic limit"
+    );
+    assert!(!body.to_string().contains("private diagnostic"));
     Ok(())
 }
 

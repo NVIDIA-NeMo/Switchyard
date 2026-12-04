@@ -101,6 +101,18 @@ pub enum LlmClientError {
         headers: Box<http::HeaderMap>,
     },
 
+    /// The upstream returned an HTTP error whose diagnostic body was truncated.
+    /// Its content cannot be classified reliably for fallback decisions.
+    #[error("upstream returned HTTP {status} with a truncated diagnostic body")]
+    UpstreamHttpTruncated {
+        /// Upstream HTTP status code.
+        status: http::StatusCode,
+        /// Retained, UTF-8-safe prefix of the upstream error body.
+        body: String,
+        /// Upstream response headers from the last attempt.
+        headers: Box<http::HeaderMap>,
+    },
+
     /// The upstream response exceeded its configured in-memory size limit.
     #[error("upstream response exceeded the configured limit of {limit} bytes")]
     UpstreamResponseTooLarge {

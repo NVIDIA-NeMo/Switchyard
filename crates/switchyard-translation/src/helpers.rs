@@ -115,17 +115,21 @@ where
         futures::pin_mut!(bytes);
         let mut frame = Vec::new();
         let mut line_start = 0;
+        let mut leading_bom = Some(Vec::new());
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk?;
             let mut offset = 0;
             while offset < chunk.len() {
                 let Some(relative_newline) = chunk[offset..].iter().position(|byte| *byte == b'\n') else {
-                    append_sse_bytes(&mut frame, &chunk[offset..], limit, line_start)?;
+                    append_sse_bytes(&mut frame, &chunk[offset..], limit, line_start, &mut leading_bom)?;
                     yield chunk[offset..].to_vec();
                     break;
                 };
                 let newline = offset + relative_newline;
-                append_sse_bytes(&mut frame, &chunk[offset..newline], limit, line_start)?;
+                append_sse_bytes(&mut frame, &chunk[offset..newline], limit, line_start, &mut leading_bom)?;
+                if let Some(prefix) = leading_bom.take() {
+                    append_counted_sse_bytes(&mut frame, &prefix, limit, line_start)?;
+                }
                 let line = std::str::from_utf8(&frame[line_start..]).map_err(|source| {
                     LlmClientError::InvalidResponse { source: Box::new(source) }
                 })?;
@@ -133,19 +137,49 @@ where
                     frame.clear();
                     line_start = 0;
                 } else {
-                    append_sse_bytes(&mut frame, b"\n", limit, line_start)?;
+                    append_sse_bytes(&mut frame, b"\n", limit, line_start, &mut leading_bom)?;
                     line_start = frame.len();
                 }
                 yield chunk[offset..=newline].to_vec();
                 offset = newline + 1;
             }
         }
+        if let Some(prefix) = leading_bom.take() {
+            append_counted_sse_bytes(&mut frame, &prefix, limit, line_start)?;
+        }
     }
+}
+
+// The first BOM is stream framing. The translation engine receives the original
+// bytes, but the size check does not charge them to the first event.
+fn append_sse_bytes(
+    frame: &mut Vec<u8>,
+    bytes: &[u8],
+    limit: usize,
+    line_start: usize,
+    leading_bom: &mut Option<Vec<u8>>,
+) -> std::result::Result<(), LlmClientError> {
+    let mut bytes = bytes;
+    if let Some(prefix) = leading_bom {
+        let take = (3 - prefix.len()).min(bytes.len());
+        prefix.extend_from_slice(&bytes[..take]);
+        bytes = &bytes[take..];
+        if b"\xef\xbb\xbf".starts_with(prefix.as_slice()) {
+            if prefix.len() < 3 {
+                return Ok(());
+            }
+            *leading_bom = None;
+        } else {
+            let prefix = leading_bom.take().expect("BOM prefix exists");
+            append_counted_sse_bytes(frame, &prefix, limit, line_start)?;
+        }
+    }
+    append_counted_sse_bytes(frame, bytes, limit, line_start)
 }
 
 // A CR at the start of a new line may be the blank CRLF separator. It is
 // discarded at the newline, so do not charge it against the event limit.
-fn append_sse_bytes(
+fn append_counted_sse_bytes(
     frame: &mut Vec<u8>,
     bytes: &[u8],
     limit: usize,
@@ -606,6 +640,26 @@ mod tests {
 
         let events = decode_all_with_limit(bytes, WireFormat::OpenAiChat, limit)?;
         assert_eq!(text_of(&events), "exact");
+        Ok(())
+    }
+
+    #[test]
+    fn limited_stream_does_not_charge_a_split_leading_bom() -> Result<(), BoxError> {
+        let payload = json!({"choices": [{"delta": {"content": "exact"}}]});
+        let event = format!("data: {payload}\n");
+        let limit = event.len();
+        for sse in [
+            format!("\u{feff}{event}\ndata: [DONE]\n\n"),
+            format!("\u{feff}\n{event}\ndata: [DONE]\n\n"),
+        ] {
+            let bytes = stream::iter(
+                sse.into_bytes()
+                    .into_iter()
+                    .map(|byte| Ok::<Vec<u8>, LlmClientError>(vec![byte])),
+            );
+            let events = decode_all_with_limit(bytes, WireFormat::OpenAiChat, limit)?;
+            assert_eq!(text_of(&events), "exact");
+        }
         Ok(())
     }
 

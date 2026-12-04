@@ -125,7 +125,10 @@ has started, the server ends the stream with an inline error under the
 already-committed status. Non-success responses keep at most 64 KiB of body
 text and include a truncation marker when the upstream sent more. For SSE,
 the limit counts data and field-line bytes, including CRLF line endings, but
-not the LF or CRLF blank line that separates events.
+not the LF or CRLF blank line that separates events. A leading UTF-8 BOM is
+also excluded. The HTTP server returns a fixed message for a truncated upstream
+error body, rather than exposing its incomplete JSON prefix. Routes that do not
+permit policy fallback stop on such an error because its policy code is unknown.
 
 The Rust runner collects streams used during routing before the algorithm
 continues, preserving provider events for replay. After the configured retries,

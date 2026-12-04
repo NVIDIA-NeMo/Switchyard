@@ -54,7 +54,10 @@ pub(crate) fn safe_error_summary(error: &LibsyError) -> String {
 /// for the same reason.
 pub(crate) fn safe_client_error(error: &LlmClientError) -> String {
     match error {
-        LlmClientError::UpstreamHttp { status, .. } => format!("upstream HTTP {status}"),
+        LlmClientError::UpstreamHttp { status, .. }
+        | LlmClientError::UpstreamHttpTruncated { status, .. } => {
+            format!("upstream HTTP {status}")
+        }
         LlmClientError::UpstreamResponseTooLarge { .. } => {
             "upstream response exceeded its size limit".to_string()
         }

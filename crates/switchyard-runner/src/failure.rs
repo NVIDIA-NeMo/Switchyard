@@ -142,7 +142,8 @@ fn client_error_summary(
         _ => None,
     });
     let (kind, upstream_status) = match error {
-        LlmClientError::UpstreamHttp { status, .. } => {
+        LlmClientError::UpstreamHttp { status, .. }
+        | LlmClientError::UpstreamHttpTruncated { status, .. } => {
             (RouteErrorKind::UpstreamHttp, Some(status.as_u16()))
         }
         LlmClientError::UpstreamResponseTooLarge { .. } => {

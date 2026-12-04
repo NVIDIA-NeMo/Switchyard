@@ -313,12 +313,10 @@ impl TranslatingLlmClient {
             .map_err(convert_reqwest_error)?
             .error_for_status()
             .map_err(convert_reqwest_error)?;
-        response
-            .json()
-            .await
-            .map_err(|source| LlmClientError::InvalidResponse {
-                source: Box::new(source),
-            })
+        let body = read_response_body(response, backend.max_response_bytes()).await?;
+        serde_json::from_slice(&body).map_err(|source| LlmClientError::InvalidResponse {
+            source: Box::new(source),
+        })
     }
 
     /// Calls a model-bearing auxiliary provider operation.
@@ -487,7 +485,9 @@ impl TranslatingLlmClient {
             && let Err(error) = &result
             && is_transient_failure(error)
             && !((backend.is_forwarding_auth() || !self.is_rate_limit_cooldown_enabled)
-                && matches!(error, LlmClientError::UpstreamHttp { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS))
+                && matches!(error, LlmClientError::UpstreamHttp { status, .. }
+                    | LlmClientError::UpstreamHttpTruncated { status, .. }
+                    if *status == StatusCode::TOO_MANY_REQUESTS))
         {
             let deadline = duration_millis(self.cooldown_epoch.elapsed().saturating_add(cooldown));
             until.fetch_max(deadline, Ordering::Relaxed);
@@ -731,19 +731,24 @@ impl TranslatingLlmClient {
             ));
         }
         metrics::record_upstream_attempt(Some(status.as_u16()));
-        let error =
-            if status == reqwest::StatusCode::BAD_REQUEST && backend.is_context_overflow(&body) {
-                LlmClientError::ContextWindowExceeded {
-                    model: target_name.clone(),
-                    message: body,
-                }
-            } else {
-                LlmClientError::UpstreamHttp {
-                    status,
-                    body,
-                    headers,
-                }
-            };
+        let error = if truncated {
+            LlmClientError::UpstreamHttpTruncated {
+                status,
+                body,
+                headers,
+            }
+        } else if status == reqwest::StatusCode::BAD_REQUEST && backend.is_context_overflow(&body) {
+            LlmClientError::ContextWindowExceeded {
+                model: target_name.clone(),
+                message: body,
+            }
+        } else {
+            LlmClientError::UpstreamHttp {
+                status,
+                body,
+                headers,
+            }
+        };
         Err(AttemptFailure {
             error,
             status: Some(status),
@@ -939,7 +944,8 @@ fn is_transient_failure(error: &LlmClientError) -> bool {
     }
     match error {
         LlmClientError::Transport { .. } | LlmClientError::Timeout { .. } => true,
-        LlmClientError::UpstreamHttp { status, .. } => {
+        LlmClientError::UpstreamHttp { status, .. }
+        | LlmClientError::UpstreamHttpTruncated { status, .. } => {
             metrics::is_retryable_http_status(status.as_u16())
         }
         _ => false,
@@ -1928,6 +1934,42 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn model_properties_obeys_response_limit()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let properties = json!({"default_generation_settings": {"n_ctx": 65_536}});
+        let body_len = serde_json::to_vec(&properties)?.len();
+        for (limit, oversized) in [(body_len, false), (body_len - 1, true)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/props"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(properties.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = TranslatingLlmClient::new(&chat_map_with_limit(
+                &format!("{}/v1", server.uri()),
+                limit,
+            ))?;
+            let result = client
+                .get_model_properties(
+                    &ModelId::from("gpt"),
+                    WireFormat::OpenAiChat,
+                    Duration::from_secs(1),
+                )
+                .await;
+            if oversized {
+                assert!(matches!(
+                    result,
+                    Err(LlmClientError::UpstreamResponseTooLarge { limit: actual }) if actual == limit
+                ));
+            } else {
+                assert_eq!(result?, properties);
+            }
+        }
+        Ok(())
+    }
+
     fn chat_map_with_retries(base_url: &str, max_retries: u32) -> Vec<ModelConfig> {
         vec![ModelConfig::new(
             "gpt",
@@ -2357,8 +2399,8 @@ mod tests {
         else {
             panic!("upstream HTTP error expected");
         };
-        let LlmClientError::UpstreamHttp { body, .. } = error else {
-            panic!("expected an upstream HTTP error");
+        let LlmClientError::UpstreamHttpTruncated { body, .. } = error else {
+            panic!("expected a truncated upstream HTTP error");
         };
         assert_eq!(
             body,
@@ -2418,7 +2460,7 @@ mod tests {
             http::HeaderValue::from_static("super-secret-credential"),
         );
 
-        let Err(LlmClientError::UpstreamHttp { body, .. }) = client
+        let Err(LlmClientError::UpstreamHttpTruncated { body, .. }) = client
             .call_rewrite_model(request_with_headers("gpt", headers), None)
             .await
         else {
