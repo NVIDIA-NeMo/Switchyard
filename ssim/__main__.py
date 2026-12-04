@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +20,11 @@ from .oracle import ORACLES
 
 def print_tune_summary(report: dict[str, Any]) -> None:
     """Show the selected cutoff and its results on each split."""
+    selection_split = "validation" if "prompt" in report else "train"
     statuses = {
         "selected": "Targets met on both splits",
-        "heldout_target_miss": "Held-out target missed; keeping the train cutoff",
-        "infeasible": "No cutoff met the train targets",
+        "heldout_target_miss": f"Held-out target missed; keeping the {selection_split} cutoff",
+        "infeasible": f"No cutoff met the {selection_split} targets",
         "incomplete": "Incomplete evaluation",
     }
     print(f"\nResult: {statuses[report['status']]}")
@@ -33,12 +35,18 @@ def print_tune_summary(report: dict[str, Any]) -> None:
     for metric, bounds in objectives.get("constraints", {}).items():
         bound, value = next(iter(bounds.items()))
         print(f"Target: {labels[metric]} {'>=' if bound == 'min' else '<='} {value:g}")
+    prompt = report.get("prompt", {})
+    if "selected_validation_bce" in prompt:
+        print(
+            f"Validation BCE: {prompt['original_validation_bce']:.4f} -> "
+            f"{prompt['selected_validation_bce']:.4f}"
+        )
     selected = report["selected_cutoff"]
     if selected is not None:
-        print(f"Cutoff: {report['original_cutoff']} -> {selected} (selected on train)")
+        print(f"Cutoff: {report['original_cutoff']} -> {selected} (selected on {selection_split})")
         print("\nOriginal -> selected:")
         print(f"{'Split':<12} {'Tasks':>5}  {'Mean reward':>18}  {'Cost/task (USD)':>22}  Targets")
-        for key, label in (("train", "Train"), ("heldout", "Held-out")):
+        for key, label in ((selection_split, selection_split.title()), ("heldout", "Held-out")):
             if key not in report:
                 continue
             before, after = (report[key][name] for name in ("original", "selected"))
@@ -54,7 +62,9 @@ def print_tune_summary(report: dict[str, Any]) -> None:
             print(f"{label:<12} {after['counts']['tasks']:>5}  {reward:>18}  {cost:>22}  {target}")
     if report["errors"]:
         print(f"Errors: {len(report['errors'])}. First error: {report['errors'][0]['error']}")
-    print("\nCosts exclude judge calls. Routing TOML unchanged.")
+    for name, path in report.get("artifacts", {}).items():
+        print(f"{name.title()}: {path}")
+    print("\nCosts exclude judge and reflection calls. Routing TOML unchanged.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -77,7 +87,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     tuning.add_argument("--seed", type=int, default=0, help="seed for the 80/20 task split")
     tuning.add_argument("--json", action="store_true", help="print the full JSON report")
+    tuning.add_argument(
+        "--optimize-prompt", action="store_true", help="optimize instructions before the cutoff"
+    )
+    tuning.add_argument(
+        "--reflection-model", help="GEPA/LiteLLM model used to rewrite instructions"
+    )
+    tuning.add_argument(
+        "--max-metric-calls",
+        type=int,
+        default=1000,
+        help="prompt evaluation budget; excludes final calibration and held-out calls",
+    )
+    tuning.add_argument(
+        "--output-dir", type=Path, help="new directory for prompt.txt and result.json"
+    )
     args = parser.parse_args(argv)
+    if args.command == "tune":
+        if args.optimize_prompt and (not args.reflection_model or not args.output_dir):
+            parser.error("--optimize-prompt requires --reflection-model and --output-dir")
+        if not args.optimize_prompt and (
+            args.reflection_model or args.output_dir or args.max_metric_calls != 1000
+        ):
+            parser.error("prompt options require --optimize-prompt")
     try:
         baselines = {}
         for value in args.baselines:
@@ -119,14 +151,44 @@ def main(argv: list[str] | None = None) -> int:
                     if error.name != "tomli":
                         raise
                     raise ValueError("install Python 3.10 TOML support with: uv sync") from None
-                report = tune(
+                workflow: Callable[..., dict[str, Any]] = tune
+                options: dict[str, Any] = {"progress": progress}
+                if args.optimize_prompt:
+                    try:
+                        import litellm  # noqa: F401 - Validate optional dependencies before model calls.
+
+                        from .prompt import tune_prompt
+                    except ModuleNotFoundError:
+                        raise ValueError(
+                            "install prompt tuning dependencies with: uv sync --group ssim-prompt"
+                        ) from None
+                    workflow = tune_prompt
+
+                    def prompt_progress(phase: str, completed: int, total: int) -> None:
+                        if not sys.stderr.isatty() and completed < total:
+                            return
+                        filled = 20 * completed // total
+                        print(
+                            f"\r{phase} [{'#' * filled}{'-' * (20 - filled)}] {completed}/{total}",
+                            end="" if sys.stderr.isatty() else "\n",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+                    options = {
+                        "reflection_model": args.reflection_model,
+                        "output_dir": args.output_dir,
+                        "max_metric_calls": args.max_metric_calls,
+                        "progress": prompt_progress,
+                    }
+                report = workflow(
                     tasks,
                     args.routing_toml,
                     objectives=json.loads(args.objectives),
                     route=args.route,
                     timeout=args.timeout,
                     seed=args.seed,
-                    progress=progress,
+                    **options,
                 )
                 success = report["status"] == "selected"
         finally:
