@@ -880,7 +880,9 @@ if [[ "\${SERVER_ENABLED}" == "1" ]]; then
     echo "  network: \${SWITCHYARD_DOCKER_NETWORK}"
     echo "  command: switchyard-server \${SERVER_DOCKER_CMD[*]}"
     if [[ "\${SWITCHYARD_DOCKER_BUILD}" != "0" ]]; then
-        docker build -f "\${SWITCHYARD_DOCKERFILE}" -t "\${SWITCHYARD_DOCKER_IMAGE}" .
+        docker build -f "\${SWITCHYARD_DOCKERFILE}" \\
+            --build-arg "SWITCHYARD_GIT_SHA=\$(git -C "\${REPO_ROOT}" rev-parse HEAD)" \\
+            -t "\${SWITCHYARD_DOCKER_IMAGE}" .
     fi
     if ! docker network inspect "\${SWITCHYARD_DOCKER_NETWORK}" >/dev/null 2>&1; then
         docker network create "\${SWITCHYARD_DOCKER_NETWORK}"
