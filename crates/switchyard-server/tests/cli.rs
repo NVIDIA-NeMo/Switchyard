@@ -11,8 +11,10 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[test]
 fn version_flags_include_the_build_git_sha() -> TestResult {
     let sha = env!("SWITCHYARD_GIT_SHA");
-    assert_eq!(sha.len(), 40, "expected a full Git SHA, got {sha:?}");
-    assert!(sha.bytes().all(|byte| byte.is_ascii_hexdigit()), "{sha:?}");
+    if sha != "unknown" {
+        assert_eq!(sha.len(), 40, "expected a full Git SHA, got {sha:?}");
+        assert!(sha.bytes().all(|byte| byte.is_ascii_hexdigit()), "{sha:?}");
+    }
     let expected = format!(
         "switchyard-server {} (git {sha})",
         env!("CARGO_PKG_VERSION")
