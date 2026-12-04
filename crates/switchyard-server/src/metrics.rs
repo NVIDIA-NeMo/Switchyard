@@ -11,8 +11,6 @@ use opentelemetry_sdk::metrics::{Aggregation, Instrument, SdkMeterProvider, Stre
 use prometheus::{Encoder, Registry, TextEncoder};
 use switchyard_llm_client::metrics::{http_outcome_label, http_status_code_label};
 
-pub(crate) use switchyard_llm_client::metrics::record_translation_diagnostics;
-
 /// Records when the first downstream SSE event is ready under the configured target ID.
 pub(crate) fn record_first_stream_event_latency(model: &str, latency: Duration) {
     global::meter("switchyard")

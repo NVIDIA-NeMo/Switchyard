@@ -633,7 +633,7 @@ impl TranslatingLlmClient {
         target_name: &ModelId,
         streaming: bool,
     ) -> std::result::Result<EncodedResponse, AttemptFailure> {
-        let mut timing = AttemptTiming::new(model, backend.wire_format(), metadata);
+        let mut timing = AttemptTiming::new(target_name, backend.wire_format(), metadata);
         let result = self
             .send_once_inner(url, backend, body, metadata, streaming, &mut timing)
             .await;
@@ -695,8 +695,7 @@ impl TranslatingLlmClient {
             if streaming {
                 let upstream_headers = response.headers().clone();
                 timing.waiting_for_first_event();
-                let chunks =
-                    match prepare_response_stream(response, backend, target_name, timing).await {
+                let chunks = match prepare_response_stream(response, backend, model, timing).await {
                     Ok(chunks) => chunks,
                     Err(error) => {
                         metrics::record_upstream_attempt(None);
@@ -753,7 +752,7 @@ impl TranslatingLlmClient {
         let error =
             if status == reqwest::StatusCode::BAD_REQUEST && backend.is_context_overflow(&body) {
                 LlmClientError::ContextWindowExceeded {
-                    model: target_name.clone(),
+                    model: model.clone(),
                     message: body,
                 }
             } else {
