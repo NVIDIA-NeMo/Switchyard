@@ -131,6 +131,10 @@ jobs:
         run: cargo test --workspace --locked
       - name: cargo test (prefill-router)
         run: cargo test -p switchyard-runner --features prefill-router --locked
+      - name: cargo clippy (media)
+        run: cargo clippy --workspace --all-targets --features switchyard-py/media --locked -- -D warnings
+      - name: cargo test (media)
+        run: cargo test --workspace --features switchyard-py/media --locked
 
   go:
     name: Go bindings
@@ -300,3 +304,8 @@ jobs:
       - name: Verify all jobs succeeded
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.full_ci == 'false'
+      - name: Check documentation links
+        if: needs.changes.outputs.full_ci == 'false'
+        run: pipx run --spec 'pytest>=9,<10' pytest -q tests/test_mkdocs_repository_links.py

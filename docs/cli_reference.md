@@ -16,6 +16,7 @@ switchyard-server --config <deployment.toml> [options]
 | `--config PATH` | Required | TOML file defining LLM clients, targets, and algorithm routes. |
 | `--host HOST` | `127.0.0.1` | Address on which the server listens. Use `0.0.0.0` for remote clients. |
 | `-p, --port PORT` | `4000` | Port on which the server listens. |
+| `--max-request-body-bytes BYTES` | `33554432` (32 MiB) | Maximum buffered JSON request size, including inline base64 media; must be positive. |
 | `--backlog BACKLOG` | `65535` | TCP listen backlog configured before accepting traffic. |
 | `--shutdown-timeout SHUTDOWN_TIMEOUT` | `30s` | Maximum time active requests may drain during shutdown. |
 | `--dry-run` | Off | Validate the deployment without binding a socket. |

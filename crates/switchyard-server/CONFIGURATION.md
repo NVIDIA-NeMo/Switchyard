@@ -1,5 +1,11 @@
 # Extending Server Configuration
 
+## Set the request body limit
+
+The server accepts JSON request bodies up to 32 MiB by default. Raise this with
+`--max-request-body-bytes`; see the [CLI reference](../../docs/cli_reference.md).
+Rust embedders can call `ServerState::with_max_request_body_bytes`.
+
 ## Add an LLM client and target
 
 Define the upstream once under `llm_clients`, then reference it from targets.

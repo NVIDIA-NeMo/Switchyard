@@ -1608,6 +1608,64 @@ async fn accepts_requests_larger_than_the_axum_default_body_limit() -> TestResul
     Ok(())
 }
 
+#[tokio::test]
+async fn request_body_limit_is_configurable_and_local_to_each_server() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/a"])])?;
+    assert!(state.clone().with_max_request_body_bytes(0).is_err());
+    let body = serde_json::to_vec(&json!({
+        "model": ROUTE_MODEL, "messages": [{"role":"user", "content":"hello"}]
+    }))?;
+    for router in [build_llm_router, build_switchyard_router] {
+        for (limit, expected) in [
+            (body.len() - 1, StatusCode::PAYLOAD_TOO_LARGE),
+            (body.len(), StatusCode::OK),
+        ] {
+            let app = router(state.clone().with_max_request_body_bytes(limit)?);
+            let response = send_raw_json(
+                &app,
+                "/v1/chat/completions",
+                body.clone(),
+                Some("application/json"),
+            )
+            .await?;
+            assert_eq!(response.status, expected);
+        }
+    }
+    // Padding crosses the ingress limit without making the mock provider handle large media.
+    let mut large_body = body;
+    large_body.resize(DEFAULT_MAX_REQUEST_BODY_BYTES + 1, b' ');
+    let raised = build_switchyard_router(
+        state
+            .clone()
+            .with_max_request_body_bytes(128 * 1024 * 1024)?,
+    );
+    assert_eq!(
+        send_raw_json(
+            &raised,
+            "/v1/chat/completions",
+            large_body.clone(),
+            Some("application/json")
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+    let default = build_switchyard_router(state);
+    assert_eq!(
+        send_raw_json(
+            &default,
+            "/v1/chat/completions",
+            large_body,
+            Some("application/json")
+        )
+        .await?
+        .status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    Ok(())
+}
+
 fn load_test_config(toml: &str) -> TestResult<ServerState> {
     let mut config = tempfile::Builder::new()
         .prefix("switchyard-server-config-")
@@ -2652,7 +2710,7 @@ capable_hold_turns = 0
 recent_turn_window = 3
 context_window = 131072
 tool_calling = true
-reasoning = true
+reasoning_levels = ["low", "medium", "high"]
 "#,
         upstream.base_url.trim_end_matches("/v1")
     ))?);
@@ -3399,6 +3457,118 @@ selector = "/decision/target"
             ["target"]["enum"],
         json!(["fast", "balanced", "reasoning", "premium"])
     );
+    Ok(())
+}
+
+/// Both judge modes limit their own images while forwarding the complete answer request.
+#[tokio::test]
+async fn classifier_image_limits_preserve_answer_images() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let images = json!([
+        {"type": "text", "text": "Compare these images."},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,b2xk", "detail": "low"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,bmV3", "detail": "high"}}
+    ]);
+    // Target media does not depend on the route mode, so one mode covers it.
+    for (custom, target_media) in [(false, false), (true, false), (false, true)] {
+        if target_media && !cfg!(feature = "media") {
+            continue;
+        }
+        for limit in [None, Some(0), Some(1)] {
+            let mode = if custom {
+                r#"mode = "custom"
+models = { judge = ["classifier"], weak = ["weak"], premium = ["premium"], any = ["weak", "premium"] }
+default_target = "weak"
+response_schema = '{"type":"object","properties":{"decision":{"type":"object","properties":{"target":{"type":"string","enum":["weak","premium"]}},"required":["target"],"additionalProperties":false}},"required":["decision"],"additionalProperties":false}'
+policy = { type = "target_selector", selector = "/decision/target" }"#
+            } else {
+                "mode = \"capability\"\nclassifier_target = \"classifier\"\nstrong_target = \"premium\"\nweak_target = \"weak\"\nbase_threshold = 0.5"
+            };
+            let limit_field = if target_media {
+                "max_images"
+            } else {
+                "judge_max_images"
+            };
+            let setting = limit
+                .map(|n| format!("{limit_field} = {n}"))
+                .unwrap_or_default();
+            let (route_limit, target_limit) = if target_media {
+                (String::new(), format!(", media = {{ {setting} }}"))
+            } else {
+                (setting, String::new())
+            };
+            let state = load_test_config(&format!(
+                r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{}"
+[targets]
+classifier = {{ id = "model/classifier", llm_client = "upstream"{target_limit} }}
+weak = {{ id = "model/weak", llm_client = "upstream" }}
+premium = {{ id = "model/premium", llm_client = "upstream" }}
+[routes.vision]
+id = "vision"
+type = "llm_classifier"
+prompt = "route to premium"
+{mode}
+{route_limit}
+"#,
+                upstream.base_url
+            ))?;
+            let app = build_switchyard_router(state);
+            upstream.calls.lock().await.clear();
+            let response = send(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                Some(json!({
+                    "model": "vision", "messages": [{"role": "user", "content": images}]
+                })),
+            )
+            .await?;
+            let calls = upstream.calls.lock().await;
+            if limit == Some(1) && target_media {
+                // The judge target rejects the images, so the judge fails open.
+                assert_eq!(response.status, StatusCode::OK);
+                assert_eq!(calls.len(), 1);
+                assert_ne!(calls[0]["model"], "model/classifier");
+                assert_eq!(calls[0]["messages"][0]["content"], images);
+                continue;
+            }
+            if limit == Some(1) {
+                assert_eq!(response.status, StatusCode::BAD_REQUEST);
+                assert!(
+                    response.json()?["error"]["message"]
+                        .to_string()
+                        .contains(limit_field)
+                );
+                assert!(calls.is_empty());
+                continue;
+            }
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["model"], "model/classifier");
+            let judge = &calls[0]["messages"][1]["content"];
+            if limit == Some(0) {
+                let omitted = "[image omitted]";
+                if target_media {
+                    assert_eq!(
+                        judge,
+                        &json!([images[0], {"type":"text","text":omitted}, {"type":"text","text":omitted}])
+                    );
+                } else {
+                    assert_eq!(
+                        judge,
+                        &format!("Compare these images.\n{omitted}\n{omitted}")
+                    );
+                }
+            } else {
+                assert_eq!(judge, &images);
+            }
+            assert_eq!(calls[1]["messages"][0]["content"], images);
+        }
+    }
     Ok(())
 }
 
@@ -4407,8 +4577,7 @@ async fn json_extractor_statuses_keep_api_specific_error_envelopes() -> TestResu
 }
 
 #[tokio::test]
-async fn models_endpoint_reports_declared_route_capabilities_and_null_when_undeclared() -> TestResult
-{
+async fn models_endpoint_reports_declared_and_default_route_capabilities() -> TestResult {
     const CONFIG: &str = r#"
 schema_version = 1
 
@@ -4457,11 +4626,13 @@ target = "shared"
     assert_eq!(entries["restricted"]["context_length"], json!(262_000));
     assert_eq!(capabilities("restricted")["tool_calling"], json!(false));
     assert_eq!(entries["undeclared"]["context_length"], json!(null));
-    assert_eq!(capabilities("undeclared")["tool_calling"], json!(null));
+    // tool_calling defaults to true, it's rare to not have it
+    assert_eq!(capabilities("undeclared")["tool_calling"], json!(true));
 
     assert_eq!(capabilities("declared")["vision"], json!(true));
     assert_eq!(capabilities("restricted")["vision"], json!(false));
-    assert_eq!(capabilities("undeclared")["vision"], json!(null));
+    // vision is false when undeclared
+    assert_eq!(capabilities("undeclared")["vision"], json!(false));
     assert_eq!(body["models"], json!([]));
 
     Ok(())
@@ -4478,8 +4649,8 @@ base_url = "{base_url}"
 [targets]
 shared = {{ id = "model/efficient", llm_client = "upstream" }}
 [routes]
-restricted = {{ id = "restricted", type = "passthrough", target = "shared", vision = false, reasoning = false, tool_calling = false }}
-enabled = {{ id = "enabled", type = "passthrough", target = "shared", vision = true, reasoning = true, tool_calling = true }}
+restricted = {{ id = "restricted", type = "passthrough", target = "shared", vision = false, reasoning_levels = [], tool_calling = false }}
+enabled = {{ id = "enabled", type = "passthrough", target = "shared", vision = true, reasoning_levels = ["low", "medium", "high"], tool_calling = true }}
 undeclared = {{ id = "undeclared", type = "passthrough", target = "shared" }}
 "#,
     ))?))
@@ -4567,11 +4738,15 @@ async fn disabled_route_capabilities_reject_requests_before_calling_upstream() -
         } else {
             assert_eq!(error["error"]["code"], "unsupported_capability");
         }
+        let declaration = match capability {
+            "reasoning" => "reasoning_levels = []".to_string(),
+            capability => format!("{capability} = false"),
+        };
         assert!(
             error["error"]["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains(&format!("{capability} = false"))
+                .contains(&declaration)
         );
     }
     assert!(upstream.calls.lock().await.is_empty());
@@ -4638,6 +4813,119 @@ async fn disabled_route_capabilities_reject_requests_before_calling_upstream() -
                 .any(|message| message["content"][0]["type"] == "image_url")
         }));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reasoning_levels_are_advertised_and_validated() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = capability_app(&upstream.base_url, "openai_chat")?;
+
+    let models = send(&app, "GET", "/v1/models", None).await?.json()?;
+    let entry = |id: &str| -> &Value {
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        entry("enabled")["supported_reasoning_efforts"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(
+        entry("restricted")["supported_reasoning_efforts"],
+        json!([])
+    );
+    assert_eq!(
+        entry("undeclared")["supported_reasoning_efforts"],
+        json!(null)
+    );
+
+    // An effort outside the declared levels returns HTTP 400.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello",
+            "reasoning": {"effort": "max"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let error = response.json()?;
+    assert_eq!(
+        error["error"]["message"],
+        "reasoning effort must be one of: low, medium, high"
+    );
+
+    // An effort on a route with an empty list returns the `unsupported_capability` error code.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "restricted",
+            "input": "hello",
+            "reasoning": {"effort": "high"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let error = response.json()?;
+    assert_eq!(error["error"]["code"], "unsupported_capability");
+    assert_eq!(
+        error["error"]["message"],
+        "route restricted declares reasoning_levels = []; remove the unsupported input or select another route"
+    );
+    assert!(upstream.calls.lock().await.is_empty());
+
+    // A declared effort, an omitted effort, and any effort on an undeclared route are forwarded.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello",
+            "reasoning": {"effort": "medium"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello"
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "undeclared",
+            "input": "hello",
+            "reasoning": {"effort": "xhigh"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let calls = upstream.calls.lock().await;
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["reasoning_effort"], "medium");
+    assert!(calls[1].get("reasoning_effort").is_none());
+    assert_eq!(calls[2]["reasoning_effort"], "xhigh");
     Ok(())
 }
 

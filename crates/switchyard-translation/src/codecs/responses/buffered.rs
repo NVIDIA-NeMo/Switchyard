@@ -14,10 +14,10 @@ use crate::codecs::common::{
     is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
     scale_temperature, text_from_blocks,
 };
-use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
-use crate::codecs::openai_media::{
-    ImagePayload, file_payload, file_source_text, image_payload, image_source_text,
+use crate::codecs::media::{
+    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
 };
+use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
@@ -637,7 +637,7 @@ fn decode_responses_input(
                         pending_tool_calls.push(ToolCall {
                             id,
                             name,
-                            arguments: item.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                            arguments: decode_tool_arguments(item),
                         });
                     }
                     kind @ (Some("function_call_output") | Some("custom_tool_call_output")) => {
@@ -957,6 +957,9 @@ fn decode_responses_content(value: &Value) -> Vec<ContentBlock> {
                             out.push(ContentBlock::Image { source });
                         }
                     }
+                    Some("input_video" | "video_url") => out.push(ContentBlock::Video {
+                        source: crate::codecs::media::decode_video_source(block),
+                    }),
                     Some("input_audio") => out.push(ContentBlock::Audio {
                         source: MediaSource::Raw(Value::Object(block.clone())),
                     }),
@@ -1610,7 +1613,7 @@ fn encode_responses_content(
                 }
             },
             ContentBlock::Audio { source } => {
-                blocks.push(crate::codecs::openai_media::audio_part(source)?);
+                blocks.push(crate::codecs::media::audio_part(source)?);
             }
             ContentBlock::Video { source } => blocks.push(match source {
                 MediaSource::Raw(raw) => json!({"type": "input_text", "text": json_string(raw)}),
@@ -1683,12 +1686,11 @@ fn responses_image_part(source: &ImageSource) -> Option<Value> {
         return Some(raw.clone());
     }
     let ImagePayload { url, detail } = image_payload(source)?;
-    let mut part = json!({"type": "input_image"});
-    part["image_url"] = Value::String(url);
-    if let Some(detail) = detail {
-        part["detail"] = Value::String(detail);
-    }
-    Some(part)
+    Some(image_part(
+        WireFormat::OpenAiResponses,
+        &url,
+        detail.as_deref(),
+    ))
 }
 
 fn responses_file_part(source: &FileSource) -> Option<Value> {
@@ -1836,15 +1838,7 @@ fn decode_responses_output_item(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                arguments: item
-                    .get("arguments")
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .and_then(|text| serde_json::from_str(text).ok())
-                            .unwrap_or_else(|| value.clone())
-                    })
-                    .unwrap_or_else(|| json!({})),
+                arguments: decode_tool_arguments(item),
             })],
             stop_reason: Some(StopReason::ToolUse),
         })),
@@ -2082,6 +2076,17 @@ fn encode_responses_reasoning_output(
         item["encrypted_content"] = Value::String(encrypted.to_string());
     }
     item
+}
+
+fn decode_tool_arguments(item: &Map<String, Value>) -> Value {
+    item.get("arguments")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| value.clone())
+        })
+        .unwrap_or_else(|| json!({}))
 }
 
 // Serializes JSON with Python-like spacing to match legacy converter behavior.

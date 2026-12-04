@@ -33,7 +33,7 @@ use crate::core::state::State;
 
 /// Upper bound on retained assignments, keeping the process-local map from growing
 /// without limit; the oldest entry is evicted once the bound is reached.
-const MAX_ASSIGNMENTS: usize = 4096;
+pub(crate) const MAX_ASSIGNMENTS: usize = 4096;
 
 /// How often the classifier re-decides a session's target.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -179,6 +179,17 @@ impl AffinityRouter {
         self
     }
 
+    /// Drops the assignments retained for `session`, including its sub-agents'.
+    pub(crate) fn release_session(&self, session: &str) {
+        self.assignments
+            .lock()
+            .retain(|identity, _| match identity {
+                RoutingIdentity::Session(id) | RoutingIdentity::Subagent { session: id, .. } => {
+                    id != session
+                }
+            });
+    }
+
     /// Whether a decision for `model` should be retained.
     fn should_latch(&self, model: &str) -> bool {
         self.latch_only
@@ -235,7 +246,7 @@ impl Processor for AffinityRouter {
             let mut assignments = self.assignments.lock();
             let writable = self.release_on_user_turn || !assignments.contains_key(&key);
             if self.should_latch(selected_model_id) && writable {
-                evict_if_full(&mut assignments);
+                evict_if_full(&mut assignments, &key);
                 assignments.insert(key, (selected_model_id.clone(), category));
             } else if self.release_on_user_turn && starts_user_turn(request) {
                 // The new turn was decided for a model that is not retained, so the
@@ -324,9 +335,13 @@ impl Classifier for AffinityRouter {
     }
 }
 
-/// Evicts one arbitrary assignment when the map has reached [`MAX_ASSIGNMENTS`].
-pub(crate) fn evict_if_full<V>(retained: &mut HashMap<RoutingIdentity, V>) {
+/// Evicts one arbitrary assignment when a new identity needs room in a full map.
+pub(crate) fn evict_if_full<V>(
+    retained: &mut HashMap<RoutingIdentity, V>,
+    identity: &RoutingIdentity,
+) {
     if retained.len() >= MAX_ASSIGNMENTS
+        && !retained.contains_key(identity)
         && let Some(evicted) = retained.keys().next().cloned()
     {
         retained.remove(&evicted);
@@ -541,6 +556,24 @@ mod tests {
             scores.first().map(|score| score.target.as_str()),
             Some("model-a")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_drops_a_sessions_subagents_but_not_other_sessions() -> Result<(), BoxErr> {
+        let router = AffinityRouter::new();
+        let mut state = State::default();
+        let mut root = request(session("session-1", "root"));
+        let mut child = request(subagent("child-1", "task-1"));
+        let mut other = request(session("session-2", "root"));
+        for request in [&mut root, &mut child, &mut other] {
+            retain(&router, &mut state, request, "model-a").await?;
+        }
+
+        router.release_session("session-1");
+        assert!(scores(&router, &mut state, &mut root).await?.is_empty());
+        assert!(scores(&router, &mut state, &mut child).await?.is_empty());
+        assert_eq!(scores(&router, &mut state, &mut other).await?.len(), 1);
         Ok(())
     }
 
@@ -931,6 +964,50 @@ mod tests {
 
         let len = router.assignments.lock().len();
         assert_eq!(len, MAX_ASSIGNMENTS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn updates_at_capacity_preserve_other_sessions() -> Result<(), BoxErr> {
+        let router = AffinityRouter::new().with_release_on_user_turn();
+        let mut state = State::default();
+        for index in 0..MAX_ASSIGNMENTS {
+            retain(
+                &router,
+                &mut state,
+                &mut request(session(&format!("session-{index}"), "agent-a")),
+                "model-a",
+            )
+            .await?;
+        }
+        let identities: Vec<_> = router.assignments.lock().keys().cloned().collect();
+        let [
+            RoutingIdentity::Session(other),
+            RoutingIdentity::Session(updated),
+            ..,
+        ] = identities.as_slice()
+        else {
+            return Err("expected root session identities".into());
+        };
+        // Update a different entry from the one capacity eviction would remove.
+        retain(
+            &router,
+            &mut state,
+            &mut request(session(updated, "agent-a")),
+            "model-b",
+        )
+        .await?;
+        assert_eq!(router.assignments.lock().len(), MAX_ASSIGNMENTS);
+        for (session_id, expected) in [(other, "model-a"), (updated, "model-b")] {
+            let mut continued = request(session(session_id, "agent-a"));
+            continued
+                .llm_request
+                .messages
+                .push(Message::text(Role::Tool, "ok"));
+            let retained = scores(&router, &mut state, &mut continued).await?;
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].target.as_str(), expected);
+        }
         Ok(())
     }
 

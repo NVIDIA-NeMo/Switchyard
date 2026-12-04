@@ -127,10 +127,8 @@ Both pickers read the same signals; only the default tier differs.
 
 !!! warning "`capable_first` is experimental"
 
-    Every published threshold and routing result comes from `efficient_first`
-    runs. `capable_first` works and the server accepts it, but it has not been
-    benchmarked, so there are no calibrated thresholds for it and no measured
-    accuracy or cost figures to set expectations against. The server logs a
+    The [SWE-Atlas-QnA results](../benchmarks.md#swe-atlas-qna) report accuracy and cost
+    savings for `capable_first`. It has no calibrated threshold. The server logs a
     warning at startup when a route selects it. Use `efficient_first` unless you
     are running your own calibration. See
     [Reachable scores per picker](#reachable-scores-per-picker) for what a
@@ -273,6 +271,7 @@ required columns.
 | `classifier.classify_trigger` | `every_request` | Only the default is accepted. The judge runs on every ambiguous turn. |
 | `classifier.message_hash_fallback` | `false` | Rejected at load. The judge retains no verdict. |
 | `classifier.recent_turn_window` | unset | Trailing messages the judge sees after the opening task. A different unit from the route's `recent_turn_window`, which counts tool results. |
+| `classifier.judge_max_images` | unset | Limits images attached to the latest user instruction message. Unset keeps them; `0` omits them from the judge input; a positive limit rejects excess. Earlier messages, tool screenshots, and the answer request are unchanged. |
 | `classifier.prompt` | packaged | Replaces the judge prompt. |
 | `classifier.response_format_type` | `json_schema` | `json_object` for providers without JSON Schema. |
 | `classifier.max_output_tokens` | `4096` | Token budget for the verdict. |

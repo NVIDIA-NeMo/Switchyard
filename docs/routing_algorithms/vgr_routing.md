@@ -169,6 +169,10 @@ automatic continuations. Retries retain the original call's tag. Without a
 recognized tag, Switchyard uses the message shape to identify a user turn.
 `x-session-id` is also accepted as a session-header alias.
 
+`x-switchyard-session-final: true` marks a conversation's last request. Once it
+is routed, VGR drops that session's state and capable-tier hold, so a later
+request reusing the ID is verified afresh. Other sessions keep their holds.
+
 ## Served-answer reporting
 
 VGR opts into served-answer reporting through `Algorithm::tracks_answers`.

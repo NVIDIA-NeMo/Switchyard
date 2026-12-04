@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+instances:
+  - url: nemo-switchyard.docs.buildwithfern.com/nemo/switchyard
+    custom-domain: docs.nvidia.com/nemo/switchyard
+    multi-source: true
+
+title: NVIDIA NeMo Switchyard
+global-theme: nvidia
+
+logo:
+  href: /nemo/switchyard/home
+  right-text: NeMo Switchyard
+
+navbar-links:
+  - type: github
+    value: https://github.com/NVIDIA-NeMo/Switchyard
+
+versions:
+  - display-name: Latest
+    slug: latest
+    availability: stable
+    path: latest.yml
+  - display-name: Dev
+    slug: dev
+    availability: beta
+    path: dev.yml
