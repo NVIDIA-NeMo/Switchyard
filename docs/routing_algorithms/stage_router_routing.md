@@ -127,10 +127,8 @@ Both pickers read the same signals; only the default tier differs.
 
 !!! warning "`capable_first` is experimental"
 
-    Every published threshold and routing result comes from `efficient_first`
-    runs. `capable_first` works and the server accepts it, but it has not been
-    benchmarked, so there are no calibrated thresholds for it and no measured
-    accuracy or cost figures to set expectations against. The server logs a
+    The [SWE-Atlas-QnA results](../benchmarks.md#swe-atlas-qna) report accuracy and cost
+    savings for `capable_first`. It has no calibrated threshold. The server logs a
     warning at startup when a route selects it. Use `efficient_first` unless you
     are running your own calibration. See
     [Reachable scores per picker](#reachable-scores-per-picker) for what a
@@ -236,6 +234,99 @@ default-efficient, and signal-selected capable decisions. Choose the threshold
 that gives the routing split you want, then validate it on the same sample before
 running the full task set.
 
+## Cache-aware switches
+
+A model can reuse the part of a prompt that it has already processed. It reports
+those tokens as cache reads. The rest is the prefill: the prompt tokens that the
+model has to process again. When Stage moves an agent to the other model, that
+model often holds little of the conversation, so the move makes it process most
+of a long prompt again.
+
+Set `cache_aware = true` on a Stage route to check proposed switches. The
+check runs after Stage picks a model and before the route binds the pick. It
+reads the session's routing history, which records the target that served every
+completed call with the call's agent ID and turn ID.
+The agent's latest call names the current target. The check estimates the cost
+of the next call on that target and on the proposed destination.
+
+```text
+extra_cost = estimated_cost(destination) − estimated_cost(current)
+overhead = extra_cost / estimated_cost(destination)
+```
+
+| Pick | Destination | Result |
+|---|---|---|
+| A hard recovery override or a hold | None | The pick stands. |
+| Moves the agent to another model | The pick | The agent stays when the overhead exceeds `max_switch_cost_overhead`. The check reports `cache_stay`. |
+| Keeps the agent on its current target | None | The pick stands. |
+
+The limit ranges from 0 to 1 and defaults to 0.10. At the limit, Stage follows
+its pick. If staying costs 9¢ and switching costs 10¢, overhead is 10% and
+the switch goes through at the default limit. A cheaper or free destination
+always passes the cost check.
+
+Stage binds its handoff note and its capable hold to the final pick. When the
+check keeps the agent on the efficient model, the escalation note does not reach
+that model and no capable hold starts.
+
+The Switchyard cost API estimates usage for both targets from the session's
+completed calls. Stage compares the two quotes:
+
+1. Prompt tokens. For each target, the check multiplies the incoming prompt's
+   byte count by the median tokens per byte from that target's 32 most recent
+   measured prompts in the session.
+2. Output tokens. The check uses the median of the 32 most recent output
+   counts reported for the target in the session, with at least three samples.
+3. Cache reads and writes. The check estimates each as a token-weighted share
+   of the prompt on the agent's earlier calls of the same kind. For the current
+   model, those are the calls that stayed on it.
+   For the destination, those are the calls that returned to it after another
+   model had served the agent. The check reads the eight most recent of them.
+4. Estimated cost. The cost API prices fresh input, cache reads, observed cache
+   writes, and output at each provider model's rates. The server uses bundled
+   prices or the table supplied with `--pricing-file`.
+
+The pick stands when either candidate lacks a usage estimate or applicable rates. The check
+needs three measured prompts per target, two earlier stays on the current
+target, and two earlier returns to the destination. If either target has too
+few output samples, the check compares input cost for both targets.
+
+The `cache-aware check` log carries both predictions, the estimated costs,
+the signed overhead, and the decision. It logs a veto at info level and an
+allowed switch at debug level.
+`/metrics` counts vetoes in
+`switchyard_cache_aware_decisions_total`, by `decision` and by the `target_name`
+that the agent went to. Stage's own `decision_source` counts Stage's pick before
+the check.
+
+The check has these limits:
+
+- Use a stable session ID and distinct IDs for distinct sessions. The check reads
+  only the calls of the current session, so each session starts with no history.
+- The history lives in the memory of one Switchyard process, with the session's
+  other routing state. It is gone after the session's final request, after an
+  hour without a request, after a config reload, and after a restart. Each
+  replica sees only the calls that it served.
+- The session keeps one record per completed call, with its IDs, serving target,
+  usage (if reported), and measured prompt size (if available). It keeps no
+  prompt text or request headers. The 32- and 8-sample windows limit each
+  estimate, not memory use: the history can grow as long as the session stays active.
+- A successful call without usage still identifies the last model that served
+  the agent. It counts when distinguishing a stay from a return, but supplies
+  no token sample.
+- The check uses the same incoming instructions, messages and tools for both
+  estimates. It assumes the instructions and handoff notes added during routing
+  are small relative to the incoming prompt. Call history records the prepared
+  prompt's byte count at dispatch.
+- The check has no clock. A provider drops its cache after a time without use,
+  and the check assumes the reuse that earlier calls of the same kind measured.
+- While one model keeps the agent, the conversation grows, and the other model
+  has cached none of the growth. The check applies the reuse that earlier returns
+  measured, whatever the length of the stay.
+- Switchyard records a call when it makes the model call itself, as the server
+  does. A host that makes the calls through `run_stream`, such as the Python
+  bindings, records none, so the check has no effect there.
+
 ## Route configuration
 
 ### Knob reference
@@ -251,6 +342,8 @@ required columns.
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
+| `cache_aware` | `false` | Checks proposed switches against the estimated cost of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
+| `max_switch_cost_overhead` | `0.10` | Maximum extra cost as a fraction of the destination's estimated bill. Applies when `cache_aware` is enabled. |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
@@ -273,6 +366,7 @@ required columns.
 | `classifier.classify_trigger` | `every_request` | Only the default is accepted. The judge runs on every ambiguous turn. |
 | `classifier.message_hash_fallback` | `false` | Rejected at load. The judge retains no verdict. |
 | `classifier.recent_turn_window` | unset | Trailing messages the judge sees after the opening task. A different unit from the route's `recent_turn_window`, which counts tool results. |
+| `classifier.judge_max_images` | unset | Limits images attached to the latest user instruction message. Unset keeps them; `0` omits them from the judge input; a positive limit rejects excess. Earlier messages, tool screenshots, and the answer request are unchanged. |
 | `classifier.prompt` | packaged | Replaces the judge prompt. |
 | `classifier.response_format_type` | `json_schema` | `json_object` for providers without JSON Schema. |
 | `classifier.max_output_tokens` | `4096` | Token budget for the verdict. |
@@ -465,7 +559,9 @@ header:
 
 The router labels each resolved turn with a `decision_source`. `/v1/stats`
 counts turns by it under `algorithm_stats.stage_router.routing_decisions`, and
-the `stage router override` log line carries it for overrides:
+the `stage router override` log line carries it for overrides. With
+`cache_aware`, the label is Stage's pick before the
+[cache-aware check](#cache-aware-switches), which reports its own decisions:
 
 | Source | When |
 |---|---|

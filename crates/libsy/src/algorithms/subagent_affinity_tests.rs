@@ -41,6 +41,7 @@ impl Classifier for AlwaysOrchestrator {
                 confidence: 0.5,
                 target: ModelId::from("orchestrator"),
                 category: None,
+                target_locked: false,
             }]),
             None,
         ))

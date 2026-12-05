@@ -8,14 +8,30 @@ pub mod common;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use switchyard_translation::{
-    ContentBlock, FormatId, ImageSource, InstructionBlock, LlmRequest, LossyConversionPolicy,
-    Message, Role, TranslationEngine, TranslationError, TranslationPolicy, WireFormat,
-    prepare_request_for_target, sanitize_anthropic_tool_use_id,
+    ContentBlock, FileSource, FormatId, ImageSource, InstructionBlock, LlmRequest,
+    LossyConversionPolicy, MediaSource, Message, Role, TranslationEngine, TranslationError,
+    TranslationPolicy, WireFormat, decode_request, encode_request, prepare_request_for_target,
+    sanitize_anthropic_tool_use_id,
 };
 
 use common::{REASONING_MODEL, normalized_policy, shell_tool_call};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+// Adds a target prompt the way the router does, then drops exact replay so encoding runs the codec.
+fn prepare_with_prompt(request: &mut LlmRequest, target: &str, prompt: &str) {
+    prepare_request_for_target(request, &target.into());
+    request.instructions.insert(
+        0,
+        InstructionBlock {
+            role: Role::System,
+            content: vec![ContentBlock::Text {
+                text: prompt.to_string(),
+            }],
+        },
+    );
+    request.preservation.requests.clear();
+}
 
 #[test]
 fn responses_assistant_phase_survives_rebuilds() -> TestResult {
@@ -32,7 +48,9 @@ fn responses_assistant_phase_survives_rebuilds() -> TestResult {
             .request;
         // Force a rebuild with an unrelated edit.
         request.preservation.requests.clear();
-        switchyard_translation::append_note(&mut request, "Check the result.");
+        request
+            .messages
+            .push(Message::text(Role::User, "Check the result."));
         request.model = Some("target".into());
 
         let output = engine.encode_request(WireFormat::OpenAiResponses, &request, &policy)?;
@@ -571,91 +589,6 @@ fn native_abuse_identity_is_preserved_but_not_mapped() -> TestResult {
     Ok(())
 }
 
-// Verifies target preparation restamps the model, prepends native instructions, and preserves all
-// other provider fields.
-#[test]
-fn openai_target_prompt_preserves_native_request_fields() -> TestResult {
-    let engine = TranslationEngine::default();
-    let policy = TranslationPolicy::default();
-    for (format, body) in [
-        (
-            WireFormat::OpenAiChat,
-            json!({
-                "model": "route",
-                "messages": [
-                    {"role": "system", "name": "caller", "content": "client prompt"},
-                    {"role": "user", "content": "hi"}
-                ],
-                "moderation": {"policy": "strict"},
-                "stop": ["<END>"],
-                "prompt_cache_options": {"retention": "24h"},
-                "logprobs": true,
-                "top_logprobs": 2,
-                "modalities": ["text", "audio"],
-                "audio": {"voice": "alloy", "format": "wav"},
-                "web_search_options": {"search_context_size": "high"},
-                "n": 2,
-                "logit_bias": {"42": -1},
-                "frequency_penalty": 0.2,
-                "presence_penalty": 0.3,
-                "seed": 7,
-                "prediction": {"type": "content", "content": "prefix"},
-                "verbosity": "low",
-                "functions": [{"name": "legacy", "parameters": {"type": "object"}}],
-                "function_call": {"name": "legacy"}
-            }),
-        ),
-        (
-            WireFormat::OpenAiResponses,
-            json!({
-                "model": "route",
-                "instructions": "caller prompt",
-                "input": "hi",
-                "moderation": {"policy": "strict"},
-                "prompt_cache_options": {"retention": "24h"},
-                "reasoning": {
-                    "effort": "high",
-                    "context": "large",
-                    "mode": "detailed",
-                    "summary": "auto"
-                },
-                "include": ["reasoning.encrypted_content"],
-                "previous_response_id": "resp_previous",
-                "context_management": [{"type": "compaction", "compact_threshold": 1000}],
-                "tools": [
-                    {"type": "web_search_preview"},
-                    {"type": "file_search", "vector_store_ids": ["vs_1"]},
-                    {"type": "mcp", "server_label": "inventory", "server_url": "https://fixture.invalid/mcp"}
-                ]
-            }),
-        ),
-    ] {
-        let mut expected = body.clone();
-        expected["model"] = json!("selected/model");
-        match format {
-            WireFormat::OpenAiChat => expected["messages"]
-                .as_array_mut()
-                .ok_or("expected messages")?
-                .insert(0, json!({"role": "system", "content": "target prompt"})),
-            WireFormat::OpenAiResponses => {
-                expected["instructions"] = json!("target prompt\n\ncaller prompt");
-            }
-            WireFormat::AnthropicMessages => unreachable!(),
-        }
-
-        let mut request = engine.decode_request(format, &body, &policy)?.request;
-        prepare_request_for_target(
-            &mut request,
-            &"selected/model".into(),
-            Some("target prompt"),
-        );
-        let encoded = engine.encode_request(format, &request, &policy)?.body;
-
-        assert_eq!(encoded, expected);
-    }
-    Ok(())
-}
-
 // Rebuilt Responses requests keep reasoning controls when effort is overridden.
 #[test]
 fn responses_reasoning_survives_rebuild() -> TestResult {
@@ -672,11 +605,7 @@ fn responses_reasoning_survives_rebuild() -> TestResult {
         .request;
     request.reasoning.effort = Some("max".to_string());
 
-    prepare_request_for_target(
-        &mut request,
-        &"openai/openai/gpt-5.6-sol".into(),
-        Some("Inspect before editing."),
-    );
+    prepare_request_for_target(&mut request, &"openai/openai/gpt-5.6-sol".into());
     request.preservation.requests.clear();
 
     let output = engine
@@ -810,140 +739,18 @@ fn anthropic_reconstruction_preserves_thinking() -> TestResult {
         let mut request = engine
             .decode_request(WireFormat::AnthropicMessages, &body, &policy)?
             .request;
-        prepare_request_for_target(&mut request, &"target/model".into(), Some("target prompt"));
+        prepare_request_for_target(&mut request, &"target/model".into());
         let output = engine
             .encode_request(WireFormat::AnthropicMessages, &request, &policy)?
             .body;
 
         body["model"] = json!("target/model");
-        body["system"] = json!("target prompt");
         assert_eq!(output, body);
     }
     Ok(())
 }
 
-#[test]
-fn anthropic_target_prompt_preserves_native_request_fields() -> TestResult {
-    let engine = TranslationEngine::default();
-    let policy = TranslationPolicy::default();
-    for thinking in [
-        Some(json!({"type": "enabled", "budget_tokens": 2048})),
-        Some(json!({"type": "adaptive"})),
-        Some(json!({"type": "disabled"})),
-        None,
-    ] {
-        let mut body = json!({
-            "model": "route",
-            "max_tokens": 32,
-            "system": [{
-                "type": "text",
-                "text": "caller prompt",
-                "cache_control": {"type": "ephemeral"}
-            }],
-            "messages": [{"role": "user", "content": "hi"}],
-            "mcp_servers": [{
-                "type": "url",
-                "name": "inventory",
-                "url": "https://fixture.invalid/mcp",
-                "authorization_token": "fixture-token-not-a-secret",
-                "tool_configuration": {
-                    "enabled": true,
-                    "allowed_tools": ["lookup_sku"]
-                }
-            }],
-            "container": {
-                "id": "container_fixture",
-                "skills": [{
-                    "type": "custom",
-                    "skill_id": "skill_fixture_qa",
-                    "version": "latest"
-                }]
-            },
-            "output_config": {
-                "effort": "low",
-                "format": {
-                    "type": "json_schema",
-                    "schema": {
-                        "type": "object",
-                        "properties": {"marker": {"type": "string"}},
-                        "required": ["marker"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "stop_sequences": ["<END>"]
-        });
-        if let Some(thinking) = thinking {
-            body["thinking"] = thinking;
-        }
-        let mut expected = body.clone();
-        expected["model"] = json!("target/model");
-        expected["system"]
-            .as_array_mut()
-            .ok_or("expected system blocks")?
-            .insert(0, json!({"type": "text", "text": "target prompt"}));
-
-        let mut request = engine
-            .decode_request(WireFormat::AnthropicMessages, &body, &policy)?
-            .request;
-        prepare_request_for_target(&mut request, &"target/model".into(), Some("target prompt"));
-        let output = engine
-            .encode_request(WireFormat::AnthropicMessages, &request, &policy)?
-            .body;
-
-        assert_eq!(output, expected);
-    }
-
-    let fields = json!({
-        "inference_geo": "us",
-        "service_tier": "standard_only",
-        "stop_sequences": ["END"],
-        "metadata": {"user_id": "opaque-user"},
-        "cache_control": {"type": "ephemeral", "ttl": "1h"},
-        "container": {"id": "container_1"},
-        "speed": "fast",
-        "diagnostics": {"previous_message_id": "msg_previous"}
-    });
-    for source in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
-        for has_fields in [true, false] {
-            let mut body = match source {
-                WireFormat::OpenAiChat => json!({
-                    "model": "route",
-                    "messages": [{"role": "user", "content": "hi"}]
-                }),
-                WireFormat::OpenAiResponses => json!({"model": "route", "input": "hi"}),
-                WireFormat::AnthropicMessages => unreachable!(),
-            };
-            if has_fields {
-                for (key, value) in fields.as_object().ok_or("expected fields object")? {
-                    body[key] = value.clone();
-                }
-            }
-            // Caller-supplied extensions must not spoof Anthropic provenance.
-            body["switchyard_anthropic_request"] = json!(true);
-            body["stop"] = json!(["FALLBACK"]);
-            let mut request = engine.decode_request(source, &body, &policy)?.request;
-            prepare_request_for_target(&mut request, &"target/model".into(), Some("target prompt"));
-            let output = engine
-                .encode_request(WireFormat::AnthropicMessages, &request, &policy)?
-                .body;
-
-            assert_eq!(output["model"], "target/model");
-            assert_eq!(output["system"], "target prompt");
-            for (key, _value) in fields.as_object().ok_or("expected fields object")? {
-                if key == "stop_sequences" {
-                    assert_eq!(output[key], json!(["FALLBACK"]));
-                } else {
-                    assert!(output.get(key).is_none(), "{source:?}: {key}");
-                }
-            }
-            assert!(output.get("switchyard_anthropic_request").is_none());
-        }
-    }
-    Ok(())
-}
-
-// Rebuilding for target instructions must preserve the Responses conversation link.
+// Normalized encoding with a target prompt must keep the Responses conversation link.
 #[test]
 fn responses_previous_response_id_survives_target_prompt() -> TestResult {
     let engine = TranslationEngine::default();
@@ -953,7 +760,7 @@ fn responses_previous_response_id_survives_target_prompt() -> TestResult {
         .decode_request(WireFormat::OpenAiResponses, &body, &policy)?
         .request;
 
-    prepare_request_for_target(&mut request, &"target".into(), Some("target prompt"));
+    prepare_with_prompt(&mut request, "target", "target prompt");
 
     let output = engine
         .encode_request(WireFormat::OpenAiResponses, &request, &policy)?
@@ -964,7 +771,7 @@ fn responses_previous_response_id_survives_target_prompt() -> TestResult {
     Ok(())
 }
 
-// Target preparation must preserve Anthropic's explicit tool failure signal.
+// Normalized encoding with a target prompt must keep Anthropic's explicit tool failure signal.
 #[test]
 fn anthropic_tool_result_error_survives_target_prompt() -> TestResult {
     let engine = TranslationEngine::default();
@@ -991,7 +798,7 @@ fn anthropic_tool_result_error_survives_target_prompt() -> TestResult {
     let mut request = engine
         .decode_request(WireFormat::AnthropicMessages, &body, &policy)?
         .request;
-    prepare_request_for_target(&mut request, &"target".into(), Some("target prompt"));
+    prepare_with_prompt(&mut request, "target", "target prompt");
 
     let output = engine
         .encode_request(WireFormat::AnthropicMessages, &request, &policy)?
@@ -1001,7 +808,7 @@ fn anthropic_tool_result_error_survives_target_prompt() -> TestResult {
     Ok(())
 }
 
-// Target prompts force normalized re-encoding; built-in tool history must retain its wire shape.
+// Normalized encoding with a target prompt must keep the wire shape of built-in tool history.
 #[test]
 fn responses_builtin_tool_history_survives_target_prompt() -> TestResult {
     use switchyard_translation::Role;
@@ -1050,7 +857,7 @@ fn responses_builtin_tool_history_survives_target_prompt() -> TestResult {
         .collect();
     assert_eq!(roles, [Role::Assistant, Role::Tool].repeat(3));
 
-    prepare_request_for_target(&mut request, &"target".into(), Some("target prompt"));
+    prepare_with_prompt(&mut request, "target", "target prompt");
 
     let output = engine
         .encode_request(WireFormat::OpenAiResponses, &request, &policy)?
@@ -1113,7 +920,7 @@ fn preparing_without_a_prompt_preserves_exact_replay() -> TestResult {
         .decode_request(WireFormat::OpenAiChat, &body, &policy)?
         .request;
 
-    prepare_request_for_target(&mut request, &"selected/model".into(), None);
+    prepare_request_for_target(&mut request, &"selected/model".into());
 
     assert_eq!(request.model.as_deref(), Some("selected/model"));
     let preserved = &request.preservation.requests[&WireFormat::OpenAiChat.into()];
@@ -1130,7 +937,7 @@ fn preparing_without_a_prompt_preserves_exact_replay() -> TestResult {
         .preservation
         .requests
         .insert(custom_format.clone(), json!({"vendor_model": "route"}));
-    prepare_request_for_target(&mut request, &"fallback/model".into(), None);
+    prepare_request_for_target(&mut request, &"fallback/model".into());
     assert_eq!(
         request.preservation.requests[&WireFormat::OpenAiChat.into()]["model"],
         "fallback/model"
@@ -2018,7 +1825,7 @@ fn responses_prompt_injection_preserves_namespace_description() -> TestResult {
         .decode_request(WireFormat::OpenAiResponses, &body, &policy)?
         .request;
 
-    prepare_request_for_target(&mut request, &"gpt-5.6-sol".into(), Some("Plan first."));
+    prepare_with_prompt(&mut request, "gpt-5.6-sol", "Plan first.");
     let output = engine
         .encode_request(WireFormat::OpenAiResponses, &request, &policy)?
         .body;
@@ -3102,8 +2909,8 @@ fn responses_reasoning_items_round_trip_through_decode_and_encode() -> TestResul
     Ok(())
 }
 
-// Verifies Codex-style encrypted reasoning remains replayable after a prompt
-// mutation drops exact replay, without synthesizing invalid reasoning content.
+// Verifies Codex-style encrypted reasoning survives normalized encoding with a target prompt,
+// without synthesizing invalid reasoning content.
 #[test]
 fn responses_encrypted_reasoning_replays_without_input_content() -> TestResult {
     let engine = TranslationEngine::default();
@@ -3131,10 +2938,10 @@ fn responses_encrypted_reasoning_replays_without_input_content() -> TestResult {
     let mut request = engine
         .decode_request(WireFormat::OpenAiResponses, &body, &policy)?
         .request;
-    prepare_request_for_target(
+    prepare_with_prompt(
         &mut request,
-        &"openai/openai/gpt-5.6-sol".into(),
-        Some("[router-guidance] Continue from the current state."),
+        "openai/openai/gpt-5.6-sol",
+        "[router-guidance] Continue from the current state.",
     );
 
     let output = engine
@@ -4135,6 +3942,32 @@ fn json_contains_content_type(value: &Value, expected: &str) -> bool {
     }
 }
 
+#[test]
+fn openai_chat_request_rejects_multi_choice() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let mut body = json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hello"}],
+    });
+    engine.decode_request(WireFormat::OpenAiChat, &body, &policy)?;
+    body["n"] = json!(1);
+    engine.decode_request(WireFormat::OpenAiChat, &body, &policy)?;
+
+    for n in [json!(2), json!("1")] {
+        body["n"] = n;
+        assert!(
+            matches!(
+                engine.decode_request(WireFormat::OpenAiChat, &body, &policy),
+                Err(TranslationError::InvalidValue { path, .. }) if path == "$.n"
+            ),
+            "expected InvalidValue for n={}",
+            body["n"]
+        );
+    }
+    Ok(())
+}
+
 // Malformed provider fields must fail before normalization can change their meaning.
 #[test]
 fn malformed_request_fields_are_rejected() {
@@ -4863,7 +4696,9 @@ fn forced_custom_tool_choice_survives_responses_rebuild() -> TestResult {
     let mut request = engine
         .decode_request(WireFormat::OpenAiResponses, &body, &policy)?
         .request;
-    switchyard_translation::append_note(&mut request, "Check the result.");
+    request
+        .messages
+        .push(Message::text(Role::User, "Check the result."));
     let output = engine.encode_request(WireFormat::OpenAiResponses, &request, &policy)?;
     assert_eq!(output.body["tool_choice"], body["tool_choice"]);
     assert_eq!(output.body["tools"][0], body["tools"][0]);
@@ -5362,5 +5197,218 @@ fn responses_stored_tool_outputs_stay_tool_results() -> TestResult {
         )?
         .body;
     assert_eq!(output["input"], outputs);
+    Ok(())
+}
+
+#[test]
+fn chat_tool_images_survive_normalization_and_responses_translation() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let image_url = "data:image/png;base64,aGVsbG8=";
+    let body = json!({"model": "route", "messages": [
+        {"role": "user", "content": "Read the screenshot."},
+        {"role": "assistant", "tool_calls": [{"id": "shot", "type": "function",
+         "function": {"name": "screenshot", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "shot", "content": [
+            {"type": "text", "text": "Screenshot follows"},
+            {"type": "image_url", "image_url": {"url": image_url}}
+        ]}
+    ]});
+    let request = engine
+        .decode_request(WireFormat::OpenAiChat, &body, &policy)?
+        .request;
+    let ContentBlock::ToolResult(result) = &request.messages[2].content[0] else {
+        panic!("expected a normalized tool result");
+    };
+    assert!(matches!(result.content[1], ContentBlock::Image { .. }));
+    let encoded = engine.encode_request(WireFormat::OpenAiResponses, &request, &policy)?;
+    let output = encoded.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(output["call_id"], "shot");
+    assert_eq!(output["output"][0]["text"], "Screenshot follows");
+    assert_eq!(output["output"][1]["image_url"], image_url);
+    assert_eq!(output["output"][1]["type"], "input_image");
+    Ok(())
+}
+
+#[test]
+fn anthropic_pdf_titles_produce_openai_pdf_filenames() -> TestResult {
+    let engine = TranslationEngine::default();
+    for (title, filename) in [
+        (None, "document.pdf"),
+        (Some(""), "document.pdf"),
+        (Some("   "), "document.pdf"),
+        (Some("Invoice"), "Invoice.pdf"),
+        (Some("invoice.v2"), "invoice.v2.pdf"),
+        (Some("invoice.pdf"), "invoice.pdf"),
+        (Some("invoice.PDF"), "invoice.PDF"),
+    ] {
+        let mut document = json!({"type": "document", "source": {
+            "type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"
+        }});
+        if let Some(title) = title {
+            document["title"] = json!(title);
+        }
+        let body = json!({"model": "route", "max_tokens": 64, "messages": [{
+            "role": "user", "content": [{"type": "text", "text": "Read this invoice"}, document]
+        }]});
+        for policy in [TranslationPolicy::default(), normalized_policy()] {
+            for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+                let output = engine
+                    .translate_request(WireFormat::AnthropicMessages, target, &body, &policy)?
+                    .body;
+                let file = if target == WireFormat::OpenAiChat {
+                    &output["messages"][0]["content"][1]["file"]
+                } else {
+                    &output["input"][0]["content"][1]
+                };
+                assert_eq!(file["filename"], filename, "{title:?}, {target:?}");
+                assert_eq!(
+                    file["file_data"],
+                    "data:application/pdf;base64,JVBERi0xLjQK"
+                );
+            }
+            let native = engine
+                .translate_request(
+                    WireFormat::AnthropicMessages,
+                    WireFormat::AnthropicMessages,
+                    &body,
+                    &policy,
+                )?
+                .body;
+            assert_eq!(native["messages"], body["messages"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn video_survives_judge_rebuild_and_cross_format_translation() -> TestResult {
+    for (format, part, source) in [
+        (
+            WireFormat::OpenAiChat,
+            json!({"type":"video_url","video_url":{"url":"https://example.com/clip.mp4"}}),
+            MediaSource::Url {
+                url: "https://example.com/clip.mp4".into(),
+                media_type: None,
+            },
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"type":"file","file":{"file_data":"https://example.com/opaque","format":"video/webm"}}),
+            MediaSource::Url {
+                url: "https://example.com/opaque".into(),
+                media_type: Some("video/webm".into()),
+            },
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"type":"file","file":{"file_data":"AQID","format":"video/mp4"}}),
+            MediaSource::Base64 {
+                data: "AQID".into(),
+                media_type: Some("video/mp4".into()),
+            },
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"type":"file","file":{"file_data":"data:video/webm;base64,AQID","format":"video/webm"}}),
+            MediaSource::Base64 {
+                data: "AQID".into(),
+                media_type: Some("video/webm".into()),
+            },
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({"type":"input_video","video_url":"https://example.com/opaque","media_type":"video/webm"}),
+            MediaSource::Url {
+                url: "https://example.com/opaque".into(),
+                media_type: Some("video/webm".into()),
+            },
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            json!({"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"AQID"}}),
+            MediaSource::Base64 {
+                data: "AQID".into(),
+                media_type: Some("video/mp4".into()),
+            },
+        ),
+    ] {
+        let key = if format == WireFormat::OpenAiResponses {
+            "input"
+        } else {
+            "messages"
+        };
+        let body =
+            json!({"model":"video", "max_tokens":100, key:[{"role":"user","content":[part]}]});
+        let mut request = decode_request(format, &body)?;
+        assert_eq!(
+            request.messages[0].content[0],
+            ContentBlock::Video { source }
+        );
+        // Judges rebuild requests from normalized content without the original wire body.
+        request.preservation = Default::default();
+        let chat = encode_request(&request, WireFormat::OpenAiChat)?;
+        assert_eq!(chat["messages"][0]["content"][0]["type"], "video_url");
+        let rebuilt = decode_request(WireFormat::OpenAiChat, &chat)?;
+        assert_eq!(rebuilt.messages, request.messages);
+        for target in [WireFormat::OpenAiResponses, WireFormat::AnthropicMessages] {
+            let output = encode_request(&rebuilt, target)?;
+            assert_eq!(decode_request(target, &output)?.messages, request.messages);
+        }
+    }
+    for id in ["file-123", "https://example.com/opaque"] {
+        let body = json!({"model":"video", "messages":[{"role":"user","content":[
+            {"type":"file","file":{"file_id":id,"format":"video/mp4"}}
+        ]}]});
+        let mut request = decode_request(WireFormat::OpenAiChat, &body)?;
+        assert_eq!(
+            request.messages[0].content[0],
+            ContentBlock::File {
+                source: FileSource::FileId(id.into())
+            }
+        );
+        request.preservation = Default::default();
+        for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+            let output = encode_request(&request, target)?;
+            assert_eq!(decode_request(target, &output)?.messages, request.messages);
+        }
+        assert!(matches!(
+            encode_request(&request, WireFormat::AnthropicMessages),
+            Err(TranslationError::LossyConversion(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn openai_chat_decodes_nested_reasoning_effort_fallback() -> TestResult {
+    let nested = json!({
+        "model": "route",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning": {"effort": "high"}
+    });
+    let request = decode_request(WireFormat::OpenAiChat, &nested)?;
+    assert_eq!(request.reasoning.effort.as_deref(), Some("high"));
+
+    let responses = encode_request(&request, WireFormat::OpenAiResponses)?;
+    assert_eq!(responses["reasoning"]["effort"], "high");
+
+    let anthropic = encode_request(&request, WireFormat::AnthropicMessages)?;
+    assert_eq!(anthropic["output_config"]["effort"], "high");
+
+    // Top-level `reasoning_effort` takes precedence when both are present.
+    let both = json!({
+        "model": "route",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "low",
+        "reasoning": {"effort": "high"}
+    });
+    let request = decode_request(WireFormat::OpenAiChat, &both)?;
+    assert_eq!(request.reasoning.effort.as_deref(), Some("low"));
     Ok(())
 }

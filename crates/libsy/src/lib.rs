@@ -10,9 +10,9 @@ pub use core::algorithm::{
     Step, StepStream, drive,
 };
 pub use core::classifier::{Classification, Classifier, Score};
-pub use core::outcome_metadata::{JudgeDecision, OutcomeMetadata};
 pub use core::processor::{Event, Processor};
 pub use core::state::{State, StateValue};
+pub use switchyard_observability::{JudgeDecision, OutcomeMetadata};
 
 mod error;
 pub use error::{DriverError, LibsyError, Result};
@@ -36,7 +36,7 @@ pub use algorithms::util::classifier_contract::{
     ClassifierContractConfig, ClassifierResponseFormat,
 };
 pub use algorithms::util::escalation::{DeescalationConfig, EscalationJudgeConfig};
-pub use algorithms::util::prompts::append_note;
+pub use algorithms::util::prompts::prepend_system_prompt;
 pub use algorithms::util::subagent::{SubagentGate, SubagentOverride};
 pub use algorithms::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignals};
 pub use algorithms::vgr::{

@@ -22,7 +22,8 @@ use opentelemetry::KeyValue;
 use serde::Deserialize;
 
 use super::affinity::has_new_user_turn;
-use super::prompts;
+use super::cache_aware::CacheAware;
+use super::prompts::append_note;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::Result;
 use crate::core::algorithm::Driver;
@@ -523,8 +524,8 @@ impl HandoffNoteConfig {
 /// tiers from tool-result signals, via the configured picker mode and the
 /// confidence the scorer must reach before it acts on the signal alone.
 ///
-/// With [`with_handoff_notes`](Self::with_handoff_notes) it also splices a note
-/// into the request explaining why the signals sent the turn where they did.
+/// With [`with_handoff_notes`](Self::with_handoff_notes) it adds a note to the
+/// request explaining why the signals picked the model.
 pub struct StageClassifier {
     mode: PickerMode,
     confidence_threshold: f64,
@@ -533,6 +534,8 @@ pub struct StageClassifier {
     capable_hold_turns: i64,
     efficient_hold_turns: Option<i64>,
     pub(crate) reset_on_user_turn: bool,
+    pub(crate) cache_aware: Option<CacheAware>,
+    pub(crate) tier_targets: Option<[switchyard_protocol::ModelId; 2]>,
     signals: ToolSignalProcessor,
     handoff_notes: Option<HandoffNoteConfig>,
 }
@@ -549,6 +552,8 @@ impl StageClassifier {
             capable_hold_turns: 2,
             efficient_hold_turns: None,
             reset_on_user_turn: false,
+            cache_aware: None,
+            tier_targets: None,
             signals: ToolSignalProcessor::default(),
             handoff_notes: None,
         }
@@ -599,13 +604,10 @@ impl StageClassifier {
         Classification::Ambiguous(Vec::new())
     }
 
-    fn apply_handoff_note(&self, request: &mut Request, tier: Tier, source: DecisionSource) {
-        let Some(config) = &self.handoff_notes else {
-            return;
-        };
-        if let Some(note) = config.note_for(tier, source) {
-            prompts::append_note(request, note);
-        }
+    /// Returns the configured note for the model of `tier` when `source` sent the
+    /// turn there.
+    fn handoff_note(&self, tier: Tier, source: DecisionSource) -> Option<&str> {
+        self.handoff_notes.as_ref()?.note_for(tier, source)
     }
 
     fn agent_key(request: &Request, key: &str) -> String {
@@ -655,8 +657,21 @@ impl StageClassifier {
 /// Observe the final cascade choice, including judge and fall-open decisions.
 #[async_trait]
 impl Processor for StageClassifier {
+    fn tracks_calls(&self) -> bool {
+        self.cache_aware.is_some()
+    }
+
+    fn revise_pick(&self, state: &State, request: &Request, driver: &Driver, pick: &mut Score) {
+        if let (Some(cache), Some(session)) = (&self.cache_aware, &state.session) {
+            cache.revise_pick(session, request, driver, pick);
+        }
+    }
+
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
         if let Event::Request { request, driver } = event {
+            if let Some(pair) = &self.tier_targets {
+                driver.select_tier_targets(pair)?;
+            }
             if self.reset_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
                 for key in [CAPABLE_HOLD_KEY, EFFICIENT_HOLD_KEY, PREVIOUS_TIER_KEY] {
                     state.extra.remove(&Self::agent_key(request, key));
@@ -709,13 +724,15 @@ impl Processor for StageClassifier {
                 ),
                 _ => return Ok(()),
             };
+            // A cost veto can cancel the capable hold set during scoring even
+            // when the final tier matches the previous turn.
+            state.extra.remove(&Self::agent_key(request, other_key));
             let previous_key = Self::agent_key(request, PREVIOUS_TIER_KEY);
             let previous = state
                 .extra
                 .insert(previous_key, StateValue::String(tier.label().to_string()));
             // The initial choice is not a switch. Held turns must not rearm themselves.
             if matches!(previous, Some(StateValue::String(ref label)) if label != tier.label()) {
-                state.extra.remove(&Self::agent_key(request, other_key));
                 Self::set_hold(state, &Self::agent_key(request, hold_key), turns);
             }
         }
@@ -753,6 +770,7 @@ impl Classifier for StageClassifier {
                         target,
                         confidence: 1.0,
                         category: Some(category),
+                        target_locked: true,
                     }]),
                     None,
                 ));
@@ -806,7 +824,14 @@ impl Classifier for StageClassifier {
                 // Only a resolved turn routes on this classifier's target, so it
                 // is the only branch whose tier the signals actually chose — an
                 // ambiguous turn is decided further down the cascade.
-                self.apply_handoff_note(request, tier, source);
+                if let Some(note) = self.handoff_note(tier, source) {
+                    if self.cache_aware.is_some() {
+                        // Price the original prompt before adding the final target's note.
+                        state.pick_note = Some((target.clone(), note.to_owned()));
+                    } else {
+                        append_note(&mut request.llm_request, note);
+                    }
+                }
                 let evidence = match (source, confidence) {
                     (DecisionSource::Dimensions, Some(confidence)) => serde_json::json!({
                         "source": source.as_str(),
@@ -824,6 +849,7 @@ impl Classifier for StageClassifier {
                         target: target.clone(),
                         confidence: conf,
                         category: Some(category),
+                        target_locked: source == DecisionSource::Override,
                     }]),
                     None,
                 ))
@@ -1226,6 +1252,7 @@ mod tests {
                 assert_eq!(scores[0].target, "strong");
                 // An override is maximally certain, not `score.abs() == 0.0`.
                 assert_eq!(scores[0].confidence, 1.0);
+                assert!(scores[0].target_locked);
             }
             _ => panic!("expected a definite classification"),
         }
@@ -1247,7 +1274,10 @@ mod tests {
             .score(&mut state, &mut Request::default(), &driver)
             .await?;
         match classification.0 {
-            Classification::Scores(scores) => assert_eq!(scores[0].target, "weak"),
+            Classification::Scores(scores) => {
+                assert_eq!(scores[0].target, "weak");
+                assert!(!scores[0].target_locked);
+            }
             _ => panic!("expected a definite classification"),
         }
         Ok(())
@@ -1384,6 +1414,7 @@ mod tests {
                 assert_eq!(winner.target, target);
                 assert_eq!(winner.category, Some(category.clone()));
                 assert_eq!(winner.confidence, 1.0);
+                assert!(winner.target_locked);
                 assert_eq!(
                     request.llm_request, original,
                     "held turns must not add handoff notes"

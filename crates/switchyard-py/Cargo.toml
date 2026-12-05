@@ -15,11 +15,14 @@ rust-version.workspace = true
 name = "_switchyard_rust"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+media = ["switchyard-server/media"]
+
 [dependencies]
 futures.workspace = true
 http.workspace = true
 switchyard-libsy.workspace = true
-pyo3 = { version = "0.28.3", features = ["abi3-py310"] }
+pyo3 = { workspace = true, features = ["abi3-py310"] }
 pyo3-async-runtimes = { version = "0.28", features = ["tokio-runtime"] }
 pythonize = "0.28.0"
 serde.workspace = true

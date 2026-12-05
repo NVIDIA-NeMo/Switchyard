@@ -11,8 +11,8 @@ use crate::codecs::common::{
     first_nonempty_string, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
     reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
-use crate::codecs::openai_media::{
-    ImagePayload, file_payload, file_source_text, image_payload, image_source_text,
+use crate::codecs::media::{
+    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
 };
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
@@ -43,6 +43,19 @@ impl FormatCodec for OpenAiChatCodec {
 
     fn decode_request(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
         let body = object(body, "$")?;
+        if let Some(n) = body.get("n") {
+            let n = n.as_u64().ok_or_else(|| TranslationError::InvalidValue {
+                path: "$.n".to_string(),
+                message: "expected a non-negative integer".to_string(),
+            })?;
+            if n > 1 {
+                return Err(TranslationError::InvalidValue {
+                    path: "$.n".to_string(),
+                    message: "multiple OpenAI Chat choices are not supported; set `n` to 1"
+                        .to_string(),
+                });
+            }
+        }
         let mut diagnostics = Vec::new();
         let mut request = LlmRequest {
             model: body
@@ -71,6 +84,11 @@ impl FormatCodec for OpenAiChatCodec {
                 effort: body
                     .get("reasoning_effort")
                     .and_then(Value::as_str)
+                    .or_else(|| {
+                        body.get("reasoning")
+                            .and_then(|reasoning| reasoning.get("effort"))
+                            .and_then(Value::as_str)
+                    })
                     .map(ToOwned::to_owned),
                 raw: None,
             },
@@ -127,14 +145,6 @@ impl FormatCodec for OpenAiChatCodec {
                     }
                 }
                 if role == Role::Tool {
-                    let text = content
-                        .iter()
-                        .filter_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
                     let tool_call_id = message
                         .get("tool_call_id")
                         .and_then(Value::as_str)
@@ -144,7 +154,7 @@ impl FormatCodec for OpenAiChatCodec {
                         Role::User,
                         vec![ContentBlock::ToolResult(ToolResult {
                             tool_call_id,
-                            content: vec![ContentBlock::Text { text }],
+                            content,
                             is_error: message.get("is_error").and_then(Value::as_bool),
                         })],
                     ));
@@ -633,6 +643,21 @@ pub(crate) fn decode_openai_content(
                             content.push(ContentBlock::Image { source });
                         }
                     }
+                    Some("video_url" | "input_video") => content.push(ContentBlock::Video {
+                        source: crate::codecs::media::decode_video_source(block),
+                    }),
+                    Some("file")
+                        if block
+                            .get("file")
+                            .filter(|file| file.get("file_id").is_none())
+                            .and_then(|file| file.get("format"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|mime| mime.starts_with("video/")) =>
+                    {
+                        content.push(ContentBlock::Video {
+                            source: crate::codecs::media::decode_video_source(block),
+                        })
+                    }
                     Some("input_audio") => content.push(ContentBlock::Audio {
                         source: MediaSource::Raw(Value::Object(block.clone())),
                     }),
@@ -792,7 +817,7 @@ pub(crate) fn decode_openai_tool_call(
 /// Parses stringified tool-call arguments when possible.
 pub(crate) fn parse_arguments(value: &Value) -> Value {
     match value {
-        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({"raw": text})),
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
         other => other.clone(),
     }
 }
@@ -1142,7 +1167,7 @@ pub(crate) fn encode_openai_content(
     }
     let mut blocks = Vec::new();
     for block in content {
-        crate::codecs::openai_media::validate_media(block, WireFormat::OpenAiChat)?;
+        crate::codecs::media::validate_media(block, WireFormat::OpenAiChat)?;
         match block {
             ContentBlock::Text { text } => blocks.push(json!({"type": "text", "text": text})),
             ContentBlock::Refusal { text } => blocks.push(json!({"type": "text", "text": text})),
@@ -1169,15 +1194,10 @@ pub(crate) fn encode_openai_content(
                 }
             },
             ContentBlock::Audio { source } => {
-                blocks.push(crate::codecs::openai_media::audio_part(source)?);
+                blocks.push(crate::codecs::media::audio_part(source)?);
             }
             ContentBlock::Video { source } => {
-                push_lossy(
-                    diagnostics,
-                    policy,
-                    "OpenAI Chat codec does not have a stable video request mapping yet",
-                )?;
-                blocks.push(openai_text_part(&media_source_text(source)));
+                blocks.push(crate::codecs::media::video_part(source));
             }
             ContentBlock::Mcp(_) => {
                 return Err(TranslationError::LossyConversion(
@@ -1208,35 +1228,13 @@ fn openai_text_part(text: &str) -> Value {
 
 fn openai_image_part(source: &ImageSource) -> Option<Value> {
     let ImagePayload { url, detail } = image_payload(source)?;
-    let mut image_url = json!({});
-    image_url["url"] = Value::String(url);
-    if let Some(detail) = detail {
-        image_url["detail"] = Value::String(detail);
-    }
-    let mut part = json!({"type": "image_url"});
-    part["image_url"] = image_url;
-    Some(part)
+    Some(image_part(WireFormat::OpenAiChat, &url, detail.as_deref()))
 }
 
 fn openai_file_part(source: &FileSource) -> Option<Value> {
     let mut part = json!({"type": "file"});
     part["file"] = Value::Object(file_payload(source)?);
     Some(part)
-}
-
-// Converts unsupported media sources to deterministic text fallback content.
-fn media_source_text(source: &MediaSource) -> String {
-    match source {
-        MediaSource::Url { url, media_type } => json_string(&json!({
-            "url": url,
-            "media_type": media_type,
-        })),
-        MediaSource::Base64 { media_type, data } => json_string(&json!({
-            "media_type": media_type,
-            "data": data,
-        })),
-        MediaSource::Raw(raw) => json_string(raw),
-    }
 }
 
 /// Encodes normalized tool definitions into OpenAI tool JSON.
@@ -1301,6 +1299,7 @@ pub(crate) fn decode_openai_usage(value: Option<&Value>) -> Usage {
         .and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens: value
             .get("prompt_tokens")
             .and_then(Value::as_u64)

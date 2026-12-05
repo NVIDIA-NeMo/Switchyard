@@ -11,5 +11,8 @@ use crate::{ServerError, ServerResult, ServerState};
 
 /// Loads a TOML deployment file and constructs the complete server state.
 pub fn load_server_state(path: impl AsRef<Path>) -> ServerResult<ServerState> {
-    ServerState::from_runner(Runner::load(path).map_err(ServerError::from)?)
+    let path = path.as_ref();
+    let mut state = ServerState::from_runner(Runner::load(path).map_err(ServerError::from)?)?;
+    state.config_path = Some(path.to_path_buf());
+    Ok(state)
 }

@@ -136,6 +136,7 @@ impl Classifier for SubagentOverride {
                     confidence: 1.0,
                     target: self.worker.clone(),
                     category: None,
+                    target_locked: true,
                 }]
             } else {
                 Vec::new()

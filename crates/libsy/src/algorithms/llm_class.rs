@@ -101,11 +101,11 @@ impl TaskClassifierVerdict {
 /// Selects by reference and clones only what survives — a coding-agent
 /// conversation carries every tool result, so cloning it whole to keep a window
 /// would copy the transcript on each judged turn.
-fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<Message> {
+fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<&Message> {
     let is_instruction = |message: &Message| matches!(message.role, Role::System | Role::Developer);
     let mut kept: Vec<&Message> = messages.iter().filter(|m| is_instruction(m)).collect();
     let Some(task) = messages.iter().position(is_user_turn) else {
-        return kept.into_iter().cloned().collect();
+        return kept;
     };
     kept.push(&messages[task]);
 
@@ -114,7 +114,7 @@ fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<Message
         .filter(|m| !is_instruction(m))
         .collect();
     kept.extend(&tail[window_start(&tail, recent_turn_window)..]);
-    kept.into_iter().cloned().collect()
+    kept
 }
 
 /// The first index of the trailing window.
@@ -157,18 +157,16 @@ fn window_start(tail: &[&Message], recent_turn_window: usize) -> usize {
     counted
 }
 
-/// Keeps the opening task and the latest user follow-up when they differ.
-fn task_messages(messages: &[Message]) -> Vec<Message> {
-    // Decoders also use the user role for tool results. Select ordinary user content
-    // first, so a tool result cannot replace the opening task or latest follow-up.
-    let is_task_content = |block: &ContentBlock| {
-        !matches!(
-            block,
-            ContentBlock::ToolCall(_)
-                | ContentBlock::ToolResult(_)
-                | ContentBlock::Reasoning { .. }
-        )
-    };
+// Tool results can carry the user role, but are not task instructions.
+fn is_task_content(block: &ContentBlock) -> bool {
+    !matches!(
+        block,
+        ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_) | ContentBlock::Reasoning { .. }
+    )
+}
+
+/// Keeps references to the opening task and latest user follow-up when they differ.
+fn task_messages(messages: &[Message]) -> Vec<&Message> {
     let mut user_messages = messages
         .iter()
         .filter(|message| is_user_turn(message) && message.content.iter().any(is_task_content));
@@ -178,54 +176,97 @@ fn task_messages(messages: &[Message]) -> Vec<Message> {
     [Some(opening_task), user_messages.next_back()]
         .into_iter()
         .flatten()
-        .map(|message| {
-            Message::new(
-                Role::User,
-                message
-                    .content
-                    .iter()
-                    .filter(|block| is_task_content(block))
-                    .cloned()
-                    .collect(),
-            )
-        })
         .collect()
+}
+
+fn latest_task_message(messages: &[Message]) -> Option<&Message> {
+    messages
+        .iter()
+        .rfind(|message| is_user_turn(message) && message.content.iter().any(is_task_content))
 }
 
 /// Selects the task messages shown to capability and custom-schema classifiers.
 struct TaskInput {
     recent_turn_window: Option<usize>,
+    judge_max_images: Option<usize>,
+    omit_inline_instructions: bool,
 }
 
 impl TaskInput {
-    /// Selects conversation content without adding judge instructions.
-    fn messages(&self, request: &Request) -> Vec<Message> {
-        // The default preserves the whole-task anchor and latest user update. A
-        // configured window widens that to the surrounding conversation.
+    fn selected_messages<'a>(&self, request: &'a Request) -> Vec<&'a Message> {
         let mut messages = match self.recent_turn_window {
             Some(window) => trim_messages(&request.llm_request.messages, window),
             None => task_messages(&request.llm_request.messages),
         };
-        // Reasoning is provider-private and not required to classify the task. Some
-        // upstreams also reject an unsigned reasoning item replayed without the
-        // opaque state it was issued with, so it cannot travel through a windowed
-        // classifier request as ordinary history. Empty text goes with it: OpenAI
-        // Chat decoding leaves an empty text placeholder beside the reasoning of a
-        // reasoning-only turn, and an Anthropic judge rejects a message whose text
-        // block is empty.
-        for message in &mut messages {
-            message.content.retain(|block| match block {
-                ContentBlock::Reasoning { .. } => false,
-                ContentBlock::Text { text } => !text.is_empty(),
-                _ => true,
-            });
+        if self.omit_inline_instructions {
+            messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
         }
-        messages.retain(|message| !message.content.is_empty());
         messages
+    }
+
+    fn includes(&self, block: &ContentBlock) -> bool {
+        match block {
+            ContentBlock::Reasoning { .. } => false,
+            ContentBlock::Text { text } if text.is_empty() => false,
+            _ => self.recent_turn_window.is_some() || is_task_content(block),
+        }
+    }
+
+    /// Selects conversation content without adding judge instructions.
+    fn messages(&self, request: &Request) -> Vec<Message> {
+        let latest = latest_task_message(&request.llm_request.messages);
+        self.selected_messages(request)
+            .into_iter()
+            .filter_map(|message| {
+                let content: Vec<_> = message
+                    .content
+                    .iter()
+                    .filter(|block| self.includes(block))
+                    .map(|block| {
+                        if self.judge_max_images == Some(0)
+                            && latest.is_some_and(|latest| std::ptr::eq(latest, message))
+                            && matches!(block, ContentBlock::Image { .. })
+                        {
+                            ContentBlock::Text {
+                                text: "[image omitted]".into(),
+                            }
+                        } else {
+                            block.clone()
+                        }
+                    })
+                    .collect();
+                (!content.is_empty()).then_some(Message {
+                    role: message.role,
+                    content,
+                    phase: message.phase.clone(),
+                })
+            })
+            .collect()
     }
 }
 
 impl ClassifierInput for TaskInput {
+    fn validate_request(&self, request: &Request) -> Result<()> {
+        if let Some(limit) = self.judge_max_images.filter(|limit| *limit > 0) {
+            let latest = latest_task_message(&request.llm_request.messages);
+            let count = self
+                .selected_messages(request)
+                .into_iter()
+                .filter(|message| latest.is_some_and(|latest| std::ptr::eq(latest, *message)))
+                .flat_map(|message| &message.content)
+                .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                .count();
+            if count > limit {
+                return Err(LibsyError::InvalidRequest {
+                    message: format!(
+                        "latest user instruction message contains {count} images, exceeding judge_max_images = {limit}; sample images before routing"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn build_messages(&self, _state: &State, request: &Request) -> Vec<Message> {
         let mut messages = self.messages(request);
         // Only the windowed path carries assistant turns and tool traffic for the judge
@@ -297,6 +338,7 @@ impl JudgePolicy for TaskClassifierPolicy {
             target,
             confidence: 1.0,
             category: Some(category),
+            target_locked: false,
         }]))
     }
 }
@@ -338,6 +380,10 @@ pub struct TaskClassifierConfig {
     /// `None` judges the opening task and latest user follow-up. `Some(n)` also
     /// includes the surrounding conversation using the last `n` turns.
     pub recent_turn_window: Option<usize>,
+    /// Maximum images attached to the latest user instruction message; excess causes an error.
+    /// `None` is unlimited; `Some(0)` omits those images from the judge input.
+    /// Earlier messages, tool results, and the answer request are unchanged.
+    pub judge_max_images: Option<usize>,
 }
 
 /// Selects how a capability judge obtains and interprets its prediction.
@@ -408,6 +454,8 @@ struct TaskClassifierConfigWire {
     #[serde(default)]
     recent_turn_window: Option<usize>,
     #[serde(default)]
+    judge_max_images: Option<usize>,
+    #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     response_format_type: ClassifierResponseFormat,
@@ -441,6 +489,7 @@ impl<'de> Deserialize<'de> for TaskClassifierConfig {
             classify_trigger: wire.classify_trigger,
             message_hash_fallback: wire.message_hash_fallback,
             recent_turn_window: wire.recent_turn_window,
+            judge_max_images: wire.judge_max_images,
         })
     }
 }
@@ -468,6 +517,7 @@ impl Default for TaskClassifierConfig {
             classify_trigger: ClassifyTrigger::default(),
             message_hash_fallback: false,
             recent_turn_window: None,
+            judge_max_images: None,
         }
     }
 }
@@ -567,6 +617,10 @@ pub struct CustomClassifierConfig {
     pub message_hash_fallback: bool,
     /// Trailing conversation turns shown to the classifier judge.
     pub recent_turn_window: Option<usize>,
+    /// Maximum images attached to the latest user instruction message; excess causes an error.
+    /// `None` is unlimited; `Some(0)` omits those images from the judge input.
+    /// Earlier messages, tool results, and the answer request are unchanged.
+    pub judge_max_images: Option<usize>,
     /// Maximum completion tokens available to the classifier verdict.
     pub max_output_tokens: u64,
     /// Whole-consultation bound on the judge call, in milliseconds. `None` is unbounded.
@@ -587,6 +641,7 @@ impl CustomClassifierConfig {
             classify_trigger: ClassifyTrigger::default(),
             message_hash_fallback: false,
             recent_turn_window: None,
+            judge_max_images: None,
             max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
             judge_deadline_ms: None,
         }
@@ -678,6 +733,7 @@ impl Classifier for DefaultCategoryClassifier {
                 target: target.clone(),
                 confidence: 0.0,
                 category: Some(self.0.clone()),
+                target_locked: false,
             }]),
             None,
         ))
@@ -729,7 +785,7 @@ impl LlmTaskClassifier {
     /// settings are invalid.
     pub fn new(config: LlmClassifierConfig) -> Result<Self> {
         match config {
-            LlmClassifierConfig::Capability { config } => Self::build_capability(config),
+            LlmClassifierConfig::Capability { config } => Self::build_capability(config, false),
             LlmClassifierConfig::Escalation {
                 contract,
                 config,
@@ -747,12 +803,17 @@ impl LlmTaskClassifier {
         }
     }
 
-    fn build_capability(config: TaskClassifierConfig) -> Result<Self> {
+    pub(super) fn build_capability(
+        config: TaskClassifierConfig,
+        omit_inline_decision_instructions: bool,
+    ) -> Result<Self> {
         config.validate()?;
         let classify_trigger = config.classify_trigger;
         let message_hash_fallback = config.message_hash_fallback;
         let input = TaskInput {
             recent_turn_window: config.recent_turn_window,
+            judge_max_images: config.judge_max_images,
+            omit_inline_instructions: false,
         };
         let classifier: Arc<dyn Classifier> = match config.judge {
             CapabilityJudgeConfig::Llm(judge) => Arc::new(
@@ -769,9 +830,12 @@ impl LlmTaskClassifier {
                 .with_error_recovery(config.fail_open)
                 .with_evidence(capability_evidence),
             ),
-            CapabilityJudgeConfig::Decision(judge) => {
-                Arc::new(DecisionClassifier::new(judge, input, config.fail_open)?)
-            }
+            CapabilityJudgeConfig::Decision(judge) => Arc::new(DecisionClassifier::new(
+                judge,
+                input,
+                config.fail_open,
+                omit_inline_decision_instructions,
+            )?),
         };
         Self::from_classifier(
             classifier,
@@ -825,6 +889,8 @@ impl LlmTaskClassifier {
             StructuredJudge::new(
                 TaskInput {
                     recent_turn_window: config.recent_turn_window,
+                    judge_max_images: config.judge_max_images,
+                    omit_inline_instructions: false,
                 },
                 contract,
                 JsonSchemaDecoder::new(),
@@ -937,8 +1003,8 @@ mod tests {
 
     use super::*;
     use switchyard_protocol::{
-        ContentBlock, InstructionBlock, LlmClientError, LlmRequest, Metadata, ModelId, ToolCall,
-        ToolResult, completion_text, text_request, text_response,
+        ContentBlock, ImageSource, InstructionBlock, LlmClientError, LlmRequest, Metadata, ModelId,
+        ToolCall, ToolResult, completion_text, text_request, text_response,
     };
 
     use crate::algorithms::util::llm_judge::Judge;
@@ -954,6 +1020,103 @@ mod tests {
             base_threshold,
             ..LlmCapabilityConfig::default()
         }
+    }
+
+    #[test]
+    fn judge_image_limit_applies_only_to_latest_user_instructions() -> Result<()> {
+        let image = ContentBlock::Image {
+            source: ImageSource::Url {
+                url: "https://example.test/image.png".into(),
+                detail: None,
+            },
+        };
+        let mut request = classify_request();
+        request.llm_request.messages = vec![Message {
+            phase: None,
+            role: Role::User,
+            content: vec![
+                image.clone(),
+                ContentBlock::ToolResult(ToolResult {
+                    tool_call_id: "screenshot".into(),
+                    content: vec![image.clone()],
+                    is_error: None,
+                }),
+            ],
+        }];
+        request
+            .llm_request
+            .messages
+            .insert(0, Message::new(Role::User, vec![image.clone(); 2]));
+        request.llm_request.messages.push(Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult(ToolResult {
+                tool_call_id: "later-screenshot".into(),
+                content: vec![image.clone()],
+                is_error: None,
+            })],
+        ));
+        let original_messages = request.llm_request.messages.clone();
+        let mut input = TaskInput {
+            recent_turn_window: None,
+            judge_max_images: Some(1),
+            omit_inline_instructions: false,
+        };
+        input.validate_request(&request)?;
+        input.recent_turn_window = Some(10);
+        input.validate_request(&request)?;
+        request.llm_request.messages[1].content.push(image.clone());
+        assert!(matches!(
+            input.validate_request(&request),
+            Err(LibsyError::InvalidRequest { .. })
+        ));
+        request.llm_request.messages[1].content.pop();
+        input.judge_max_images = Some(0);
+        let messages = input.messages(&request);
+        let omitted = ContentBlock::Text {
+            text: "[image omitted]".into(),
+        };
+        assert_eq!(messages[0], original_messages[0]);
+        assert_eq!(messages[2], original_messages[2]);
+        assert_eq!(messages[1].content[0], omitted);
+        let ContentBlock::ToolResult(result) = &messages[1].content[1] else {
+            panic!("expected tool result");
+        };
+        assert_eq!(result.content, vec![image]);
+        assert_eq!(request.llm_request.messages, original_messages);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decision_judge_rejects_excess_images_before_calling_the_judge() -> Result<()> {
+        use crate::{RuntimeModels, drive};
+
+        let image = ContentBlock::Image {
+            source: ImageSource::Url {
+                url: "https://example.test/frame.png".into(),
+                detail: None,
+            },
+        };
+        let mut request = classify_request();
+        request
+            .llm_request
+            .messages
+            .push(Message::new(Role::User, vec![image; 2]));
+        let router: Arc<dyn Algorithm> =
+            Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                config: TaskClassifierConfig {
+                    judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig::default()),
+                    fail_open: true,
+                    judge_max_images: Some(1),
+                    ..TaskClassifierConfig::default()
+                },
+            })?);
+        let models = Arc::new(RuntimeModels::new(runtime_models()));
+        let result = drive(router, request, models, |_| async {
+            panic!("the judge must not be called")
+        })
+        .await;
+        assert!(matches!(result, Err(LibsyError::InvalidRequest { .. })));
+        Ok(())
     }
 
     fn test_config(base_threshold: f64) -> TaskClassifierConfig {
@@ -1209,6 +1372,40 @@ mod tests {
             response.llm_response.as_agg().map(completion_text),
             Some("answer from capable".to_string())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strict_judge_failure_leaves_the_session_unassigned() -> Result<()> {
+        use crate::Step;
+        use futures::StreamExt;
+
+        let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+            config: TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::NewSession,
+                fail_open: false,
+                ..test_config(TEST_THRESHOLD)
+            },
+        })?);
+        let request = classify_session_request();
+        let mut steps = router.clone().run_stream(
+            request.clone(),
+            Arc::new(runtime_models().into()),
+            State::default(),
+        );
+        let Some(Ok(Step::CallModel(call))) = steps.next().await else {
+            panic!("expected judge call");
+        };
+        let error = LibsyError::client_call("judge", LlmClientError::General("unavailable".into()));
+        assert!(call.respond(std::future::ready(Err(error))).await.is_err());
+        let terminal = steps.next().await;
+
+        let recorder = Arc::new(Recorder::default());
+        let (target, _) =
+            test_drive_with_models(router, request, runtime_models(), recorder.serve()).await?;
+        assert_eq!(target, "efficient");
+        assert_eq!(recorder.calls(), ["judge", "efficient"]);
+        assert!(matches!(terminal, Some(Err(_))));
         Ok(())
     }
 
@@ -2103,7 +2300,11 @@ mod tests {
     /// The no-window case is covered by `capability_judge_builds_a_structured_request`.
     fn capability_judge(recent_turn_window: Option<usize>) -> Result<CapabilityJudge> {
         Ok(StructuredJudge::new(
-            TaskInput { recent_turn_window },
+            TaskInput {
+                recent_turn_window,
+                judge_max_images: None,
+                omit_inline_instructions: false,
+            },
             LlmTaskClassifier::load_capability_contract(&ClassifierContractConfig::default())?,
             SerdeDecoder::new(),
             JudgeRuntimeConfig::new(DEFAULT_JUDGE_MAX_OUTPUT_TOKENS)?,
@@ -2199,6 +2400,8 @@ mod tests {
         });
         let input = TaskInput {
             recent_turn_window: None,
+            judge_max_images: None,
+            omit_inline_instructions: false,
         };
         let mut request = Request {
             llm_request: LlmRequest {
@@ -2243,7 +2446,7 @@ mod tests {
         ];
 
         // The five-message tail begins exactly on the tool result.
-        let kept = trim_messages(&messages, 5);
+        let kept: Vec<_> = trim_messages(&messages, 5).into_iter().cloned().collect();
 
         assert_eq!(
             kept,
@@ -2275,7 +2478,7 @@ mod tests {
         ];
 
         // The four-message tail begins on the first result, whose own call sits one earlier.
-        let kept = trim_messages(&messages, 4);
+        let kept: Vec<_> = trim_messages(&messages, 4).into_iter().cloned().collect();
 
         assert_eq!(
             kept,
@@ -2305,7 +2508,7 @@ mod tests {
             Message::text(Role::User, "recent 2"),
         ];
 
-        let kept = trim_messages(&messages, 3);
+        let kept: Vec<_> = trim_messages(&messages, 3).into_iter().cloned().collect();
 
         assert_eq!(
             kept,
@@ -2377,6 +2580,8 @@ mod tests {
 
         let built = TaskInput {
             recent_turn_window: Some(10),
+            judge_max_images: None,
+            omit_inline_instructions: false,
         }
         .build_messages(&State::default(), &request);
 
@@ -2424,6 +2629,8 @@ mod tests {
         };
 
         let built = TaskInput {
+            judge_max_images: None,
+            omit_inline_instructions: false,
             recent_turn_window: Some(8),
         }
         .build_messages(&State::default(), &request);
@@ -2588,6 +2795,8 @@ mod tests {
         let judge: CapabilityJudge = StructuredJudge::new(
             TaskInput {
                 recent_turn_window: None,
+                judge_max_images: None,
+                omit_inline_instructions: false,
             },
             contract,
             SerdeDecoder::new(),

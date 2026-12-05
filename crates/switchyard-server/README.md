@@ -67,7 +67,7 @@ new = ["send_message"]
 ```bash
 export API_KEY="..."
 cargo install --locked switchyard-server
-switchyard-server --config routes.toml
+switchyard-server --config routes.toml --host 127.0.0.1
 ```
 
 Ctrl+C and Unix `SIGTERM` stop new connections and allow active requests to drain for up to
@@ -142,6 +142,7 @@ pricing, tool fees, and time-based cache storage. Each model has one rate at all
 day. Billed charges can differ when a gateway selects another provider or a promotion
 ends. The table lists the Gemini promotion end dates.
 Use `--pricing-file prices.toml` to replace the entire bundled table with your own rates.
+Cache-aware Stage routes also use this price table for their switch estimates.
 Use a `.toml` file with quoted served model IDs and rates in USD per million tokens:
 
 ```toml
@@ -208,7 +209,8 @@ handoff notes, per-tier system prompts, and a capability-judge fallback are docu
 ## Model discovery
 
 `GET /v1/models` returns the standard `data` list and an empty Codex `models` list.
-Each entry reports the route's declared `tool_calling` and `vision` under `capabilities`.
+Each entry reports `tool_calling` and `vision` under `capabilities`. Omitted `tool_calling` appears as `true`; omitted `vision` appears as `false`.
+It reports `reasoning_levels` as the top-level `supported_reasoning_efforts` field. Omitted `reasoning_levels` appears as `null`.
 It reports the route's declared `context_window` as the top-level `context_length` field.
 OpenAI-compatible clients such as Oh My Pi read `context_length` when they build their
 model list from this endpoint. See
@@ -220,9 +222,11 @@ picker. Unknown aliases use Codex's generic defaults and do not receive Switchya
 route-specific context limits or tool settings.
 
 For registered routes, the server returns HTTP 400 before dispatch when a request
-contains inputs disabled by `vision = false`, `reasoning = false`, or
-`tool_calling = false`. OpenAI errors use the `unsupported_capability` code;
-Anthropic errors use `invalid_request_error`. Remove the unsupported input or select
+contains inputs disabled by `vision = false`, `reasoning_levels = []`, or
+`tool_calling = false`. It also returns HTTP 400 when a request sends a reasoning
+effort outside a non-empty `reasoning_levels` list. OpenAI errors for disabled
+capabilities use the `unsupported_capability` code; Anthropic errors and invalid
+reasoning efforts use `invalid_request_error`. Remove the unsupported input or select
 a compatible route. Explicit `true` and unset declarations do not restrict requests.
 
 Codex keeps its own model settings, so it may still send inputs that the server rejects.

@@ -5,9 +5,9 @@
 //! through a processor chain and a classifier cascade.
 //!
 //! Each turn: request-side [`Processor`]s fold facts into the composition's state; the
-//! [`Classifier`] cascade is consulted in order and the first to score decides the target
-//! (its `argmax`); the selected model is replayed to the processors so
-//! stateful ones (latch, affinity) can bind it.
+//! first [`Classifier`] to score picks a target (its `argmax`). Processors can revise an
+//! unserved, unlocked pick. All processors receive the same final [`Event::Decision`]
+//! so they can bind state such as affinity.
 //!
 //! The default `FallThrough` carries no session registry. Stateful compositions share one
 //! private [`State`] across turns with the same session ID. Requests without a session ID run
@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::algorithms::util::prompts::{append_note, prepend_system_prompt};
 use crate::core::algorithm::{self, Algorithm, AnswerSummary, Driver};
 use crate::core::classifier::{Classifier, Score};
 use crate::core::processor::{Event, Processor};
@@ -50,7 +51,7 @@ const SESSION_STATE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Run the expired session cleanup code this often.
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Processor chain → classifier cascade → routed model call. See the module docs.
+/// Routes each request through its processors and classifiers. See the module docs.
 pub struct FallThrough {
     name: String,
     processors: Vec<Arc<dyn Processor>>,
@@ -88,7 +89,7 @@ impl FallThrough {
         self
     }
 
-    /// Appends a processor to the head-of-request chain.
+    /// Appends a processor. Each hook runs in registration order.
     pub fn with_processor(mut self, processor: Arc<dyn Processor>) -> Self {
         self.processors.push(processor);
         self
@@ -99,6 +100,7 @@ impl FallThrough {
         self.classifiers.push(classifier);
         self
     }
+
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
     pub(crate) async fn execute(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         let session = session_id(&request);
@@ -176,18 +178,12 @@ impl FallThrough {
                         let mut request = outcome.request.clone();
                         request.llm_request.model = Some(target.to_string());
                         if let Some(prompt) = prompts.get(target) {
-                            switchyard_translation::prepend_system_prompt(
-                                &mut request.llm_request,
-                                prompt,
-                            );
+                            prepend_system_prompt(&mut request.llm_request, prompt);
                         }
                         outcome.candidate_requests.insert(target.clone(), request);
                     }
                     if let Some(prompt) = prompts.get(&outcome.selected_model_ids[0]) {
-                        switchyard_translation::prepend_system_prompt(
-                            &mut outcome.request.llm_request,
-                            prompt,
-                        );
+                        prepend_system_prompt(&mut outcome.request.llm_request, prompt);
                     }
                 }
                 Ok(outcome)
@@ -200,6 +196,15 @@ impl FallThrough {
         if let Some(states) = &self.session_states {
             states.lock().remove(session);
         }
+    }
+
+    /// Looks up live state for feedback without creating or renewing the session.
+    fn existing_session(&self, session_id: &str) -> Option<Arc<AsyncMutex<State>>> {
+        self.session_states
+            .as_ref()?
+            .lock()
+            .get(session_id)
+            .map(|entry| Arc::clone(&entry.state))
     }
 
     /// Returns this request's retained state without holding the registry lock.
@@ -241,22 +246,33 @@ impl FallThrough {
                 break;
             }
         }
-        let Some((score, served)) = routed else {
+        let Some((mut score, served)) = routed else {
             return Err(LibsyError::AlgorithmError {
                 message: "every classifier abstained".to_string(),
             });
         };
 
-        // 3. Resolve the target.
-        algorithm::ensure_model_is_target(driver.models_for(&Category::Any), &score.target)?;
-        let target = score.target.clone();
+        if served.is_none() && !score.target_locked {
+            for processor in &self.processors {
+                processor.revise_pick(state, request, driver, &mut score);
+            }
+        }
+        // Discard the classifier's handoff note if its target no longer answers this turn.
+        let note = state.pick_note.take();
+        if served.is_none()
+            && let Some((target, note)) = note
+            && target == score.target
+        {
+            append_note(&mut request.llm_request, &note);
+        }
 
-        // 4. Post-decision replay: every processor sees the selection so stateful ones
-        //    can bind it, and may rewrite the outbound request (e.g. add a target prompt).
+        algorithm::ensure_model_is_target(driver.models_for(&Category::Any), &score.target)?;
+
+        // Bind affinity, holds, and prompts only after the final target is known.
         for processor in &self.processors {
             let event = Event::Decision {
                 request,
-                selected_model_id: &target,
+                selected_model_id: &score.target,
                 category: score.category.clone(),
                 driver,
             };
@@ -317,15 +333,32 @@ impl Algorithm for FallThrough {
                 .any(|classifier| classifier.tracks_answers())
     }
 
-    async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
-        let Some(states) = &self.session_states else {
+    /// Collects calls only for stateful routes with a processor that uses the history.
+    fn tracks_calls(&self, _request: &Request) -> bool {
+        self.session_states.is_some()
+            && self
+                .processors
+                .iter()
+                .any(|processor| processor.tracks_calls())
+    }
+
+    /// Appends a completed call to its session's history. Late reports cannot
+    /// recreate an expired session.
+    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
+        let Some(state) = self.existing_session(session_id) else {
             return;
         };
-        let Some(state) = states
-            .lock()
-            .get(session_id)
-            .map(|session| Arc::clone(&session.state))
-        else {
+        let mut state = state.lock().await;
+        let session = state.session.get_or_insert_with(|| {
+            switchyard_costs::session::SessionState::new(session_id, Vec::new())
+        });
+        if let Err(error) = session.append_call(call) {
+            tracing::warn!(session_id, %error, "dropped a completed call");
+        }
+    }
+
+    async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
+        let Some(state) = self.existing_session(session_id) else {
             return;
         };
         let mut state = state.lock().await;
@@ -390,6 +423,7 @@ mod tests {
                             confidence: s.confidence,
                             target: s.target.clone(),
                             category: None,
+                            target_locked: false,
                         })
                         .collect(),
                 ),
@@ -403,6 +437,7 @@ mod tests {
             confidence,
             target: ModelId::from(target),
             category: None,
+            target_locked: false,
         }
     }
 
@@ -524,7 +559,7 @@ mod tests {
         impl Processor for Noting {
             async fn process(&self, _state: &mut State, event: Event<'_>) -> Result<()> {
                 if let Event::Decision { request, .. } = event {
-                    prompts::append_note(request, NOTE);
+                    prompts::append_note(&mut request.llm_request, NOTE);
                 }
                 Ok(())
             }
