@@ -241,6 +241,57 @@ func TestStreamTranslator(t *testing.T) {
 	}
 }
 
+// A same-format stream replays each event unchanged, so Anthropic thinking signatures survive.
+func TestStreamTranslatorSameFormatKeepsEvents(t *testing.T) {
+	stream, err := NewStreamTranslator("anthropic_messages", "anthropic_messages", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	source := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+		`{"type":"message_stop"}`,
+	}
+	var events []json.RawMessage
+	for _, event := range source {
+		translated, err := stream.Translate(json.RawMessage(event))
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, translated...)
+	}
+	closing, err := stream.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	events = append(events, closing...)
+	// Re-encoding through any gives both sides the same key order.
+	canonical := func(raw []byte) string {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			t.Fatal(err)
+		}
+		out, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	if len(events) != len(source) {
+		t.Fatalf("got %d events, want %d: %s", len(events), len(source), events)
+	}
+	for i, event := range events {
+		if got, want := canonical(event), canonical([]byte(source[i])); got != want {
+			t.Fatalf("event %d = %s, want %s", i, got, want)
+		}
+	}
+}
+
 // A "[DONE]" marker completes a stream only when the source format treats it as final.
 func TestStreamTranslatorDoneMarker(t *testing.T) {
 	finish := func(source, target, event string, sawDone bool) ([]json.RawMessage, error) {
