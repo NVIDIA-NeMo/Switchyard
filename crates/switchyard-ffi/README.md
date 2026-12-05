@@ -40,5 +40,5 @@ Use `candidate_requests[model_id]` when present. Otherwise, use `fallback_reques
 for candidates after the first when it is non-null.
 Content-policy denials must not advance to those fallback candidates.
 
-Wire formats are `openai_chat`, `openai_responses`, and `anthropic_messages`.
+Wire formats are `openai_chat`, `openai_responses`, `anthropic_messages`, and `amazon_converse`.
 The translation functions use the existing Switchyard codecs.

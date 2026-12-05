@@ -5,6 +5,7 @@
 
 pub mod anthropic;
 pub(crate) mod common;
+pub mod converse;
 pub mod media;
 pub mod openai_chat;
 pub mod responses;

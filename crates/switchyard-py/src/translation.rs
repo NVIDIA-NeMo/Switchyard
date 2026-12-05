@@ -165,7 +165,7 @@ impl PyTranslationEngine {
         translation_output(py, output)
     }
 
-    /// Decode SSE byte chunks into an async iterator of IR event dictionaries.
+    /// Decode SSE or Amazon EventStream byte chunks into an async iterator of IR event dictionaries.
     fn decode_stream(
         &self,
         py: Python<'_>,
@@ -216,7 +216,7 @@ impl PyTranslationEngine {
         output_stream(&module, input, stream)
     }
 
-    /// Translate SSE byte chunks into target-format event dictionaries.
+    /// Translate SSE or Amazon EventStream byte chunks into target-format event dictionaries.
     #[pyo3(signature = (source, target, byte_stream, *, served_model=None, request_extensions=None))]
     fn translate_stream(
         &self,

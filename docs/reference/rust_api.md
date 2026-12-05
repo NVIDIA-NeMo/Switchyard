@@ -20,7 +20,7 @@ clients, decisions, metadata, and wire-format identifiers.
 ## `switchyard-translation`
 
 Use translation to convert requests, responses, and streams between OpenAI Chat
-Completions, OpenAI Responses, and Anthropic Messages formats.
+Completions, OpenAI Responses, Anthropic Messages, and Amazon Bedrock Converse.
 
 <a href="../../rust/switchyard_translation/">Open the generated translation API documentation</a>
 

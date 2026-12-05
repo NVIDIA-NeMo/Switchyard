@@ -96,7 +96,7 @@ when the host refuses the call, such as for a budget or authorization check.
 
 Requests and replies use Switchyard's protocol JSON. `DecodeRequest`,
 `EncodeRequest`, and `DecodeResponse` use the existing translation codecs for
-`openai_chat`, `openai_responses`, and `anthropic_messages`. Typed decision
+`openai_chat`, `openai_responses`, `anthropic_messages`, and `amazon_converse`. Typed decision
 requests use the decision protocol directly.
 
 `Outcome` contains ordered targets, the prepared request, optional routing

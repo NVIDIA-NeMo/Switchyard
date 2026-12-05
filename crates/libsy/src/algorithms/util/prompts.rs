@@ -193,6 +193,7 @@ mod tests {
                 WireFormat::OpenAiChat => expected["messages"].as_array_mut().ok_or("messages")?.push(json!({"role":"user","content":[{"type":"text","text":"Reassess the failure."}]})),
                 WireFormat::OpenAiResponses => expected["input"].as_array_mut().ok_or("input")?.push(json!({"role":"user","content":[{"type":"input_text","text":"Reassess the failure."}]})),
                 WireFormat::AnthropicMessages => expected["messages"][1]["content"].as_array_mut().ok_or("content")?.push(json!({"type":"text","text":"Reassess the failure."})),
+                _ => unreachable!("TODO: add the expected note for {format}"),
             }
             assert_eq!(encoded, expected, "{format}: only the note may change");
             prepend_system_prompt(&mut request, "Use the capable tier.");

@@ -83,6 +83,11 @@ impl MediaProcessor {
             WireFormat::OpenAiChat => &["messages"],
             WireFormat::OpenAiResponses => &["input"],
             WireFormat::AnthropicMessages => &["messages", "system"],
+            WireFormat::AmazonConverse => {
+                return Err(MediaError::Invalid(
+                    "Converse media preparation is unsupported",
+                ));
+            }
         };
         if let Some(limit) = config.max_images.filter(|limit| *limit > 0) {
             let count: usize = body_keys
@@ -200,11 +205,12 @@ impl MediaProcessor {
                                 budget.consume_bytes(jpeg.len())?;
                                 output
                                     .push(text_part(format, &format!("[video sample {time:.3}s]")));
-                                output.push(image_part(
-                                    format,
-                                    &data_uri("image/jpeg", &jpeg),
-                                    None,
-                                ));
+                                output.push(
+                                    image_part(format, &data_uri("image/jpeg", &jpeg), None)
+                                        .map_err(|_| {
+                                            MediaError::Invalid("unsupported video frame image")
+                                        })?,
+                                );
                             }
                             continue;
                         }
@@ -332,7 +338,9 @@ fn replace_image_source(item: &mut Value, url: &str) -> Result<()> {
         Some("image_url") if item["image_url"].is_object() => item["image_url"]["url"] = url.into(),
         Some("image_url" | "input_image") => item["image_url"] = url.into(),
         Some("image") => {
-            item["source"] = image_part(WireFormat::AnthropicMessages, url, None)["source"].take()
+            item["source"] = image_part(WireFormat::AnthropicMessages, url, None)
+                .map_err(|_| MediaError::Invalid("unsupported image source"))?["source"]
+                .take()
         }
         _ => return Err(MediaError::Invalid("unrecognized image source")),
     }
@@ -365,7 +373,7 @@ mod tests {
             WireFormat::OpenAiResponses,
             WireFormat::AnthropicMessages,
         ] {
-            let image = image_part(format, &still_image(), None);
+            let image = image_part(format, &still_image(), None).unwrap();
             let key = if format == WireFormat::OpenAiResponses {
                 "input"
             } else {
@@ -630,11 +638,11 @@ mod tests {
             slots.clone(),
         )
         .unwrap();
-        let mut body = json!({"input":[{"role":"user","content":[image_part(WireFormat::OpenAiResponses, &still_image(), None)]}]});
+        let mut body = json!({"input":[{"role":"user","content":[image_part(WireFormat::OpenAiResponses, &still_image(), None).unwrap()]}]});
         let mut original = body.clone();
         // Source validation must wait for capacity, for both images and video.
         for block in [
-            image_part(WireFormat::OpenAiResponses, "data:image/png;base64,!", None),
+            image_part(WireFormat::OpenAiResponses, "data:image/png;base64,!", None).unwrap(),
             json!({"type":"input_video","video_url":"data:video/mp4;base64,!"}),
         ] {
             body["input"][0]["content"][0] = block;

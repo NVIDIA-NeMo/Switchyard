@@ -5,6 +5,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::error::{Result, TranslationError};
 use crate::llm::{ANTHROPIC_REQUEST_KEY, ContentBlock, LlmRequest, Tool, ToolChoice};
 
@@ -229,7 +230,10 @@ pub(crate) fn provider_extensions(
 ) -> Map<String, Value> {
     let mut extensions = Map::new();
     for (key, value) in object {
-        if key != ANTHROPIC_REQUEST_KEY && !known.contains(&key.as_str()) {
+        if key != ANTHROPIC_REQUEST_KEY
+            && key != CONVERSE_NATIVE_FIELDS_KEY
+            && !known.contains(&key.as_str())
+        {
             extensions.insert(key.clone(), value.clone());
         }
     }
@@ -273,6 +277,18 @@ pub(crate) fn cache_usage_details(
             .cache_creation_1h_input_tokens = Some(tokens);
     }
     cache
+}
+
+/// Uses the reported total or sums the available counts. Returns `None` on overflow.
+pub(crate) fn total_tokens(usage: &crate::llm::Usage) -> Option<u64> {
+    usage.total_tokens.or_else(|| {
+        usage
+            .input_tokens
+            .unwrap_or(0)
+            .checked_add(usage.cached_input_tokens().unwrap_or(0))?
+            .checked_add(usage.cache_creation_input_tokens().unwrap_or(0))?
+            .checked_add(usage.output_tokens.unwrap_or(0))
+    })
 }
 
 /// These fields preserve provider charges and cache duration across response formats.

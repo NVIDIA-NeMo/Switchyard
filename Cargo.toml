@@ -36,6 +36,8 @@ rust-version = "1.96.1"
 [workspace.dependencies]
 async-stream = "0.3"
 async-trait = "0.1.92"
+aws-smithy-eventstream = "0.61.6"
+aws-smithy-types = "1.9.5"
 axum = "0.8"
 base64 = "0.22"
 clap = "4"
