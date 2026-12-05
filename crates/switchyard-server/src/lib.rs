@@ -1601,6 +1601,15 @@ fn client_error(error: &LlmClientError) -> Response {
             body,
             headers,
         } => upstream_error(*status, body, headers),
+        LlmClientError::UpstreamHttpTruncated {
+            status, headers, ..
+        } => upstream_error_truncated(*status, headers),
+        LlmClientError::UpstreamResponseTooLarge { .. } => error_response(
+            StatusCode::BAD_GATEWAY,
+            error.to_string(),
+            "upstream_error",
+            "upstream_response_too_large",
+        ),
         LlmClientError::Transport { source } | LlmClientError::InvalidResponse { source } => {
             error_response(
                 StatusCode::BAD_GATEWAY,
@@ -1639,6 +1648,23 @@ fn upstream_error(status: StatusCode, body: &str, headers: &HeaderMap) -> Respon
     error.upstream_headers = headers.clone();
     let mut response = error.into_response(WireFormat::OpenAiChat);
     // Provider messages and codes can quote request content; log only fixed metadata.
+    response
+        .extensions_mut()
+        .insert(RequestLogError(format!("upstream_error (HTTP {status})")));
+    response
+}
+
+// A cut JSON prefix may contain fields that the complete provider error would
+// not expose as its message, so use a stable public message.
+fn upstream_error_truncated(status: StatusCode, headers: &HeaderMap) -> Response {
+    let mut error = ApiError::new(
+        status,
+        "upstream error body exceeded the diagnostic limit",
+        "upstream_error",
+        "upstream_error_body_truncated",
+    );
+    error.upstream_headers = headers.clone();
+    let mut response = error.into_response(WireFormat::OpenAiChat);
     response
         .extensions_mut()
         .insert(RequestLogError(format!("upstream_error (HTTP {status})")));

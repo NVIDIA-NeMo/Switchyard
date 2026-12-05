@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 use serde_json::{Value, json};
-use switchyard_llm_client::{Backend, HttpBackendConfig, ModelConfig, TranslatingLlmClient};
+use switchyard_llm_client::{
+    Backend, DEFAULT_MAX_RESPONSE_BYTES, HttpBackendConfig, ModelConfig, TranslatingLlmClient,
+};
 use switchyard_protocol::{Request, WireFormat};
 use switchyard_translation::{TranslationEngine, TranslationPolicy};
 use tracing_subscriber::fmt::format::FmtSpan;
@@ -148,6 +150,7 @@ async fn fallback_credit_retry_child() -> TestResult {
                 max_retries: 0,
                 failure_cooldown: std::time::Duration::ZERO,
                 timeout: None,
+                max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             }),
             None,
         )
