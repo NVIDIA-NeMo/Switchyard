@@ -5,12 +5,35 @@
 
 use std::io;
 
-use switchyard_protocol::LlmRequest;
+use serde::{Serialize, Serializer};
+use switchyard_protocol::{ContentBlock, LlmRequest, Message, Role};
 
 use super::{ModelId, SessionCall, SessionState};
 
 /// Metadata key for the normalized prompt measurement taken at dispatch.
 const PROMPT_BYTES: &str = "kv_prompt_bytes";
+
+struct PromptMessages<'a>(&'a [Message]);
+
+impl Serialize for PromptMessages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct PromptMessage<'a> {
+            role: &'a Role,
+            content: &'a [ContentBlock],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            phase: Option<&'a str>,
+        }
+
+        // Source aliases guide Chat replay but do not add content to the normalized prompt.
+        serializer.collect_seq(self.0.iter().map(|message| PromptMessage {
+            role: &message.role,
+            content: &message.content,
+            phase: message.phase.as_deref(),
+        }))
+    }
+}
+
 /// Returns the size in bytes of a request's prompt: its instructions, messages and
 /// tool definitions as JSON. The host records this size for the request that it
 /// sends, and a router passes it for the request that it routes, so that both
@@ -29,7 +52,11 @@ pub fn prompt_bytes(request: &LlmRequest) -> u64 {
         }
     }
     let mut count = Count(0);
-    let prompt = (&request.instructions, &request.messages, &request.tools);
+    let prompt = (
+        &request.instructions,
+        PromptMessages(&request.messages),
+        &request.tools,
+    );
     serde_json::to_writer(&mut count, &prompt).map_or(0, |()| count.0)
 }
 

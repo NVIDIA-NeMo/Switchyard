@@ -2633,3 +2633,31 @@ async fn target_aliases_preserve_provider_model_metric_labels() -> switchyard_li
     }
     Ok(())
 }
+
+#[test]
+fn prompt_measurement_excludes_removed_chat_reasoning() -> Result<(), Box<dyn std::error::Error>> {
+    let format = WireFormat::OpenAiChat;
+    let mut history = switchyard_translation::decode_request(
+        format,
+        &json!({"messages": [{
+            "role": "assistant",
+            "content": "visible",
+            "reasoning": "x".repeat(65536),
+            "reasoning_content": "short"
+        }]}),
+    )?;
+    history.preservation.requests.clear();
+    history.messages[0]
+        .content
+        .retain(|block| !matches!(block, ContentBlock::Reasoning { .. }));
+    let sent = switchyard_translation::encode_request(&history, format)?;
+    let measured = switchyard_costs::session::prompt_bytes(&history);
+
+    history.messages[0] = Message::text(Role::Assistant, "visible");
+    assert_eq!(
+        sent,
+        switchyard_translation::encode_request(&history, format)?
+    );
+    assert_eq!(measured, switchyard_costs::session::prompt_bytes(&history));
+    Ok(())
+}

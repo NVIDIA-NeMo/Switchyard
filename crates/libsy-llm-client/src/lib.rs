@@ -36,7 +36,7 @@ pub mod run;
 mod system_one;
 
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
-pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
+pub use client::{AuxiliaryOperation, ModelConfig, ReasoningFormat, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
 pub use media_config::{MediaConfig, VideoMode};
 pub use openai_decisions::OpenAiDecisionClient;

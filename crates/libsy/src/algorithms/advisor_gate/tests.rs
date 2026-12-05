@@ -1298,6 +1298,34 @@ async fn consult_request_shape() {
 }
 
 #[tokio::test]
+async fn consult_transcript_omits_chat_replay_metadata() {
+    let mut history = switchyard_translation::decode_request(
+        switchyard_protocol::WireFormat::OpenAiChat,
+        &serde_json::json!({"messages": [{"role": "assistant", "content": "visible progress",
+            "reasoning": "removed reasoning", "reasoning_content": "removed alternate"}]}),
+    )
+    .expect("valid Chat history");
+    history.messages[0]
+        .content
+        .retain(|block| !matches!(block, ContentBlock::Reasoning { .. }));
+    history.messages.push(Message::text(Role::User, "continue"));
+    let script = Script::new();
+    test_drive(
+        gate(AdvisorGateConfig::default()),
+        request(history.messages),
+        script.serve("APPROVE", |_| reply("done")),
+    )
+    .await
+    .expect("routes");
+    let transcript = script.call(1).llm_request.messages[0]
+        .text_content("\n")
+        .expect("transcript");
+    assert!(transcript.contains("visible progress"));
+    assert!(!transcript.contains("removed reasoning"));
+    assert!(!transcript.contains("removed alternate"));
+}
+
+#[tokio::test]
 async fn consult_transcript_includes_system_instructions() {
     let script = Script::new();
     let gate = gate(AdvisorGateConfig::default());
