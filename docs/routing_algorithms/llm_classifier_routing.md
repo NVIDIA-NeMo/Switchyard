@@ -99,7 +99,7 @@ Switchyard does not parse provider-specific reasoning fields such as
 to `strong_target` even when the judge request returned HTTP 200. With session
 affinity, that fallback can be reused without another judge call.
 
-Every classifier mode uses JSON Schema structured output by default.
+Capability, escalation, and custom routes use JSON Schema structured output by default.
 For a provider that supports JSON Object mode but not JSON Schema, set
 `response_format_type = "json_object"` on the route. Switchyard then adds the
 verdict schema to the judge prompt and validates the returned object locally.
