@@ -21,7 +21,7 @@ const DEFAULT_PORT: u16 = 4000;
 #[command(
     name = "switchyard-server",
     about = "Serve explicitly configured libsy algorithms",
-    version
+    version = concat!(env!("CARGO_PKG_VERSION"), " (git ", env!("SWITCHYARD_GIT_SHA"), ")")
 )]
 pub(crate) struct ServerArgs {
     /// TOML file defining LLM clients, targets, and algorithm routes.
@@ -58,7 +58,7 @@ pub(crate) struct ServerArgs {
     routing_log_file: Option<PathBuf>,
 
     /// This optional TOML or JSON file replaces the entire bundled table of rates in USD per million tokens.
-    #[arg(long, value_name = "PATH", requires = "routing_log_file")]
+    #[arg(long, value_name = "PATH")]
     pricing_file: Option<PathBuf>,
 
     /// TLS certificate path in PEM format.

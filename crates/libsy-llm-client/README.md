@@ -341,7 +341,6 @@ after a stream has started does not count another attempt.
 | `ContextWindowExceeded { model, message }` | upstream 400 detected as a context overflow (checked before `UpstreamHttp`, so callers can evict-and-retry) |
 | `UpstreamHttp { status, body, headers }` | any other non-2xx upstream response |
 | `InvalidResponse { source }` | the upstream response could not be decoded |
-| `Other(source)` | a client-specific failure outside the shared categories |
 
 [`switchyard_protocol::Request`]: ../protocol
 [`switchyard_protocol::Response`]: ../protocol

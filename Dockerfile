@@ -20,6 +20,7 @@ COPY crates ./crates
 COPY examples/dynamo-preproc ./examples/dynamo-preproc
 COPY examples/claude ./examples/claude
 
+ARG SWITCHYARD_GIT_SHA=unknown
 RUN if [ "$MEDIA" = true ]; then \
       cargo build --locked --release -p switchyard-server --features media; \
     else \

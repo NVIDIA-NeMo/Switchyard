@@ -142,6 +142,7 @@ pricing, tool fees, and time-based cache storage. Each model has one rate at all
 day. Billed charges can differ when a gateway selects another provider or a promotion
 ends. The table lists the Gemini promotion end dates.
 Use `--pricing-file prices.toml` to replace the entire bundled table with your own rates.
+Cache-aware Stage routes also use this price table for their switch estimates.
 Use a `.toml` file with quoted served model IDs and rates in USD per million tokens:
 
 ```toml
