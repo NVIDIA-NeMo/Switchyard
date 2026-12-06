@@ -28,8 +28,8 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use switchyard_costs::session::{SessionCall, prompt_bytes};
 use switchyard_libsy::{
-    Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
-    RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
+    Algorithm, AnswerSummary, Call, CallDecision, ContextReuse, LibsyError, OutcomeMetadata,
+    Result, RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
 };
 use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
 use switchyard_protocol::{
@@ -317,7 +317,11 @@ pub async fn decide(
         }
     };
     let selected_model_id = outcome.selected_model_id()?.clone();
-    outcome.request = clients.prepare_completion_request(outcome.request, &selected_model_id);
+    if outcome.response.is_none() {
+        outcome.request = clients.prepare_completion_request(outcome.request, &selected_model_id);
+    } else {
+        outcome.request = clients.prepare_target_prompt(outcome.request, &selected_model_id);
+    }
     outcome.response = outcome
         .response
         .map(|response| clients.remember_state_owner(&outcome.request, response))
@@ -832,6 +836,7 @@ fn conversation_id(fields: &serde_json::Map<String, Value>) -> Option<&str> {
 #[derive(Clone)]
 pub struct ClientRouter {
     inner: Arc<ClientRouting>,
+    context_reuse: Arc<Vec<ContextReuse>>,
     rate_limit_fallback_disabled: Arc<HashSet<ModelId>>,
 }
 
@@ -920,6 +925,7 @@ impl ClientRouter {
             .is_some_and(|first| clients.any(|client| !Arc::ptr_eq(first, client)));
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            context_reuse: Arc::default(),
             inner: Arc::new(ClientRouting {
                 routing: Routing::ByModel(by_model),
                 decision_clients,
@@ -947,6 +953,7 @@ impl ClientRouter {
     ) -> Self {
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            context_reuse: Arc::default(),
             inner: Arc::new(ClientRouting {
                 routing: Routing::Single(client),
                 decision_clients,
@@ -956,6 +963,12 @@ impl ClientRouter {
                 track_provider_state: false,
             }),
         }
+    }
+
+    /// Enable context reuse for a tool on each selected completion candidate.
+    pub fn with_context_reuse(mut self, reuse: ContextReuse) -> Self {
+        Arc::make_mut(&mut self.context_reuse).push(reuse);
+        self
     }
 
     /// Stop completion fallback on HTTP 429 for the given models.
@@ -1225,7 +1238,15 @@ impl ClientRouter {
     }
 
     /// Prepare a completion candidate with its configured target prompt.
-    fn prepare_completion_request(&self, mut request: Request, target: &ModelId) -> Request {
+    fn prepare_completion_request(&self, request: Request, target: &ModelId) -> Request {
+        let mut request = self.prepare_target_prompt(request, target);
+        for rule in self.context_reuse.iter() {
+            rule.prepare(target, &mut request);
+        }
+        request
+    }
+
+    fn prepare_target_prompt(&self, mut request: Request, target: &ModelId) -> Request {
         prepare_request_for_target(&mut request.llm_request, target);
         if let Some(prompt) = self.inner.target_prompts.get(target) {
             prepend_system_prompt(&mut request.llm_request, prompt);
@@ -2898,6 +2919,75 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(instruction_text(&calls[0]), ["weak prompt"]);
         assert_eq!(instruction_text(&calls[1]), ["strong prompt"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fallback_keeps_full_context_when_the_earlier_copy_is_absent() -> Result<()> {
+        use switchyard_libsy::{DocumentFormat, DocumentSpan, SourceReference};
+
+        struct WholeResult;
+        impl DocumentFormat for WholeResult {
+            fn documents(&self, text: &str) -> Vec<DocumentSpan> {
+                vec![DocumentSpan {
+                    id: "policy".into(),
+                    title: String::new(),
+                    body: 0..text.len(),
+                }]
+            }
+
+            fn reference(&self, first: &SourceReference) -> String {
+                format!("See result {}", first.result)
+            }
+        }
+        let history = |ids: &[&str]| {
+            let mut messages = Vec::new();
+            for id in ids {
+                messages.extend([
+                    json!({"role":"assistant","tool_calls":[{"id":id,"type":"function",
+                        "function":{"name":"lookup","arguments":"{}"}}]}),
+                    json!({"role":"tool","tool_call_id":id,"content":"Full policy"}),
+                ]);
+            }
+            Request {
+                llm_request: switchyard_translation::decode_request(
+                    WireFormat::OpenAiChat,
+                    &json!({"messages": messages}),
+                )
+                .unwrap(),
+                ..Default::default()
+            }
+        };
+        let client = Arc::new(CandidateClient {
+            calls: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+            first: FirstOutcome::ContextWindow,
+        });
+        let clients = ClientRouter::single(client.clone())
+            .with_context_reuse(ContextReuse::new("lookup", WholeResult));
+        call_first_available(
+            &clients,
+            "route",
+            &history(&["a", "b"]),
+            Some(&history(&["b"])),
+            &HashMap::new(),
+            &["weak".into(), "strong".into()],
+            &|_| {},
+            false,
+        )
+        .await?;
+        let calls = client.requests.lock();
+        let last_result = |request: &Request| {
+            let wire = switchyard_translation::encode_request(
+                &request.llm_request,
+                WireFormat::OpenAiChat,
+            )
+            .unwrap();
+            wire["messages"].as_array().unwrap().last().unwrap()["content"].clone()
+        };
+        assert_eq!(calls.len(), 2);
+        assert_eq!(last_result(&calls[0]), "See result 1");
+        assert_eq!(last_result(&calls[1]), "Full policy");
         Ok(())
     }
 

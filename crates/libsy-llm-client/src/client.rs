@@ -2767,6 +2767,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn document_reuse_reaches_the_http_body_after_selection()
+    -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+        use switchyard_libsy::{
+            ContextReuse, DocumentFormat, DocumentSpan, Passthrough, RuntimeModels, SourceReference,
+        };
+        use switchyard_protocol::Category;
+        struct Article;
+
+        impl DocumentFormat for Article {
+            fn documents(&self, text: &str) -> Vec<DocumentSpan> {
+                let Some((id, body)) = text.split_once('|') else {
+                    return vec![];
+                };
+                vec![DocumentSpan {
+                    id: id.to_owned(),
+                    title: id.to_owned(),
+                    body: text.len() - body.len()..text.len(),
+                }]
+            }
+            fn reference(&self, source: &SourceReference) -> String {
+                format!("[See result {}, rank {}]", source.result, source.rank)
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "r1", "model":"gpt",
+                "choices":[{"index":0, "message":{"role":"assistant","content":"ok"}, "finish_reason":"stop"}]
+            })))
+            .expect(1)
+            .mount(&server).await;
+        let doc = "refund|Return rules for café purchases";
+        let tools = |id: &str| {
+            json!({
+                "role":"assistant","content":null,"reasoning_details":[{"type":"reasoning.text","text":"find the rule"}],
+                "tool_calls":[{"id":id,"type":"function","function":{"name":"find","arguments":"{}"}}]
+            })
+        };
+        let hit = |id: &str| json!({"role":"tool","tool_call_id":id,"content":doc});
+        let raw = json!({"model":"route","messages":[tools("a"),hit("a"),tools("b"),hit("b")],
+                         "max_tokens":300,"reasoning":{"effort":"high"}});
+        let request = wire_request(raw.clone(), None, WireFormat::OpenAiChat)?;
+        let model = ModelId::from("gpt");
+        let models = Arc::new(RuntimeModels::new([(Category::Any, vec![model])].into()));
+        let client = Arc::new(TranslatingLlmClient::new(&chat_map(&format!(
+            "{}/v1",
+            server.uri()
+        )))?);
+        let clients = crate::ClientRouter::single(client)
+            .with_context_reuse(ContextReuse::new("find", Article))
+            .with_context_reuse(ContextReuse::new("other", Article));
+        let outcome = crate::decide(
+            Arc::new(Passthrough),
+            clients.clone(),
+            request.clone(),
+            models.clone(),
+        )
+        .await?;
+        let mut expected = raw["messages"].clone();
+        expected[3]["content"] = json!("refund|[See result 1, rank 1]");
+        assert_eq!(
+            switchyard_translation::encode_request(
+                &outcome.request.llm_request,
+                WireFormat::OpenAiChat
+            )?["messages"],
+            expected
+        );
+        assert_eq!(
+            switchyard_translation::encode_request(&request.llm_request, WireFormat::OpenAiChat)?["messages"],
+            raw["messages"]
+        );
+        crate::run(Arc::new(Passthrough), clients, request, models, None).await?;
+        let sent = server.received_requests().await.unwrap()[0].body_json::<Value>()?;
+        assert_eq!(sent["messages"], expected);
+        assert_eq!(sent["max_tokens"], raw["max_tokens"]);
+        assert_eq!(sent["reasoning"], raw["reasoning"]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn extra_body_adds_defaults_without_overriding_the_request()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
         let server = MockServer::start().await;

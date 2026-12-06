@@ -4,6 +4,11 @@
 #![warn(missing_docs)]
 #![doc = include_str!("../README.md")]
 
+pub mod request_processors;
+pub use request_processors::document_reuse::{
+    ContextReuse, DocumentFormat, DocumentSpan, SourceReference,
+};
+
 mod core;
 pub use core::algorithm::{
     Algorithm, AnswerSummary, Call, CallDecision, CallModel, Driver, RoutingOutcome, RuntimeModels,

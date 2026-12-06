@@ -3,6 +3,7 @@
 
 use pyo3::prelude::*;
 
+mod document_index;
 mod errors;
 mod libsy_bindings;
 mod py_serde;
