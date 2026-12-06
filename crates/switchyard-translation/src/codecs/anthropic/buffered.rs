@@ -876,6 +876,11 @@ fn decode_anthropic_file_source(block: &Map<String, Value>) -> FileSource {
 }
 
 // Decodes Anthropic tool definitions into normalized tool definitions.
+// Server tools (a `type` other than `custom`, such as `advisor_20260301` or
+// `web_search_20250305`) are run by the provider, not the model's client. They are
+// kept whole as provider tools so an Anthropic re-encode sends them unchanged; the
+// other formats leave them out (`without_anthropic_server_tools`), because a
+// translated request must not offer the model a tool nobody runs.
 fn decode_anthropic_tools(value: Option<&Value>) -> Vec<Tool> {
     value
         .and_then(Value::as_array)

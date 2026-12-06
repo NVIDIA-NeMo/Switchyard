@@ -218,6 +218,12 @@ impl FormatCodec for OpenAiResponsesCodec {
                 crate::codex_custom_tools::custom_call_outputs(&request.extensions),
             )?,
         );
+        let (tools, tool_choice) = crate::codecs::common::without_anthropic_server_tools(
+            &request.tools,
+            request.tool_choice.as_ref(),
+            &mut diagnostics,
+            policy,
+        )?;
         if let Some(additional) = crate::codex_custom_tools::additional_tools(&request.extensions) {
             // A Responses-lite request carried its tools inside `input`; give them back the same
             // way, verbatim, and leave top-level `tools` absent as the client did.
@@ -232,17 +238,17 @@ impl FormatCodec for OpenAiResponsesCodec {
                     .insert("input".to_string(), Value::Array(vec![item]))
                     .map_or((), |_| ()),
             }
-        } else if !request.tools.is_empty() {
+        } else if !tools.is_empty() {
             body.insert(
                 "tools".to_string(),
                 encode_responses_tools(
-                    &request.tools,
+                    &tools,
                     crate::codex_namespaces::tool_namespaces(&request.extensions),
                     crate::codex_custom_tools::custom_tools(&request.extensions),
                 )?,
             );
         }
-        if let Some(choice) = &request.tool_choice
+        if let Some(choice) = tool_choice
             && let Some(choice) = encode_responses_tool_choice(
                 choice,
                 crate::codex_namespaces::tool_namespaces(&request.extensions),
