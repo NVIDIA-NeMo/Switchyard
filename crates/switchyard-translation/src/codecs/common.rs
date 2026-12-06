@@ -3,11 +3,14 @@
 
 //! Provider-agnostic helpers shared by wire-format codecs.
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value, json};
 
 use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::error::{Result, TranslationError};
 use crate::llm::{ANTHROPIC_REQUEST_KEY, ContentBlock, LlmRequest, Tool, ToolChoice};
+use crate::util::push_lossy;
 use crate::{TranslationDiagnostic, TranslationPolicy, WireFormat};
 
 pub(crate) fn decode_stop_sequences(value: &Value) -> Option<Vec<String>> {
@@ -151,6 +154,53 @@ fn value_has_cache_control(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(value_has_cache_control),
         _ => false,
     }
+}
+
+/// Leaves Anthropic server tools out of a request encoded for another format.
+///
+/// Server tools (a `type` other than `custom`, such as `advisor_20260301` or
+/// `web_search_20250305`) are run by the Anthropic provider, not the model's client, and
+/// decode as [`Tool::Provider`] so an Anthropic re-encode keeps them. A translated request
+/// must not offer the model a tool nobody runs, so the other formats drop them: a lossy
+/// conversion that is reported, and rejected under `LossyConversionPolicy::Reject`.
+///
+/// A `tool_choice` that forces a dropped tool is dropped with it, so the encoded request
+/// never forces a function it does not declare.
+pub(crate) fn without_anthropic_server_tools<'a>(
+    tools: &'a [Tool],
+    tool_choice: Option<&'a ToolChoice>,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<(Cow<'a, [Tool]>, Option<&'a ToolChoice>)> {
+    let is_server_tool = |tool: &Tool| {
+        matches!(tool, Tool::Provider { provider, .. }
+            if provider.as_str() == WireFormat::AnthropicMessages.as_str())
+    };
+    if !tools.iter().any(is_server_tool) {
+        return Ok((Cow::Borrowed(tools), tool_choice));
+    }
+    let mut kept = Vec::with_capacity(tools.len());
+    let mut tool_choice = tool_choice;
+    for tool in tools {
+        if let Tool::Provider { raw, .. } = tool
+            && is_server_tool(tool)
+        {
+            let kind = raw.get("type").and_then(Value::as_str).unwrap_or("unknown");
+            push_lossy(
+                diagnostics,
+                policy,
+                format!("dropped Anthropic server tool {kind}; only Anthropic targets run it"),
+            )?;
+            if let Some(ToolChoice::Tool { name }) = tool_choice
+                && raw.get("name").and_then(Value::as_str) == Some(name.as_str())
+            {
+                tool_choice = None;
+            }
+        } else {
+            kept.push(tool.clone());
+        }
+    }
+    Ok((Cow::Owned(kept), tool_choice))
 }
 
 /// Converts an OpenAI allowed-tools policy to a restricted function list and mode.
