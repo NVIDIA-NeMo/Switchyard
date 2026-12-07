@@ -334,7 +334,7 @@ Splits traffic across targets. See
 
 This route type has been removed. Use `stage_router` with
 `picker = "capable_first"`, `confidence_threshold = 0.0`,
-`capable_hold_turns = 0`, `efficient_hold_turns = -1`, and a
+`hold_turns = 0`, `efficient_sticky = true`, and a
 `capable_system_prompt`. See the recipe in
 [Plan/Execute with Stage](../routing_algorithms/stage_router_routing.md#plan-and-execute).
 
@@ -485,8 +485,9 @@ the signals work and for tuning.
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `compaction_override` | No | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
-| `capable_hold_turns` | No | `2` | Requests kept on capable after a switch. Signal-driven capable decisions also start finite holds. Active holds skip signal processing and classification; `0` disables; `-1` pins after a switch. |
-| `efficient_hold_turns` | No | `0` | Requests kept on efficient after a switch, even when errors appear. `0` disables; `-1` pins after a switch. |
+| `hold_turns` | No | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after a switch. Signal-driven capable decisions also start finite holds. Active endpoint holds skip signal processing and classification; intermediate pool holds allow hard overrides to escalate. `0` disables. |
+| `capable_sticky` | No | `false` | When `true`, pins to capable after a switch until the session resets. |
+| `efficient_sticky` | No | `false` | When `true`, pins to efficient after a switch until the session resets. |
 | `tool_semantics.observe` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as read-only investigation. |
 | `tool_semantics.mutate` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as state-changing production. |
 | `tool_semantics.plan` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as planning or task decomposition. |
@@ -569,7 +570,7 @@ efficient_target = "weak"
 picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 3
-capable_hold_turns = 2
+hold_turns = 2
 ```
 
 To tune the preset, replace the `auto` route with this block and edit the keys.
@@ -611,8 +612,9 @@ confidence threshold. Tool signals still drive escalation and recovery. See
 | `stage.capable_first_threshold` | No | `0.0` | Signal confidence required after a Capable classification. In `[0, 1]`. |
 | `stage.recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `stage.compaction_override` | No | `true` | Same compaction override as `stage_router`. Can also be set per `efficient` or `capable` profile. |
-| `stage.capable_hold_turns` | No | CF: `0`, EF: `2` | Same capable hold as `stage_router`: `0` disables; `-1` pins after a switch. |
-| `stage.efficient_hold_turns` | No | CF: `-1`; EF: `0` | Defaults to pinning efficient after a switch when the classifier selected capable-first. Explicit `0` disables; positive values hold that many requests. |
+| `stage.hold_turns` | No | CF: `0`, EF: `2` | Same `hold_turns` as `stage_router`: `0` disables. |
+| `stage.capable_sticky` | No | `false` | When `true`, pins to capable after a switch until the next user-turn or session reset. |
+| `stage.efficient_sticky` | No | CF: `true`; EF: `false` | Defaults to pinning efficient after a switch when the classifier selected capable-first. Set `false` to disable. |
 | `stage.tool_semantics.observe` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as observation. |
 | `stage.tool_semantics.mutate` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as mutation. |
 | `stage.tool_semantics.plan` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as planning. |

@@ -2732,7 +2732,7 @@ async fn pool_logs_setup_and_score_without_request_text() -> switchyard_libsy::R
     .await?;
     assert_eq!(clear_selected, MIDDLE);
 
-    // Ambiguous score at threshold 1.0 -> falls open to small, ambiguous = true.
+    // Ambiguous score at threshold 1.0 -> exact middle anchor resolves to middle, ambiguous = true.
     let mut ambig_cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 1.0);
     ambig_cfg.pool = Some(pool);
     let ambig_algo = Arc::new(StageRouter::new(ambig_cfg)?) as Arc<dyn Algorithm>;
@@ -2744,7 +2744,7 @@ async fn pool_logs_setup_and_score_without_request_text() -> switchyard_libsy::R
         None,
     )
     .await?;
-    assert_eq!(ambig_selected, SMALL);
+    assert_eq!(ambig_selected, MIDDLE);
 
     let events = &store.events()[start_idx..];
     assert!(

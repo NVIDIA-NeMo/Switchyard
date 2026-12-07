@@ -26,10 +26,12 @@ export interface StageProfile {
   threshold: number;
   /** Trailing tool results scored. Defaults to 3. */
   recent_window?: number;
-  /** Requests kept on capable after an escalation. Defaults to 2. Set 0 to disable, -1 to pin. */
-  capable_hold_turns?: number;
-  /** Defaults to -1 for capable-first, otherwise 0. Set 0 to disable the hold, -1 to pin. */
-  efficient_hold_turns?: number;
+  /** Requests kept on a tier after switching to it. Defaults to 2. Set 0 to disable. */
+  hold_turns?: number;
+  /** Pin to capable after switching to it until the session resets. Defaults to false. */
+  capable_sticky?: boolean;
+  /** Pin to efficient after switching to it until the session resets. Defaults to true for capable-first, otherwise false. */
+  efficient_sticky?: boolean;
   /** System prompt for requests routed to the capable model. */
   capable_system_prompt?: string;
 }

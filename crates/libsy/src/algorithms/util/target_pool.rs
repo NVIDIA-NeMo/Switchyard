@@ -129,6 +129,20 @@ impl TargetPool {
         Ok(&self.targets[self.cell_index(value)])
     }
 
+    /// Resolves an ambiguous `value` to an adjacent target in its anchor
+    /// interval: the upper anchor when `round_up` is `true`, otherwise the
+    /// lower anchor. Exact anchor matches return that anchor's target.
+    pub fn resolve_ambiguous(&self, value: f64, round_up: bool) -> Result<&ModelId> {
+        validate_unit_value("score", value)?;
+        if let Some(index) = self.anchors.iter().position(|&anchor| anchor == value) {
+            return Ok(&self.targets[index]);
+        }
+        let upper = self.anchors.partition_point(|&anchor| anchor < value);
+        // Anchors run from 0.0 to 1.0.
+        let index = if round_up { upper } else { upper - 1 };
+        Ok(&self.targets[index])
+    }
+
     fn cell_index(&self, value: f64) -> usize {
         self.boundaries[1..self.targets.len()]
             .iter()
@@ -376,6 +390,7 @@ mod tests {
         let pool = TargetPool::new(ids(&["small", "large"]), vec![]).unwrap();
         for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
             assert!(pool.resolve(bad).is_err());
+            assert!(pool.resolve_ambiguous(bad, false).is_err());
             assert!(pool.confidence(bad).is_err());
             assert!(pool.is_clear(bad, 0.5).is_err());
             assert!(pool.is_clear(0.5, bad).is_err());
@@ -413,5 +428,44 @@ mod tests {
         assert!(almost_one < 1.0);
         assert!(pool.is_clear(0.5, almost_one).unwrap());
         assert!(!pool.is_clear(0.5, 1.0).unwrap());
+    }
+
+    #[test]
+    fn resolve_ambiguous_picks_adjacent_targets_and_exact_anchors() {
+        let four = TargetPool::new(
+            ids(&["luna", "terra", "sol", "astra"]),
+            vec![0.0, 0.333, 0.667, 1.0],
+        )
+        .unwrap();
+        for (value, efficient, capable) in [
+            (0.0, "luna", "luna"),
+            (0.15, "luna", "terra"),
+            (0.333, "terra", "terra"),
+            (0.45, "terra", "sol"),
+            (0.667, "sol", "sol"),
+            (0.88, "sol", "astra"),
+            (1.0, "astra", "astra"),
+        ] {
+            assert_eq!(
+                four.resolve_ambiguous(value, false).unwrap(),
+                &ModelId::from(efficient),
+                "round_down score={value}"
+            );
+            assert_eq!(
+                four.resolve_ambiguous(value, true).unwrap(),
+                &ModelId::from(capable),
+                "round_up score={value}"
+            );
+        }
+
+        let two = TargetPool::new(ids(&["weak", "strong"]), vec![]).unwrap();
+        assert_eq!(
+            two.resolve_ambiguous(0.5, false).unwrap(),
+            &ModelId::from("weak")
+        );
+        assert_eq!(
+            two.resolve_ambiguous(0.5, true).unwrap(),
+            &ModelId::from("strong")
+        );
     }
 }

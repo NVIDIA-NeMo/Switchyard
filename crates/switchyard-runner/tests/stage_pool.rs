@@ -59,7 +59,7 @@ efficient_target = "small"
 capable_target = "large"
 picker = "efficient_first"
 confidence_threshold = 1.0
-capable_hold_turns = 0
+hold_turns = 0
 
 [routes.agent.pool]
 targets = ["small", "medium_a", "medium_b", "large"]

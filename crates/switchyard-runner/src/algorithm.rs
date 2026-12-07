@@ -681,6 +681,17 @@ pub struct StageTierConfig {
     pub settings: StageSettingsConfig,
 }
 
+/// Rejects the removed `capable_hold_turns` key with a message pointing to `hold_turns`.
+fn reject_capable_hold_turns<'de, D>(deserializer: D) -> Result<Option<()>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "`capable_hold_turns` was renamed; use `hold_turns` instead",
+    ))
+}
+
 /// Settings shared by standalone stage routes and composite profiles.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -690,8 +701,15 @@ pub struct StageSettingsConfig {
     pub recent_turn_window: Option<usize>,
     pub tool_semantics: Option<ToolSemantics>,
     pub compaction_override: Option<bool>,
-    pub capable_hold_turns: Option<i64>,
-    pub efficient_hold_turns: Option<i64>,
+    pub hold_turns: Option<i64>,
+    #[serde(
+        rename = "capable_hold_turns",
+        default,
+        deserialize_with = "reject_capable_hold_turns"
+    )]
+    _capable_hold_turns: Option<()>,
+    pub capable_sticky: Option<bool>,
+    pub efficient_sticky: Option<bool>,
     pub handoff_notes: Option<HandoffNoteConfig>,
     pub capable_system_prompt: Option<String>,
     pub efficient_system_prompt: Option<String>,
@@ -723,11 +741,12 @@ impl StageSettingsConfig {
             .or(shared.tool_semantics.as_ref())
             .cloned()
             .unwrap_or_default();
-        config.capable_hold_turns = self
-            .capable_hold_turns
-            .or(shared.capable_hold_turns)
-            .unwrap_or(2);
-        config.efficient_hold_turns = self.efficient_hold_turns.or(shared.efficient_hold_turns);
+        config.hold_turns = self.hold_turns.or(shared.hold_turns).unwrap_or(2);
+        config.capable_sticky = self
+            .capable_sticky
+            .or(shared.capable_sticky)
+            .unwrap_or(false);
+        config.efficient_sticky = self.efficient_sticky.or(shared.efficient_sticky);
         config.handoff_notes = self
             .handoff_notes
             .as_ref()
@@ -763,14 +782,12 @@ impl StageTierConfig {
             .settings
             .stage_config(&self.settings, mode, threshold);
         config.recent_window.get_or_insert(3);
-        config.capable_hold_turns = profile
+        config.hold_turns = profile
             .settings
-            .capable_hold_turns
-            .or(self.settings.capable_hold_turns)
+            .hold_turns
+            .or(self.settings.hold_turns)
             .unwrap_or(if capable_first { 0 } else { 2 });
-        config
-            .efficient_hold_turns
-            .get_or_insert(if capable_first { -1 } else { 0 });
+        config.efficient_sticky.get_or_insert(capable_first);
         if capable_first {
             config
                 .capable_system_prompt
@@ -2542,13 +2559,13 @@ mod tests {
     fn composite_profile_defaults() -> AlgorithmResult<()> {
         let stage: StageTierConfig =
             toml::from_str("capable_target = 'strong'\nefficient_target = 'weak'").unwrap();
-        for (picker, threshold, capable_hold, efficient_hold, prompt) in [
-            (PickerMode::EfficientFirst, 0.4, 2, 0, None),
+        for (picker, threshold, hold, efficient_sticky, prompt) in [
+            (PickerMode::EfficientFirst, 0.4, 2, false, None),
             (
                 PickerMode::CapableFirst,
                 0.0,
                 0,
-                -1,
+                true,
                 Some(COMPOSITE_PLANNING_PROMPT),
             ),
         ] {
@@ -2557,8 +2574,9 @@ mod tests {
             assert_eq!(config.confidence_threshold, threshold);
             assert_eq!(config.recent_window, Some(3));
             assert!(config.compaction_override);
-            assert_eq!(config.capable_hold_turns, capable_hold);
-            assert_eq!(config.efficient_hold_turns, Some(efficient_hold));
+            assert_eq!(config.hold_turns, hold);
+            assert!(!config.capable_sticky);
+            assert_eq!(config.efficient_sticky, Some(efficient_sticky));
             assert_eq!(config.capable_system_prompt.as_deref(), prompt);
             assert!(config.llm_fallback.is_none());
             assert!(config.handoff_notes.is_none());
@@ -2568,7 +2586,9 @@ mod tests {
             PickerMode::CapableFirst,
             0.5,
         );
-        assert_eq!(standalone.capable_hold_turns, 2);
+        assert_eq!(standalone.hold_turns, 2);
+        assert!(!standalone.capable_sticky);
+        assert_eq!(standalone.efficient_sticky, None);
         assert!(standalone.compaction_override);
         assert!(standalone.capable_system_prompt.is_none());
         Ok(())
@@ -2584,8 +2604,9 @@ efficient_first_threshold = 0.7
 capable_first_threshold = 0.2
 recent_turn_window = 5
 compaction_override = false
-capable_hold_turns = 4
-efficient_hold_turns = 1
+hold_turns = 4
+capable_sticky = true
+efficient_sticky = true
 capable_system_prompt = "Shared plan"
 "#,
         )
@@ -2594,8 +2615,9 @@ capable_system_prompt = "Shared plan"
         assert_eq!(shared.confidence_threshold, 0.2);
         assert_eq!(shared.recent_window, Some(5));
         assert!(!shared.compaction_override);
-        assert_eq!(shared.capable_hold_turns, 4);
-        assert_eq!(shared.efficient_hold_turns, Some(1));
+        assert_eq!(shared.hold_turns, 4);
+        assert!(shared.capable_sticky);
+        assert_eq!(shared.efficient_sticky, Some(true));
         assert_eq!(shared.capable_system_prompt.as_deref(), Some("Shared plan"));
         assert_eq!(
             stage
@@ -2608,8 +2630,9 @@ capable_system_prompt = "Shared plan"
 confidence_threshold = 0.0
 recent_turn_window = 2
 compaction_override = true
-capable_hold_turns = 0
-efficient_hold_turns = 0
+hold_turns = 0
+capable_sticky = false
+efficient_sticky = false
 capable_system_prompt = ""
 "#,
         )
@@ -2618,8 +2641,9 @@ capable_system_prompt = ""
         assert_eq!(config.confidence_threshold, 0.0);
         assert_eq!(config.recent_window, Some(2));
         assert!(config.compaction_override);
-        assert_eq!(config.capable_hold_turns, 0);
-        assert_eq!(config.efficient_hold_turns, Some(0));
+        assert_eq!(config.hold_turns, 0);
+        assert!(!config.capable_sticky);
+        assert_eq!(config.efficient_sticky, Some(false));
         assert_eq!(config.capable_system_prompt.as_deref(), Some(""));
     }
 

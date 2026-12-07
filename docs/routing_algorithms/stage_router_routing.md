@@ -93,26 +93,30 @@ flowchart TB
     class heldRoute,signalRoute,classifierRoute,defaultRoute outcome;
 ```
 
-Both pickers support `capable_hold_turns` (default `2`) and
-`efficient_hold_turns` (default `0` on standalone routes; composite's
-capable-first policy defaults to `-1`). A positive value holds that tier for the
-specified number of requests after a switch, excluding the switch request.
-Held requests do not restart the counter. A finite capable hold also starts or
-restarts on a signal-driven capable decision. Active holds return the selected
-tier at confidence `1.0` before extracting tool signals or scoring. The existing
-cascade then skips the fallback judge. Passing tests and errors do not end holds
-early, and held requests receive no handoff notes.
+Both pickers support `hold_turns` (default `2`), plus `capable_sticky` (default
+`false`) and `efficient_sticky` (default `false` on standalone routes; `true` on
+composite's capable-first profile). A positive `hold_turns` value holds the newly selected tier for that
+many requests after a switch, excluding the switch request. That applies to
+capable, efficient, and each intermediate tier in a target pool. Held requests
+do not restart the counter. A finite capable hold also starts or restarts on a
+signal-driven capable decision. Active endpoint holds return the selected tier
+at confidence `1.0` before extracting tool signals or scoring, skipping the
+fallback judge. Intermediate pool holds still check hard overrides so critical
+failures, repeated failures, and enabled compaction escalate to capable
+immediately. Passing tests do not end holds early, and held requests receive no
+handoff notes.
 
-Set either value to `0` to disable that hold, or `-1` to pin to that tier after
-switching into it. The initial selection does not activate a pin. Pins override
-later signals, including passing tests and critical errors, and skip the fallback
-judge. If both values are `-1`, the first tier switch pins its destination.
-Switches chosen by signals, the fallback judge, or the picker default all count.
+Set `hold_turns = 0` to disable finite holds. Set `capable_sticky = true` or
+`efficient_sticky = true` to pin to that tier after switching into it. The
+initial selection does not activate a pin. Sticky pins override later signals,
+including passing tests and critical errors, and skip the fallback judge. If
+both are `true`, the first tier switch pins its destination. Switches chosen by
+signals, the fallback judge, or the picker default all count.
 
 Holds use the existing session state and are separate for each agent ID. Supply
-a stable session ID across requests. A pin ends when that session state is cleared
-(including session completion, expiry, or a server restart). Values below `-1` or
-above `4294967295` are rejected.
+a stable session ID across requests. A pin ends when that session state is
+cleared (including session completion, expiry, or a server restart). Negative
+`hold_turns` values (including `-1`) and values above `4294967295` are rejected.
 
 ## Pickers
 
@@ -353,8 +357,9 @@ required columns.
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | `3` | Trailing tool results the signals are computed over. |
 | `compaction_override` | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
-| `capable_hold_turns` | `2` | Requests kept on capable after switching to it; signal-driven capable decisions also start finite holds. `0` disables; `-1` pins after a switch. |
-| `efficient_hold_turns` | `0` | Requests kept on efficient after switching to it. `0` disables; `-1` pins after a switch. |
+| `hold_turns` | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after switching to it; signal-driven capable decisions also start finite holds. `0` disables. |
+| `capable_sticky` | `false` | When `true`, pins to capable after switching to it until the session resets. |
+| `efficient_sticky` | `false` | When `true`, pins to efficient after switching to it until the session resets. |
 | `tool_semantics.observe` | `[]` | Domain tool names that count as investigation. |
 | `tool_semantics.mutate` | `[]` | Domain tool names that count as production. |
 | `tool_semantics.plan` | `[]` | Domain tool names that count as planning. |
@@ -410,8 +415,7 @@ efficient_target = "efficient"
 picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 3          # optional, defaults to 3
-capable_hold_turns = 2          # optional, defaults to 2
-efficient_hold_turns = 0        # optional; -1 pins after switching to efficient
+hold_turns = 2                  # optional, defaults to 2
 ```
 
 Save as `routes.toml` and start the server:
@@ -435,8 +439,8 @@ capable_target = "capable"
 efficient_target = "efficient"
 picker = "capable_first"
 confidence_threshold = 0.0
-capable_hold_turns = 0
-efficient_hold_turns = -1
+hold_turns = 0
+efficient_sticky = true
 capable_system_prompt = "Inspect the task and plan before modifying files."
 ```
 
