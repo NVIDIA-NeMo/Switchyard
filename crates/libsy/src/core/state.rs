@@ -60,7 +60,7 @@ mod tests {
         let mut state = State::default();
         state
             .extra
-            .insert("capable_hold_turns".to_string(), StateValue::Count(2));
+            .insert("hold_turns".to_string(), StateValue::Count(2));
         state.extra.insert(
             "fall_open".to_string(),
             StateValue::String("capable".to_string()),
@@ -69,7 +69,7 @@ mod tests {
             .extra
             .insert("vgr_handoff_sent".to_string(), StateValue::Bool(true));
         let json = serde_json::json!({
-            "capable_hold_turns": {"count": 2},
+            "hold_turns": {"count": 2},
             "fall_open": {"string": "capable"},
             "vgr_handoff_sent": {"bool": true},
         });

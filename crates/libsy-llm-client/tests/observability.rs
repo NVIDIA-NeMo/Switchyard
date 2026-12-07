@@ -1311,6 +1311,20 @@ async fn stage_router_records_algorithm_owned_metrics() -> switchyard_libsy::Res
         usage: Usage::default(),
     }) as Arc<dyn RoutedLlmClient>;
 
+    const STAGE_HISTOGRAMS: [&str; 6] = [
+        "switchyard.stage_router.probability",
+        "switchyard.stage_router.confidence",
+        "switchyard.stage_router.severity",
+        "switchyard.stage_router.spinning",
+        "switchyard.stage_router.exploring",
+        "switchyard.stage_router.production_intensity",
+    ];
+    let before = flushed_metrics(exporter, provider);
+    let before_counts: Vec<u64> = STAGE_HISTOGRAMS
+        .iter()
+        .map(|name| f64_histogram_count(&before, name, &[]).unwrap_or(0))
+        .collect();
+
     let (selected_model, _) = switchyard_llm_client::run(
         algorithm,
         ClientRouter::single(client),
@@ -1340,15 +1354,12 @@ async fn stage_router_records_algorithm_owned_metrics() -> switchyard_libsy::Res
         ),
         Some(1)
     );
-    for name in [
-        "switchyard.stage_router.probability",
-        "switchyard.stage_router.confidence",
-        "switchyard.stage_router.severity",
-        "switchyard.stage_router.spinning",
-        "switchyard.stage_router.exploring",
-        "switchyard.stage_router.production_intensity",
-    ] {
-        assert_eq!(f64_histogram_count(&snapshots, name, &[]), Some(1));
+    for (name, before_count) in STAGE_HISTOGRAMS.iter().zip(before_counts) {
+        assert_eq!(
+            f64_histogram_count(&snapshots, name, &[]),
+            Some(before_count + 1),
+            "histogram {name}"
+        );
     }
     Ok(())
 }
@@ -2630,6 +2641,142 @@ async fn target_aliases_preserve_provider_model_metric_labels() -> switchyard_li
             ),
             Some(2)
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pool_logs_setup_and_score_without_request_text() -> switchyard_libsy::Result<()> {
+    let _guard = serialize_test().lock().await;
+    let (store, _, _, _, _) = telemetry();
+    let start_idx = store.events().len();
+
+    const SMALL: &str = "obs-pool-small";
+    const MIDDLE: &str = "obs-pool-middle";
+    const LARGE: &str = "obs-pool-large";
+    const SECRET_MSG: &str = "PRIVATE_POOL_USER_MARKER_98765";
+    const SECRET_TOOL: &str = "PRIVATE_POOL_TOOL_MARKER_54321";
+
+    let pool = switchyard_libsy::TargetPool::new(
+        vec![
+            ModelId::from(SMALL),
+            ModelId::from(MIDDLE),
+            ModelId::from(LARGE),
+        ],
+        vec![],
+    )?;
+    let models = Arc::new(RuntimeModels::new(
+        [
+            (Category::Efficient, vec![ModelId::from(SMALL)]),
+            (Category::Capable, vec![ModelId::from(LARGE)]),
+            (
+                Category::Any,
+                vec![
+                    ModelId::from(SMALL),
+                    ModelId::from(MIDDLE),
+                    ModelId::from(LARGE),
+                ],
+            ),
+        ]
+        .into(),
+    ));
+    let client = Arc::new(UsageClient {
+        usage: Usage::default(),
+    }) as Arc<dyn RoutedLlmClient>;
+
+    let make_request = |session: &str| Request {
+        llm_request: LlmRequest {
+            model: Some("agent".to_string()),
+            messages: vec![
+                Message::text(Role::User, SECRET_MSG),
+                Message::new(
+                    Role::Assistant,
+                    vec![ContentBlock::ToolCall(ToolCall {
+                        id: "call_1".to_string(),
+                        name: "Read".to_string(),
+                        arguments: json!({"path": "README.md"}),
+                    })],
+                ),
+                Message::new(
+                    Role::Tool,
+                    vec![ContentBlock::ToolResult(ToolResult {
+                        tool_call_id: "call_1".to_string(),
+                        content: vec![ContentBlock::Text {
+                            text: SECRET_TOOL.to_string(),
+                        }],
+                        is_error: Some(false),
+                    })],
+                ),
+            ],
+            ..LlmRequest::default()
+        },
+        raw_request: None,
+        metadata: Some(Metadata {
+            wire_format: Some(WireFormat::OpenAiChat),
+            session_id: Some(session.to_string()),
+            ..Metadata::default()
+        }),
+    };
+
+    // Clear score at threshold 0.5 -> middle target, ambiguous = false.
+    let mut clear_cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+    clear_cfg.pool = Some(pool.clone());
+    let clear_algo = Arc::new(StageRouter::new(clear_cfg)?) as Arc<dyn Algorithm>;
+    let (clear_selected, _) = switchyard_llm_client::run(
+        clear_algo,
+        ClientRouter::single(Arc::clone(&client)),
+        make_request("obs-pool-clear"),
+        Arc::clone(&models),
+        None,
+    )
+    .await?;
+    assert_eq!(clear_selected, MIDDLE);
+
+    // Ambiguous score at threshold 1.0 -> exact middle anchor resolves to middle, ambiguous = true.
+    let mut ambig_cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 1.0);
+    ambig_cfg.pool = Some(pool);
+    let ambig_algo = Arc::new(StageRouter::new(ambig_cfg)?) as Arc<dyn Algorithm>;
+    let (ambig_selected, _) = switchyard_llm_client::run(
+        ambig_algo,
+        ClientRouter::single(client),
+        make_request("obs-pool-ambig"),
+        models,
+        None,
+    )
+    .await?;
+    assert_eq!(ambig_selected, MIDDLE);
+
+    let events = &store.events()[start_idx..];
+    assert!(
+        events
+            .iter()
+            .any(|e| e.fields.get("message").map(String::as_str)
+                == Some("Stage target pool configured")),
+        "expected pool configuration log event"
+    );
+    let score_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.fields.get("message").map(String::as_str) == Some("Stage pool score classified")
+        })
+        .collect();
+    assert_eq!(score_events.len(), 2);
+    assert_eq!(
+        score_events[0].fields.get("ambiguous").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        score_events[1].fields.get("ambiguous").map(String::as_str),
+        Some("true")
+    );
+
+    for event in events {
+        for value in event.fields.values() {
+            assert!(
+                !value.contains(SECRET_MSG) && !value.contains(SECRET_TOOL),
+                "log leaked private request text: {event:?}"
+            );
+        }
     }
     Ok(())
 }

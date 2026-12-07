@@ -132,9 +132,9 @@ its HTTP request alive until stream completion or cancellation.
 The classifier picks one of two stage profiles for each turn: `efficient_first`
 or `capable_first`. Each profile keeps its own holds. The capable-first profile
 defaults to pinning the efficient tier after switching to it. Set
-`stage.capable_first.efficient_hold_turns: 0` to disable this hold. The
-efficient-first profile defaults to no efficient hold. Persist the returned state
-to retain holds.
+`stage.capable_first.efficient_sticky: false` to disable this pin. The
+efficient-first profile defaults to `efficient_sticky: false`. Persist the
+returned state to retain holds.
 
 ```ts
 import { CompositeRouter, type DecisionRequest, type DecisionResponse } from "@switchyard/libsy";
@@ -164,8 +164,8 @@ const selection = await router.route([
 // selection.model is a configured target model ID.
 ```
 
-Each profile accepts `threshold`, `recent_window`, `capable_hold_turns`,
-`efficient_hold_turns`, and `capable_system_prompt`. When a profile routes to
+Each profile accepts `threshold`, `recent_window`, `hold_turns`,
+`capable_sticky`, `efficient_sticky`, and `capable_system_prompt`. When a profile routes to
 the capable model with a `capable_system_prompt`, `selection.systemPrompt` holds
 that prompt. Prepend it to the system prompt of the request you send.
 

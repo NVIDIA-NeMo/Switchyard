@@ -11,13 +11,13 @@ use std::sync::Arc;
 
 use libsy::{
     AdvisorGate, AdvisorGateConfig, Algorithm, BreakerConfig, CapabilityJudgeConfig,
-    ClassifierContractConfig, ClassifierResponseFormat, ClassifyTrigger, CompositeJudgeConfig,
-    CompositeRouter, CustomClassifierConfig, CustomClassifierPolicy, DEFAULT_UNMATCHED_STEPS,
-    DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig, EscalationJudgeConfig,
-    GateTrigger, HandoffNoteConfig, LlmCapabilityConfig, LlmClassifierConfig, LlmFallback,
-    LlmTaskClassifier, Noop, Passthrough, PickerMode, Random, RuntimeModels, StageRouter,
-    StageRouterConfig, SubagentRouter, SubagentRouterConfig, TaskClassifierConfig, ToolSemantics,
-    Vgr, VgrConfig,
+    CategoricalFallback, ClassifierContractConfig, ClassifierResponseFormat, ClassifyTrigger,
+    CompositeJudgeConfig, CompositeRouter, CustomClassifierConfig, CustomClassifierPolicy,
+    DEFAULT_UNMATCHED_STEPS, DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig,
+    EscalationJudgeConfig, GateTrigger, HandoffNoteConfig, LlmCapabilityConfig,
+    LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, Passthrough, PickerMode, Random,
+    RuntimeModels, StageRouter, StageRouterConfig, SubagentRouter, SubagentRouterConfig,
+    TargetPool, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
 };
 use serde::Deserialize;
 use strum_macros::IntoStaticStr;
@@ -434,6 +434,9 @@ pub enum AlgorithmSpec {
         settings: StageSettingsConfig,
         /// Tier to use when the signals are not confident.
         picker: PickerMode,
+        /// Ordered score pool for routing across two or more targets.
+        #[serde(default)]
+        pool: Option<TargetPoolConfig>,
         /// Judge consulted for turns the tool signals cannot decide.
         #[serde(default)]
         classifier: Option<StageClassifierConfig>,
@@ -655,6 +658,15 @@ pub struct StageClassifierConfig {
 
 const COMPOSITE_PLANNING_PROMPT: &str = "You are in the planning phase. Inspect the task and the relevant code, then form a concrete implementation plan before modifying any files. Use read-only tools as needed. Do not make an edit until the plan is complete. After completing the plan, immediately make the first edit in the same task to hand execution off. Do not finish or return a final response with only the plan.";
 
+/// A fixed score line. Omitted positions split `[0.0, 1.0]` into equal bands.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetPoolConfig {
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub positions: Vec<f64>,
+}
+
 /// The shared model pair and defaults for composite stage profiles.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -663,8 +675,21 @@ pub struct StageTierConfig {
     pub efficient_target: String,
     #[serde(default)]
     pub capable_first_threshold: f64,
+    #[serde(default)]
+    pub pool: Option<TargetPoolConfig>,
     #[serde(flatten)]
     pub settings: StageSettingsConfig,
+}
+
+/// Rejects the removed `capable_hold_turns` key with a message pointing to `hold_turns`.
+fn reject_capable_hold_turns<'de, D>(deserializer: D) -> Result<Option<()>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "`capable_hold_turns` was renamed; use `hold_turns` instead",
+    ))
 }
 
 /// Settings shared by standalone stage routes and composite profiles.
@@ -676,8 +701,15 @@ pub struct StageSettingsConfig {
     pub recent_turn_window: Option<usize>,
     pub tool_semantics: Option<ToolSemantics>,
     pub compaction_override: Option<bool>,
-    pub capable_hold_turns: Option<i64>,
-    pub efficient_hold_turns: Option<i64>,
+    pub hold_turns: Option<i64>,
+    #[serde(
+        rename = "capable_hold_turns",
+        default,
+        deserialize_with = "reject_capable_hold_turns"
+    )]
+    _capable_hold_turns: Option<()>,
+    pub capable_sticky: Option<bool>,
+    pub efficient_sticky: Option<bool>,
     pub handoff_notes: Option<HandoffNoteConfig>,
     pub capable_system_prompt: Option<String>,
     pub efficient_system_prompt: Option<String>,
@@ -709,11 +741,12 @@ impl StageSettingsConfig {
             .or(shared.tool_semantics.as_ref())
             .cloned()
             .unwrap_or_default();
-        config.capable_hold_turns = self
-            .capable_hold_turns
-            .or(shared.capable_hold_turns)
-            .unwrap_or(2);
-        config.efficient_hold_turns = self.efficient_hold_turns.or(shared.efficient_hold_turns);
+        config.hold_turns = self.hold_turns.or(shared.hold_turns).unwrap_or(2);
+        config.capable_sticky = self
+            .capable_sticky
+            .or(shared.capable_sticky)
+            .unwrap_or(false);
+        config.efficient_sticky = self.efficient_sticky.or(shared.efficient_sticky);
         config.handoff_notes = self
             .handoff_notes
             .as_ref()
@@ -749,14 +782,12 @@ impl StageTierConfig {
             .settings
             .stage_config(&self.settings, mode, threshold);
         config.recent_window.get_or_insert(3);
-        config.capable_hold_turns = profile
+        config.hold_turns = profile
             .settings
-            .capable_hold_turns
-            .or(self.settings.capable_hold_turns)
+            .hold_turns
+            .or(self.settings.hold_turns)
             .unwrap_or(if capable_first { 0 } else { 2 });
-        config
-            .efficient_hold_turns
-            .get_or_insert(if capable_first { -1 } else { 0 });
+        config.efficient_sticky.get_or_insert(capable_first);
         if capable_first {
             config
                 .capable_system_prompt
@@ -839,6 +870,25 @@ impl StageClassifierConfig {
         }
     }
 
+    fn attach_stage_fallback(
+        &self,
+        config: &mut StageRouterConfig,
+        route_name: &str,
+        pool: Option<&TargetPoolConfig>,
+        capable: &str,
+        efficient: &str,
+        targets: &BTreeMap<String, ModelId>,
+    ) -> AlgorithmResult<()> {
+        if let Some(pool_cfg) = pool.filter(|p| p.targets.len() > 2) {
+            config.categorical_fallback =
+                Some(self.pool_classifier_config(route_name, pool_cfg, targets)?);
+        } else {
+            config.llm_fallback =
+                Some(self.stage_fallback(route_name, capable, efficient, targets)?);
+        }
+        Ok(())
+    }
+
     fn stage_fallback(
         &self,
         route_name: &str,
@@ -849,6 +899,81 @@ impl StageClassifierConfig {
         Ok(LlmFallback {
             target: Some(resolve_target_model_id(route_name, &self.target, targets)?),
             config: self.task_classifier_config(route_name, capable, efficient)?,
+        })
+    }
+
+    fn pool_classifier_config(
+        &self,
+        route_name: &str,
+        pool: &TargetPoolConfig,
+        targets: &BTreeMap<String, ModelId>,
+    ) -> AlgorithmResult<CategoricalFallback> {
+        if self.decision.is_some()
+            || self.base_threshold.is_some()
+            || self.threshold_step.is_some()
+            || self.response_schema.is_some()
+            || self.policy.is_some()
+            || self.mode.is_some()
+            || self.response_format_type != ClassifierResponseFormat::JsonSchema
+        {
+            return Err(AlgorithmConfigError::new(
+                "N-target stage uses a categorical JSON Schema judge; binary decision settings and custom schemas are unsupported",
+            ));
+        }
+        let intro = match &self.prompt {
+            Some(prompt) => {
+                let trimmed = prompt.trim();
+                if trimmed.is_empty() {
+                    return Err(AlgorithmConfigError::new(
+                        "classifier prompt must not be empty",
+                    ));
+                }
+                trimmed
+            }
+            None => "Route the agent's next turn using its task and current progress.",
+        };
+        let choices: Vec<String> = (0..pool.targets.len())
+            .map(|i| format!("target_{i}"))
+            .collect();
+        let options = pool
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("target_{i}: {name}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = format!(
+            "{intro}\nChoose one target for the next agent turn. Targets are ordered from efficient to capable. Choose the least costly target that can reliably do the remaining work. Return JSON with target and reason.\n{options}"
+        );
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": choices,
+                },
+                "reason": {
+                    "type": "string",
+                },
+            },
+            "required": ["target", "reason"],
+        });
+        let mut config = CustomClassifierConfig::new(
+            prompt,
+            schema,
+            CustomClassifierPolicy::target_selector("/target"),
+        );
+        config.classify_trigger = self.classify_trigger;
+        config.message_hash_fallback = self.message_hash_fallback;
+        config.recent_turn_window = self.recent_turn_window;
+        config.judge_max_images = self.judge_max_images;
+        config.max_output_tokens = self.max_output_tokens;
+        config.judge_deadline_ms = self.judge_deadline_ms;
+        Ok(CategoricalFallback {
+            target: Some(resolve_target_model_id(route_name, &self.target, targets)?),
+            config,
+            fail_open: self.fail_open.unwrap_or(true),
         })
     }
 
@@ -1101,10 +1226,14 @@ impl AlgorithmSpec {
             Self::StageRouter {
                 capable_target,
                 efficient_target,
+                pool,
                 subagents,
                 ..
             } => {
-                let mut names = vec![capable_target.as_str(), efficient_target.as_str()];
+                let mut names = match pool {
+                    Some(pool) => pool.targets.iter().map(String::as_str).collect(),
+                    None => vec![capable_target.as_str(), efficient_target.as_str()],
+                };
                 if let Some(subagents) = subagents {
                     names.extend(subagents.routing_target_names());
                 }
@@ -1117,10 +1246,13 @@ impl AlgorithmSpec {
             Self::Composite {
                 stage, subagents, ..
             } => {
-                let mut names = vec![
-                    stage.capable_target.as_str(),
-                    stage.efficient_target.as_str(),
-                ];
+                let mut names = match &stage.pool {
+                    Some(pool) => pool.targets.iter().map(String::as_str).collect(),
+                    None => vec![
+                        stage.capable_target.as_str(),
+                        stage.efficient_target.as_str(),
+                    ],
+                };
                 names.extend(self.profile_targets().map(String::as_str));
                 if let Some(subagents) = subagents {
                     names.extend(subagents.routing_target_names());
@@ -1222,17 +1354,20 @@ impl AlgorithmSpec {
             Self::StageRouter {
                 capable_target,
                 efficient_target,
+                pool,
                 classifier,
                 ..
             } => {
+                let any_targets = match pool {
+                    Some(pool) => pool.targets.clone(),
+                    None => vec![capable_target.clone(), efficient_target.clone()],
+                };
                 let mut models = category_models([
                     (Category::Capable, vec![capable_target.clone()]),
                     (Category::Efficient, vec![efficient_target.clone()]),
-                    (
-                        Category::Any,
-                        vec![capable_target.clone(), efficient_target.clone()],
-                    ),
+                    (Category::Any, any_targets),
                 ]);
+                insert_pool_categories(&mut models, pool.as_ref());
                 if let Some(classifier) = classifier {
                     models.insert(Category::Judge, vec![classifier.target.clone()]);
                 }
@@ -1249,24 +1384,29 @@ impl AlgorithmSpec {
                     vec![capable_target.clone(), efficient_target.clone()],
                 ),
             ]),
-            Self::Composite { stage, .. } => category_models([
-                (
-                    Category::Judge,
-                    self.judge_target_names()
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect(),
-                ),
-                (Category::Capable, vec![stage.capable_target.clone()]),
-                (Category::Efficient, vec![stage.efficient_target.clone()]),
-                (
-                    Category::Any,
-                    [stage.capable_target.clone(), stage.efficient_target.clone()]
-                        .into_iter()
-                        .chain(self.profile_targets().cloned())
-                        .collect(),
-                ),
-            ]),
+            Self::Composite { stage, .. } => {
+                let any_targets: Vec<String> = match &stage.pool {
+                    Some(pool) => pool.targets.clone(),
+                    None => vec![stage.capable_target.clone(), stage.efficient_target.clone()],
+                }
+                .into_iter()
+                .chain(self.profile_targets().cloned())
+                .collect();
+                let mut models = category_models([
+                    (
+                        Category::Judge,
+                        self.judge_target_names()
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                    ),
+                    (Category::Capable, vec![stage.capable_target.clone()]),
+                    (Category::Efficient, vec![stage.efficient_target.clone()]),
+                    (Category::Any, any_targets),
+                ]);
+                insert_pool_categories(&mut models, stage.pool.as_ref());
+                models
+            }
             Self::Advisor {
                 executor_target,
                 advisor_target,
@@ -1977,9 +2117,9 @@ fn build_algorithm(
             max_switch_cost_overhead,
             settings,
             picker,
+            pool,
             classifier,
             subagents,
-            ..
         } => {
             if matches!(picker, PickerMode::CapableFirst) {
                 tracing::warn!(
@@ -1992,20 +2132,33 @@ fn build_algorithm(
                     "stage_router route {route_name}: confidence_threshold is required"
                 ))
             })?;
+            let resolved_pool = resolve_pool(
+                "stage_router",
+                route_name,
+                pool.as_ref(),
+                capable_target,
+                efficient_target,
+                targets,
+            )?;
             let mut config = settings.stage_config(settings, *picker, threshold);
             config.cache_aware = *cache_aware;
             if let Some(limit) = max_switch_cost_overhead {
                 config.max_switch_cost_overhead = *limit;
             }
             config.capable_first_threshold = *capable_first_threshold;
+            config.pool = resolved_pool;
             // The judge is called through its own target, so it is not a routing
             // destination and stays out of the tier pair.
-            config.llm_fallback = classifier
-                .as_ref()
-                .map(|classifier| {
-                    classifier.stage_fallback(route_name, capable_target, efficient_target, targets)
-                })
-                .transpose()?;
+            if let Some(classifier) = classifier {
+                classifier.attach_stage_fallback(
+                    &mut config,
+                    route_name,
+                    pool.as_ref(),
+                    capable_target,
+                    efficient_target,
+                    targets,
+                )?;
+            }
             let algorithm = StageRouter::new(config).map_err(|error| {
                 AlgorithmConfigError::with_source(
                     format!("stage_router route {route_name}: {error}"),
@@ -2043,6 +2196,19 @@ fn build_algorithm(
                 &stage.efficient_target,
             )?;
             let has_overrides = config.profile_targets().next().is_some();
+            if stage.pool.is_some() && has_overrides {
+                return Err(AlgorithmConfigError::new(format!(
+                    "composite route {route_name}: stage.pool cannot be combined with profile capable_target or efficient_target"
+                )));
+            }
+            let resolved_pool = resolve_pool(
+                "composite",
+                route_name,
+                stage.pool.as_ref(),
+                &stage.capable_target,
+                &stage.efficient_target,
+                targets,
+            )?;
             let defaults = StageProfileConfig::default();
             let profiles = [
                 (efficient, PickerMode::EfficientFirst),
@@ -2051,6 +2217,7 @@ fn build_algorithm(
             .map(|(profile, picker)| -> AlgorithmResult<_> {
                 let profile = profile.as_deref().unwrap_or(&defaults);
                 let mut config = stage.profile_config(profile, picker);
+                config.pool = resolved_pool.clone();
                 let [capable, efficient] = [
                     (&profile.capable_target, &stage.capable_target),
                     (&profile.efficient_target, &stage.efficient_target),
@@ -2062,13 +2229,16 @@ fn build_algorithm(
                         resolve_target_model_id(route_name, efficient, targets)?,
                     ]);
                 }
-                config.llm_fallback = profile
-                    .classifier
-                    .as_ref()
-                    .map(|classifier| {
-                        classifier.stage_fallback(route_name, capable, efficient, targets)
-                    })
-                    .transpose()?;
+                if let Some(classifier) = &profile.classifier {
+                    classifier.attach_stage_fallback(
+                        &mut config,
+                        route_name,
+                        stage.pool.as_ref(),
+                        capable,
+                        efficient,
+                        targets,
+                    )?;
+                }
                 Ok(config)
             });
             let [profile_0, profile_1] = profiles;
@@ -2314,6 +2484,56 @@ fn resolve_target_model_id(
     })
 }
 
+fn insert_pool_categories(
+    models: &mut HashMap<Category, Vec<String>>,
+    pool: Option<&TargetPoolConfig>,
+) {
+    if let Some(pool) = pool
+        && pool.targets.len() > 2
+    {
+        for (i, target) in pool.targets.iter().enumerate() {
+            models.insert(
+                Category::Named(format!("target_{i}").into()),
+                vec![target.clone()],
+            );
+        }
+    }
+}
+
+fn resolve_pool(
+    route_kind: &str,
+    route_name: &str,
+    pool: Option<&TargetPoolConfig>,
+    capable: &str,
+    efficient: &str,
+    targets: &BTreeMap<String, ModelId>,
+) -> AlgorithmResult<Option<TargetPool>> {
+    let Some(pool) = pool else {
+        return Ok(None);
+    };
+    if pool.targets.len() < 2
+        || pool.targets.first().map(String::as_str) != Some(efficient)
+        || pool.targets.last().map(String::as_str) != Some(capable)
+    {
+        return Err(AlgorithmConfigError::new(format!(
+            "{route_kind} route {route_name}: pool needs at least two targets, ordered from efficient_target to capable_target"
+        )));
+    }
+    let ids = pool
+        .targets
+        .iter()
+        .map(|name| resolve_target_model_id(route_name, name, targets))
+        .collect::<AlgorithmResult<Vec<_>>>()?;
+    TargetPool::new(ids, pool.positions.clone())
+        .map(Some)
+        .map_err(|error| {
+            AlgorithmConfigError::with_source(
+                format!("{route_kind} route {route_name}: {error}"),
+                error,
+            )
+        })
+}
+
 fn resolve_runtime_models(
     route_name: &str,
     names: HashMap<Category, Vec<String>>,
@@ -2339,13 +2559,13 @@ mod tests {
     fn composite_profile_defaults() -> AlgorithmResult<()> {
         let stage: StageTierConfig =
             toml::from_str("capable_target = 'strong'\nefficient_target = 'weak'").unwrap();
-        for (picker, threshold, capable_hold, efficient_hold, prompt) in [
-            (PickerMode::EfficientFirst, 0.4, 2, 0, None),
+        for (picker, threshold, hold, efficient_sticky, prompt) in [
+            (PickerMode::EfficientFirst, 0.4, 2, false, None),
             (
                 PickerMode::CapableFirst,
                 0.0,
                 0,
-                -1,
+                true,
                 Some(COMPOSITE_PLANNING_PROMPT),
             ),
         ] {
@@ -2354,8 +2574,9 @@ mod tests {
             assert_eq!(config.confidence_threshold, threshold);
             assert_eq!(config.recent_window, Some(3));
             assert!(config.compaction_override);
-            assert_eq!(config.capable_hold_turns, capable_hold);
-            assert_eq!(config.efficient_hold_turns, Some(efficient_hold));
+            assert_eq!(config.hold_turns, hold);
+            assert!(!config.capable_sticky);
+            assert_eq!(config.efficient_sticky, Some(efficient_sticky));
             assert_eq!(config.capable_system_prompt.as_deref(), prompt);
             assert!(config.llm_fallback.is_none());
             assert!(config.handoff_notes.is_none());
@@ -2365,7 +2586,9 @@ mod tests {
             PickerMode::CapableFirst,
             0.5,
         );
-        assert_eq!(standalone.capable_hold_turns, 2);
+        assert_eq!(standalone.hold_turns, 2);
+        assert!(!standalone.capable_sticky);
+        assert_eq!(standalone.efficient_sticky, None);
         assert!(standalone.compaction_override);
         assert!(standalone.capable_system_prompt.is_none());
         Ok(())
@@ -2381,8 +2604,9 @@ efficient_first_threshold = 0.7
 capable_first_threshold = 0.2
 recent_turn_window = 5
 compaction_override = false
-capable_hold_turns = 4
-efficient_hold_turns = 1
+hold_turns = 4
+capable_sticky = true
+efficient_sticky = true
 capable_system_prompt = "Shared plan"
 "#,
         )
@@ -2391,8 +2615,9 @@ capable_system_prompt = "Shared plan"
         assert_eq!(shared.confidence_threshold, 0.2);
         assert_eq!(shared.recent_window, Some(5));
         assert!(!shared.compaction_override);
-        assert_eq!(shared.capable_hold_turns, 4);
-        assert_eq!(shared.efficient_hold_turns, Some(1));
+        assert_eq!(shared.hold_turns, 4);
+        assert!(shared.capable_sticky);
+        assert_eq!(shared.efficient_sticky, Some(true));
         assert_eq!(shared.capable_system_prompt.as_deref(), Some("Shared plan"));
         assert_eq!(
             stage
@@ -2405,8 +2630,9 @@ capable_system_prompt = "Shared plan"
 confidence_threshold = 0.0
 recent_turn_window = 2
 compaction_override = true
-capable_hold_turns = 0
-efficient_hold_turns = 0
+hold_turns = 0
+capable_sticky = false
+efficient_sticky = false
 capable_system_prompt = ""
 "#,
         )
@@ -2415,8 +2641,9 @@ capable_system_prompt = ""
         assert_eq!(config.confidence_threshold, 0.0);
         assert_eq!(config.recent_window, Some(2));
         assert!(config.compaction_override);
-        assert_eq!(config.capable_hold_turns, 0);
-        assert_eq!(config.efficient_hold_turns, Some(0));
+        assert_eq!(config.hold_turns, 0);
+        assert!(!config.capable_sticky);
+        assert_eq!(config.efficient_sticky, Some(false));
         assert_eq!(config.capable_system_prompt.as_deref(), Some(""));
     }
 

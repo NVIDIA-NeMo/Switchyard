@@ -721,7 +721,7 @@ fn advisor_attributes_host_fallback() {
 fn stage_holds_are_isolated_per_agent_and_cleared_with_the_session() {
     let router = router(json!({
         "type": "stage_router", "capable_target": "capable", "efficient_target": "efficient",
-        "picker": "capable_first", "confidence_threshold": 0.0, "efficient_hold_turns": -1,
+        "picker": "capable_first", "confidence_threshold": 0.0, "efficient_sticky": true,
     }));
     for (agent, is_subagent, is_final, edited, expected) in [
         ("a", true, false, false, "capable"),
