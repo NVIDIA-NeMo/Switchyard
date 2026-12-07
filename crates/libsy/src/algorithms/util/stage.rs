@@ -130,6 +130,13 @@ impl PickerMode {
             Self::EfficientFirst => Tier::Efficient,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CapableFirst => "capable_first",
+            Self::EfficientFirst => "efficient_first",
+        }
+    }
 }
 
 /// `State.extra` key under which a default-tier override is recorded.
@@ -308,6 +315,68 @@ fn record_score_metrics(signal: &ToolSignals, probability: f64, confidence: f64)
             .build()
             .record(value, &[]);
     }
+}
+
+struct ScoreLog<'a> {
+    mode: PickerMode,
+    threshold: f64,
+    source: DecisionSource,
+    tier: Option<&'a str>,
+    probability: f64,
+    confidence: f64,
+}
+
+/// Emits one debug log line per scored turn with inputs, dimensions, and outputs.
+fn log_score(request: &Request, signal: &ToolSignals, log: ScoreLog<'_>) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let metadata = request.metadata.as_ref();
+    let session_id = metadata.and_then(|m| m.session_id.as_deref());
+    let agent_id = metadata.and_then(|m| m.agent_id.as_deref());
+    let turn_id = metadata.and_then(|m| m.turn_id.as_deref());
+    let dimensions = dimensions_from_signal(signal);
+    let clean_production = dimensions.production_intensity > 0.0 && dimensions.severity == 0.0;
+    let scored = score_signal(signal);
+    let override_reason = override_reason(signal).map(OverrideReason::as_str);
+
+    tracing::debug!(
+        session_id,
+        agent_id,
+        turn_id,
+        mode = log.mode.as_str(),
+        threshold = log.threshold,
+        decision_source = log.source.as_str(),
+        tier = log.tier,
+        override_reason,
+        score = scored.score,
+        probability = log.probability,
+        confidence = log.confidence,
+        spinning = dimensions.spinning,
+        exploring = dimensions.exploring,
+        production_intensity = dimensions.production_intensity,
+        clean_production,
+        severity = signal.severity,
+        repeated_failure = signal.repeated_failure,
+        compacted = signal.compacted,
+        turn_depth = signal.turn_depth,
+        recent_write_count = signal.recent_write_count,
+        recent_edit_count = signal.recent_edit_count,
+        recent_read_count = signal.recent_read_count,
+        recent_todowrite_count = signal.recent_todowrite_count,
+        recent_new_count = signal.recent_new_count,
+        no_error_streak = signal.no_error_streak,
+        tests_passed = signal.tests_passed,
+        tool_result_count = signal.tool_result_count,
+        assistant_turn_count = signal.assistant_turn_count,
+        pure_bash_streak = signal.pure_bash_streak,
+        "stage router score write_count={} edit_count={} read_count={} todowrite_count={} new_count={}",
+        signal.write_count,
+        signal.edit_count,
+        signal.read_count,
+        signal.todowrite_count,
+        signal.new_count,
+    );
 }
 
 /// Score a signal: weighted sum of the dimensions, `tanh`-squashed.
@@ -840,10 +909,39 @@ impl Classifier for StageClassifier {
             );
             record_score_metrics(&signal, value, confidence);
             if !clear {
+                log_score(
+                    request,
+                    &signal,
+                    ScoreLog {
+                        mode,
+                        threshold,
+                        source: DecisionSource::Ambiguous,
+                        tier: None,
+                        probability: value,
+                        confidence,
+                    },
+                );
                 return Ok((Self::abstain(), None));
             }
             let target = pool.resolve(value)?.clone();
             let category = pool.category_for(&target);
+            let tier = match category {
+                Some(Category::Capable) => Some(Tier::Capable.label()),
+                Some(Category::Efficient) => Some(Tier::Efficient.label()),
+                _ => Some(INTERMEDIATE_TIER_LABEL),
+            };
+            log_score(
+                request,
+                &signal,
+                ScoreLog {
+                    mode,
+                    threshold,
+                    source: DecisionSource::Dimensions,
+                    tier,
+                    probability: value,
+                    confidence,
+                },
+            );
             record_routing_decision(DecisionSource::Dimensions, driver.provider_model(&target));
             driver.set_evidence(serde_json::json!({
                 "source": DecisionSource::Dimensions.as_str(),
@@ -882,12 +980,15 @@ impl Classifier for StageClassifier {
             ));
         }
         let outcome = pick_tier(&signal, mode, threshold);
-        let (probability, confidence) = match &outcome {
+        let (source, tier, probability, confidence) = match &outcome {
             PickOutcome::Resolved {
+                tier,
+                source,
                 probability,
                 confidence,
-                ..
             } => (
+                *source,
+                Some(tier.label()),
                 *probability,
                 // Distance from 0.5, doubled onto [0, 1] — probability's `score.abs()`.
                 confidence.unwrap_or_else(|| 2.0 * (probability - 0.5).abs()),
@@ -896,9 +997,21 @@ impl Classifier for StageClassifier {
                 probability,
                 confidence,
                 ..
-            } => (*probability, *confidence),
+            } => (DecisionSource::Ambiguous, None, *probability, *confidence),
         };
         record_score_metrics(&signal, probability, confidence);
+        log_score(
+            request,
+            &signal,
+            ScoreLog {
+                mode,
+                threshold,
+                source,
+                tier,
+                probability,
+                confidence,
+            },
+        );
         match outcome {
             PickOutcome::Resolved {
                 tier,
