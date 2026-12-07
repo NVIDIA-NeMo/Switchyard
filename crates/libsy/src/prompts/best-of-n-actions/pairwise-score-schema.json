@@ -1,0 +1,25 @@
+{
+  "type": "json_schema",
+  "json_schema": {
+    "name": "verifier_judgment",
+    "strict": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "reasoning": {"type": "string"},
+        "scores": {
+          "type": "object",
+          "properties": {
+            "A": {"type": "integer", "minimum": 1, "maximum": 10},
+            "B": {"type": "integer", "minimum": 1, "maximum": 10}
+          },
+          "required": ["A", "B"],
+          "additionalProperties": false
+        },
+        "winner": {"type": "string", "enum": ["A", "B", "TIE"]}
+      },
+      "required": ["reasoning", "scores", "winner"],
+      "additionalProperties": false
+    }
+  }
+}

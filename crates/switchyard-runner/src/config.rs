@@ -1367,7 +1367,8 @@ impl DeploymentConfig {
         if !policy.prompts.contains_key(response.name) {
             return Ok(policy);
         }
-        if std::iter::once(dependency_name)
+        if dependency_name
+            .into_iter()
             .chain(route.judge_target_names())
             .any(|name| {
                 targets
@@ -1726,6 +1727,184 @@ fn validate_value(label: &str, value: &str) -> RunnerResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use switchyard_protocol::Category;
+
+    const SAMPLED_CONFIG: &str = r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "http://localhost:8000/v1"
+[targets.executor]
+id = "generator"
+llm_client = "local"
+system_prompt = "Use the supplied tools."
+[routes.sampled]
+id = "switchyard/sampled-actions"
+type = "best_of_n_actions"
+generator_target = "executor"
+"#;
+
+    #[test]
+    fn best_of_n_actions_resolves_defaults_overrides_and_target_prompt() -> RunnerResult<()> {
+        for settings in [
+            "",
+            "\nnum_candidates = 2\ntemperature = 0.6\ncandidate_timeout_ms = 5000",
+        ] {
+            let configured = format!("{SAMPLED_CONFIG}{settings}");
+            let deployment: DeploymentConfig = toml::from_str(&configured).unwrap();
+            let route = &deployment.routes["sampled"];
+            assert_eq!(route.algorithm.routing_target_names(), ["executor"]);
+            assert_eq!(route.algorithm.callable_target_names(), ["executor"]);
+            let targets =
+                deployment.resolve_lane_targets(&route.algorithm, &TargetOverrides::new())?;
+            let policy =
+                deployment.build_route_target_prompts("sampled", &route.algorithm, &targets)?;
+            assert_eq!(policy.routing_answer_target, Some("executor".into()));
+            let AlgorithmSpec::BestOfNActions { config, .. } = &route.algorithm else {
+                panic!("wrong algorithm");
+            };
+            assert_eq!(
+                config.temperature,
+                if settings.is_empty() { 0.8 } else { 0.6 }
+            );
+            assert_eq!(
+                config.num_candidates,
+                if settings.is_empty() { 4 } else { 2 }
+            );
+            assert_eq!(
+                config.candidate_timeout_ms,
+                if settings.is_empty() { 60_000 } else { 5_000 }
+            );
+            let runner = Runner::from_toml(&configured)?;
+            let route = runner.route("switchyard/sampled-actions").unwrap();
+            assert_eq!(route.algorithm_name(), "best_of_n_actions");
+            assert_eq!(
+                route.models().models_for(&Category::Any),
+                [ModelId::from("executor")]
+            );
+        }
+        Ok(())
+    }
+
+    const VERIFIED_CONFIG: &str = r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "http://localhost:8000/v1"
+[decision_clients.jev]
+format = "system_one"
+endpoint = "http://localhost:9000/v1/systemone"
+# Any variable that is always set; no request is sent.
+api_key_env = "PATH"
+timeout_ms = 1000
+[decision_targets.judge]
+id = "decision-model"
+decision_client = "jev"
+[targets.executor]
+id = "generator"
+llm_client = "local"
+system_prompt = "Use the supplied tools."
+[targets.small]
+id = "small-model"
+llm_client = "local"
+[routes.sampled]
+id = "switchyard/sampled-actions"
+type = "best_of_n_actions"
+generator_target = "executor"
+"#;
+
+    #[test]
+    fn best_of_n_actions_verifier_can_be_an_llm_or_a_decision_target() -> RunnerResult<()> {
+        for (settings, verifier_id, decision_target, dependency) in [
+            (
+                "verifier_target = \"small\"",
+                "small",
+                Vec::<&str>::new(),
+                Some("small"),
+            ),
+            (
+                "verifier_target = \"judge\"\nverifier_mode = \"decision\"\nverifier_timeout_ms = 5000",
+                "decision-model",
+                vec!["judge"],
+                None,
+            ),
+        ] {
+            let deployment: DeploymentConfig =
+                toml::from_str(&format!("{VERIFIED_CONFIG}{settings}")).unwrap();
+            let route = &deployment.routes["sampled"];
+            let spec = &route.algorithm;
+            assert_eq!(spec.routing_target_names(), ["executor"]);
+            assert_eq!(spec.callable_target_names().len(), 2);
+            assert_eq!(spec.decision_target_names(), decision_target);
+            assert_eq!(
+                spec.routing_response_and_dependency(),
+                Some(("executor", dependency))
+            );
+            let (_, models) = spec
+                .build_with_runtime_models("sampled", &deployment.build_targets())
+                .unwrap();
+            assert_eq!(
+                models.models_for(&Category::Any),
+                [ModelId::from("executor")]
+            );
+            assert_eq!(
+                models.models_for(&Category::Judge),
+                [ModelId::from(verifier_id)]
+            );
+            // The generator prompt is added to samples and never to verifier calls.
+            let targets = deployment.resolve_lane_targets(spec, &TargetOverrides::new())?;
+            let policy = deployment.build_route_target_prompts("sampled", spec, &targets)?;
+            assert_eq!(policy.routing_answer_target, Some("executor".into()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn best_of_n_actions_rejects_a_verifier_of_the_wrong_kind() {
+        for (settings, expected) in [
+            (
+                "verifier_target = \"small\"\nverifier_mode = \"decision\"",
+                "requires target kind decision",
+            ),
+            ("verifier_target = \"judge\"", "requires target kind LLM"),
+            ("verifier_mode = \"decision\"", "requires verifier_target"),
+            ("verifier_target = \"missing\"", "unknown target missing"),
+            (
+                "verifier_target = \"small\"\nverifier_timeout_ms = 0",
+                "verifier_timeout_ms must be at least 1",
+            ),
+            (
+                "verifier_target = \"small\"\nverifier_mode = \"vote\"",
+                "unknown variant `vote`",
+            ),
+        ] {
+            let message = match Runner::from_toml(&format!("{VERIFIED_CONFIG}{settings}")) {
+                Ok(_) => panic!("invalid configuration was accepted: {settings}"),
+                Err(error) => error.to_string(),
+            };
+            assert!(message.contains(expected), "{settings}: {message}");
+        }
+    }
+
+    #[test]
+    fn best_of_n_actions_rejects_invalid_configuration() {
+        for (setting, expected) in [
+            ("num_candidates = 0", "num_candidates must be at least 1"),
+            ("temperature = nan", "temperature must be finite"),
+            ("temperature = 3.0", "temperature must be finite"),
+            (
+                "candidate_timeout_ms = 0",
+                "candidate_timeout_ms must be at least 1",
+            ),
+            ("temperatur = 0.8", "temperatur"),
+        ] {
+            let message = match Runner::from_toml(&format!("{SAMPLED_CONFIG}\n{setting}")) {
+                Ok(_) => panic!("invalid configuration was accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(message.contains(expected), "{message}");
+        }
+    }
 
     #[test]
     fn route_presentation_fields_are_split_from_the_algorithm() {

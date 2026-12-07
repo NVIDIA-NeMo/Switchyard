@@ -24,6 +24,16 @@ pub(crate) struct BufferedResponse {
 }
 
 impl BufferedResponse {
+    #[cfg(test)]
+    pub(crate) fn from_agg(agg: AggLlmResponse) -> Self {
+        Self {
+            events: None,
+            agg,
+            metadata: None,
+            upstream_headers: http::HeaderMap::new(),
+        }
+    }
+
     /// Replay the buffered stream events or return the original non-streaming response.
     pub(crate) fn into_response(self) -> Response {
         let llm_response = match self.events {
