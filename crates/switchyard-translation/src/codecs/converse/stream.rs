@@ -181,10 +181,10 @@ impl StreamCodec for AmazonConverseStreamCodec {
             _ if state.finished => {}
             LlmResponseChunk::MessageStart { .. } => start_message(state, &mut out),
             LlmResponseChunk::TextDelta { index, text } => {
-                content_delta(state, &mut out, Block::Text(index), json!({"text":text}));
+                emit_block_delta(state, &mut out, Block::Text(index), json!({"text":text}));
             }
             LlmResponseChunk::ReasoningDelta { index, text } => {
-                content_delta(
+                emit_block_delta(
                     state,
                     &mut out,
                     Block::Reasoning(index),
@@ -197,7 +197,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
                 text,
             } => {
                 if !text.is_empty() {
-                    content_delta(
+                    emit_block_delta(
                         state,
                         &mut out,
                         Block::Reasoning(index),
@@ -208,7 +208,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
                     if detail["type"] == "anthropic.signature_delta"
                         && let Some(s) = detail["signature"].as_str()
                     {
-                        content_delta(
+                        emit_block_delta(
                             state,
                             &mut out,
                             Block::Reasoning(index),
@@ -226,7 +226,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
                 start_message(state, &mut out);
                 if state.converse.active == Some(Block::Tool(index)) {
                     if let Some(input) = arguments_delta {
-                        out.push(delta(
+                        out.push(delta_event(
                             state.next_content_index,
                             json!({"toolUse":{"input":input}}),
                         ));
@@ -312,7 +312,7 @@ fn start_message(state: &mut StreamTranslationState, out: &mut Vec<Value>) {
     }
 }
 
-fn delta(index: usize, body: Value) -> Value {
+fn delta_event(index: usize, body: Value) -> Value {
     json!({"contentBlockDelta":{"contentBlockIndex":index,"delta":body}})
 }
 
@@ -339,7 +339,7 @@ fn start_next_tool(state: &mut StreamTranslationState, out: &mut Vec<Value>) -> 
         json!({"contentBlockStart":{"contentBlockIndex":state.next_content_index,"start":start}}),
     );
     if !tool.arguments.is_empty() {
-        out.push(delta(
+        out.push(delta_event(
             state.next_content_index,
             json!({"toolUse":{"input":tool.arguments}}),
         ));
@@ -354,7 +354,7 @@ fn close_blocks(state: &mut StreamTranslationState, out: &mut Vec<Value>) {
     }
 }
 
-fn content_delta(
+fn emit_block_delta(
     state: &mut StreamTranslationState,
     out: &mut Vec<Value>,
     block: Block,
@@ -366,7 +366,7 @@ fn content_delta(
         close_blocks(state, out);
         state.converse.active = Some(block);
     }
-    out.push(delta(state.next_content_index, body));
+    out.push(delta_event(state.next_content_index, body));
 }
 
 fn stop_message(state: &mut StreamTranslationState, out: &mut Vec<Value>, reason: Option<&str>) {

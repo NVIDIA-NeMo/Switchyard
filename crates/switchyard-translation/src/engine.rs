@@ -522,10 +522,13 @@ impl TranslationEngine {
             .stream_registry
             .codec(source_format.clone())
             .map_err(|error| LlmClientError::ResponseTranslation(error.to_string()))?;
-        let frames = if source_format.as_str() == WireFormat::AmazonConverse.as_str() {
+        let mut frames = if source_format.as_str() == WireFormat::AmazonConverse.as_str() {
             converse::stream::decode_frames(bytes)
-                .and_then(|frame| futures::future::ready(converse::stream::frame_event(&frame)))
-                .map_ok(Some)
+                .map(|result| {
+                    result
+                        .and_then(|frame| converse::stream::frame_event(&frame))
+                        .map(Some)
+                })
                 .boxed()
         } else {
             sse::decode_events(bytes).boxed()
@@ -535,7 +538,6 @@ impl TranslationEngine {
             ..Default::default()
         };
         let stream = Box::pin(try_stream! {
-            let mut frames = frames;
             let mut saw_terminal = false;
             let mut saw_error = false;
             while let Some(frame) = frames.try_next().await? {

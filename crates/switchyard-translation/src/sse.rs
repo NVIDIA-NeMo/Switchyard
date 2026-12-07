@@ -4,8 +4,8 @@
 //! Minimal SSE frame parser for decoding streamed provider responses.
 //!
 //! Used by the Chat Completions, Responses and Anthropic stream decoders.
-//! Errors are boxed `std::error::Error`s — the item error type of a streamed
-//! response — so this module stays free of any HTTP client or server types.
+//! Frame parsing errors are boxed `std::error::Error`s. Stream items use `LlmClientError`,
+//! so this module stays free of any HTTP client or server types.
 
 use std::pin::Pin;
 
@@ -17,7 +17,7 @@ use switchyard_protocol::LlmClientError;
 
 pub(crate) const UTF8_BOM: char = '\u{FEFF}';
 
-/// Boxed, thread-safe error carried by a streamed item.
+/// Boxed, thread-safe error returned by the frame parser.
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Parsed contents of one SSE frame.
