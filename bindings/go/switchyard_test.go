@@ -795,7 +795,7 @@ func TestReplyAttributionAndMetadata(t *testing.T) {
 		t.Fatal("empty child pool selected a parent model")
 	}
 	// Both agents need active holds so a final request tests cleanup of the sibling's hold.
-	plan := newRouter(t, `{"type":"stage_router","capable_target":"strong","efficient_target":"weak","picker":"capable_first","confidence_threshold":0,"efficient_hold_turns":-1}`)
+	plan := newRouter(t, `{"type":"stage_router","capable_target":"strong","efficient_target":"weak","picker":"capable_first","confidence_threshold":0,"efficient_sticky":true}`)
 	for _, tc := range []struct {
 		agent                string
 		child, final, edited bool

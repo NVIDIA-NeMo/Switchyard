@@ -17,13 +17,14 @@ during execution. Both algorithms and the
 relationship between them are fixed, and the configuration below names them
 directly rather than composing arbitrary algorithms.
 
-Under capable-first, `stage.efficient_hold_turns` defaults to `-1`: after switching
-to efficient, it stays there until the next user-turn reset or session reset. Efficient-first
-defaults to `0`. Set this field explicitly to override either default. `0`
-disables the hold, and a positive value holds that many subsequent requests.
+Under capable-first, `stage.efficient_sticky` defaults to `true`: after switching
+to efficient, it stays there until the next user-turn reset or session reset.
+Efficient-first defaults to `false`. Set `stage.efficient_sticky` or
+`stage.capable_sticky` explicitly to override either default. `stage.hold_turns`
+controls finite holds after a switch (`0` disables them).
 
 The capable-first profile adds a planning prompt and defaults to no capable hold.
-The efficient-first profile holds capable for two requests after escalation.
+The efficient-first profile holds model choices for two requests after escalation.
 Both profiles use three recent tool results. Explicit shared and profile settings
 override these defaults. Set `capable_system_prompt = ""` to disable the planning prompt.
 
@@ -70,7 +71,10 @@ signals and known summary wrappers, then sets `is_compaction` in the IR. Stage r
 nor a second `classifier`. The outer classifier supplies the default tier.
 `confidence_threshold` remains an alias for `efficient_first_threshold`.
 Custom `tool_semantics` remain stage-local and have the same additive behavior as
-on a standalone stage route.
+on a standalone stage route. You can also add an optional
+`[routes.switchyard.stage.pool]` table (`targets` and optional `positions`) so
+both stage profiles score across more than two targets. `stage.pool` cannot be
+combined with per-profile `capable_target` or `efficient_target` overrides.
 
 ### Independent stage profiles
 
@@ -81,7 +85,7 @@ Completion fallbacks stay within the selected profile's target pair.
 [routes.switchyard.efficient]
 picker = "efficient_first"
 confidence_threshold = 0.5
-efficient_hold_turns = 0
+efficient_sticky = false
 capable_system_prompt = "Resolve the difficult step."
 efficient_system_prompt = "Carry out the next concrete step."
 
@@ -90,7 +94,7 @@ capable_target = "alternate_strong"
 efficient_target = "alternate_weak"
 picker = "capable_first"
 confidence_threshold = 0.2
-efficient_hold_turns = -1
+efficient_sticky = true
 capable_system_prompt = "Plan the work and resolve uncertain steps."
 efficient_system_prompt = "Continue implementing the plan."
 ```

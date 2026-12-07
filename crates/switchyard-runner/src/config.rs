@@ -220,23 +220,35 @@ fn callable_targets(algorithm: &AlgorithmSpec) -> BTreeSet<&str> {
     algorithm.callable_target_names().into_iter().collect()
 }
 
-fn check_random_targets(
+fn check_distinct_pool_targets(
     algorithm: &AlgorithmSpec,
     targets: &LaneTargets<'_>,
     has_overrides: bool,
 ) -> RunnerResult<()> {
-    if matches!(algorithm, AlgorithmSpec::Random { .. }) && has_overrides {
-        let mut models = BTreeSet::new();
-        for name in algorithm.routing_target_names() {
-            let target = targets[name].name;
-            if !models.insert(target) {
-                return Err(LlmClientError::InvalidRequest {
-                    message: format!(
-                        "random route alternatives map multiple pool entries to target {target}; use distinct targets"
-                    ),
-                }
-                .into());
+    if !has_overrides {
+        return Ok(());
+    }
+    let (kind, pool_names): (&str, &[String]) = match algorithm {
+        AlgorithmSpec::Random { targets, .. } => ("random", targets),
+        AlgorithmSpec::StageRouter {
+            pool: Some(pool), ..
+        } => ("stage_router", &pool.targets),
+        AlgorithmSpec::Composite { stage, .. } => match &stage.pool {
+            Some(pool) => ("composite", &pool.targets),
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let mut models = BTreeSet::new();
+    for name in pool_names {
+        let target = targets[name.as_str()].name;
+        if !models.insert(target) {
+            return Err(LlmClientError::InvalidRequest {
+                message: format!(
+                    "{kind} route alternatives map multiple pool entries to target {target}; use distinct targets"
+                ),
             }
+            .into());
         }
     }
     Ok(())
@@ -305,7 +317,7 @@ impl EligibleLanes {
         let targets = self
             .deployment
             .resolve_lane_targets(&algorithm, &overrides)?;
-        check_random_targets(
+        check_distinct_pool_targets(
             &algorithm,
             &targets,
             key.iter().any(|(name, target)| name != target),
@@ -570,7 +582,7 @@ impl DeploymentConfig {
             .map(|(name, target)| (name.as_str(), target.as_str()))
             .collect();
         let targets = self.resolve_lane_targets(&algorithm, &overrides)?;
-        check_random_targets(
+        check_distinct_pool_targets(
             &algorithm,
             &targets,
             bindings.iter().any(|(name, target)| name != target),
@@ -1883,7 +1895,7 @@ capable_target = "strong"
 efficient_target = "weak"
 picker = "capable_first"
 confidence_threshold = 0.0
-efficient_hold_turns = -1
+efficient_sticky = true
 capable_system_prompt = "Inspect the task and plan before modifying files."
 "#;
 
@@ -2519,7 +2531,7 @@ efficient_target = "weak"
         let stage = json!({
             "type": "stage_router", "capable_target": "strong", "efficient_target": "weak",
             "picker": "capable_first", "confidence_threshold": 0.0,
-            "efficient_hold_turns": -1, "capable_system_prompt": "Plan before editing.",
+            "efficient_sticky": true, "capable_system_prompt": "Plan before editing.",
         });
         assert!(serde_json::from_str::<AlgorithmSpec>(&stage.to_string()).is_ok());
         for (field, value, toml_value) in [
@@ -2731,7 +2743,7 @@ capable_target = "strong"
 efficient_target = "weak"
 picker = "efficient_first"
 confidence_threshold = 1.0
-capable_hold_turns = 2
+hold_turns = 2
 
 [routes.stage.tool_semantics]
 observe = ["lookup_customer"]
@@ -2766,7 +2778,7 @@ classify_trigger = "user_turn"
 capable_target = "strong"
 efficient_target = "weak"
 confidence_threshold = 0.5
-capable_hold_turns = 2
+hold_turns = 2
 
 [routes.composed.stage.tool_semantics]
 new = ["send_message"]
@@ -2776,34 +2788,40 @@ new = ["send_message"]
 
     #[test]
     fn stage_and_composite_validate_hold_turns() {
-        let composite =
-            composite_config().replace("capable_hold_turns = 2", "capable_hold_turns = 0");
+        let composite = composite_config().replace("hold_turns = 2", "hold_turns = 0");
         for source in [
             stage_config(),
             stage_config().replace("efficient_first", "capable_first"),
             composite_config(),
-            format!("{composite}\n[routes.composed.efficient]\ncapable_hold_turns = 2"),
-            format!("{composite}\n[routes.composed.capable]\ncapable_hold_turns = 2"),
+            format!("{composite}\n[routes.composed.efficient]\nhold_turns = 2"),
+            format!("{composite}\n[routes.composed.capable]\nhold_turns = 2"),
         ] {
-            for field in ["capable_hold_turns", "efficient_hold_turns"] {
-                for (turns, valid) in [
-                    (-2_i64, false),
-                    (-1, true),
-                    (0, true),
-                    (3, true),
-                    (i64::from(u32::MAX), true),
-                    (i64::from(u32::MAX) + 1, false),
-                ] {
-                    let configured =
-                        source.replace("capable_hold_turns = 2", &format!("{field} = {turns}"));
-                    let result = AlgorithmFactory::from_toml(&configured)
-                        .and_then(|factory| factory.build());
-                    assert_eq!(result.is_ok(), valid, "{field} = {turns}");
-                    if let Err(error) = result {
-                        assert!(error.to_string().contains(field), "{error}");
+            for (turns, valid) in [
+                (-2_i64, false),
+                (-1, false),
+                (0, true),
+                (3, true),
+                (i64::from(u32::MAX), true),
+                (i64::from(u32::MAX) + 1, false),
+            ] {
+                let configured = source.replace("hold_turns = 2", &format!("hold_turns = {turns}"));
+                let result =
+                    AlgorithmFactory::from_toml(&configured).and_then(|factory| factory.build());
+                assert_eq!(result.is_ok(), valid, "hold_turns = {turns}");
+                if let Err(error) = result {
+                    let msg = error.to_string();
+                    assert!(msg.contains("hold_turns"), "{msg}");
+                    if turns == -1 {
+                        assert!(msg.contains("use the pinned model directly"), "{msg}");
                     }
                 }
             }
+            let legacy = source.replace("hold_turns = 2", "capable_hold_turns = 2");
+            let err = AlgorithmFactory::from_toml(&legacy)
+                .err()
+                .expect("capable_hold_turns must be rejected")
+                .to_string();
+            assert!(err.contains("use `hold_turns` instead"), "{err}");
         }
     }
 

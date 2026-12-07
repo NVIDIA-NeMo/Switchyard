@@ -5,9 +5,10 @@ and agent progress. Configure it with `type = "stage_router"`.
 
 Stage-router routing sends each request to either a **capable** model or a
 typically cheaper **efficient** one, depending on where the agent is in its run.
-The goal is to spend the capable model on turns that need exploration or error
-recovery and let the efficient model carry routine, mechanical work. Choose a
-required `picker` for ambiguous turns, tune the split with
+You can also add optional intermediate targets with a `[routes.<name>.pool]`
+table. The goal is to spend the capable model on turns that need exploration or
+error recovery and let the efficient model carry routine, mechanical work.
+Choose a required `picker` for ambiguous turns, tune the split with
 `confidence_threshold`, and optionally add an LLM classifier.
 
 Model-call fallback happens after the routing decision. Eligible context-window
@@ -92,26 +93,30 @@ flowchart TB
     class heldRoute,signalRoute,classifierRoute,defaultRoute outcome;
 ```
 
-Both pickers support `capable_hold_turns` (default `2`) and
-`efficient_hold_turns` (default `0` on standalone routes; composite's
-capable-first policy defaults to `-1`). A positive value holds that tier for the
-specified number of requests after a switch, excluding the switch request.
-Held requests do not restart the counter. A finite capable hold also starts or
-restarts on a signal-driven capable decision. Active holds return the selected
-tier at confidence `1.0` before extracting tool signals or scoring. The existing
-cascade then skips the fallback judge. Passing tests and errors do not end holds
-early, and held requests receive no handoff notes.
+Both pickers support `hold_turns` (default `2`), plus `capable_sticky` (default
+`false`) and `efficient_sticky` (default `false` on standalone routes; `true` on
+composite's capable-first profile). A positive `hold_turns` value holds the newly selected tier for that
+many requests after a switch, excluding the switch request. That applies to
+capable, efficient, and each intermediate tier in a target pool. Held requests
+do not restart the counter. A finite capable hold also starts or restarts on a
+signal-driven capable decision. Active endpoint holds return the selected tier
+at confidence `1.0` before extracting tool signals or scoring, skipping the
+fallback judge. Intermediate pool holds still check hard overrides so critical
+failures, repeated failures, and enabled compaction escalate to capable
+immediately. Passing tests do not end holds early, and held requests receive no
+handoff notes.
 
-Set either value to `0` to disable that hold, or `-1` to pin to that tier after
-switching into it. The initial selection does not activate a pin. Pins override
-later signals, including passing tests and critical errors, and skip the fallback
-judge. If both values are `-1`, the first tier switch pins its destination.
-Switches chosen by signals, the fallback judge, or the picker default all count.
+Set `hold_turns = 0` to disable finite holds. Set `capable_sticky = true` or
+`efficient_sticky = true` to pin to that tier after switching into it. The
+initial selection does not activate a pin. Sticky pins override later signals,
+including passing tests and critical errors, and skip the fallback judge. If
+both are `true`, the first tier switch pins its destination. Switches chosen by
+signals, the fallback judge, or the picker default all count.
 
 Holds use the existing session state and are separate for each agent ID. Supply
-a stable session ID across requests. A pin ends when that session state is cleared
-(including session completion, expiry, or a server restart). Values below `-1` or
-above `4294967295` are rejected.
+a stable session ID across requests. A pin ends when that session state is
+cleared (including session completion, expiry, or a server restart). Negative
+`hold_turns` values (including `-1`) and values above `4294967295` are rejected.
 
 ## Pickers
 
@@ -341,6 +346,9 @@ required columns.
 | `capable_target` | required | Capable tier. |
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
+| `pool` | unset | Optional score pool table for routing across two or more ordered targets. Keys below. |
+| `pool.targets` | required in the table | Completion target names ordered from `efficient_target` (`0.0`) to `capable_target` (`1.0`). At least two unique targets. |
+| `pool.positions` | even spacing | Optional anchor positions in `[0.0, 1.0]`, starting at `0.0`, ending at `1.0`, and strictly increasing with distinct midpoints. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
 | `cache_aware` | `false` | Checks proposed switches against the estimated cost of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
 | `max_switch_cost_overhead` | `0.10` | Maximum extra cost as a fraction of the destination's estimated bill. Applies when `cache_aware` is enabled. |
@@ -349,8 +357,9 @@ required columns.
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | `3` | Trailing tool results the signals are computed over. |
 | `compaction_override` | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
-| `capable_hold_turns` | `2` | Requests kept on capable after switching to it; signal-driven capable decisions also start finite holds. `0` disables; `-1` pins after a switch. |
-| `efficient_hold_turns` | `0` | Requests kept on efficient after switching to it. `0` disables; `-1` pins after a switch. |
+| `hold_turns` | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after switching to it; signal-driven capable decisions also start finite holds. `0` disables. |
+| `capable_sticky` | `false` | When `true`, pins to capable after switching to it until the session resets. |
+| `efficient_sticky` | `false` | When `true`, pins to efficient after switching to it until the session resets. |
 | `tool_semantics.observe` | `[]` | Domain tool names that count as investigation. |
 | `tool_semantics.mutate` | `[]` | Domain tool names that count as production. |
 | `tool_semantics.plan` | `[]` | Domain tool names that count as planning. |
@@ -359,7 +368,7 @@ required columns.
 | `handoff_notes.deescalation_note` | unset | Note handed to the efficient tier whenever the signals select it, with or without a capable turn before. |
 | `handoff_notes.only_on_wrong_signal_escalation` | `true` | When `true`, restricts escalation notes to signal-driven capable decisions. Held turns receive no notes with either setting. |
 | `classifier.target` | required in the table | Judge target. Not a routing destination. |
-| `classifier.base_threshold` | required for LLM judges | Lowest `p_solve` that still routes efficient. |
+| `classifier.base_threshold` | required for two-target LLM judges | Lowest `p_solve` that still routes efficient. Rejected when `pool.targets` has more than two targets. |
 | `classifier.threshold_step` | `0.0` | Added once for uncertain or unmatched verdicts, twice for unsupported. |
 | `classifier.fail_open` | `true` | On judge failure, fall open to the picker default instead of failing the request. |
 | `classifier.decision` | unset | Use a decision model instead of an LLM judge. Excludes the LLM judge keys below. |
@@ -406,8 +415,7 @@ efficient_target = "efficient"
 picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 3          # optional, defaults to 3
-capable_hold_turns = 2          # optional, defaults to 2
-efficient_hold_turns = 0        # optional; -1 pins after switching to efficient
+hold_turns = 2                  # optional, defaults to 2
 ```
 
 Save as `routes.toml` and start the server:
@@ -431,8 +439,8 @@ capable_target = "capable"
 efficient_target = "efficient"
 picker = "capable_first"
 confidence_threshold = 0.0
-capable_hold_turns = 0
-efficient_hold_turns = -1
+hold_turns = 0
+efficient_sticky = true
 capable_system_prompt = "Inspect the task and plan before modifying files."
 ```
 
@@ -455,6 +463,64 @@ When migrating from the removed `plan_execute` type, use this recipe and replace
 `planning_prompt` with `capable_system_prompt`. Stage has no exact equivalent
 for the old judged handoff or reasoning-to-text conversion; keep the plan in
 ordinary conversation text so the executor receives it.
+
+### Optional: more than two targets
+
+Add a `[routes.<name>.pool]` table to route across two or more ordered targets
+using the same tool-signal score:
+
+```toml
+[routes.stage]
+id = "switchyard/stage"
+type = "stage_router"
+efficient_target = "small"
+capable_target = "large"
+picker = "efficient_first"
+confidence_threshold = 0.5
+
+[routes.stage.pool]
+targets = ["small", "medium", "large"]
+positions = [0.0, 0.4, 1.0]   # optional; omit for even spacing
+```
+
+`pool.targets` must list at least two distinct targets, starting with
+`efficient_target` and ending with `capable_target`. When `positions` is
+omitted, `[0.0, 1.0]` is split into `N` equal cells of width `1 / N` so every
+target has the same clear band width `(1 - confidence_threshold) / N`.
+When `positions` is set, Stage places boundaries at the midpoints between
+adjacent anchors. Boundary ties resolve to the lower target.
+
+Around each interior boundary `m` between adjacent target anchors `a` and `b`,
+the closed ambiguity band is `[m - confidence_threshold * (m - a), m + confidence_threshold * (b - m)]`.
+Scores inside any band abstain and go to the optional classifier, then to the
+`picker` default. At `confidence_threshold = 1.0`, every score is ambiguous.
+
+Worked example for `positions = [0.0, 0.4, 1.0]` and `confidence_threshold = 0.5`:
+
+| Interval | Midpoint | Ambiguity band | Clear scores route to |
+|---|---|---|---|
+| `small` (`0.0`) to `medium` (`0.4`) | `0.2` | `[0.1, 0.3]` | `< 0.1` -> `small`; `(0.3, 0.55)` -> `medium` |
+| `medium` (`0.4`) to `large` (`1.0`) | `0.7` | `[0.55, 0.85]` | `(0.3, 0.55)` -> `medium`; `> 0.85` -> `large` |
+
+A neutral tool signal scores `0.5`. In an evenly spaced three-target pool, `0.5`
+lands on the middle anchor, so neutral turns resolve straight to the middle
+target. Reaching the efficient target requires a clearly low score, and the
+fallback classifier and `picker` default see fewer turns. Shift `positions` if
+you want `0.5` to land inside an ambiguity band instead.
+
+Holds, hard overrides, handoff notes, endpoint system prompts, and the fall-open
+picker keep working on the two endpoints. Intermediate targets receive no hold
+and no endpoint prompt. Moving to an intermediate target clears active holds;
+switching from an intermediate target to an endpoint arms that endpoint's hold.
+
+When `pool.targets` has more than two targets and a `[routes.<name>.classifier]`
+table is present, Stage generates an N-choice JSON Schema judge over the pool
+targets. Set `classifier.target` and optionally `classifier.prompt`,
+`classifier.recent_turn_window`, `classifier.judge_max_images`,
+`classifier.max_output_tokens`, `classifier.judge_deadline_ms`, and
+`classifier.fail_open`. Binary settings (`base_threshold`, `threshold_step`,
+`decision`), `response_format_type = "json_object"`, and custom schema fields
+are rejected at load time.
 
 ### Optional: custom tool semantics
 
@@ -568,6 +634,7 @@ the `stage router override` log line carries it for overrides. With
 | `override` | A repeated failure, critical-error severity, or context-compaction marker forced the capable tier. Structured logs set `override_reason` to `repeated_failure`, `critical_error`, or `compaction`. |
 | `capable_hold` | A hold or pin kept this turn on capable. Any switch to capable can start it; signal-driven capable decisions also start finite holds. |
 | `efficient_hold` | A configured hold or pin kept this turn on the efficient tier. |
+| `pool_hold` | A configured hold kept this turn on an intermediate pool target. Hard overrides still escalate to capable. |
 | `dimensions` | The signed score fell outside the ambiguous band and selected a tier. |
 | `ambiguous` | The signed score stayed inside the band. This label never reaches `/v1/stats` or the logs: the turn continues to the classifier or the picker default, and that later source is recorded. |
 | `llm-classifier` | The signals were ambiguous and the classifier returned a usable verdict. |

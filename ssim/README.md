@@ -63,3 +63,39 @@ means the candidate met the targets on both sets. Exit code `1` means no cutoff 
 targets (`infeasible`), the held-out targets were missed (`heldout_target_miss`),
 or a task failed (`incomplete`). Repeated tuning against the same held-out set
 makes it part of training; use fresh held-out tasks for the final check.
+
+
+## Tune the prompt and cutoff
+
+Install the optional dependencies with `uv sync --group ssim-prompt`, then run:
+
+```bash
+uv run --group ssim-prompt python -m ssim tune efficient=baseline_a.json capable=baseline_b.json routing.toml \
+  --optimize-prompt --reflection-model "<provider/model>" \
+  --max-metric-calls 1000 --output-dir ./tuning-result \
+  --objectives '{"minimize":"mean_recorded_cost_usd","constraints":{"mean_reward":{"min":0.85}}}'
+```
+
+Use a LiteLLM model ID and its provider's environment credentials for reflection.
+The decision model still comes from `routing.toml`. Set explicit
+`decision.instructions`; prompt tuning supports two decision choices.
+
+GEPA rewrites the instructions using training tasks. Validation selects the prompt
+with the lowest BCE, then fits its cutoff against your reward and cost targets.
+The split is roughly 64% training, 16% validation and 20% held-out by distinct task
+input. Identical inputs stay in one split; at least three distinct inputs are required.
+Exact oracle ties are excluded from BCE but kept in reward and cost metrics. Held-out tasks only
+check the frozen prompt and cutoff. Lower BCE does not guarantee feasible targets.
+
+The new output directory contains `prompt.txt` and `result.json`. Apply the prompt
+and cutoff together at the setting paths in the result. The source TOML stays
+unchanged. The budget counts GEPA task evaluations, including cached evaluations;
+final calibration and held-out calls are outside that budget. Reported costs
+exclude decision and reflection calls. `--reflection-timeout` defaults to 300 seconds,
+with up to two retries for transient provider errors. Unrecovered errors or empty
+rewrites return `incomplete` and save the best fully evaluated prompt, if available.
+An interrupted run skips the remaining cutoff and held-out steps.
+
+For prompt optimization alone, use `--mode prompt` instead of `--optimize-prompt`
+and omit `--objectives`. This selects the prompt by validation BCE and saves it.
+It skips cutoff tuning and held-out evaluation; the configured cutoff is unchanged.

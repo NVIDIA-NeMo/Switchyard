@@ -72,7 +72,7 @@ The checks in [Use Switchyard with pi](pi.md#check-the-routing) work the same wa
 `omp`. On the Chat Completions and Responses APIs, `omp` sends no session header for a
 custom provider, so the routing log records `"session_id": null`. Routes with
 `classify_trigger = "user_turn"` or `"new_session"`, advisor budgets, and the stage
-router's `capable_hold_turns` then treat each request as its own session. If you need
+router's `hold_turns` then treat each request as its own session. If you need
 per-session routing, use `anthropic-messages`. On that API `omp` sends the
 `X-Claude-Code-Session-Id` header, which Switchyard reads as the session id.
 

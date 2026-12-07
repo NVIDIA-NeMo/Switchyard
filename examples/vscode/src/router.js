@@ -30,7 +30,7 @@ efficient_target = "efficient"
 picker = "efficient_first"
 confidence_threshold = ${threshold}
 recent_turn_window = 3
-capable_hold_turns = 2
+hold_turns = 2
 `;
 }
 

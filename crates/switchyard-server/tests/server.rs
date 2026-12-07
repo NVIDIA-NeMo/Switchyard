@@ -2741,7 +2741,7 @@ capable_target = "planner"
 efficient_target = "editor"
 picker = "efficient_first"
 confidence_threshold = 0.5
-capable_hold_turns = 0
+hold_turns = 0
 {cache_aware}
 "#
         ));
@@ -2855,7 +2855,7 @@ capable_target = "capable"
 efficient_target = "efficient"
 picker = "efficient_first"
 confidence_threshold = 0.5
-capable_hold_turns = 0
+hold_turns = 0
 recent_turn_window = 3
 context_window = 131072
 tool_calling = true
@@ -3258,8 +3258,8 @@ capable_target = "planner"
 efficient_target = "executor"
 picker = "capable_first"
 confidence_threshold = 0.0
-capable_hold_turns = 0
-efficient_hold_turns = -1
+hold_turns = 0
+efficient_sticky = true
 capable_system_prompt = "Inspect the task and plan before modifying files."
 "#,
         upstream.base_url,
@@ -3337,8 +3337,8 @@ efficient_target = "executor"
 picker = "capable_first"
 confidence_threshold = 0.0
 recent_turn_window = 3
-capable_hold_turns = 0
-efficient_hold_turns = -1
+hold_turns = 0
+efficient_sticky = true
 "#,
         upstream.base_url,
     ))?);
