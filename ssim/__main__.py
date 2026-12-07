@@ -20,9 +20,12 @@ from .oracle import ORACLES
 
 def print_tune_summary(report: dict[str, Any]) -> None:
     """Show the selected cutoff and its results on each split."""
+    prompt_only = report.get("mode") == "prompt"
     selection_split = "validation" if "prompt" in report else "train"
     statuses = {
-        "selected": "Targets met on both splits",
+        "selected": "Prompt selected on validation"
+        if prompt_only
+        else "Targets met on both splits",
         "heldout_target_miss": f"Held-out target missed; keeping the {selection_split} cutoff",
         "infeasible": f"No cutoff met the {selection_split} targets",
         "incomplete": "Incomplete evaluation",
@@ -30,11 +33,12 @@ def print_tune_summary(report: dict[str, Any]) -> None:
     print(f"\nResult: {statuses[report['status']]}")
     objectives = report["objectives"]
     labels = {"mean_reward": "mean reward", "mean_recorded_cost_usd": "cost/task (USD)"}
-    direction = "minimize" if "minimize" in objectives else "maximize"
-    print(f"Objective: {direction} {labels[objectives[direction]]}")
-    for metric, bounds in objectives.get("constraints", {}).items():
-        bound, value = next(iter(bounds.items()))
-        print(f"Target: {labels[metric]} {'>=' if bound == 'min' else '<='} {value:g}")
+    if objectives is not None:
+        direction = "minimize" if "minimize" in objectives else "maximize"
+        print(f"Objective: {direction} {labels[objectives[direction]]}")
+        for metric, bounds in objectives.get("constraints", {}).items():
+            bound, value = next(iter(bounds.items()))
+            print(f"Target: {labels[metric]} {'>=' if bound == 'min' else '<='} {value:g}")
     prompt = report.get("prompt", {})
     if "selected_validation_bce" in prompt:
         print(
@@ -64,7 +68,10 @@ def print_tune_summary(report: dict[str, Any]) -> None:
         print(f"Errors: {len(report['errors'])}. First error: {report['errors'][0]['error']}")
     for name, path in report.get("artifacts", {}).items():
         print(f"{name.title()}: {path}")
-    print("\nCosts exclude judge and reflection calls. Routing TOML unchanged.")
+    if prompt_only:
+        print("\nRouting TOML and cutoff unchanged.")
+    else:
+        print("\nCosts exclude judge and reflection calls. Routing TOML unchanged.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -72,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ssim")
     commands = parser.add_subparsers(dest="command", required=True)
     evaluation = commands.add_parser("eval", help="evaluate paired task baselines")
-    tuning = commands.add_parser("tune", help="tune a decision-model cutoff")
+    tuning = commands.add_parser("tune", help="tune a decision-model prompt or cutoff")
     for command in (evaluation, tuning):
         command.add_argument("baselines", nargs=2, metavar="TARGET=FILE")
         command.add_argument("routing_toml", type=Path)
@@ -81,9 +88,10 @@ def main(argv: list[str] | None = None) -> int:
             "--timeout", type=float, default=60.0, help="seconds per routing decision"
         )
     evaluation.add_argument("--oracle", choices=ORACLES, default="reward_then_cost")
-    tuning.add_argument("--mode", choices=["threshold"], default="threshold")
+    tuning.add_argument("--mode", choices=["threshold", "prompt"], default="threshold")
     tuning.add_argument(
-        "--objectives", required=True, help="JSON reward/cost objective and constraints"
+        "--objectives",
+        help="JSON reward/cost objective and constraints; required for threshold mode",
     )
     tuning.add_argument("--seed", type=int, default=0, help="seed for the 80/20 task split")
     tuning.add_argument("--json", action="store_true", help="print the full JSON report")
@@ -104,12 +112,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.command == "tune":
-        if args.optimize_prompt and (not args.reflection_model or not args.output_dir):
-            parser.error("--optimize-prompt requires --reflection-model and --output-dir")
-        if not args.optimize_prompt and (
+        uses_prompt = args.optimize_prompt or args.mode == "prompt"
+        if args.mode == "prompt" and args.objectives is not None:
+            parser.error("--mode prompt optimizes BCE and does not accept --objectives")
+        if args.mode == "threshold" and args.objectives is None:
+            parser.error("--mode threshold requires --objectives")
+        if uses_prompt and (not args.reflection_model or not args.output_dir):
+            parser.error("prompt tuning requires --reflection-model and --output-dir")
+        if not uses_prompt and (
             args.reflection_model or args.output_dir or args.max_metric_calls != 1000
         ):
-            parser.error("prompt options require --optimize-prompt")
+            parser.error("prompt options require --mode prompt or --optimize-prompt")
     try:
         baselines = {}
         for value in args.baselines:
@@ -153,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("install Python 3.10 TOML support with: uv sync") from None
                 workflow: Callable[..., dict[str, Any]] = tune
                 options: dict[str, Any] = {"progress": progress}
-                if args.optimize_prompt:
+                if uses_prompt:
                     try:
                         import litellm  # noqa: F401 - Validate optional dependencies before model calls.
 
@@ -184,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                 report = workflow(
                     tasks,
                     args.routing_toml,
-                    objectives=json.loads(args.objectives),
+                    objectives=json.loads(args.objectives) if args.objectives is not None else None,
                     route=args.route,
                     timeout=args.timeout,
                     seed=args.seed,

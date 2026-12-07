@@ -192,3 +192,51 @@ def test_preflight_and_reflection_error(prompt_case, tmp_path, monkeypatch):
     assert report["selected_cutoff"] is None
     assert "private-provider-body" not in json.dumps(report)
     assert report["errors"] == [{"error": "reflection failed (RuntimeError)"}]
+
+
+def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
+    path, calls, tasks, reflections = prompt_case
+    _, heldout = split_tasks(tasks, 0)
+    for target in ("a", "b"):
+        (tmp_path / f"{target}.json").write_text(
+            json.dumps([asdict(t.outcomes[target]) for t in tasks])
+        )
+
+    def no_threshold(*args, **kwargs):
+        pytest.fail("prompt-only mode must not search cutoffs")
+
+    monkeypatch.setattr(prompt, "search", no_threshold)
+    output = tmp_path / "prompt-only"
+    args = [
+        "tune",
+        f"a={tmp_path / 'a.json'}",
+        f"b={tmp_path / 'b.json'}",
+        str(path),
+        "--mode",
+        "prompt",
+        "--reflection-model",
+        "openai/test-reflector",
+        "--max-metric-calls",
+        "45",
+        "--output-dir",
+        str(output),
+    ]
+    assert main(args) == 0
+    report = json.loads((output / "result.json").read_text())
+    assert report["mode"] == "prompt" and report["status"] == "selected"
+    assert report["objectives"] is None and report["selected_cutoff"] is None
+    assert report["prompt"]["selected_validation_bce"] < report["prompt"]["original_validation_bce"]
+    assert (output / "prompt.txt").read_text().startswith("IMPROVED")
+    assert all(t.task_instruction not in json.dumps(calls) for t in heldout)
+    summary = capsys.readouterr().out
+    assert "Prompt selected on validation" in summary and "Validation BCE:" in summary
+    assert "Objective:" not in summary and "Targets met" not in summary
+    count = len(calls)
+    for invalid in (
+        args + ["--objectives", '{"maximize":"mean_reward"}'],
+        [a if a != "prompt" else "threshold" for a in args],
+    ):
+        with pytest.raises(SystemExit) as error:
+            main(invalid)
+        assert error.value.code == 2
+    assert len(calls) == count

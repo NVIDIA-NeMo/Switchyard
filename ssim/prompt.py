@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Optimize decision instructions with BCE before fitting a reward/cost cutoff."""
+"""Optimize decision instructions with BCE and optionally fit a reward/cost cutoff."""
 
 import hashlib
 import json
@@ -174,7 +174,7 @@ def tune_prompt(
     tasks: list[Task],
     routing_toml: Path,
     *,
-    objectives: object,
+    objectives: object = None,
     reflection_model: str,
     output_dir: Path,
     max_metric_calls: int = 1000,
@@ -183,8 +183,8 @@ def tune_prompt(
     seed: int = 0,
     progress: Progress | None = None,
 ) -> dict[str, Any]:
-    """Select instructions and a cutoff on validation, then evaluate held-out tasks."""
-    objective = Objective.parse(objectives)
+    """Select instructions by BCE; supplied objectives also enable cutoff tuning."""
+    objective = Objective.parse(objectives) if objectives is not None else None
     runner, route_key, targets = load_route(routing_toml, route)
     validate(tasks, runner, timeout)
     source = routing_toml.read_text(encoding="utf-8")
@@ -210,6 +210,7 @@ def tune_prompt(
     output_dir.mkdir(parents=True, exist_ok=False)
     report: dict[str, Any] = {
         "schema_version": 1,
+        "mode": "prompt" if objective is None else "threshold",
         "status": "incomplete",
         "objectives": objectives,
         "cost_scope": "recorded baseline cost only; excludes judge and reflection cost",
@@ -308,6 +309,9 @@ def tune_prompt(
         prompt_path = output_dir / "prompt.txt"
         prompt_path.write_text(selected_prompt, encoding="utf-8")
         report["artifacts"]["prompt"] = str(prompt_path.resolve())
+        if objective is None:
+            report["status"] = "selected"
+            return report
         scores = adapter.scores(selected_prompt, validation, "Calibrating cutoff")
         original_scores = adapter.scores(original_prompt, validation, "Evaluating original")
         original = report["original_cutoff"]

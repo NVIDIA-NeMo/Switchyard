@@ -91,3 +91,7 @@ and cutoff together at the setting paths in the result. The source TOML stays
 unchanged. The budget counts GEPA task evaluations, including cached evaluations;
 final calibration and held-out calls are outside that budget. Reported costs
 exclude decision and reflection calls. Provider failures return `incomplete`.
+
+For prompt optimization alone, use `--mode prompt` instead of `--optimize-prompt`
+and omit `--objectives`. This selects the prompt by validation BCE and saves it.
+It skips cutoff tuning and held-out evaluation; the configured cutoff is unchanged.
