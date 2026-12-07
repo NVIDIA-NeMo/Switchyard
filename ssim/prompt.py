@@ -6,6 +6,7 @@
 import hashlib
 import json
 import math
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -16,6 +17,14 @@ import tomlkit
 from gepa.api import optimize
 from gepa.core.adapter import EvaluationBatch, GEPAAdapter
 from gepa.lm import LM
+from gepa.strategies.instruction_proposal import InstructionProposalSignature
+from litellm.exceptions import (
+    APIConnectionError,
+    InternalServerError,
+    RateLimitError,
+    ServiceUnavailableError,
+    Timeout,
+)
 
 from switchyard.runner import Runner
 
@@ -25,6 +34,18 @@ from .oracle import reward_then_cost
 from .tune import Objective, candidate_report, collect_scores, load_route, search, split_tasks
 
 Progress = Callable[[str, int, int], None]
+
+
+def split_prompt_tasks(tasks: list[Task], seed: int) -> tuple[list[Task], list[Task]]:
+    """Keep identical task inputs together when splitting prompt cohorts."""
+    groups: dict[str, list[Task]] = {}
+    for task in sorted(tasks, key=lambda task: task.task_id):
+        groups.setdefault(task.task_instruction, []).append(task)
+    left, right = split_tasks([group[0] for group in groups.values()], seed)
+    return (
+        [task for representative in left for task in groups[representative.task_instruction]],
+        [task for representative in right for task in groups[representative.task_instruction]],
+    )
 
 
 def oracle_label(task: Task, capable: str) -> int | None:
@@ -180,6 +201,7 @@ def tune_prompt(
     max_metric_calls: int = 1000,
     route: str | None = None,
     timeout: float = 60.0,
+    reflection_timeout: float = 300.0,
     seed: int = 0,
     progress: Progress | None = None,
 ) -> dict[str, Any]:
@@ -197,8 +219,12 @@ def tune_prompt(
         raise ValueError("prompt tuning requires exactly two decision choices")
     if not reflection_model.strip():
         raise ValueError("prompt tuning requires a reflection model")
-    development, heldout = split_tasks(tasks, seed)
-    train, validation = split_tasks(development, seed)
+    if not math.isfinite(reflection_timeout) or reflection_timeout <= 0:
+        raise ValueError("reflection timeout must be finite and positive")
+    if len({task.task_instruction for task in tasks}) < 3:
+        raise ValueError("prompt tuning requires at least three distinct task inputs")
+    development, heldout = split_prompt_tasks(tasks, seed)
+    train, validation = split_prompt_tasks(development, seed)
     labeled_train, labeled_validation = (
         [task for task in cohort if oracle_label(task, targets["capable"]) is not None]
         for cohort in (train, validation)
@@ -228,6 +254,7 @@ def tune_prompt(
         "prompt": {
             "setting_path": ["routes", route_key, "decision", "instructions"],
             "reflection_model": reflection_model,
+            "reflection_timeout": reflection_timeout,
             "max_metric_calls": max_metric_calls,
         },
         "artifacts": {"result": str((output_dir / "result.json").resolve())},
@@ -249,17 +276,60 @@ def tune_prompt(
         max_metric_calls,
         progress,
     )
-    reflection = LM(reflection_model, timeout=timeout, num_retries=0)
+    reflection = LM(reflection_model, timeout=reflection_timeout, num_retries=0)
 
     def reflect(prompt: str | list[dict[str, Any]]) -> str:
         """Record reflection failures even when GEPA catches the exception."""
         if report["errors"]:
             raise RuntimeError("reflection stopped after a provider failure")
-        try:
-            return reflection(prompt)
-        except Exception as error:
-            report["errors"].append({"error": f"reflection failed ({type(error).__name__})"})
-            raise RuntimeError("reflection provider failed") from None
+        for attempt in range(3):
+            try:
+                response = reflection(prompt)
+                break
+            except Exception as error:
+                if attempt < 2 and isinstance(
+                    error,
+                    (
+                        Timeout,
+                        RateLimitError,
+                        APIConnectionError,
+                        InternalServerError,
+                        ServiceUnavailableError,
+                    ),
+                ):
+                    time.sleep(2**attempt)
+                    continue
+                report["errors"].append({"error": f"reflection failed ({type(error).__name__})"})
+                raise RuntimeError("reflection provider failed") from None
+        # Validate before GEPA parses the reply; its parse-error fallback would call
+        # the provider again and silently discard the failed rewrite.
+        if (
+            not isinstance(response, str)
+            or not InstructionProposalSignature.output_extractor(response)[
+                "new_instruction"
+            ].strip()
+        ):
+            report["errors"].append({"error": "reflection returned empty or missing instructions"})
+            raise RuntimeError("invalid reflection rewrite")
+        return response
+
+    def save_prompt() -> str:
+        """Save the best fully evaluated prompt, including on interrupted runs."""
+        selected_prompt = min(
+            adapter.validation_bce, key=lambda p: (adapter.validation_bce[p], p != original_prompt)
+        )
+        report["prompt"].update(
+            {
+                "original_validation_bce": adapter.validation_bce[original_prompt],
+                "selected_validation_bce": adapter.validation_bce[selected_prompt],
+                "candidate_count": len(adapter.validation_bce),
+            }
+        )
+        report["hashes"]["selected_prompt"] = digest(selected_prompt)
+        prompt_path = output_dir / "prompt.txt"
+        prompt_path.write_text(selected_prompt, encoding="utf-8")
+        report["artifacts"]["prompt"] = str(prompt_path.resolve())
+        return selected_prompt
 
     try:
         try:
@@ -295,20 +365,7 @@ def tune_prompt(
             pass  # Keep the best fully evaluated candidate when the next batch will not fit.
         if report["errors"]:
             return report
-        selected_prompt = min(
-            adapter.validation_bce, key=lambda p: (adapter.validation_bce[p], p != original_prompt)
-        )
-        report["prompt"].update(
-            {
-                "original_validation_bce": adapter.validation_bce[original_prompt],
-                "selected_validation_bce": adapter.validation_bce[selected_prompt],
-                "candidate_count": len(adapter.validation_bce),
-            }
-        )
-        report["hashes"]["selected_prompt"] = digest(selected_prompt)
-        prompt_path = output_dir / "prompt.txt"
-        prompt_path.write_text(selected_prompt, encoding="utf-8")
-        report["artifacts"]["prompt"] = str(prompt_path.resolve())
+        selected_prompt = save_prompt()
         if objective is None:
             report["status"] = "selected"
             return report
@@ -343,6 +400,8 @@ def tune_prompt(
         if not report["errors"]:
             report["errors"].append({"error": f"prompt tuning failed ({type(error).__name__})"})
     finally:
+        if adapter.validation_bce and "prompt" not in report["artifacts"]:
+            save_prompt()
         report["prompt"]["metric_calls"] = adapter.metric_calls
         (output_dir / "result.json").write_text(
             json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"

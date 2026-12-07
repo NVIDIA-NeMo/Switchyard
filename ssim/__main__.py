@@ -66,6 +66,8 @@ def print_tune_summary(report: dict[str, Any]) -> None:
             print(f"{label:<12} {after['counts']['tasks']:>5}  {reward:>18}  {cost:>22}  {target}")
     if report["errors"]:
         print(f"Errors: {len(report['errors'])}. First error: {report['errors'][0]['error']}")
+        if "prompt" in report.get("artifacts", {}):
+            print("Saved the best fully evaluated prompt; the run is incomplete.")
     for name, path in report.get("artifacts", {}).items():
         print(f"{name.title()}: {path}")
     if prompt_only:
@@ -102,6 +104,12 @@ def main(argv: list[str] | None = None) -> int:
         "--reflection-model", help="GEPA/LiteLLM model used to rewrite instructions"
     )
     tuning.add_argument(
+        "--reflection-timeout",
+        type=float,
+        default=300.0,
+        help="seconds per reflection attempt (default: 300; up to two transient retries)",
+    )
+    tuning.add_argument(
         "--max-metric-calls",
         type=int,
         default=1000,
@@ -120,7 +128,10 @@ def main(argv: list[str] | None = None) -> int:
         if uses_prompt and (not args.reflection_model or not args.output_dir):
             parser.error("prompt tuning requires --reflection-model and --output-dir")
         if not uses_prompt and (
-            args.reflection_model or args.output_dir or args.max_metric_calls != 1000
+            args.reflection_model
+            or args.output_dir
+            or args.max_metric_calls != 1000
+            or args.reflection_timeout != 300.0
         ):
             parser.error("prompt options require --mode prompt or --optimize-prompt")
     try:
@@ -190,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
 
                     options = {
                         "reflection_model": args.reflection_model,
+                        "reflection_timeout": args.reflection_timeout,
                         "output_dir": args.output_dir,
                         "max_metric_calls": args.max_metric_calls,
                         "progress": prompt_progress,

@@ -13,6 +13,7 @@ pytest.importorskip("gepa")
 pytest.importorskip("tomlkit")
 
 from gepa.lm import LM
+from litellm.exceptions import RateLimitError, Timeout
 
 from ssim import prompt
 from ssim.__main__ import main
@@ -173,6 +174,10 @@ def test_preflight_and_reflection_error(prompt_case, tmp_path, monkeypatch):
     }
     with pytest.raises(ValueError, match="initial labeled validation"):
         prompt.tune_prompt(tasks, path, max_metric_calls=1, **kwargs)
+    with pytest.raises(ValueError, match="reflection timeout"):
+        prompt.tune_prompt(tasks, path, reflection_timeout=float("nan"), **kwargs)
+    with pytest.raises(ValueError, match="distinct task inputs"):
+        prompt.tune_prompt([replace(t, task_instruction="same") for t in tasks], path, **kwargs)
     tied_tasks = [replace(t, outcomes={"a": t.outcomes["a"], "b": t.outcomes["a"]}) for t in tasks]
     with pytest.raises(ValueError, match="non-tied"):
         prompt.tune_prompt(tied_tasks, path, **kwargs)
@@ -192,15 +197,84 @@ def test_preflight_and_reflection_error(prompt_case, tmp_path, monkeypatch):
     assert report["selected_cutoff"] is None
     assert "private-provider-body" not in json.dumps(report)
     assert report["errors"] == [{"error": "reflection failed (RuntimeError)"}]
+    assert (tmp_path / "out/prompt.txt").read_text() == "Choose a model."
+
+
+@pytest.mark.parametrize("reply,improve_first", [(None, False), ("```\n\n```", True)])
+def test_invalid_reflection_preserves_candidate(
+    prompt_case, tmp_path, monkeypatch, reply, improve_first
+):
+    path, calls, tasks, _ = prompt_case
+    reflection_calls = []
+
+    def reflect(self, request):
+        reflection_calls.append(request)
+        if improve_first and len(reflection_calls) == 1:
+            return "```\nIMPROVED: Select capable for hard tasks, otherwise efficient.\n```"
+        return reply
+
+    monkeypatch.setattr(LM, "__call__", reflect)
+    output = tmp_path / "out"
+    report = prompt.tune_prompt(
+        tasks,
+        path,
+        reflection_model="openai/test",
+        output_dir=output,
+        objectives={"maximize": "mean_reward"},
+        max_metric_calls=90,
+    )
+    assert report["status"] == "incomplete"
+    assert report["errors"] == [{"error": "reflection returned empty or missing instructions"}]
+    assert len(reflection_calls) == (2 if improve_first else 1)
+    assert report["prompt"]["candidate_count"] == (2 if improve_first else 1)
+    saved = (output / "prompt.txt").read_text()
+    assert saved.startswith("IMPROVED") if improve_first else saved == "Choose a model."
+    assert report["hashes"]["selected_prompt"] == prompt.digest(saved)
+    assert report["selected_cutoff"] is None and "heldout" not in report
+    heldout = set(report["split"]["heldout"])
+    assert all(t.task_instruction not in json.dumps(calls) for t in tasks if t.task_id in heldout)
+    assert json.loads((output / "result.json").read_text()) == report
+
+
+@pytest.mark.parametrize("error_type,exhaust", [(RateLimitError, False), (Timeout, True)])
+def test_reflection_transient_retries(prompt_case, tmp_path, monkeypatch, error_type, exhaust):
+    path, _, tasks, _ = prompt_case
+    attempts, delays = [], []
+
+    def reflect(self, request):
+        attempts.append(request)
+        assert self.completion_kwargs["timeout"] == 321
+        assert self.num_retries == 0  # SSIM owns retries, not both layers.
+        if exhaust or len(attempts) < 3:
+            raise error_type(message="private-provider-body", model="test", llm_provider="openai")
+        return "```\nIMPROVED: Select capable for hard tasks, otherwise efficient.\n```"
+
+    monkeypatch.setattr(LM, "__call__", reflect)
+    monkeypatch.setattr(prompt.time, "sleep", delays.append)
+    output = tmp_path / "out"
+    report = prompt.tune_prompt(
+        tasks,
+        path,
+        reflection_model="openai/test",
+        output_dir=output,
+        timeout=10,
+        reflection_timeout=321,
+        max_metric_calls=25,
+    )
+    assert report["status"] == ("incomplete" if exhaust else "selected")
+    assert len(attempts) == 3 and delays == [1, 2]
+    assert "private-provider-body" not in json.dumps(report)
+    assert bool(report["errors"]) == exhaust
+    assert (output / "prompt.txt").exists()
 
 
 def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
     path, calls, tasks, reflections = prompt_case
-    _, heldout = split_tasks(tasks, 0)
+    # Duplicate inputs exercise grouping through the CLI and reflection path.
     for target in ("a", "b"):
-        (tmp_path / f"{target}.json").write_text(
-            json.dumps([asdict(t.outcomes[target]) for t in tasks])
-        )
+        records = [asdict(t.outcomes[target]) for t in tasks]
+        records += [{**record, "task_id": f"copy-{record['task_id']}"} for record in records]
+        (tmp_path / f"{target}.json").write_text(json.dumps(records))
 
     def no_threshold(*args, **kwargs):
         pytest.fail("prompt-only mode must not search cutoffs")
@@ -216,6 +290,8 @@ def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
         "prompt",
         "--reflection-model",
         "openai/test-reflector",
+        "--reflection-timeout",
+        "321",
         "--max-metric-calls",
         "45",
         "--output-dir",
@@ -224,10 +300,20 @@ def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
     assert main(args) == 0
     report = json.loads((output / "result.json").read_text())
     assert report["mode"] == "prompt" and report["status"] == "selected"
+    assert report["prompt"]["reflection_timeout"] == 321
     assert report["objectives"] is None and report["selected_cutoff"] is None
     assert report["prompt"]["selected_validation_bce"] < report["prompt"]["original_validation_bce"]
     assert (output / "prompt.txt").read_text().startswith("IMPROVED")
-    assert all(t.task_instruction not in json.dumps(calls) for t in heldout)
+    cohorts = {
+        name: {task_id.removeprefix("copy-") for task_id in ids}
+        for name, ids in report["split"].items()
+    }
+    assert sum(len(ids) for ids in report["split"].values()) == 2 * len(tasks)
+    assert cohorts["train"].isdisjoint(cohorts["validation"] | cohorts["heldout"])
+    assert cohorts["validation"].isdisjoint(cohorts["heldout"])
+    heldout = [t.task_instruction for t in tasks if t.task_id in cohorts["heldout"]]
+    assert reflections and all(text not in request for request in reflections for text in heldout)
+    assert all(text not in json.dumps(calls) for text in heldout)
     summary = capsys.readouterr().out
     assert "Prompt selected on validation" in summary and "Validation BCE:" in summary
     assert "Objective:" not in summary and "Targets met" not in summary

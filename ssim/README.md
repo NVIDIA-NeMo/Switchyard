@@ -82,15 +82,19 @@ The decision model still comes from `routing.toml`. Set explicit
 
 GEPA rewrites the instructions using training tasks. Validation selects the prompt
 with the lowest BCE, then fits its cutoff against your reward and cost targets.
-The split is roughly 64% training, 16% validation and 20% held-out. Exact oracle ties
-are excluded from BCE but kept in reward and cost metrics. Held-out tasks only
+The split is roughly 64% training, 16% validation and 20% held-out by distinct task
+input. Identical inputs stay in one split; at least three distinct inputs are required.
+Exact oracle ties are excluded from BCE but kept in reward and cost metrics. Held-out tasks only
 check the frozen prompt and cutoff. Lower BCE does not guarantee feasible targets.
 
 The new output directory contains `prompt.txt` and `result.json`. Apply the prompt
 and cutoff together at the setting paths in the result. The source TOML stays
 unchanged. The budget counts GEPA task evaluations, including cached evaluations;
 final calibration and held-out calls are outside that budget. Reported costs
-exclude decision and reflection calls. Provider failures return `incomplete`.
+exclude decision and reflection calls. `--reflection-timeout` defaults to 300 seconds,
+with up to two retries for transient provider errors. Unrecovered errors or empty
+rewrites return `incomplete` and save the best fully evaluated prompt, if available.
+An interrupted run skips the remaining cutoff and held-out steps.
 
 For prompt optimization alone, use `--mode prompt` instead of `--optimize-prompt`
 and omit `--objectives`. This selects the prompt by validation BCE and saves it.
