@@ -284,6 +284,48 @@ fn a_forced_anthropic_server_tool_is_not_forced_in_other_formats() -> TestResult
     Ok(())
 }
 
+/// A required tool choice is dropped when every tool was a server tool, and
+/// kept when a client-run tool remains.
+#[test]
+fn a_required_choice_is_dropped_when_only_server_tools_were_offered() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let server_tool = json!({"type": "web_search_20250305", "name": "web_search"});
+    let client_tool = json!({"name": "edit", "input_schema": {"type": "object"}});
+    let body = |tools: Value| {
+        json!({
+            "model": "route", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+            "tool_choice": {"type": "any"}
+        })
+    };
+    for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+        let only_server = engine
+            .translate_request(
+                WireFormat::AnthropicMessages,
+                target,
+                &body(json!([server_tool])),
+                &policy,
+            )?
+            .body;
+        assert!(only_server.get("tools").is_none(), "{target:?}");
+        assert!(only_server.get("tool_choice").is_none(), "{target:?}");
+
+        let mixed = engine
+            .translate_request(
+                WireFormat::AnthropicMessages,
+                target,
+                &body(json!([server_tool, client_tool])),
+                &policy,
+            )?
+            .body;
+        assert_eq!(mixed["tools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(mixed["tool_choice"], "required", "{target:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn anthropic_rejects_provider_tools_from_other_formats() {
     use switchyard_translation::{LlmRequest, Tool};

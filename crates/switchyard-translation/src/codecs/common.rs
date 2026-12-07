@@ -35,8 +35,8 @@ pub(crate) fn is_anthropic_request(request: &LlmRequest) -> bool {
 /// must not offer the model a tool nobody runs, so the other formats drop them: a lossy
 /// conversion that is reported, and rejected under `LossyConversionPolicy::Reject`.
 ///
-/// A `tool_choice` that forces a dropped tool is dropped with it, so the encoded request
-/// never forces a function it does not declare.
+/// A `tool_choice` that forces a dropped tool is dropped with it, and so is a required
+/// choice when no tool is left, so the encoded request never forces a call it cannot make.
 pub(crate) fn without_anthropic_server_tools<'a>(
     tools: &'a [Tool],
     tool_choice: Option<&'a ToolChoice>,
@@ -70,6 +70,10 @@ pub(crate) fn without_anthropic_server_tools<'a>(
         } else {
             kept.push(tool.clone());
         }
+    }
+    // With every tool dropped there is nothing left to require.
+    if kept.is_empty() && matches!(tool_choice, Some(ToolChoice::Required)) {
+        tool_choice = None;
     }
     Ok((Cow::Owned(kept), tool_choice))
 }
