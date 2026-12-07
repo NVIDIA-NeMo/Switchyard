@@ -48,15 +48,21 @@ def toml_keys(body: str) -> list[str]:
     """TOML keys a serde struct body accepts: field names, renames, and aliases.
 
     Returns one entry per field; a field with aliases yields a `|`-joined entry.
-    Fields marked `#[serde(flatten)]` are skipped, since their keys come from
-    another struct.
+    Fields marked `#[serde(flatten)]` or using a `reject_*` deserializer shim
+    are skipped.
     """
     keys: list[str] = []
     pending_attrs: list[str] = []
+    attr_depth = 0
     for line in body.splitlines():
         stripped = line.strip()
+        if attr_depth > 0:
+            pending_attrs.append(stripped)
+            attr_depth += stripped.count("[") - stripped.count("]")
+            continue
         if stripped.startswith("#["):
             pending_attrs.append(stripped)
+            attr_depth += stripped.count("[") - stripped.count("]")
             continue
         if stripped.startswith("//") or not stripped:
             continue
@@ -66,7 +72,7 @@ def toml_keys(body: str) -> list[str]:
             continue
         attrs = " ".join(pending_attrs)
         pending_attrs = []
-        if "flatten" in attrs:
+        if "flatten" in attrs or re.search(r'deserialize_with\s*=\s*"reject_', attrs):
             continue
         names = SERDE_NAME.findall(attrs)
         renamed = re.search(r'rename\s*=\s*"([^"]+)"', attrs)
