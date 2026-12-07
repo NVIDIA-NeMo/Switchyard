@@ -100,6 +100,10 @@ def judge():
                 score = 0.5 if "MID_TASK" in json.dumps(request) else float(choice == "capable")
                 if "LOW_TASK" in json.dumps(request):
                     score = 0.25
+                if "PROMPT_TASK" in json.dumps(request.get("input")):
+                    improved = "IMPROVED" in json.dumps(request.get("questions"))
+                    hard = "HARD_TASK" in json.dumps(request.get("input"))
+                    score = (0.9 if hard else 0.1) if improved else 0.5
                 payload = {
                     "model": request["model"],
                     "answers": [
