@@ -19,6 +19,7 @@ pub use error::{DriverError, LibsyError, Result};
 
 mod algorithms;
 pub use algorithms::advisor_gate::{AdvisorGate, AdvisorGateConfig, GateTrigger};
+pub use algorithms::best_of_n_actions::{BestOfNActions, BestOfNActionsConfig, VerifierMode};
 pub use algorithms::composite::{CompositeJudgeConfig, CompositeRouter};
 pub use algorithms::infra::InfraPolicy;
 pub use algorithms::llm_class::{

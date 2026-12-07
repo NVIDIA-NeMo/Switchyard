@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Best of N Actions for Harbor Terminal-Bench Lite, with a Jev decision model as the verifier.
+# Harbor selects this route with --model switchyard.
+#
+# Each comparison is one Jev call. Eight distinct candidates need 22 to 25 calls per
+# request. Each call carries the task, executed tool calls and tool output.
+# The model IDs are examples; replace them with the models to test.
+# For a chat-model verifier, see tb-lite-best-of-n-actions.toml.
+
+schema_version = 1
+
+[llm_clients.openrouter]
+format = "openai_chat"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[decision_clients.jev]
+format = "system_one"
+endpoint = "https://api.typesafe.ai/v1/systemone"
+api_key_env = "TYPESAFE_API_KEY"
+timeout_ms = 30000
+
+[decision_targets.judge]
+id = "jev-1.13.0"
+decision_client = "jev"
+
+[targets.executor]
+id = "moonshotai/kimi-k2.7-code"
+llm_client = "openrouter"
+
+[routes.switchyard]
+id = "switchyard"
+type = "best_of_n_actions"
+generator_target = "executor"
+verifier_target = "judge"
+verifier_mode = "decision"
+num_candidates = 8
+temperature = 1.0
+candidate_timeout_ms = 600000
+verifier_timeout_ms = 30000
