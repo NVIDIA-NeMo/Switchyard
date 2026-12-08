@@ -22,28 +22,16 @@ use crate::format::{FormatId, WireFormat};
 /// `contentBlockStop` closes a block without producing an IR chunk. On encode,
 /// several tool-call chunks can supply the ID and name needed for one `contentBlockStart`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct ConverseStreamState {
     // Track unsupported blocks by index and skip their deltas until the block stops.
     // The streaming IR cannot represent a server-side tool call. A client would
     // interpret a ToolCallDelta for its arguments as a request to run the tool locally.
     opaque_blocks: BTreeSet<usize>,
-    active: Option<Block>,
-    tools: BTreeMap<usize, PendingTool>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-enum Block {
-    Text(usize),
-    Reasoning(usize),
-    Tool(usize),
-    Opaque,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct PendingTool {
-    id: Option<String>,
-    name: Option<String>,
-    arguments: String,
+    // Each reasoning signature belongs to the text from its own source block.
+    reasoning_blocks: BTreeMap<usize, usize>,
+    // Destination indices still owed a stop, including replayed blocks with no IR equivalent.
+    open_blocks: BTreeSet<usize>,
 }
 
 /// Streaming codec for the Amazon Bedrock Converse operation.
@@ -180,27 +168,27 @@ impl StreamCodec for AmazonConverseStreamCodec {
             }
             _ if state.finished => {}
             LlmResponseChunk::MessageStart { .. } => start_message(state, &mut out),
-            LlmResponseChunk::TextDelta { index, text } => {
-                emit_block_delta(state, &mut out, Block::Text(index), json!({"text":text}));
+            LlmResponseChunk::TextDelta { ref text, .. } => {
+                emit_block_delta(state, &mut out, &event, json!({"text":text}));
             }
-            LlmResponseChunk::ReasoningDelta { index, text } => {
+            LlmResponseChunk::ReasoningDelta { ref text, .. } => {
                 emit_block_delta(
                     state,
                     &mut out,
-                    Block::Reasoning(index),
+                    &event,
                     json!({"reasoningContent":{"text":text}}),
                 );
             }
             LlmResponseChunk::ReasoningDetailsDelta {
-                index,
-                details,
-                text,
+                ref details,
+                ref text,
+                ..
             } => {
                 if !text.is_empty() {
                     emit_block_delta(
                         state,
                         &mut out,
-                        Block::Reasoning(index),
+                        &event,
                         json!({"reasoningContent":{"text":text}}),
                     );
                 }
@@ -211,7 +199,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
                         emit_block_delta(
                             state,
                             &mut out,
-                            Block::Reasoning(index),
+                            &event,
                             json!({"reasoningContent":{"signature":s}}),
                         );
                     }
@@ -224,29 +212,39 @@ impl StreamCodec for AmazonConverseStreamCodec {
                 arguments_delta,
             } => {
                 start_message(state, &mut out);
-                if state.converse.active == Some(Block::Tool(index)) {
-                    if let Some(input) = arguments_delta {
-                        out.push(delta_event(
-                            state.next_content_index,
-                            json!({"toolUse":{"input":input}}),
-                        ));
-                    }
+                let tool = state.tool_states.entry(index).or_default();
+                let content_index = if let Some(index) = tool.content_index {
+                    index
                 } else {
-                    let tool = state.converse.tools.entry(index).or_default();
-                    if let Some(id) = id {
-                        tool.id = Some(id);
+                    if id.is_some() {
+                        tool.id = id;
                     }
-                    if let Some(name) = name {
-                        tool.name = Some(name);
+                    if name.is_some() {
+                        tool.name = name;
                     }
-                    if let Some(input) = arguments_delta {
-                        tool.arguments.push_str(&input);
+                    let (Some(id), Some(name)) = (&tool.id, &tool.name) else {
+                        if let Some(input) = arguments_delta {
+                            tool.pending_arguments.push_str(&input);
+                        }
+                        return out;
+                    };
+                    let index = state.next_content_index;
+                    state.next_content_index += 1;
+                    tool.content_index = Some(index);
+                    state.converse.open_blocks.insert(index);
+                    out.push(json!({"contentBlockStart":{"contentBlockIndex":index,
+                        "start":{"toolUse":{"toolUseId":id,"name":name}}}}));
+                    if !tool.pending_arguments.is_empty() {
+                        let input = std::mem::take(&mut tool.pending_arguments);
+                        out.push(delta_event(index, json!({"toolUse":{"input":input}})));
                     }
-                    // Converse clients consume one complete block at a time. Hold interleaved
-                    // calls until the active one closes, and wait for Chat's final tool name.
-                    if !matches!(state.converse.active, Some(Block::Tool(_))) {
-                        start_next_tool(state, &mut out);
-                    }
+                    index
+                };
+                if let Some(input) = arguments_delta {
+                    out.push(delta_event(
+                        content_index,
+                        json!({"toolUse":{"input":input}}),
+                    ));
                 }
             }
             LlmResponseChunk::MessageStop { reason } => {
@@ -267,21 +265,23 @@ impl StreamCodec for AmazonConverseStreamCodec {
             .or_else(|| raw.get("contentBlockDelta"))
         {
             let index = data["contentBlockIndex"].as_u64().unwrap_or_default() as usize;
-            state.next_content_index = index;
-            state.converse.active = Some(
-                if data["start"]["toolUse"].is_object() || data["delta"]["toolUse"].is_object() {
-                    Block::Tool(index)
-                } else if data["delta"]["text"].is_string() {
-                    Block::Text(index)
-                } else if data["delta"]["reasoningContent"].is_object() {
-                    Block::Reasoning(index)
-                } else {
-                    Block::Opaque
-                },
-            );
+            state.next_content_index = state.next_content_index.max(index + 1);
+            state.converse.open_blocks.insert(index);
+            if data["start"]["toolUse"].is_object() || data["delta"]["toolUse"].is_object() {
+                state.tool_states.entry(index).or_default().content_index = Some(index);
+            } else if data["delta"]["text"].is_string() {
+                state.text_block_index.get_or_insert(index);
+            } else if data["delta"]["reasoningContent"].is_object() {
+                state.converse.reasoning_blocks.insert(index, index);
+            }
         } else if let Some(index) = raw["contentBlockStop"]["contentBlockIndex"].as_u64() {
-            state.next_content_index = index as usize + 1;
-            state.converse.active = None;
+            let index = index as usize;
+            state.converse.open_blocks.remove(&index);
+            if state.text_block_index == Some(index) {
+                state.text_block_index = None;
+            }
+            state.converse.reasoning_blocks.remove(&index);
+            state.tool_states.remove(&index);
         }
         state.emitted_message_start |= raw.get("messageStart").is_some();
         state.finished |= self.is_terminal_event(raw);
@@ -316,63 +316,45 @@ fn delta_event(index: usize, body: Value) -> Value {
     json!({"contentBlockDelta":{"contentBlockIndex":index,"delta":body}})
 }
 
-fn close_block(state: &mut StreamTranslationState, out: &mut Vec<Value>) {
-    if state.converse.active.take().is_some() {
-        out.push(json!({"contentBlockStop":{"contentBlockIndex":state.next_content_index}}));
-        state.next_content_index += 1;
-    }
-}
-
-fn start_next_tool(state: &mut StreamTranslationState, out: &mut Vec<Value>) -> bool {
-    let Some(entry) = state.converse.tools.first_entry() else {
-        return false;
-    };
-    let tool = entry.get();
-    let (Some(id), Some(name)) = (&tool.id, &tool.name) else {
-        return false;
-    };
-    let start = json!({"toolUse":{"toolUseId":id,"name":name}});
-    let (index, tool) = entry.remove_entry();
-    close_block(state, out);
-    state.converse.active = Some(Block::Tool(index));
-    out.push(
-        json!({"contentBlockStart":{"contentBlockIndex":state.next_content_index,"start":start}}),
-    );
-    if !tool.arguments.is_empty() {
-        out.push(delta_event(
-            state.next_content_index,
-            json!({"toolUse":{"input":tool.arguments}}),
-        ));
-    }
-    true
-}
-
-fn close_blocks(state: &mut StreamTranslationState, out: &mut Vec<Value>) {
-    close_block(state, out);
-    while start_next_tool(state, out) {
-        close_block(state, out);
-    }
-}
-
 fn emit_block_delta(
     state: &mut StreamTranslationState,
     out: &mut Vec<Value>,
-    block: Block,
+    event: &LlmResponseChunk,
     body: Value,
 ) {
+    let open_block = || {
+        let index = state.next_content_index;
+        state.next_content_index += 1;
+        state.converse.open_blocks.insert(index);
+        index
+    };
+    let index = match event {
+        LlmResponseChunk::TextDelta { .. } => {
+            *state.text_block_index.get_or_insert_with(open_block)
+        }
+        LlmResponseChunk::ReasoningDelta { index, .. }
+        | LlmResponseChunk::ReasoningDetailsDelta { index, .. } => *state
+            .converse
+            .reasoning_blocks
+            .entry(*index)
+            .or_insert_with(open_block),
+        _ => return,
+    };
     start_message(state, out);
-    if state.converse.active != Some(block) {
-        // Chat may still owe us a tool name when another text delta arrives.
-        close_blocks(state, out);
-        state.converse.active = Some(block);
-    }
-    out.push(delta_event(state.next_content_index, body));
+    out.push(delta_event(index, body));
 }
 
 fn stop_message(state: &mut StreamTranslationState, out: &mut Vec<Value>, reason: Option<&str>) {
     start_message(state, out);
-    close_blocks(state, out);
-    if !state.converse.tools.is_empty() {
+    // The IR has no per-block stop. Close each remaining block when the message ends.
+    for index in std::mem::take(&mut state.converse.open_blocks) {
+        out.push(json!({"contentBlockStop":{"contentBlockIndex":index}}));
+    }
+    if state
+        .tool_states
+        .values()
+        .any(|tool| tool.content_index.is_none())
+    {
         fail_message(state, out, "Converse tool use requires a tool ID and name");
         return;
     }

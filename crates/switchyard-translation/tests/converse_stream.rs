@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use switchyard_protocol::{
     LlmClientError, LlmResponseChunk, LlmResponseStreamEvent, LlmStreamError,
 };
-use switchyard_translation::{TranslationEngine, WireFormat};
+use switchyard_translation::{StreamTranslationState, TranslationEngine, WireFormat};
 
 const CONVERSE: WireFormat = WireFormat::AmazonConverse;
 
@@ -124,6 +124,55 @@ fn converse_replays_native_events_and_translates_supported_chunks() {
             );
         }
     });
+}
+
+#[test]
+fn normalized_converse_merges_text_and_keeps_each_reasoning_signature() {
+    let engine = TranslationEngine::default();
+    let mut state = StreamTranslationState::default();
+    for (source, target, delta) in [
+        (2, 0, json!({"text":"A"})),
+        (3, 1, json!({"reasoningContent":{"text":"first"}})),
+        (4, 2, json!({"reasoningContent":{"text":"second"}})),
+        (5, 0, json!({"text":"B"})),
+        (3, 1, json!({"reasoningContent":{"signature":"sig1"}})),
+        (4, 2, json!({"reasoningContent":{"signature":"sig2"}})),
+    ] {
+        let event = json!({"contentBlockDelta":{"contentBlockIndex":source,"delta":delta}});
+        let emitted = engine
+            .translate_event(&mut state, CONVERSE, CONVERSE, &event)
+            .unwrap();
+        assert_eq!(
+            emitted.last(),
+            Some(&json!({"contentBlockDelta":{"contentBlockIndex":target,"delta":delta}}))
+        );
+    }
+}
+
+#[test]
+fn finish_closes_only_open_replayed_converse_blocks() {
+    let engine = TranslationEngine::default();
+    let mut state = StreamTranslationState::default();
+    for event in [
+        json!({"messageStart":{"role":"assistant"}}),
+        json!({"contentBlockDelta":{"contentBlockIndex":4,"delta":{"citation":{}}}}),
+        json!({"contentBlockDelta":{"contentBlockIndex":2,"delta":{"text":"hello"}}}),
+        json!({"contentBlockStop":{"contentBlockIndex":2}}),
+    ] {
+        let event = engine
+            .decode_stream_event(&mut state, CONVERSE, event)
+            .unwrap();
+        engine
+            .encode_stream_event(&mut state, CONVERSE, event)
+            .unwrap();
+    }
+    assert_eq!(
+        engine.finish_stream(&mut state, CONVERSE).unwrap(),
+        [
+            json!({"contentBlockStop":{"contentBlockIndex":4}}),
+            json!({"messageStop":{"stopReason":"end_turn"}}),
+        ]
+    );
 }
 
 #[test]

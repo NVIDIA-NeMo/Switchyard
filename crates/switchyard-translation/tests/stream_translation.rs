@@ -2085,14 +2085,16 @@ fn translate_stream(
 }
 
 #[test]
-fn encode_converse_orders_blocks_and_trailing_usage() -> TestResult {
+fn encode_converse_interleaves_blocks_and_emits_trailing_usage() -> TestResult {
     let chat = [
         json!({"choices":[{"delta":{"content":"Checking"}}]}),
         json!({"choices":[{"delta":{"tool_calls":[
             {"index":0,"id":"a","function":{"name":"get_","arguments":"{"}},
             {"index":1,"id":"b","function":{"name":"ping","arguments":"{}"}}
         ]}}]}),
+        json!({"choices":[{"delta":{"reasoning_content":"think"}}]}),
         json!({"choices":[{"delta":{"content":" now"}}]}),
+        json!({"choices":[{"delta":{"reasoning_content":" more"}}]}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"}"}}]},"finish_reason":"tool_calls"}]}),
         json!({"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}),
     ];
@@ -2107,16 +2109,57 @@ fn encode_converse_orders_blocks_and_trailing_usage() -> TestResult {
         [
             json!({"messageStart":{"role":"assistant"}}),
             json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"Checking"}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":1,"delta":{"reasoningContent":{"text":"think"}}}}),
             json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":" now"}}}),
-            json!({"contentBlockStop":{"contentBlockIndex":0}}),
-            json!({"contentBlockStart":{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"a","name":"get_weather"}}}}),
-            json!({"contentBlockDelta":{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{}"}}}}),
-            json!({"contentBlockStop":{"contentBlockIndex":1}}),
-            json!({"contentBlockStart":{"contentBlockIndex":2,"start":{"toolUse":{"toolUseId":"b","name":"ping"}}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":1,"delta":{"reasoningContent":{"text":" more"}}}}),
+            json!({"contentBlockStart":{"contentBlockIndex":2,"start":{"toolUse":{"toolUseId":"a","name":"get_weather"}}}}),
             json!({"contentBlockDelta":{"contentBlockIndex":2,"delta":{"toolUse":{"input":"{}"}}}}),
+            json!({"contentBlockStart":{"contentBlockIndex":3,"start":{"toolUse":{"toolUseId":"b","name":"ping"}}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":3,"delta":{"toolUse":{"input":"{}"}}}}),
+            json!({"contentBlockStop":{"contentBlockIndex":0}}),
+            json!({"contentBlockStop":{"contentBlockIndex":1}}),
             json!({"contentBlockStop":{"contentBlockIndex":2}}),
+            json!({"contentBlockStop":{"contentBlockIndex":3}}),
             json!({"messageStop":{"stopReason":"tool_use"}}),
             json!({"metadata":{"usage":{"inputTokens":4,"outputTokens":2,"totalTokens":6}}}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn responses_parallel_tools_stream_immediately_to_converse() -> TestResult {
+    let engine = TranslationEngine::default();
+    let source = WireFormat::OpenAiResponses;
+    let target = WireFormat::AmazonConverse;
+    let mut state = StreamTranslationState::new(source, target);
+    for (source_index, block_index, name) in [(1, 0, "ping_host"), (2, 1, "lookup_dns")] {
+        let event = json!({"type":"response.output_item.added", "output_index":source_index,
+            "item":{"type":"function_call", "call_id":name, "name":name}});
+        let emitted = engine.translate_event(&mut state, source, target, &event)?;
+        assert_eq!(
+            emitted.last(),
+            Some(
+                &json!({"contentBlockStart":{"contentBlockIndex":block_index,
+            "start":{"toolUse":{"toolUseId":name,"name":name}}}})
+            )
+        );
+    }
+    for (index, fragment) in [(1, "{"), (2, "{}"), (1, "}")] {
+        let event = json!({"type":"response.function_call_arguments.delta", "output_index":index,
+            "delta":fragment});
+        assert_eq!(
+            engine.translate_event(&mut state, source, target, &event)?,
+            [json!({"contentBlockDelta":{"contentBlockIndex":index - 1,
+                "delta":{"toolUse":{"input":fragment}}}})]
+        );
+    }
+    assert_eq!(
+        engine.finish_stream(&mut state, target)?,
+        [
+            json!({"contentBlockStop":{"contentBlockIndex":0}}),
+            json!({"contentBlockStop":{"contentBlockIndex":1}}),
+            json!({"messageStop":{"stopReason":"end_turn"}}),
         ]
     );
     Ok(())
