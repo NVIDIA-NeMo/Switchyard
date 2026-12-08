@@ -363,6 +363,9 @@ fn stop_message(state: &mut StreamTranslationState, out: &mut Vec<Value>, reason
         Some("length" | "max_tokens") => "max_tokens",
         Some("content_filter" | "content_filtered" | "refusal") => "content_filtered",
         Some("stop_sequence") => "stop_sequence",
+        Some("malformed_model_output") => "malformed_model_output",
+        Some("malformed_tool_use") => "malformed_tool_use",
+        Some("model_context_window_exceeded") => "model_context_window_exceeded",
         _ => "end_turn",
     };
     out.push(json!({"messageStop":{"stopReason":reason}}));

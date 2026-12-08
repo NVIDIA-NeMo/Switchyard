@@ -150,6 +150,27 @@ fn normalized_converse_merges_text_and_keeps_each_reasoning_signature() {
 }
 
 #[test]
+fn normalized_converse_preserves_model_stop_reasons() {
+    let engine = TranslationEngine::default();
+    for reason in [
+        "malformed_model_output",
+        "malformed_tool_use",
+        "model_context_window_exceeded",
+    ] {
+        let event = json!({"messageStop":{"stopReason":reason}});
+        let emitted = engine
+            .translate_event(
+                &mut StreamTranslationState::default(),
+                CONVERSE,
+                CONVERSE,
+                &event,
+            )
+            .unwrap();
+        assert_eq!(emitted.last(), Some(&event));
+    }
+}
+
+#[test]
 fn finish_closes_only_open_replayed_converse_blocks() {
     let engine = TranslationEngine::default();
     let mut state = StreamTranslationState::default();
