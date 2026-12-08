@@ -482,7 +482,7 @@ the signals work and for tuning.
 | `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
 | `cache_aware` | No | `false` | Checks the estimated cost of proposed switches. Holds and hard overrides take precedence. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches). |
-| `max_switch_cost_overhead` | No | `0.10` | Maximum extra cost as a fraction of the destination's estimated bill, in `[0, 1]`. At the limit, the proposed switch goes through. |
+| `max_cache_penalty` | No | `1.0` | Largest allowed cache penalty for a switch that costs more than staying. The penalty is the destination's estimated bill divided by the bill for the current target's predicted tokens at the destination's rates. A finite number, `1` or greater. At the limit, the proposed switch goes through. Applies when `cache_aware` is enabled. |
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `compaction_override` | No | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
