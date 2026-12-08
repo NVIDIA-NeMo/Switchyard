@@ -272,19 +272,28 @@ difference between the two models does not change the penalty.
 | Moves the agent to another model | The pick | The agent stays when the move costs more than staying and the penalty exceeds `max_cache_penalty`. The check reports `cache_stay`. |
 | Keeps the agent on its current target | None | The pick stands. |
 
-The limit is a finite number, 1 or greater, and defaults to 1. At the limit,
+The limit is a finite number, 1 or greater, and defaults to 2.5. At the limit,
 Stage follows its pick. A destination that costs no more than staying always
 passes the cost check.
 
 For example, suppose the destination's own estimate is 10¢, which is more than
 a stay costs, and the current target's predicted tokens cost 8¢ at the
-destination's rates. The penalty is 1.25. The agent stays at the default limit,
-and the switch goes through at a limit of 1.25 or more.
+destination's rates. The penalty is 1.25, which is below the default limit of
+2.5, so the switch goes through. With a limit below 1.25, the agent stays.
 
-With the default limit, the agent stays when the move costs more than staying
-and the penalty is above 1. When every rate of the destination is 100 times the
-current target's rate, the agent stays if the move would cost more than 100
-times a stay.
+A second example shows how the penalty changes with the share of the prompt
+that the destination reads from its cache. The example makes three
+assumptions: only input cost counts, the destination's cache-read rate is a
+tenth of its input rate, and the current target reads the whole prompt from its
+cache. The penalty is then 1 plus 9 times the share of the prompt that the
+destination processes again. It is 1 when the destination also reads the whole
+prompt from its cache, 2.5 when the destination processes one sixth of the
+prompt again, and 10 when the destination processes the whole prompt again.
+
+With a limit of 1, the agent stays whenever the move costs more than staying
+and the penalty is above 1. When every rate of the destination is 100 times
+the current target's rate, the agent stays at that limit if the move would cost
+more than 100 times a stay.
 
 When the current target's predicted tokens cost nothing at the destination's
 rates, the agent stays if the move costs more than staying, and the log reports
@@ -378,7 +387,7 @@ required columns.
 | `pool.positions` | even spacing | Optional anchor positions in `[0.0, 1.0]`, starting at `0.0`, ending at `1.0`, and strictly increasing with distinct midpoints. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
 | `cache_aware` | `false` | Checks proposed switches against the estimated cost of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
-| `max_cache_penalty` | `1.0` | Largest allowed cache penalty for a switch that costs more than staying. The penalty is the destination's estimated bill divided by the bill for the current target's predicted tokens at the destination's rates. A finite number, `1` or greater. At the limit, the proposed switch goes through. Applies when `cache_aware` is enabled. |
+| `max_cache_penalty` | `2.5` | Largest allowed cache penalty for a switch that costs more than staying. The penalty is the destination's estimated bill divided by the bill for the current target's predicted tokens at the destination's rates. A finite number, `1` or greater. At the limit, the proposed switch goes through. Applies when `cache_aware` is enabled. |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |

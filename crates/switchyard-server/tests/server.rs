@@ -2728,8 +2728,8 @@ editor = {{ id = "{EDITOR}", llm_client = "local" }}
     );
     for (route, cache_aware) in [
         ("off", ""),
+        ("strict", "cache_aware = true\nmax_cache_penalty = 1"),
         ("on", "cache_aware = true"),
-        ("loose", "cache_aware = true\nmax_cache_penalty = 2.5"),
     ] {
         config.push_str(&format!(
             r#"
@@ -2790,9 +2790,11 @@ hold_turns = 0
     let conversations = [
         // Without `cache_aware`, each write goes back to Editor.
         ("off", "plain", writes(vec![(WRITE, true, EDITOR); 2])),
-        // The default limit of 1 vetoes both switches.
-        ("on", "held", writes(vec![(WRITE, true, PLANNER); 2])),
-        ("loose", "allowed", writes(vec![(WRITE, true, EDITOR); 2])),
+        // Each switch back to Editor has a cache penalty of 2. A limit of 1
+        // vetoes both switches.
+        ("strict", "held", writes(vec![(WRITE, true, PLANNER); 2])),
+        // The default limit of 2.5 allows both switches.
+        ("on", "allowed", writes(vec![(WRITE, true, EDITOR); 2])),
         ("on", "default-stay", defaults),
     ];
     // The long task text makes every prompt almost the same size in bytes.

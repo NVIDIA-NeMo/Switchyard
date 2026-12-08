@@ -255,12 +255,14 @@ impl StageRouterConfig {
             pool: None,
             confidence_threshold,
             cache_aware: false,
-            // With a limit of 1, any cache penalty above 1 vetoes a move that costs
-            // more than a stay. When every rate of the destination is 100 times
-            // the current model's rate, this limit vetoes a move that costs more
-            // than 100 times a stay. The extra cost of such a move is more than
-            // 99% of the move's own bill.
-            max_cache_penalty: 1.0,
+            // The agent stays when a move costs more than a stay and its cache
+            // penalty is above 2.5. As an example, count input cost only, price
+            // cache reads at a tenth of the input rate, and let the current
+            // model read the whole prompt from its cache. The penalty is then 1
+            // when the destination also reads the whole prompt from its cache,
+            // and 2.5 when the destination processes one sixth of the prompt
+            // again.
+            max_cache_penalty: 2.5,
             capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
