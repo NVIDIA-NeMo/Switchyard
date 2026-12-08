@@ -105,21 +105,41 @@ def collect(
     return results, signals
 
 
-def means(records: list[Record]) -> dict[str, float | None]:
-    """Average reward and cost, returning None for an empty cohort."""
+def has_solve_rates(tasks: list[Task], *, explicit: bool = False) -> bool:
+    """Recognize binary outcomes or validate explicitly supplied solve fractions."""
+    rewards = (r.observed_reward for task in tasks for r in task.outcomes.values())
+    if explicit:
+        if not all(0 <= reward <= 1 for reward in rewards):
+            raise ValueError("solve rates require observed_reward between 0 and 1")
+        return True
+    return all(reward in (0, 1) for reward in rewards)
+
+
+def means(records: list[Record], *, solve_rates: bool = False) -> dict[str, float | None]:
+    """Aggregate the recorded spend and outcomes of the same attempts."""
+    spend = math.fsum(r.observed_cost for r in records)
+    reward = math.fsum(r.observed_reward for r in records)
+    mean_reward = reward / len(records) if records else None
     return {
-        "mean_reward": sum(r.observed_reward for r in records) / len(records) if records else None,
-        "mean_recorded_cost_usd": sum(r.observed_cost for r in records) / len(records)
-        if records
-        else None,
+        "mean_reward": mean_reward,
+        "mean_recorded_cost_usd": spend / len(records) if records else None,
+        "total_recorded_cost_usd": spend,
+        "solve_rate": mean_reward if solve_rates else None,
+        "cost_per_solve_usd": spend / reward if solve_rates and reward > 0 else None,
     }
 
 
 def summarize(
-    tasks: list[Task], results: list[Result], *, oracle: str = "reward_then_cost"
+    tasks: list[Task],
+    results: list[Result],
+    *,
+    oracle: str = "reward_then_cost",
+    solve_rates: bool | None = None,
 ) -> dict[str, Any]:
     """Report paired outcomes over the successfully scored cohort."""
     targets = set(tasks[0].outcomes)
+    if solve_rates is None:
+        solve_rates = has_solve_rates(tasks)
     scored = [(task, row) for task, row in zip(tasks, results, strict=True) if row.error is None]
     labeled = [row for _, row in scored if len(row.oracle_targets) == 1]
 
@@ -146,10 +166,11 @@ def summarize(
                 task.outcomes[row.selected_target]
                 for task, row in scored
                 if row.selected_target is not None
-            ]
+            ],
+            solve_rates=solve_rates,
         ),
         "baselines": {
-            target: means([task.outcomes[target] for task, _ in scored])
+            target: means([task.outcomes[target] for task, _ in scored], solve_rates=solve_rates)
             for target in sorted(targets)
         },
         "routing_seconds": sum(row.routing_seconds for row in results),
@@ -165,7 +186,9 @@ def evaluate(
     oracle: str = "reward_then_cost",
     timeout: float = 60.0,
     progress: Callable[[int], None] | None = None,
+    reward_is_solve_rate: bool = False,
 ) -> dict[str, object]:
     """Score native routing decisions against recorded outcomes and an oracle."""
+    solve_rates = has_solve_rates(tasks, explicit=reward_is_solve_rate)
     results, _ = collect(tasks, runner, oracle=oracle, timeout=timeout, progress=progress)
-    return summarize(tasks, results, oracle=oracle)
+    return summarize(tasks, results, oracle=oracle, solve_rates=solve_rates)

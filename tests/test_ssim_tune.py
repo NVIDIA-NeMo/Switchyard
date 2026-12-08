@@ -263,3 +263,39 @@ def test_tune_preflight_and_missing_score(decision_route, monkeypatch):
     assert report["selected_cutoff"] is None
     assert report["errors"][0]["error"] == "decision model returned no valid probability/cutoff"
     assert len(calls) == 1
+
+
+def test_cost_per_solve_constraints_and_heldout(decision_route, capsys):
+    path, calls = decision_route
+    tasks = pair_baselines(
+        {
+            "a": [Record(str(i), "HARD_TASK", 0.5, 0) for i in range(5)],
+            "b": [Record(str(i), "HARD_TASK", 1, 2) for i in range(5)],
+        }
+    )
+    objective = {"minimize": "cost_per_solve_usd"}
+    free = tuning.tune(tasks, path, objectives=objective)
+    assert free["status"] == "selected"
+    assert free["heldout"]["selected"]["routed"]["cost_per_solve_usd"] == 0
+
+    constrained = tuning.tune(
+        tasks, path, objectives={**objective, "constraints": {"mean_reward": {"min": 0.9}}}
+    )
+    assert constrained["status"] == "selected"
+    assert constrained["heldout"]["selected"]["routed"]["cost_per_solve_usd"] == 2
+
+    _, (heldout,) = tuning.split_tasks(tasks, 0)
+    for name in heldout.outcomes:
+        heldout.outcomes[name] = Record(heldout.task_id, "HARD_TASK", 0, 1)
+    miss = tuning.tune(tasks, path, objectives=objective)
+    assert miss["status"] == "heldout_target_miss"
+    assert miss["heldout"]["selected"]["routed"]["cost_per_solve_usd"] is None
+    print_tune_summary(miss)
+    summary = capsys.readouterr().out
+    assert "Cost/solve (USD)" in summary and "n/a" in summary
+
+    heldout.outcomes["a"] = Record(heldout.task_id, "HARD_TASK", 2, 1)
+    count = len(calls)
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        tuning.tune(tasks, path, objectives=objective)
+    assert len(calls) == count

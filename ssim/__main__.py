@@ -32,7 +32,11 @@ def print_tune_summary(report: dict[str, Any]) -> None:
     }
     print(f"\nResult: {statuses[report['status']]}")
     objectives = report["objectives"]
-    labels = {"mean_reward": "mean reward", "mean_recorded_cost_usd": "cost/task (USD)"}
+    labels = {
+        "mean_reward": "mean reward",
+        "mean_recorded_cost_usd": "cost/task (USD)",
+        "cost_per_solve_usd": "cost/solve (USD)",
+    }
     if objectives is not None:
         direction = "minimize" if "minimize" in objectives else "maximize"
         print(f"Objective: {direction} {labels[objectives[direction]]}")
@@ -49,21 +53,32 @@ def print_tune_summary(report: dict[str, Any]) -> None:
     if selected is not None:
         print(f"Cutoff: {report['original_cutoff']} -> {selected} (selected on {selection_split})")
         print("\nOriginal -> selected:")
-        print(f"{'Split':<12} {'Tasks':>5}  {'Mean reward':>18}  {'Cost/task (USD)':>22}  Targets")
+        columns = [("mean_reward", "Mean reward"), ("mean_recorded_cost_usd", "Cost/task (USD)")]
+        if objectives.get("minimize") == "cost_per_solve_usd":
+            columns = [
+                ("solve_rate", "Solve rate"),
+                ("total_recorded_cost_usd", "Spend (USD)"),
+                ("cost_per_solve_usd", "Cost/solve (USD)"),
+            ]
+        print(
+            f"{'Split':<12} {'Tasks':>5}  "
+            + "  ".join(f"{title:>20}" for _, title in columns)
+            + "  Targets"
+        )
         for key, label in ((selection_split, selection_split.title()), ("heldout", "Held-out")):
             if key not in report:
                 continue
             before, after = (report[key][name] for name in ("original", "selected"))
-            reward = (
-                f"{before['routed']['mean_reward']:.3f} -> {after['routed']['mean_reward']:.3f}"
-            )
-            cost = (
-                f"{before['routed']['mean_recorded_cost_usd']:.4f} -> "
-                f"{after['routed']['mean_recorded_cost_usd']:.4f}"
-            )
+            pairs = []
+            for metric, _ in columns:
+                values = (r["routed"][metric] for r in (before, after))
+                pair = " -> ".join(
+                    f"{value:.4f}" if value is not None else "n/a" for value in values
+                )
+                pairs.append(f"{pair:>20}")
             checks = after["constraints"]
             target = ("Met" if all(checks.values()) else "Missed") if checks else "None set"
-            print(f"{label:<12} {after['counts']['tasks']:>5}  {reward:>18}  {cost:>22}  {target}")
+            print(f"{label:<12} {after['counts']['tasks']:>5}  " + "  ".join(pairs) + f"  {target}")
     if report["errors"]:
         print(f"Errors: {len(report['errors'])}. First error: {report['errors'][0]['error']}")
         if "prompt" in report.get("artifacts", {}):
@@ -90,6 +105,11 @@ def main(argv: list[str] | None = None) -> int:
             "--timeout", type=float, default=60.0, help="seconds per routing decision"
         )
     evaluation.add_argument("--oracle", choices=ORACLES, default="reward_then_cost")
+    evaluation.add_argument(
+        "--reward-is-solve-rate",
+        action="store_true",
+        help="interpret fractional rewards as solve rates from repeated attempts",
+    )
     tuning.add_argument("--mode", choices=["threshold", "prompt"], default="threshold")
     tuning.add_argument(
         "--objectives",
@@ -164,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
                     tasks,
                     Runner.load(args.routing_toml, model=args.route),
                     oracle=args.oracle,
+                    reward_is_solve_rate=args.reward_is_solve_rate,
                     timeout=args.timeout,
                     progress=progress,
                 )
