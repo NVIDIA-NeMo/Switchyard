@@ -326,3 +326,52 @@ def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
             main(invalid)
         assert error.value.code == 2
     assert len(calls) == count
+
+
+def test_gepa_selects_lower_cost_per_solve_even_with_worse_bce(prompt_case, tmp_path):
+    path, _, tasks, reflections = prompt_case
+    for task in tasks:
+        hard = "HARD_TASK" in task.task_instruction
+        task.outcomes["a"] = replace(task.outcomes["a"], observed_reward=0 if hard else 0.9)
+        task.outcomes["b"] = replace(task.outcomes["b"], observed_cost=1.5 if hard else 10)
+
+    report = prompt.tune_prompt(
+        tasks,
+        path,
+        objectives={"minimize": "cost_per_solve_usd"},
+        reflection_model="openai/test",
+        output_dir=tmp_path / "ratio",
+        max_metric_calls=45,
+    )
+    assert report["status"] == "selected", report
+    assert (tmp_path / "ratio/prompt.txt").read_text().startswith("IMPROVED")
+    assert any("recorded_outcomes" in request for request in reflections)
+    assert report["prompt"]["original_validation_cost_per_solve_usd"] == pytest.approx(3 / 1.8)
+    assert report["prompt"]["selected_validation_cost_per_solve_usd"] == pytest.approx(3.5 / 2.8)
+    before, after = (report["heldout"][key]["routed"] for key in ("original", "selected"))
+    assert after["total_recorded_cost_usd"] > before["total_recorded_cost_usd"]
+    assert after["cost_per_solve_usd"] < before["cost_per_solve_usd"]
+    # All oracle labels prefer the higher reward on B, including the expensive easy tasks.
+    validation = [task for task in tasks if task.task_id in report["split"]["validation"]]
+    improved_bce = sum(
+        prompt.bce(0.9 if "HARD_TASK" in t.task_instruction else 0.1, 1) for t in validation
+    )
+    assert improved_bce / len(validation) > prompt.bce(0.5, 1)
+
+
+def test_gepa_zero_solves_cannot_select_prompt(prompt_case, tmp_path):
+    path, _, tasks, _ = prompt_case
+    for task in tasks:
+        for name, record in task.outcomes.items():
+            task.outcomes[name] = replace(record, observed_reward=0, observed_cost=0)
+    report = prompt.tune_prompt(
+        tasks,
+        path,
+        objectives={"minimize": "cost_per_solve_usd"},
+        reflection_model="openai/test",
+        output_dir=tmp_path / "zero",
+        max_metric_calls=3,
+    )
+    assert report["status"] == "infeasible"
+    assert report["prompt"]["selected_validation_cost_per_solve_usd"] is None
+    assert "prompt" not in report["artifacts"] and "heldout" not in report

@@ -8,12 +8,12 @@ import random
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from switchyard.runner import Runner
 
 from .dataset import Task
-from .evaluate import Result, collect, means, summarize, validate
+from .evaluate import Result, collect, has_solve_rates, means, summarize, validate
 from .oracle import reward_then_cost
 
 try:
@@ -24,7 +24,7 @@ except ModuleNotFoundError:
 
 @dataclass(frozen=True)
 class Objective:
-    direction: Literal["minimize", "maximize"]
+    metric: str
     constraints: dict[str, float]
 
     @classmethod
@@ -39,9 +39,14 @@ class Objective:
         direction: Literal["minimize", "maximize"] = (
             "minimize" if "minimize" in value else "maximize"
         )
-        metric = "mean_recorded_cost_usd" if direction == "minimize" else "mean_reward"
-        if value[direction] != metric:
-            raise ValueError("minimize mean_recorded_cost_usd or maximize mean_reward")
+        metric = value[direction]
+        allowed = (
+            ("mean_recorded_cost_usd", "cost_per_solve_usd")
+            if direction == "minimize"
+            else ("mean_reward",)
+        )
+        if metric not in allowed:
+            raise ValueError(f"{direction} supports {' or '.join(allowed)}")
         constraints = value.get("constraints", {})
         if not isinstance(constraints, dict) or set(constraints) - {
             "mean_reward",
@@ -59,7 +64,7 @@ class Objective:
             if name == "mean_recorded_cost_usd" and bound < 0:
                 raise ValueError("cost bounds must be non-negative")
             bounds[name] = float(bound)
-        return cls(direction, bounds)
+        return cls(metric, bounds)
 
     def checks(self, metrics: Mapping[str, float | None]) -> dict[str, bool]:
         """Report whether every requested bound is met."""
@@ -69,6 +74,19 @@ class Objective:
             for name, bound in self.constraints.items()
             for value in [metrics[name]]
         }
+
+    def rank(self, metrics: Mapping[str, float | None]) -> tuple[float, float] | None:
+        """Rank feasible policies by the objective, then by reward or cost."""
+        primary = metrics[self.metric]
+        reward, cost = metrics["mean_reward"], metrics["mean_recorded_cost_usd"]
+        if (
+            primary is None
+            or reward is None
+            or cost is None
+            or not all(self.checks(metrics).values())
+        ):
+            return None
+        return (-reward, cost) if self.metric == "mean_reward" else (primary, -reward)
 
 
 def split_tasks(tasks: list[Task], seed: int) -> tuple[list[Task], list[Task]]:
@@ -123,11 +141,19 @@ def selections(scores: list[float], cutoff: float, targets: dict[str, str]) -> l
 
 
 def score_candidate(
-    tasks: list[Task], scores: list[float], cutoff: float, targets: dict[str, str]
+    tasks: list[Task],
+    scores: list[float],
+    cutoff: float,
+    targets: dict[str, str],
+    *,
+    solve_rates: bool = False,
 ) -> dict[str, float | None]:
     """Measure reward and recorded cost for a candidate cutoff."""
     selected = selections(scores, cutoff, targets)
-    return means([task.outcomes[target] for task, target in zip(tasks, selected, strict=True)])
+    return means(
+        [task.outcomes[target] for task, target in zip(tasks, selected, strict=True)],
+        solve_rates=solve_rates,
+    )
 
 
 def search(
@@ -143,15 +169,13 @@ def search(
     selected = None
     best_rank = None
     for cutoff in candidates:
-        metrics = score_candidate(tasks, scores, cutoff, targets)
-        if not all(objective.checks(metrics).values()):
-            continue
-        cost = cast(float, metrics["mean_recorded_cost_usd"])
-        reward = cast(float, metrics["mean_reward"])
-        primary, secondary = (
-            (cost, -reward) if objective.direction == "minimize" else (-reward, cost)
+        metrics = score_candidate(
+            tasks, scores, cutoff, targets, solve_rates=objective.metric == "cost_per_solve_usd"
         )
-        rank = (primary, secondary, cutoff != original, cutoff)
+        policy_rank = objective.rank(metrics)
+        if policy_rank is None:
+            continue
+        rank = (*policy_rank, cutoff != original, cutoff)
         if best_rank is None or rank < best_rank:
             selected, best_rank = cutoff, rank
     return selected, len(candidates)
@@ -163,6 +187,8 @@ def candidate_report(
     cutoff: float,
     targets: dict[str, str],
     objective: Objective,
+    *,
+    solve_rates: bool,
 ) -> dict[str, Any]:
     """Reuse evaluation metrics for a frozen candidate on a complete cohort."""
     rows = []
@@ -177,7 +203,7 @@ def candidate_report(
                 record.observed_cost,
             )
         )
-    report = summarize(tasks, rows)
+    report = summarize(tasks, rows, solve_rates=solve_rates)
     report.pop("results")
     report.pop("routing_seconds")
     report["constraints"] = objective.checks(report["routed"])
@@ -236,6 +262,7 @@ def tune(
 ) -> dict[str, Any]:
     """Select a cutoff on train tasks, then test it once on held-out tasks."""
     objective = Objective.parse(objectives)
+    solve_rates = has_solve_rates(tasks, explicit=objective.metric == "cost_per_solve_usd")
     train, heldout = split_tasks(tasks, seed)
     runner, route_key, targets = load_route(routing_toml, route)
     validate(tasks, runner, timeout)
@@ -265,12 +292,18 @@ def tune(
     report["original_cutoff"] = original
     selected, count = search(train, scores, targets, original, objective)
     report["candidate_count"] = count
-    report["train"] = {"original": candidate_report(train, scores, original, targets, objective)}
+    report["train"] = {
+        "original": candidate_report(
+            train, scores, original, targets, objective, solve_rates=solve_rates
+        )
+    }
     if selected is None:
         report["status"] = "infeasible"
         return report
     report["selected_cutoff"] = selected
-    report["train"]["selected"] = candidate_report(train, scores, selected, targets, objective)
+    report["train"]["selected"] = candidate_report(
+        train, scores, selected, targets, objective, solve_rates=solve_rates
+    )
     scores, _ = collect_scores(
         heldout,
         runner,
@@ -282,12 +315,16 @@ def tune(
     if report["errors"]:
         return report
     report["heldout"] = {
-        "original": candidate_report(heldout, scores, original, targets, objective),
-        "selected": candidate_report(heldout, scores, selected, targets, objective),
+        "original": candidate_report(
+            heldout, scores, original, targets, objective, solve_rates=solve_rates
+        ),
+        "selected": candidate_report(
+            heldout, scores, selected, targets, objective, solve_rates=solve_rates
+        ),
     }
     report["status"] = (
         "selected"
-        if all(report["heldout"]["selected"]["constraints"].values())
+        if objective.rank(report["heldout"]["selected"]["routed"]) is not None
         else "heldout_target_miss"
     )
     return report

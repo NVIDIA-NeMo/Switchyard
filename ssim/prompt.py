@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Optimize decision instructions with BCE and optionally fit a reward/cost cutoff."""
+"""Optimize decision instructions and calibrate a routing cutoff."""
 
 import hashlib
 import json
@@ -29,9 +29,17 @@ from litellm.exceptions import (
 from switchyard.runner import Runner
 
 from .dataset import Task
-from .evaluate import validate
+from .evaluate import has_solve_rates, validate
 from .oracle import reward_then_cost
-from .tune import Objective, candidate_report, collect_scores, load_route, search, split_tasks
+from .tune import (
+    Objective,
+    candidate_report,
+    collect_scores,
+    load_route,
+    score_candidate,
+    search,
+    split_tasks,
+)
 
 Progress = Callable[[str, int, int], None]
 
@@ -85,12 +93,14 @@ class PromptAdapter(GEPAAdapter[Task, Task, float]):
         timeout: float,
         budget: int,
         progress: Progress | None,
+        solve_objective: Objective | None,
     ) -> None:
         self.source, self.route_key, self.model = source, route_key, model
         self.targets, self.report, self.timeout = targets, report, timeout
         self.budget, self.progress, self.metric_calls = budget, progress, 0
         self.validation_ids = {task.task_id for task in validation}
-        self.validation_bce: dict[str, float] = {}
+        self.solve_objective = solve_objective
+        self.validation_ranks: dict[str, tuple[float, float] | None] = {}
         # Configuration is fixed for this adapter; only instructions and input vary.
         self.cache: dict[tuple[str, str], float] = {}
 
@@ -139,23 +149,36 @@ class PromptAdapter(GEPAAdapter[Task, Task, float]):
         candidate: dict[str, str],
         capture_traces: bool = False,
     ) -> EvaluationBatch[Task, float]:
-        """Return negative BCE so GEPA maximizes oracle agreement probability."""
+        """Score probabilities by oracle agreement or by the best feasible routing cutoff."""
         if self.metric_calls + len(batch) > self.budget:
             raise BudgetExhausted
         self.metric_calls += len(batch)
         prompt = candidate["instructions"]
         scores = self.scores(prompt, batch, "Optimizing prompt")
-        losses = []
-        for task, score in zip(batch, scores, strict=True):
-            label = oracle_label(task, self.targets["capable"])
-            assert label is not None  # Ties are removed before entering GEPA.
-            losses.append(bce(score, label))
+        if self.solve_objective is not None:
+            cutoff, _ = search(
+                batch, scores, self.targets, self.report["original_cutoff"], self.solve_objective
+            )
+            rank = None
+            if cutoff is not None:
+                rank = self.solve_objective.rank(
+                    score_candidate(batch, scores, cutoff, self.targets, solve_rates=True)
+                )
+            # GEPA averages its scores. A ratio of totals is a single batch metric.
+            fitness = 1 / (1 + rank[0]) if rank is not None else 0.0
+            fitnesses = [fitness] * len(batch)
+        else:
+            losses = []
+            for task, score in zip(batch, scores, strict=True):
+                label = oracle_label(task, self.targets["capable"])
+                assert label is not None
+                losses.append(bce(score, label))
+            rank = (sum(losses) / len(losses), 0.0)
+            fitnesses = [-loss for loss in losses]
         if {task.task_id for task in batch} == self.validation_ids:
-            self.validation_bce[prompt] = sum(losses) / len(losses)
+            self.validation_ranks[prompt] = rank
         return EvaluationBatch(
-            outputs=scores,
-            scores=[-loss for loss in losses],
-            trajectories=batch if capture_traces else None,
+            outputs=scores, scores=fitnesses, trajectories=batch if capture_traces else None
         )
 
     def make_reflective_dataset(
@@ -165,23 +188,28 @@ class PromptAdapter(GEPAAdapter[Task, Task, float]):
         components_to_update: list[str],
     ) -> Mapping[str, Sequence[Mapping[str, Any]]]:
         """Expose training task feedback without task IDs or held-out records."""
-        return {
-            "instructions": [
+        examples = []
+        for task, score in zip(eval_batch.trajectories or [], eval_batch.outputs, strict=True):
+            feedback: dict[str, Any] = {
+                "capable_target": self.targets["capable"],
+                "efficient_target": self.targets["efficient"],
+                "instruction": "Improve general routing rules. Do not copy tasks or memorize answers.",
+            }
+            if self.solve_objective:
+                feedback["recorded_outcomes"] = {
+                    target: {"solve_rate": r.observed_reward, "cost_usd": r.observed_cost}
+                    for target, r in task.outcomes.items()
+                }
+            else:
+                feedback["preferred_target"] = next(iter(reward_then_cost(task.outcomes)))
+            examples.append(
                 {
                     "Inputs": task.task_instruction,
                     "Generated Outputs": {"capable_probability": score},
-                    "Feedback": {
-                        "preferred_target": next(iter(reward_then_cost(task.outcomes))),
-                        "capable_target": self.targets["capable"],
-                        "efficient_target": self.targets["efficient"],
-                        "instruction": "Improve general routing rules. Do not copy tasks or memorize answers.",
-                    },
+                    "Feedback": feedback,
                 }
-                for task, score in zip(
-                    eval_batch.trajectories or [], eval_batch.outputs, strict=True
-                )
-            ]
-        }
+            )
+        return {"instructions": examples}
 
 
 def digest(value: object) -> str:
@@ -205,8 +233,10 @@ def tune_prompt(
     seed: int = 0,
     progress: Progress | None = None,
 ) -> dict[str, Any]:
-    """Select instructions by BCE; supplied objectives also enable cutoff tuning."""
+    """Select instructions on validation and evaluate a frozen prompt and cutoff on held-out tasks."""
     objective = Objective.parse(objectives) if objectives is not None else None
+    solve_objective = objective if objective and objective.metric == "cost_per_solve_usd" else None
+    solve_rates = has_solve_rates(tasks, explicit=solve_objective is not None)
     runner, route_key, targets = load_route(routing_toml, route)
     validate(tasks, runner, timeout)
     source = routing_toml.read_text(encoding="utf-8")
@@ -225,14 +255,17 @@ def tune_prompt(
         raise ValueError("prompt tuning requires at least three distinct task inputs")
     development, heldout = split_prompt_tasks(tasks, seed)
     train, validation = split_prompt_tasks(development, seed)
-    labeled_train, labeled_validation = (
-        [task for task in cohort if oracle_label(task, targets["capable"]) is not None]
-        for cohort in (train, validation)
-    )
-    if not labeled_train or not labeled_validation:
-        raise ValueError("prompt training and validation each require a non-tied oracle task")
-    if type(max_metric_calls) is not int or max_metric_calls < len(labeled_validation):
-        raise ValueError("max-metric-calls must cover the initial labeled validation set")
+    fit_train, fit_validation = train, validation
+    if solve_objective is None:
+        fit_train, fit_validation = (
+            [task for task in cohort if oracle_label(task, targets["capable"]) is not None]
+            for cohort in (train, validation)
+        )
+        if not fit_train or not fit_validation:
+            raise ValueError("prompt training and validation each require a non-tied oracle task")
+    if type(max_metric_calls) is not int or max_metric_calls < len(fit_validation):
+        cohort_name = "validation" if solve_objective else "labeled validation"
+        raise ValueError(f"max-metric-calls must cover the initial {cohort_name} set")
     output_dir.mkdir(parents=True, exist_ok=False)
     report: dict[str, Any] = {
         "schema_version": 1,
@@ -270,11 +303,12 @@ def tune_prompt(
         route_key,
         runner.model,
         targets,
-        labeled_validation,
+        fit_validation,
         report,
         timeout,
         max_metric_calls,
         progress,
+        solve_objective,
     )
     reflection = LM(reflection_model, timeout=reflection_timeout, num_retries=0)
 
@@ -313,18 +347,21 @@ def tune_prompt(
             raise RuntimeError("invalid reflection rewrite")
         return response
 
-    def save_prompt() -> str:
-        """Save the best fully evaluated prompt, including on interrupted runs."""
+    def save_prompt() -> str | None:
+        """Save the best feasible prompt with a full validation score."""
+        ranks = adapter.validation_ranks
         selected_prompt = min(
-            adapter.validation_bce, key=lambda p: (adapter.validation_bce[p], p != original_prompt)
+            (p for p in ranks if ranks[p] is not None),
+            key=lambda p: (ranks[p], p != original_prompt),
+            default=None,
         )
-        report["prompt"].update(
-            {
-                "original_validation_bce": adapter.validation_bce[original_prompt],
-                "selected_validation_bce": adapter.validation_bce[selected_prompt],
-                "candidate_count": len(adapter.validation_bce),
-            }
-        )
+        metric = "cost_per_solve_usd" if solve_objective else "bce"
+        for name, prompt in (("original", original_prompt), ("selected", selected_prompt)):
+            rank = ranks.get(prompt) if prompt is not None else None
+            report["prompt"][f"{name}_validation_{metric}"] = rank[0] if rank else None
+        report["prompt"]["candidate_count"] = len(ranks)
+        if selected_prompt is None:
+            return None
         report["hashes"]["selected_prompt"] = digest(selected_prompt)
         prompt_path = output_dir / "prompt.txt"
         prompt_path.write_text(selected_prompt, encoding="utf-8")
@@ -335,8 +372,8 @@ def tune_prompt(
         try:
             optimize(
                 seed_candidate={"instructions": original_prompt},
-                trainset=labeled_train,
-                valset=labeled_validation,
+                trainset=fit_train,
+                valset=fit_validation,
                 adapter=adapter,
                 reflection_lm=reflect,
                 stop_callbacks=[lambda state: bool(report["errors"])],
@@ -347,14 +384,22 @@ def tune_prompt(
                     + decision.get("apply_cutoff_to", "capable")
                     + ". Fixed choices: "
                     + json.dumps(decision.get("choices", ["capable", "efficient"]))
+                    + (
+                        f" Minimize total recorded cost divided by total solves under objective {json.dumps(objectives)}."
+                        if solve_objective
+                        else ""
+                    )
                     + "\nCurrent instructions:\n<curr_param>\nTraining feedback:\n<side_info>"
                     "\nReturn only the revised instructions inside a triple-backtick block."
                 ),
                 max_metric_calls=max_metric_calls,
-                reflection_minibatch_size=min(8, len(labeled_train)),
+                reflection_minibatch_size=min(8, len(fit_train)),
                 candidate_selection_strategy="current_best",
+                acceptance_criterion="improvement_or_equal"
+                if solve_objective
+                else "strict_improvement",
                 skip_perfect_score=False,
-                perfect_score=0,
+                perfect_score=1 if solve_objective else 0,
                 use_merge=False,
                 val_evaluation_policy="full_eval",
                 raise_on_exception=True,
@@ -369,30 +414,40 @@ def tune_prompt(
         if objective is None:
             report["status"] = "selected"
             return report
-        scores = adapter.scores(selected_prompt, validation, "Calibrating cutoff")
         original_scores = adapter.scores(original_prompt, validation, "Evaluating original")
+        scores = (
+            adapter.scores(selected_prompt, validation, "Calibrating cutoff")
+            if selected_prompt is not None
+            else original_scores
+        )
         original = report["original_cutoff"]
         selected, count = search(validation, scores, targets, original, objective)
         report["candidate_count"] = count
         report["validation"] = {
-            "original": candidate_report(validation, original_scores, original, targets, objective)
+            "original": candidate_report(
+                validation, original_scores, original, targets, objective, solve_rates=solve_rates
+            )
         }
-        if selected is None:
+        if selected is None or selected_prompt is None:
             report["status"] = "infeasible"
             return report
         report["selected_cutoff"] = selected
         report["validation"]["selected"] = candidate_report(
-            validation, scores, selected, targets, objective
+            validation, scores, selected, targets, objective, solve_rates=solve_rates
         )
         scores = adapter.scores(selected_prompt, heldout, "Evaluating held-out")
         original_scores = adapter.scores(original_prompt, heldout, "Evaluating original held-out")
         report["heldout"] = {
-            "original": candidate_report(heldout, original_scores, original, targets, objective),
-            "selected": candidate_report(heldout, scores, selected, targets, objective),
+            "original": candidate_report(
+                heldout, original_scores, original, targets, objective, solve_rates=solve_rates
+            ),
+            "selected": candidate_report(
+                heldout, scores, selected, targets, objective, solve_rates=solve_rates
+            ),
         }
         report["status"] = (
             "selected"
-            if all(report["heldout"]["selected"]["constraints"].values())
+            if objective.rank(report["heldout"]["selected"]["routed"]) is not None
             else "heldout_target_miss"
         )
     except Exception as error:
@@ -400,7 +455,7 @@ def tune_prompt(
         if not report["errors"]:
             report["errors"].append({"error": f"prompt tuning failed ({type(error).__name__})"})
     finally:
-        if adapter.validation_bce and "prompt" not in report["artifacts"]:
+        if adapter.validation_ranks and "candidate_count" not in report["prompt"]:
             save_prompt()
         report["prompt"]["metric_calls"] = adapter.metric_calls
         (output_dir / "result.json").write_text(

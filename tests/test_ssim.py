@@ -388,3 +388,30 @@ def test_decision_timeout(judge, tmp_path):
     assert not report["complete"]
     assert report["results"][0]["error"] == "routing timed out"
     assert report["routing_seconds"] < 1
+
+
+@pytest.mark.parametrize("fractional,declared", [(False, False), (True, False), (True, True)])
+def test_eval_cost_per_solve(judge, tmp_path, monkeypatch, capsys, fractional, declared):
+    from ssim.__main__ import main
+
+    url, _ = judge
+    monkeypatch.setenv("SSIM_TEST_KEY", "test")
+    path = tmp_path / "route.toml"
+    path.write_text(deployment(url))
+    reward = 0.5 if fractional else 1
+    args = ["eval"]
+    for target in ("a", "b"):
+        records = [Record("fail", "easy", 0, 3), Record("pass", "HARD_TASK", reward, 1)]
+        baseline = tmp_path / f"{target}.json"
+        baseline.write_text(json.dumps([asdict(r) for r in records]))
+        args.append(f"{target}={baseline}")
+    args.append(str(path))
+    if declared:
+        args.append("--reward-is-solve-rate")
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    for metrics in (report["routed"], *report["baselines"].values()):
+        assert metrics["total_recorded_cost_usd"] == 4
+        solves = not fractional or declared
+        assert metrics["solve_rate"] == (reward / 2 if solves else None)
+        assert metrics["cost_per_solve_usd"] == (4 / reward if solves else None)

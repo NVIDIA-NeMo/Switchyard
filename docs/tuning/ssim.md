@@ -136,6 +136,14 @@ evaluation coverage alongside accuracy. Recorded cost excludes judge calls;
 `routing_cost_usd` is currently unknown. Judge failures and fallback decisions are
 reported as errors rather than scored as successful routing choices.
 
+For pass/fail baselines, the routed and fixed-target reports include solve rate,
+total recorded spend, and USD per solve. SSIM divides spend on all scored
+attempts, including failures, by the number of solves. Zero solves gives `null`. If a row
+summarizes repeated attempts, use the solve fraction and the mean cost per
+attempt with `ssim eval --reward-is-solve-rate`. In this case, spend and solves
+represent one expected attempt per task. Each task gets equal weight.
+With general numeric rewards, the solve metrics are `null`.
+
 ## Tune a decision cutoff
 
 ```bash
@@ -148,7 +156,14 @@ uv run python -m ssim tune \
 This selects the cheapest cutoff that meets the mean reward target. To maximize
 reward under a cost limit, use
 `{"maximize":"mean_reward","constraints":{"mean_recorded_cost_usd":{"max":0.10}}}`.
-Constraints are optional; specify one objective.
+For a total budget of USD `B` over `N` tasks, set the mean cost limit to `B / N`.
+Omit the limit to maximize reward at any spend.
+
+To minimize USD per solve, use `{"minimize":"cost_per_solve_usd"}`. Add
+`"constraints":{"mean_reward":{"min":0.85}}` to require at least an 85% solve
+rate. Selecting this objective declares that rewards are pass/fail outcomes or
+solve fractions in [0, 1]. A cutoff must produce a positive number of solves.
+Equal cost per solve favors the higher solve rate.
 
 SSIM collects decision probabilities once, searches cutoff boundaries on 80% of
 tasks, and evaluates the selected cutoff on the remaining 20%. The split is
@@ -182,8 +197,8 @@ better; equal BCE retains the original prompt.
 
 Prompt tuning splits distinct task inputs roughly 64%/16%/20% into training,
 validation and held-out groups. Identical input text stays in one split. At least
-three distinct inputs are required, with a non-tied oracle task in both training
-and validation. Exact oracle ties are excluded from BCE. Related tasks with
+three distinct inputs are required. BCE also requires a non-tied oracle task in
+both training and validation. Exact oracle ties are excluded from BCE. Related tasks with
 different text still need to be separated when preparing the dataset.
 
 Prompt-only mode saves the selected prompt without changing the cutoff or
@@ -206,6 +221,12 @@ If validation targets are feasible, it evaluates the frozen prompt and cutoff on
 held-out tasks. Ties remain in reward and cost metrics. Lower BCE does not
 guarantee that a cutoff can meet the requested targets.
 
+With `cost_per_solve_usd`, GEPA receives the recorded solve rate and cost for
+both choices on each training task. It scores each proposed prompt at its best
+feasible cutoff on the training batch. Full validation selects the prompt and
+cutoff with the lowest cost per solve, including tasks where both choices tie.
+SSIM evaluates that pair once on held-out tasks.
+
 ### Timeouts and evaluation budget
 
 `--timeout` limits each routing decision to 60 seconds by default; the decision
@@ -213,8 +234,8 @@ client's TOML timeout also applies. `--reflection-timeout` defaults to 300 secon
 per attempt, with up to two retries for transient provider errors.
 
 `--max-metric-calls` counts GEPA task evaluations, including cached evaluations.
-It must cover the initial labeled validation set. Final cutoff calibration and
-held-out calls are outside this budget. Reported costs exclude both judge and
+It must cover the initial validation set used by the objective. Final cutoff
+calibration and held-out calls are outside this budget. Reported costs exclude both judge and
 reflection calls.
 
 ## Tune composite routing
@@ -239,7 +260,7 @@ this evaluation.
 
 Tuning prints a compact summary of the selected prompt or cutoff and available
 metrics. Add `--json` for the full report. Prompt workflows require a new output
-directory and write `prompt.txt` and `result.json`.
+directory for `result.json` and write `prompt.txt` when a prompt is selected.
 
 | Status | Meaning |
 | --- | --- |
