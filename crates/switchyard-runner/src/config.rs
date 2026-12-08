@@ -155,6 +155,10 @@ pub(crate) struct DeploymentConfig {
     #[serde(default)]
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
     routes: BTreeMap<String, RouteConfig>,
+    /// The source document, kept to show each route's configuration in its model description.
+    /// A second parse keeps field-level error locations in the typed parse.
+    #[serde(skip)]
+    pub(crate) source: toml::Table,
 }
 
 #[derive(Debug)]
@@ -913,12 +917,14 @@ impl DeploymentConfig {
                         .map(String::as_str),
                 );
             }
+            let config_toml = self.route_config_toml(route_name, &target_names);
             let route_targets = target_names
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_infra(config.infra.clone())
+                .with_config_toml(config_toml)
                 .with_classifier_mode(match &config.algorithm {
                     AlgorithmSpec::LlmClassifier { config, .. } => Some(config.classifier_mode()),
                     _ => None,
@@ -946,6 +952,32 @@ impl DeploymentConfig {
             .with_provider_api_keys(provider_api_keys)
             .with_model_properties_probes(model_properties_probes);
         Ok(runner)
+    }
+
+    // Returns `None` when the config was parsed without its source document.
+    fn route_config_toml(&self, route_name: &str, target_names: &BTreeSet<&str>) -> Option<String> {
+        let section = |key: &str| self.source.get(key).and_then(toml::Value::as_table);
+        let route = section("routes")?.get(route_name)?.clone();
+
+        let mut doc = toml::Table::new();
+        doc.insert(
+            "routes".to_owned(),
+            toml::Value::Table(toml::Table::from_iter([(route_name.to_owned(), route)])),
+        );
+        for key in ["targets", "decision_targets"] {
+            let Some(all) = section(key) else { continue };
+            let used: toml::Table = target_names
+                .iter()
+                .filter_map(|&name| Some((name.to_owned(), all.get(name)?.clone())))
+                .collect();
+            if !used.is_empty() {
+                doc.insert(key.to_owned(), toml::Value::Table(used));
+            }
+        }
+
+        toml::to_string_pretty(&doc)
+            .ok()
+            .map(|text| text.trim_end().to_owned())
     }
 
     // Alternatives preserve the router's existing roles and never chain.

@@ -31,6 +31,7 @@ pub struct ModelInfo<'a> {
     pub id: &'a ModelId,
     pub algorithm: &'a str,
     pub capabilities: ModelCapabilities,
+    pub config_toml: Option<&'a str>,
 }
 
 /// Fully resolved routing decision.
@@ -132,6 +133,7 @@ impl Runner {
             id,
             algorithm: route.algorithm_name(),
             capabilities: route.capabilities().clone(),
+            config_toml: route.config_toml(),
         })
     }
 

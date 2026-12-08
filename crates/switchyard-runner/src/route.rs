@@ -172,6 +172,8 @@ pub struct Route {
     classifier_mode: Option<crate::ClassifierMode>,
     /// Shared override for this route and any of its eligible lanes.
     pricing: Option<Arc<Pricing>>,
+    /// TOML excerpt for this route and the targets it uses, when loaded from TOML.
+    config_toml: Option<Arc<str>>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -232,6 +234,7 @@ impl Route {
             infra: None,
             classifier_mode: None,
             pricing: None,
+            config_toml: None,
         }
     }
 
@@ -279,6 +282,16 @@ impl Route {
     /// Returns model-list capability metadata.
     pub fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    /// Returns the TOML configuration for this route and its targets, if loaded from TOML.
+    pub fn config_toml(&self) -> Option<&str> {
+        self.config_toml.as_deref()
+    }
+
+    pub(crate) fn with_config_toml(mut self, config_toml: Option<String>) -> Self {
+        self.config_toml = config_toml.map(Arc::from);
+        self
     }
 
     /// Returns the selected classifier mode, if configured by deployment TOML.
