@@ -295,8 +295,10 @@ pub fn remap_reasoning_effort(
         return;
     }
     let pointer = match format {
-        "openai_chat" => "/reasoning_effort",
-        "openai_responses" => "/reasoning/effort",
+        "openai_chat" if body.get("reasoning_effort").is_some_and(Value::is_string) => {
+            "/reasoning_effort"
+        }
+        "openai_chat" | "openai_responses" => "/reasoning/effort",
         "anthropic_messages" => "/output_config/effort",
         "gemini_generate_content" => "/generationConfig/thinkingConfig/thinkingLevel",
         _ => return,
@@ -517,7 +519,39 @@ fn stable_suffix(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{desanitize_anthropic_tool_use_id, sanitize_anthropic_tool_use_id};
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::{
+        desanitize_anthropic_tool_use_id, remap_reasoning_effort, sanitize_anthropic_tool_use_id,
+    };
+
+    #[test]
+    fn chat_effort_map_uses_the_same_precedence_as_the_decoder() {
+        let map = BTreeMap::from([("minimal".into(), "low".into())]);
+        for (mut body, expected) in [
+            (
+                json!({"reasoning": {"effort": "minimal"}}),
+                json!({"reasoning": {"effort": "low"}}),
+            ),
+            (
+                json!({"reasoning_effort": null, "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": null, "reasoning": {"effort": "low"}}),
+            ),
+            (
+                json!({"reasoning_effort": "minimal", "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": "low", "reasoning": {"effort": "minimal"}}),
+            ),
+            (
+                json!({"reasoning_effort": "high", "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": "high", "reasoning": {"effort": "minimal"}}),
+            ),
+        ] {
+            remap_reasoning_effort(&mut body, "openai_chat", &map);
+            assert_eq!(body, expected);
+        }
+    }
 
     // Keeps ordinary provider IDs unchanged while making unsafe IDs reversible.
     #[test]
