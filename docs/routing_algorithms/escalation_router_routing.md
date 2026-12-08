@@ -171,8 +171,10 @@ prevents immediate re-escalation and avoids turn-by-turn bouncing.
 During a strong-tier review, the native Rust runner calls only the strong target.
 If that call still fails with an HTTP error after any configured retries, the
 runner returns the error. A custom host can try the weak target as a fallback.
-If the weak target answers, Switchyard skips judging that answer, clears any
-partial release streak, and retries the strong phase on the next turn.
+If the weak target answers, the host must call `Response::set_served_model` with
+the weak target before returning the response. Switchyard then skips the judge,
+clears any partial release streak, and retries the strong phase on the next turn.
+Without that metadata, Switchyard judges the answer as a strong-tier response.
 
 `confirmations` is the main cost dial. `1` latches sooner and spends more on the
 strong tier. `2` or higher requires a session identity, because the streak is
