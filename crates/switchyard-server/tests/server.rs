@@ -4789,6 +4789,138 @@ target = "shared"
     Ok(())
 }
 
+#[tokio::test]
+async fn models_endpoint_description_includes_git_sha_route_config_and_used_targets() -> TestResult
+{
+    const CONFIG: &str = r#"
+schema_version = 1
+
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:9999/v1"
+extra_headers = { x-secret-header = "do-not-expose" }
+
+[targets.fast]
+id = "model/fast"
+llm_client = "upstream"
+labels = ["tier:fast"]
+reasoning_effort = "low"
+extra_body = { temperature = 0.2 }
+
+[targets.fast_alt]
+id = "model/fast-alt"
+llm_client = "upstream"
+labels = ["tier:fast", "region:eu"]
+
+[targets.strong]
+id = "model/strong"
+llm_client = "upstream"
+labels = ["tier:strong"]
+system_prompt = "Be thorough."
+
+[targets.judge]
+id = "model/judge"
+llm_client = "upstream"
+labels = ["tier:fast", "region:eu"]
+
+[targets.other_only]
+id = "model/other"
+llm_client = "upstream"
+
+[routes.smart]
+id = "switchyard/smart"
+type = "llm_classifier"
+context_window = 128000
+tool_calling = true
+reasoning_levels = ["low", "high"]
+vision = false
+weak_target = "fast"
+strong_target = "strong"
+classifier_target = "judge"
+base_threshold = 0.5
+
+[routes.smart.eligibility]
+require_explicit_requirements = false
+target_alternatives = { fast = ["fast_alt"] }
+
+[routes.other]
+id = "switchyard/other"
+type = "passthrough"
+target = "other_only"
+"#;
+
+    let app = build_switchyard_router(load_test_config(CONFIG)?);
+    let models = send(&app, "GET", "/v1/models", None).await?;
+    assert_eq!(models.status, StatusCode::OK);
+    let body = models.json()?;
+    let data = body["data"].as_array().cloned().unwrap_or_default();
+    let entries = data
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(|id| (id, entry)))
+        .collect::<BTreeMap<_, _>>();
+
+    let smart_desc = entries["switchyard/smart"]["description"]
+        .as_str()
+        .expect("description string");
+    assert!(
+        smart_desc.starts_with(&format!(
+            "switchyard-server {}",
+            switchyard_server::SERVER_VERSION
+        )),
+        "expected version with git SHA in description: {smart_desc}"
+    );
+    assert!(smart_desc.contains(env!("SWITCHYARD_GIT_SHA")));
+    // Route fields.
+    assert!(smart_desc.contains("[routes.smart]"));
+    assert!(smart_desc.contains("id = \"switchyard/smart\""));
+    assert!(smart_desc.contains("type = \"llm_classifier\""));
+    assert!(smart_desc.contains("context_window = 128000"));
+    assert!(smart_desc.contains("tool_calling = true"));
+    assert!(smart_desc.contains("vision = false"));
+    assert!(smart_desc.contains("weak_target = \"fast\""));
+    assert!(smart_desc.contains("strong_target = \"strong\""));
+    assert!(smart_desc.contains("classifier_target = \"judge\""));
+    assert!(smart_desc.contains("base_threshold = 0.5"));
+    assert!(smart_desc.contains("target_alternatives"));
+    // Targets used by this route (answer, judge, and eligibility alternative).
+    assert!(smart_desc.contains("[targets.fast]"));
+    assert!(smart_desc.contains("reasoning_effort = \"low\""));
+    assert!(smart_desc.contains("temperature = 0.2"));
+    assert!(smart_desc.contains("[targets.fast_alt]"));
+    assert!(smart_desc.contains("id = \"model/fast-alt\""));
+    assert!(smart_desc.contains("[targets.strong]"));
+    assert!(smart_desc.contains("system_prompt = \"Be thorough.\""));
+    assert!(smart_desc.contains("[targets.judge]"));
+    assert!(smart_desc.contains("id = \"model/judge\""));
+    // Unrelated route targets and client config are excluded.
+    assert!(!smart_desc.contains("other_only"));
+    assert!(!smart_desc.contains("model/other"));
+    assert!(!smart_desc.contains("do-not-expose"));
+    assert!(!smart_desc.contains("http://127.0.0.1:9999/v1"));
+
+    let other_desc = entries["switchyard/other"]["description"]
+        .as_str()
+        .expect("description string");
+    assert!(other_desc.contains("[routes.other]"));
+    assert!(other_desc.contains("[targets.other_only]"));
+    assert!(!other_desc.contains("[targets.fast]"));
+
+    // Programmatic routes without TOML still report the server version and git SHA.
+    let (_upstream, programmatic_app) = test_app(&[(ROUTE_MODEL, &["model/a"])]).await?;
+    let prog_models = send(&programmatic_app, "GET", "/v1/models", None)
+        .await?
+        .json()?;
+    let prog_desc = prog_models["data"][0]["description"]
+        .as_str()
+        .expect("description string");
+    assert_eq!(
+        prog_desc,
+        format!("switchyard-server {}", switchyard_server::SERVER_VERSION)
+    );
+
+    Ok(())
+}
+
 // Build routes through the TOML loader to test disabled, enabled, and unset capabilities.
 fn capability_app(base_url: &str, format: &str) -> TestResult<Router> {
     Ok(build_switchyard_router(load_test_config(&format!(

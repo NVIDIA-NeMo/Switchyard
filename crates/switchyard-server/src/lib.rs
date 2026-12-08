@@ -45,7 +45,8 @@ use switchyard_llm_client::observed_translation;
 use switchyard_llm_client::{AuxiliaryOperation, RunObservation, RunObserver};
 use switchyard_protocol::{LlmClientError, Metadata, ModelId, ProviderExtensions, Request, Usage};
 use switchyard_runner::{
-    CallerAuthKind, DecisionTarget, ModelCapabilities, Route, RunOutput, Runner, RunnerError,
+    CallerAuthKind, DecisionTarget, ModelCapabilities, ModelInfo, Route, RunOutput, Runner,
+    RunnerError,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::task;
@@ -57,6 +58,14 @@ use crate::response::into_http_response;
 use crate::stats::{StatsAccumulator, StatsSnapshot, prefix_probe, tracking_enabled_from_env};
 
 pub use observability::{flush_observability, initialize_observability};
+
+/// Server version string including the git commit SHA baked in at build time.
+pub const SERVER_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (git ",
+    env!("SWITCHYARD_GIT_SHA"),
+    ")"
+);
 
 /// Default TCP listen backlog used by the Rust server.
 pub const DEFAULT_LISTEN_BACKLOG: u32 = 65_535;
@@ -1788,11 +1797,7 @@ async fn models(
         futures_util::future::join_all(probes),
     )
     .await;
-    let catalog = model_list_payload(
-        models
-            .into_iter()
-            .map(|model| (model.id.as_str(), model.capabilities)),
-    );
+    let catalog = model_list_payload(models);
     *cache = Some((Instant::now(), catalog.clone()));
     Json(catalog)
 }
@@ -1884,17 +1889,20 @@ async fn not_found() -> Response {
     )
 }
 
-fn model_list_payload<'a>(
-    entries: impl IntoIterator<Item = (&'a str, ModelCapabilities)>,
-) -> Value {
-    let mut entries = entries.into_iter().collect::<Vec<_>>();
-    entries.sort_unstable_by_key(|(model_id, _)| *model_id);
-    let model_ids = entries.iter().map(|(model, _)| *model).collect::<Vec<_>>();
+fn model_list_payload(mut entries: Vec<ModelInfo<'_>>) -> Value {
+    entries.sort_unstable_by_key(|entry| entry.id.as_str());
+    let model_ids = entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect::<Vec<_>>();
     let first_id = model_ids.first().copied();
     let last_id = model_ids.last().copied();
     json!({
         "object": "list",
-        "data": entries.iter().map(|(model, caps)| model_entry_json(model, caps)).collect::<Vec<_>>(),
+        "data": entries
+            .iter()
+            .map(|entry| model_entry_json(entry.id.as_str(), &entry.capabilities, entry.config_toml))
+            .collect::<Vec<_>>(),
         // Codex requires this key; an empty list preserves its own catalog and instructions.
         "models": [],
         "first_id": first_id,
@@ -1905,7 +1913,19 @@ fn model_list_payload<'a>(
     })
 }
 
-fn model_entry_json(model: &str, capabilities: &ModelCapabilities) -> Value {
+fn model_description(config_toml: Option<&str>) -> String {
+    let header = format!("switchyard-server {SERVER_VERSION}");
+    match config_toml {
+        Some(config) if !config.is_empty() => format!("{header}\n\n{config}"),
+        _ => header,
+    }
+}
+
+fn model_entry_json(
+    model: &str,
+    capabilities: &ModelCapabilities,
+    config_toml: Option<&str>,
+) -> Value {
     let has_vision = capabilities.vision.unwrap_or(false);
     let input_modalities: &[&'static str] = if has_vision {
         &["text", "image", "video"]
@@ -1931,6 +1951,7 @@ fn model_entry_json(model: &str, capabilities: &ModelCapabilities) -> Value {
         // Ideally this would be free-text later
         "name": model,
         "display_name": model,
+        "description": model_description(config_toml),
 
         "object": "model",
         "type": "model",

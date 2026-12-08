@@ -2,6 +2,11 @@ schema_version = 1
 
 # Clients
 
+[llm_clients.inference_hub]
+format = "openai_responses"
+base_url = "https://inference-api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+
 [llm_clients.openrouter]
 format = "openai_responses"
 base_url = "https://openrouter.ai/api/v1"
@@ -47,11 +52,16 @@ llm_client = "openrouter"
 id = "openai/gpt-6.2-astra"
 llm_client = "openrouter"
 
+[targets.opus]
+id = "azure/anthropic/claude-opus-5-5"
+llm_client = "inference_hub"
+
 [decision_targets.classifier]
 id = "openai/gpt-6-luna-decisions"
 decision_client = "decisions"
 
 # Best routes
+
 
 [routes.auto]
 id = "switchyard/auto"
@@ -71,6 +81,7 @@ target = "classifier"
 classify_trigger = "user_turn"
 fail_open = true
 
+
 [routes.auto-openai]
 id = "switchyard/auto-openai"
 type = "composite"
@@ -89,10 +100,12 @@ target = "classifier"
 classify_trigger = "user_turn"
 fail_open = true
 
+
 [routes.auto-openai-pool]
 id = "switchyard/auto-openai-pool"
 type = "composite"
 vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 
 [routes.auto-openai-pool.stage]
 capable_target = "astra"
@@ -108,6 +121,29 @@ targets = ["luna", "terra", "sol", "astra"]
 target = "classifier"
 classify_trigger = "user_turn"
 fail_open = false
+
+
+[routes.auto-three-pool]
+id = "switchyard/auto-three-pool"
+type = "composite"
+vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+
+[routes.auto-three-pool.stage]
+capable_target = "opus"
+efficient_target = "ds1017"
+# Shrink the ambiguous band between pool models to a single point
+efficient_first_threshold = 0.0
+capable_first_threshold = 0.2
+
+[routes.auto-three-pool.stage.pool]
+targets = ["ds1017", "luna", "opus"]
+
+[routes.auto-three-pool.classifier]
+target = "classifier"
+classify_trigger = "user_turn"
+fail_open = false
+
 
 # The algos
 
@@ -168,6 +204,14 @@ context_window = 1048576
 vision = true
 reasoning_levels = ["low", "high", "max"]
 
+[routes.passthrough-opus]
+id = "switchyard/passthrough-opus"
+type = "passthrough"
+target = "opus"
+context_window = 1048576
+vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+
 [routes.noop]
 id = "switchyard/noop"
 type = "noop"
@@ -175,23 +219,41 @@ vision = false
 tool_calling = false
 reasoning_levels = []
 
+
 # Stage
 
-[routes.stage]
-id = "switchyard/stage"
+# Efficient first
+[routes.stage-ef]
+id = "switchyard/stage-ef"
 type = "stage_router"
-capable_target = "kimipro"
-efficient_target = "ds1017"
+capable_target = "astra"
+efficient_target = "luna"
 picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 3
 context_window = 1048576
 vision = true
-reasoning_levels = ["none", "low", "high", "max"]
+hold_turns = 2
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 
-[routes.stage.handoff_notes]
-escalation_note = "[router-guidance] A weaker model was handling this task and showed signs of stalling, looping, or repeated errors on the preceding steps, so control was escalated to you, a stronger model. Re-examine the current state directly and do not simply repeat the previous approach."
+[routes.stage-ef.handoff_notes]
+escalation_note = "[router-guidance] Continue the repository task from the current working tree and conversation. Inspect the latest tool results and any failing checks before changing approach. Identify the root cause, make the smallest correct fix, and run focused tests with the installed tools. Preserve valid existing edits and task constraints. Do not modify the evaluator or weaken tests to obtain a pass. Leave intended source changes in the working tree for the harness to capture."
+deescalation_note = "[router-guidance] Continue from the existing edits and findings. Complete the next concrete implementation step and run focused regression checks. Preserve unrelated changes and avoid repeating completed investigation. Leave intended source changes in the working tree for patch capture."
 only_on_wrong_signal_escalation = true
+
+# Capable first
+[routes.stage-cf]
+id = "switchyard/stage-cf"
+type = "stage_router"
+capable_target = "astra"
+efficient_target = "luna"
+picker = "capable_first"
+confidence_threshold = 0.0
+recent_turn_window = 3
+hold_turns = 0
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+capable_system_prompt = "You are in the planning phase. Inspect the task and the relevant code, then form a concrete implementation plan before modifying any files. Use read-only tools as needed. Do not make an edit until the plan is complete. After completing the plan, immediately make the first edit in the same task to hand execution off. Do not finish or return a final response with only the plan."
+
 
 # Classifier
 
