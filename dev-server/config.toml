@@ -2,11 +2,6 @@ schema_version = 1
 
 # Clients
 
-[llm_clients.inference_hub]
-format = "openai_responses"
-base_url = "https://inference-api.nvidia.com/v1"
-api_key_env = "NVIDIA_API_KEY"
-
 [llm_clients.openrouter]
 format = "openai_responses"
 base_url = "https://openrouter.ai/api/v1"
@@ -53,8 +48,8 @@ id = "openai/gpt-6.2-astra"
 llm_client = "openrouter"
 
 [targets.opus]
-id = "azure/anthropic/claude-opus-5-5"
-llm_client = "inference_hub"
+id = "anthropic/claude-opus-5-5"
+llm_client = "openrouter"
 
 [decision_targets.classifier]
 id = "openai/gpt-6-luna-decisions"
