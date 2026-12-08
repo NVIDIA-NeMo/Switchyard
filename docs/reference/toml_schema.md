@@ -190,12 +190,13 @@ such clients.
 | `extra_body` | No | `{}` | Values merged into the upstream request when the request does not already set that key. |
 | `omit_body_fields` | No | `[]` | Top-level fields removed from every request body that Switchyard sends to this target. Switchyard removes them after it translates the request to the LLM client's `format`, so use that format's field names, for example `reasoning_effort` on `openai_chat` or `reasoning` on `openai_responses`. Switchyard applies `extra_body` and `reasoning_effort` after the removal, so either can set a removed field again. |
 | `reasoning_effort` | No | unset | Reasoning effort forced on every request to this target, replacing the value the caller sent (`reasoning.effort` on `openai_responses`, `reasoning_effort` on `openai_chat`, `output_config.effort` on `anthropic_messages`, which accepts `low`, `medium`, `high`, `xhigh`, or `max`). Use it to run one target at a different effort than the client asked for, for example a strong tier at `max` behind a client that sends `high`. |
+| `reasoning_effort_map` | No | `{}` | Maps exact effort strings when Switchyard forwards a request to this target. For example, `{ minimal = "low" }` changes `minimal` to `low`. Other values pass through. A missing effort remains unset unless a default supplies one. Use either a nonempty map or `reasoning_effort` on a target. |
 | `media` | No | unset | Requires the `media` Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the [media settings](../../crates/libsy-llm-client/MEDIA.md). |
 | `reasoning_format` | No | unset | On `openai_chat` targets, `"openai"` sends earlier assistant reasoning as `reasoning`; `"deepseek"` sends it as `reasoning_content`. The target uses its field's text first, then the other field, then text from `reasoning_details`. Without a setting, rebuilt plaintext keeps its source spelling (or uses `reasoning` if unknown). If a Chat assistant turn has both plaintext and a structured summary, a rebuild uses the summary and omits plaintext. Switchyard never sends both plaintext fields. |
 
 Switchyard routes on target names, so several targets may share one `id`. Each target keeps its
-own `llm_client`, `system_prompt`, `extra_body`, `omit_body_fields`, `reasoning_effort`,
-`reasoning_format`, and `media`. For example, one route can run the same model at two efforts:
+own `llm_client`, `system_prompt`, `extra_body`, `omit_body_fields`, reasoning settings, and `media`. For
+example, one route can run the same model at two efforts:
 
 ```toml
 [targets.capable]
