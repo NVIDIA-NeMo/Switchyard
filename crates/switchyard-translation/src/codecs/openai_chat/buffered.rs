@@ -1298,6 +1298,7 @@ pub(crate) fn decode_openai_usage(value: Option<&Value>) -> Usage {
         .and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens: value
             .get("prompt_tokens")
             .and_then(Value::as_u64)

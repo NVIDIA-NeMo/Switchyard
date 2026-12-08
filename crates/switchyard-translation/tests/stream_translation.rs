@@ -2833,6 +2833,44 @@ fn responses_incomplete_event_translates_to_chat_length_finish() -> TestResult {
 }
 
 #[test]
+fn responses_stream_preserves_upstream_inference_cost_and_zero_provider_cost_for_chat() -> TestResult
+{
+    let engine = TranslationEngine::default();
+    let mut state =
+        StreamTranslationState::new(WireFormat::OpenAiResponses, WireFormat::OpenAiChat);
+    let completed = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_luna", "model": "openai/gpt-6-luna", "status": "completed",
+            "usage": {
+                "input_tokens": 9, "output_tokens": 16, "total_tokens": 25,
+                "cost": 0, "is_byok": true,
+                "cost_details": {"upstream_inference_cost": 0.0000089}
+            }
+        }
+    });
+
+    let mut events = engine.translate_event(
+        &mut state,
+        WireFormat::OpenAiResponses,
+        WireFormat::OpenAiChat,
+        &completed,
+    )?;
+    events.extend(engine.finish_stream(&mut state, WireFormat::OpenAiChat)?);
+
+    let usage = events
+        .iter()
+        .find_map(|event| event.get("usage"))
+        .ok_or("missing translated chat usage chunk")?;
+    assert_eq!(usage["prompt_tokens"], 9);
+    assert_eq!(usage["completion_tokens"], 16);
+    assert_eq!(usage["total_tokens"], 25);
+    assert_eq!(usage["cost"], 0.0);
+    assert_eq!(usage["cost_details"]["upstream_inference_cost"], 0.0000089);
+    Ok(())
+}
+
+#[test]
 fn responses_incomplete_snapshots_preserve_text_once() -> TestResult {
     let engine = TranslationEngine::default();
     let source = WireFormat::OpenAiResponses;
@@ -4033,6 +4071,46 @@ fn responses_custom_tool_calls_decode_from_the_finished_item() -> TestResult {
             })
             .collect();
         assert_eq!(arguments, r#"{"input":"ls"}"#, "{shape}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_end_rules_follow_each_format() -> TestResult {
+    let engine = TranslationEngine::default();
+    for (format, terminal, other, done_is_terminal) in [
+        (
+            WireFormat::OpenAiChat,
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]}),
+            true,
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            json!({"type": "message_stop"}),
+            json!({"type": "content_block_delta"}),
+            false,
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({"type": "response.completed", "response": {}}),
+            json!({"type": "response.output_text.delta", "delta": "hi"}),
+            true,
+        ),
+    ] {
+        assert!(
+            engine.is_terminal_stream_event(format, &terminal)?,
+            "{format}"
+        );
+        assert!(
+            !engine.is_terminal_stream_event(format, &other)?,
+            "{format}"
+        );
+        assert_eq!(
+            engine.done_marker_is_terminal(format)?,
+            done_is_terminal,
+            "{format}"
+        );
     }
     Ok(())
 }

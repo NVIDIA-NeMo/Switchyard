@@ -96,7 +96,7 @@ test("cutoff equality selects efficient, then a tool failure holds capable for t
   messages.push(...tool("failed", "bash", { command: "pytest" }, "out of memory", true));
   selected = await route(request({ reason: "continuation", messages, state: selected.state }));
   assert.equal(selected.model.id, "gpt-6.1-sol");
-  assert.deepEqual(selected.state["composite.profile_0.capable_hold_turns"], { count: 2 });
+  assert.deepEqual(selected.state["composite.profile_0.hold_turns"], { count: 2 });
   for (let i = 0; i < 3; i++) messages.push(...tool(`write-${i}`, "write", { path: `file-${i}` }, "wrote file"));
   let state = selected.state;
   for (const expected of ["gpt-6.1-sol", "gpt-6.1-sol", "gpt-6-luna"]) {

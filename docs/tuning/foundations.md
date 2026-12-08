@@ -12,7 +12,7 @@ with concrete data.
 
 Most routes begin as `type = "auto"`. Auto is a stage-router preset:
 `efficient_first`, `confidence_threshold = 0.5`, `recent_turn_window = 3`,
-`capable_hold_turns = 2`, and no classifier. It accepts no tuning keys. To
+`hold_turns = 2`, and no classifier. It accepts no tuning keys. To
 change a setting, rewrite the route as the equivalent `stage_router` route from
 the [TOML schema](../reference/toml_schema.md#auto). Record the starting values;
 they are the current-routing baseline in step 2. The overview's
@@ -41,7 +41,7 @@ curl -s localhost:4000/v1/stats | jq '.algorithm_stats.stage_router.routing_deci
   If they differ, the decision counts show which decision sent every request to
   that tier.
 - **Requests carry no session ID.** Holds and escalation state live in the
-  session. Send `x-switchyard-session-id` before tuning `capable_hold_turns` on
+  session. Send `x-switchyard-session-id` before tuning `hold_turns` on
   a stage-router route or `confirmations` on an escalation route.
 
 [Decision sources](../routing_algorithms/stage_router_routing.md#decision-sources)

@@ -23,7 +23,7 @@ use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -188,6 +188,7 @@ struct DecisionLlmClientResponse {
 #[derive(Clone)]
 pub(crate) struct ActiveDeployment {
     runner: Arc<Runner>,
+    pricing: Option<Arc<switchyard_costs::Pricing>>,
     redactor: Arc<redaction::Redactor>,
     model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
@@ -197,6 +198,7 @@ impl ActiveDeployment {
         Self {
             redactor: Arc::new(redaction::Redactor::new(runner.provider_api_keys())),
             runner: Arc::new(runner),
+            pricing: None,
             model_catalog: Arc::default(),
         }
     }
@@ -306,26 +308,30 @@ impl ServerState {
 
     /// Enables durable per-request routing records at `path`.
     pub fn with_routing_log(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
-        self.routing_log = Some(SharedRoutingLog::new(path.into())?);
+        let log = SharedRoutingLog::new(path.into())?;
+        if let Some(pricing) = &self.deployment.read().pricing {
+            log.writer.lock().pricing = (**pricing).clone();
+        }
+        self.routing_log = Some(log);
         Ok(self)
     }
 
-    /// This method loads rates in USD per million tokens for saved routing records.
+    /// Loads rates in USD per million tokens for routing and saved call records.
     pub fn with_pricing_file(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
         let path = path.into();
-        self.load_pricing(&path)?;
+        let pricing = switchyard_costs::Pricing::load(&path).map_err(ServerError::new)?;
+        self.set_pricing(&mut self.deployment.write(), pricing);
         self.pricing_path = Some(path);
         Ok(self)
     }
 
-    fn load_pricing(&self, path: &Path) -> ServerResult<()> {
-        let prices = switchyard_costs::Pricing::load(path).map_err(ServerError::new)?;
-        let log = self
-            .routing_log
-            .as_ref()
-            .ok_or_else(|| ServerError::new("pricing requires a routing log"))?;
-        log.writer.lock().pricing = prices;
-        Ok(())
+    fn set_pricing(&self, deployment: &mut ActiveDeployment, pricing: switchyard_costs::Pricing) {
+        if let Some(log) = &self.routing_log {
+            log.writer.lock().pricing = pricing.clone();
+        }
+        let pricing = Arc::new(pricing);
+        Arc::make_mut(&mut deployment.runner).set_pricing(Arc::clone(&pricing));
+        deployment.pricing = Some(pricing);
     }
 
     /// Reloads the config and pricing files. New requests use the new configuration.
@@ -333,13 +339,20 @@ impl ServerState {
     /// A state built without a config file keeps its runner.
     pub fn reload(&self) -> ServerResult<()> {
         let runner = self.config_path.as_deref().map(Runner::load).transpose()?;
-        if let Some(path) = &self.pricing_path {
-            self.load_pricing(path)?;
-        }
+        let pricing = self
+            .pricing_path
+            .as_deref()
+            .map(switchyard_costs::Pricing::load)
+            .transpose()
+            .map_err(ServerError::new)?;
+        let mut deployment = self.deployment.write();
         if let Some(runner) = runner {
             self.stats
                 .add_algorithms(runner.models().map(|model| model.algorithm));
-            *self.deployment.write() = ActiveDeployment::new(runner);
+            *deployment = ActiveDeployment::new(runner);
+        }
+        if let Some(pricing) = pricing {
+            self.set_pricing(&mut deployment, pricing);
         }
         Ok(())
     }

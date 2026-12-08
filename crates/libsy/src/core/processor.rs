@@ -3,6 +3,7 @@
 
 use crate::Result;
 use crate::core::algorithm::Driver;
+use crate::core::classifier::Score;
 use crate::core::state::State;
 use async_trait::async_trait;
 use switchyard_protocol::{AggLlmResponse, Category, ModelId, Request};
@@ -20,7 +21,7 @@ pub enum Event<'a> {
         /// Offered so a processor can consult a model before the cascade runs.
         driver: &'a Driver,
     },
-    /// A routing decision paired with the request that produced it.
+    /// The final routing decision, after processors have revised the classifier's pick.
     ///
     /// The request is rewritable: a processor may add instructions or notes here that
     /// are bound to the routing outcome (e.g. a model-specific system prompt).
@@ -29,8 +30,7 @@ pub enum Event<'a> {
         request: &'a mut Request,
         /// The model selected for `request`.
         selected_model_id: &'a ModelId,
-        /// The category `selected_model_id` was drawn from, when the deciding
-        /// classifier picked one. `None` for a decision made without a category.
+        /// The selected model's fallback category, if the pick names one.
         category: Option<Category>,
         /// Offered so a processor can inspect the runtime model categories.
         driver: &'a Driver,
@@ -45,6 +45,16 @@ pub trait Processor: Send + Sync {
     /// Process an event, accumulating facts into `state`. Request-bearing events
     /// ([`Event::Request`], [`Event::Decision`]) may also be rewritten in place.
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()>;
+
+    /// May change the target and fallback category before any processor sees
+    /// [`Event::Decision`]. Only unserved, unlocked picks reach this hook.
+    fn revise_pick(&self, _state: &State, _request: &Request, _driver: &Driver, _pick: &mut Score) {
+    }
+
+    /// Whether the processor needs the session's completed calls in [`State::session`].
+    fn tracks_calls(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

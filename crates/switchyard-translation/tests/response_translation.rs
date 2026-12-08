@@ -1841,3 +1841,36 @@ fn responses_custom_tool_call_output_round_trips_with_request_extensions() -> Te
     assert_eq!(call["function"]["arguments"], "{\"input\":\"ls -la\"}");
     Ok(())
 }
+
+#[test]
+fn buffered_responses_to_chat_preserves_upstream_inference_cost_and_provider_cost() -> TestResult {
+    let engine = TranslationEngine::default();
+    let body = json!({
+        "id": "resp_luna", "object": "response", "model": "openai/gpt-6-luna", "status": "completed",
+        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello"}]}],
+        "usage": {
+            "input_tokens": 9, "output_tokens": 16, "total_tokens": 25,
+            "cost": 0, "is_byok": true,
+            "cost_details": {"upstream_inference_cost": 0.0000089}
+        }
+    });
+
+    let output = engine
+        .translate_response(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+
+    assert_eq!(output["usage"]["prompt_tokens"], 9);
+    assert_eq!(output["usage"]["completion_tokens"], 16);
+    assert_eq!(output["usage"]["total_tokens"], 25);
+    assert_eq!(output["usage"]["cost"], 0.0);
+    assert_eq!(
+        output["usage"]["cost_details"]["upstream_inference_cost"],
+        0.0000089
+    );
+    Ok(())
+}
