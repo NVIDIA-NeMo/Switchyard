@@ -410,6 +410,9 @@ fn client_error(py: Python<'_>, error: LlmClientError) -> PyErr {
             "UpstreamHttp",
             json!({"status": status.as_u16(), "body": body}),
         ),
+        LlmClientError::UpstreamHttpTruncated { status, .. } => {
+            ("UpstreamHttpTruncated", json!({"status": status.as_u16()}))
+        }
         LlmClientError::InvalidResponse { source } => {
             ("InvalidResponse", json!({"message": source.to_string()}))
         }

@@ -35,7 +35,7 @@ mod responses_reasoning;
 pub mod run;
 mod system_one;
 
-pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
+pub use backend::{Backend, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
 pub use media_config::{MediaConfig, VideoMode};

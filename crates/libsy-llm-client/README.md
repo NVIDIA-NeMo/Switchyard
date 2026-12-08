@@ -302,6 +302,11 @@ fn build_multi_format_client(
   retry delays, and every stream read. Expiry returns `LlmClientError::Timeout`,
   either from the call or from the returned stream, which then ends. `None` leaves
   the wait unbounded.
+- `HttpBackendConfig::max_response_bytes` bounds a buffered success body or one
+  SSE event. It does not limit the whole stream. Non-success response text is
+  retained up to a fixed 64 KiB cap, with a truncation marker when bytes are discarded.
+  Truncated errors do not trigger fallback on routes that disallow policy fallback,
+  because their policy classification is incomplete.
 
 `run` and `decide` collect streams used during routing, including answers that an
 algorithm must inspect, before returning them to the algorithm. They retain the
@@ -334,6 +339,8 @@ after a stream has started does not count another attempt.
 | `Transport { source }` | connection failure, including a connect timeout, or another transport failure |
 | `ContextWindowExceeded { model, message }` | upstream 400 detected as a context overflow (checked before `UpstreamHttp`, so callers can evict-and-retry) |
 | `UpstreamHttp { status, body, headers }` | any other non-2xx upstream response |
+| `UpstreamHttpTruncated { status, body, headers }` | non-2xx response with a truncated diagnostic body; fallback classification is incomplete |
+| `UpstreamResponseTooLarge { limit }` | a buffered success body or one SSE event exceeded its configured limit |
 | `InvalidResponse { source }` | the upstream response could not be decoded |
 
 [`switchyard_protocol::Request`]: ../protocol

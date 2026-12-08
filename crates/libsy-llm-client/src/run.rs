@@ -456,7 +456,8 @@ async fn call_first_available<'a>(
             Err(error)
                 if clients.rate_limit_fallback_disabled.contains(target)
                     && matches!(&error, LibsyError::ClientCall {
-                        source: LlmClientError::UpstreamHttp { status, .. }, ..
+                        source: LlmClientError::UpstreamHttp { status, .. }
+                            | LlmClientError::UpstreamHttpTruncated { status, .. }, ..
                     } if *status == StatusCode::TOO_MANY_REQUESTS) =>
             {
                 return Err(error);
@@ -677,6 +678,14 @@ fn fallback_reason(
                 || status.is_server_error())
             .then_some(RoutingFallbackReason::Unavailable)
         }
+        // A truncated body may hide a policy denial. Only route around it when
+        // this route permits policy fallback.
+        LlmClientError::UpstreamHttpTruncated { status, .. } => (allow_policy_fallback
+            && (matches!(
+                *status,
+                StatusCode::FORBIDDEN | StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            ) || status.is_server_error()))
+        .then_some(RoutingFallbackReason::Unavailable),
         _ => None,
     }
 }
@@ -2219,6 +2228,7 @@ mod tests {
                         max_retries: 0,
                         failure_cooldown: std::time::Duration::ZERO,
                         timeout: None,
+                        max_response_bytes: crate::DEFAULT_MAX_RESPONSE_BYTES,
                     };
                     let backend = if responses {
                         Backend::OpenAiResponses(config)
@@ -2366,6 +2376,7 @@ mod tests {
                     max_retries: 0,
                     failure_cooldown: std::time::Duration::ZERO,
                     timeout: None,
+                    max_response_bytes: crate::DEFAULT_MAX_RESPONSE_BYTES,
                 }),
                 None,
             )])
@@ -2813,6 +2824,7 @@ mod tests {
             max_retries: 0,
             failure_cooldown: std::time::Duration::ZERO,
             timeout: None,
+            max_response_bytes: crate::DEFAULT_MAX_RESPONSE_BYTES,
         });
         let client = Arc::new(
             TranslatingLlmClient::new(&[
@@ -3044,6 +3056,18 @@ mod tests {
                 None
             );
         }
+        for status in [StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR] {
+            let truncated = error(LlmClientError::UpstreamHttpTruncated {
+                status,
+                body: "incomplete provider error".to_string(),
+                headers: Box::default(),
+            });
+            assert_eq!(fallback_reason(&truncated, false), None);
+            assert_eq!(
+                fallback_reason(&truncated, true),
+                Some(RoutingFallbackReason::Unavailable)
+            );
+        }
     }
 
     #[tokio::test]
@@ -3163,6 +3187,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_policy_error_does_not_reach_the_fallback_candidate() -> Result<()> {
+        for padding in [0, 70_000] {
+            let server = MockServer::start().await;
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let observed_calls = Arc::clone(&calls);
+            let policy_error = format!(
+                "{{\"error\":{{\"padding\":\"{}\",\"code\":\"content_policy_violation\"}}}}",
+                "a".repeat(padding)
+            );
+            Mock::given(method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let body: Value = serde_json::from_slice(&request.body).expect("request JSON");
+                    let model = body["model"].as_str().unwrap_or_default();
+                    observed_calls.lock().push(model.to_string());
+                    if model == "weak" {
+                        ResponseTemplate::new(500).set_body_string(policy_error.clone())
+                    } else {
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "id": "response", "model": "strong",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                        }))
+                    }
+                })
+                .mount(&server)
+                .await;
+            let backend = Backend::OpenAiChat(HttpBackendConfig {
+                base_url: format!("{}/v1", server.uri()),
+                api_key: None,
+                forward_auth: false,
+                extra_headers: BTreeMap::new(),
+                extra_body: BTreeMap::new(),
+                omit_body_fields: BTreeSet::new(),
+                reasoning_effort: None,
+                max_retries: 0,
+                failure_cooldown: std::time::Duration::ZERO,
+                timeout: None,
+                max_response_bytes: crate::DEFAULT_MAX_RESPONSE_BYTES,
+            });
+            let client = Arc::new(
+                TranslatingLlmClient::new(&[
+                    ModelConfig::new("weak", backend.clone(), None),
+                    ModelConfig::new("strong", backend, None),
+                ])
+                .map_err(|error| LibsyError::external("building test client", error))?,
+            );
+            let result = run(
+                Arc::new(RewritingAlgorithm {}),
+                ClientRouter::single(client),
+                request(),
+                to_category_map(&["weak", "strong"]),
+                None,
+            )
+            .await;
+            if padding == 0 {
+                assert!(matches!(
+                    result,
+                    Err(LibsyError::ClientCall {
+                        source: LlmClientError::UpstreamHttp {
+                            status: StatusCode::INTERNAL_SERVER_ERROR,
+                            ..
+                        },
+                        ..
+                    })
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(LibsyError::ClientCall {
+                        source: LlmClientError::UpstreamHttpTruncated {
+                            status: StatusCode::INTERNAL_SERVER_ERROR,
+                            ..
+                        },
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(&*calls.lock(), &["weak"]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn retry_exhaustion_falls_back_and_optional_cooldown_skips_failed_backend() -> Result<()>
     {
         let server = MockServer::start().await;
@@ -3207,6 +3313,7 @@ mod tests {
                     max_retries: 2,
                     failure_cooldown: cooldown,
                     timeout: None,
+                    max_response_bytes: crate::DEFAULT_MAX_RESPONSE_BYTES,
                 })
             };
             TranslatingLlmClient::new(&[
@@ -3280,6 +3387,7 @@ mod tests {
                 max_retries: 0,
                 failure_cooldown: std::time::Duration::ZERO,
                 timeout: None,
+                max_response_bytes: crate::DEFAULT_MAX_RESPONSE_BYTES,
             })
         };
         let client = Arc::new(
@@ -3380,6 +3488,7 @@ mod tests {
                 max_retries: 0,
                 failure_cooldown: std::time::Duration::ZERO,
                 timeout: None,
+                max_response_bytes: crate::DEFAULT_MAX_RESPONSE_BYTES,
             })
         };
         let client = Arc::new(
