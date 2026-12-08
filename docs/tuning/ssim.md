@@ -217,6 +217,24 @@ It must cover the initial labeled validation set. Final cutoff calibration and
 held-out calls are outside this budget. Reported costs exclude both judge and
 reflection calls.
 
+## Tune composite routing
+
+Tune the capable-first and efficient-first profiles using the
+[stage tuning guide](../routing_algorithms/stage_router_routing.md#tuning-confidence_threshold)
+and [per-profile settings](../routing_algorithms/composite_routing.md#independent-stage-profiles).
+SSIM can then tune the decision prompt that chooses between them.
+
+Use the [prompt-optimization workflow](#optimize-a-decision-prompt) above, with these changes:
+
+- Prepare paired baselines from **complete runs of each profile**, including their prompts and later model handoffs. Record final reward and total cost.
+- Use a standalone decision-model classifier with the composite classifier's decision settings. Map the `efficient` baseline to efficient-first and `capable` to capable-first.
+- Describe the choice between profiles in the decision instructions. Keep both profiles fixed while tuning.
+- Copy the selected instructions back to the composite route's `classifier.decision` table. If you also tune the cutoff, copy that value.
+
+SSIM scores the opening profile choice using recorded outcomes. Changes to either
+profile require new baseline runs; profile changes on later user turns are outside
+this evaluation.
+
 ## Interpret and apply tuning results
 
 Tuning prints a compact summary of the selected prompt or cutoff and available
