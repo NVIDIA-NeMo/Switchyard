@@ -518,7 +518,8 @@ impl TranslationEngine {
             .stream_registry
             .codec(source_format.clone())
             .map_err(|error| LlmClientError::ResponseTranslation(error.to_string()))?;
-        let mut frames = if source_format.as_str() == WireFormat::AmazonConverse.as_str() {
+        let is_converse = source_format.as_str() == WireFormat::AmazonConverse.as_str();
+        let mut frames = if is_converse {
             converse::stream::decode_frames(bytes)
                 .map(|result| {
                     result
@@ -547,7 +548,7 @@ impl TranslationEngine {
                     chunk, LlmResponseChunk::DecodeError { .. } | LlmResponseChunk::StreamError { .. }
                 ));
                 yield LlmResponseStreamEvent::preserved(source_format.clone(), value, normalized);
-                if saw_terminal && codec.stops_at_terminal_event() {
+                if (saw_error && is_converse) || (saw_terminal && codec.stops_at_terminal_event()) {
                     break;
                 }
             }

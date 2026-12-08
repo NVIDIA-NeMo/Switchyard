@@ -224,7 +224,16 @@ fn converse_distinguishes_upstream_exceptions_from_invalid_frames() {
                 "error",
             ),
         ] {
-            let events: Vec<_> = decode(frame(&headers, body)).try_collect().await.unwrap();
+            let chunks =
+                stream::iter([Ok(frame(&headers, body))]).chain(stream::poll_fn(move |_| {
+                    panic!("polled the body after {kind}")
+                }));
+            let events: Vec<_> = engine
+                .decode_stream(CONVERSE, chunks)
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
             assert!(
                 matches!(events[0].normalized(), [LlmResponseChunk::StreamError {message}] if message.contains("slow down"))
             );
