@@ -856,6 +856,7 @@ fn random_state_with_retries(
                     base_url: base_url.to_string(),
                     extra_body: BTreeMap::new(),
                     reasoning_effort: None,
+                    reasoning_effort_map: BTreeMap::new(),
                 })
                 .collect();
             Ok((
@@ -2492,6 +2493,7 @@ llm_client = "model_provider"
 id = "model/weak"
 llm_client = "model_provider"
 extra_body = {{ service_tier = "priority" }}
+reasoning_effort_map = {{ minimal = "low" }}
 system_prompt = "economy answer prompt"
 
 [routes.classify]
@@ -2547,6 +2549,7 @@ escalation = {{ confirmations = 1 }}
                     "base_url": model_upstream.base_url,
                 },
                 "extra_body": {"service_tier": "priority"},
+                "reasoning_effort_map": {"minimal": "low"},
             },
             "fallbacks": [{
                 "target": "quality",
@@ -2584,6 +2587,7 @@ escalation = {{ confirmations = 1 }}
             "input_format": "openai_chat",
             "request": {
                 "model": "switchyard/escalation",
+                "reasoning_effort": "minimal",
                 "messages": [{"role": "user", "content": "bounded task"}]
             }
         })),
@@ -2601,6 +2605,10 @@ escalation = {{ confirmations = 1 }}
     );
     assert_eq!(model_upstream.models().await, ["model/weak"]);
     assert_eq!(judge_upstream.models().await, ["model/classifier"]);
+    assert_eq!(
+        model_upstream.calls.lock().await[0]["reasoning_effort"],
+        "low"
+    );
     assert!(has_system_prompt(
         &model_upstream.calls.lock().await[0],
         "economy answer prompt"
