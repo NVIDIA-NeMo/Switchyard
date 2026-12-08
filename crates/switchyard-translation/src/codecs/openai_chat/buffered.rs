@@ -228,6 +228,12 @@ impl FormatCodec for OpenAiChatCodec {
             (request.tools.as_slice(), request.tool_choice.as_ref()),
             |(tools, choice)| (tools.as_slice(), Some(choice)),
         );
+        let (tools, tool_choice) = crate::codecs::common::without_anthropic_server_tools(
+            tools,
+            tool_choice,
+            &mut diagnostics,
+            policy,
+        )?;
         let mut body = Map::new();
         if let Some(model) = &request.model {
             body.insert("model".to_string(), Value::String(model.clone()));
@@ -250,7 +256,7 @@ impl FormatCodec for OpenAiChatCodec {
         body.insert("messages".to_string(), Value::Array(messages));
 
         if !tools.is_empty() {
-            body.insert("tools".to_string(), encode_openai_tools(tools)?);
+            body.insert("tools".to_string(), encode_openai_tools(&tools)?);
             if let Some(choice) = tool_choice {
                 body.insert("tool_choice".to_string(), encode_openai_tool_choice(choice));
             }

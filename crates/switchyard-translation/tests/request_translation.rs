@@ -195,28 +195,133 @@ fn anthropic_server_tools_survive_request_reconstruction() -> TestResult {
     Ok(())
 }
 
+/// A server tool is dropped from a translated request, with a lossy diagnostic,
+/// instead of failing the whole request. A strict policy still rejects it.
 #[test]
-fn anthropic_server_tools_are_rejected_for_other_formats() -> TestResult {
+fn anthropic_server_tools_are_dropped_or_rejected_for_other_formats() -> TestResult {
     let engine = TranslationEngine::default();
     let body = json!({
         "model": "route", "max_tokens": 400,
         "messages": [{"role": "user", "content": "Search the web."}],
-        "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]
+        "tools": [
+            {"type": "web_search_20250305", "name": "web_search", "max_uses": 1},
+            {"name": "edit", "input_schema": {"type": "object"}}
+        ]
     });
-    for lossy_conversion_policy in [
-        LossyConversionPolicy::AllowWithDiagnostics,
-        LossyConversionPolicy::Reject,
-    ] {
+    for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
         let policy = TranslationPolicy {
-            lossy_conversion_policy,
+            lossy_conversion_policy: LossyConversionPolicy::Reject,
             ..normalized_policy()
         };
-        for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
-            assert!(matches!(
-                engine.translate_request(WireFormat::AnthropicMessages, target, &body, &policy),
-                Err(TranslationError::LossyConversion(_))
-            ));
-        }
+        assert!(matches!(
+            engine.translate_request(WireFormat::AnthropicMessages, target, &body, &policy),
+            Err(TranslationError::LossyConversion(_))
+        ));
+
+        let policy = TranslationPolicy {
+            lossy_conversion_policy: LossyConversionPolicy::AllowWithDiagnostics,
+            ..normalized_policy()
+        };
+        let output =
+            engine.translate_request(WireFormat::AnthropicMessages, target, &body, &policy)?;
+        let tools = output.body["tools"].as_array().ok_or("expected tools")?;
+        assert_eq!(tools.len(), 1, "only the client-run tool is offered");
+        assert!(!output.body.to_string().contains("web_search"));
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("web_search_20250305"))
+        );
+    }
+    Ok(())
+}
+
+/// A `tool_choice` that forces a server tool is dropped with the tool, so a
+/// translated request never forces a function it does not declare. Same-format
+/// replay forwards the tools and the choice unchanged.
+#[test]
+fn a_forced_anthropic_server_tool_is_not_forced_in_other_formats() -> TestResult {
+    let engine = TranslationEngine::default();
+    // The production default keeps the source body for same-format replay.
+    let policy = TranslationPolicy::default();
+    let body = json!({
+        "model": "route", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"name": "Bash", "input_schema": {"type": "object"}},
+            {"type": "advisor_20260301", "name": "advisor", "model": "advisor-model"}
+        ],
+        "tool_choice": {"type": "tool", "name": "advisor"}
+    });
+    let request = engine
+        .decode_request(WireFormat::AnthropicMessages, &body, &policy)?
+        .request;
+
+    let chat = engine
+        .encode_request(WireFormat::OpenAiChat, &request, &policy)?
+        .body;
+    let names = chat["tools"]
+        .as_array()
+        .ok_or("expected chat tools")?
+        .iter()
+        .map(|tool| tool["function"]["name"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names, [json!("Bash")]);
+    assert!(chat.get("tool_choice").is_none());
+
+    let responses = engine
+        .encode_request(WireFormat::OpenAiResponses, &request, &policy)?
+        .body;
+    assert_eq!(responses["tools"].as_array().map(Vec::len), Some(1));
+    assert!(responses.get("tool_choice").is_none());
+
+    let replayed = engine
+        .encode_request(WireFormat::AnthropicMessages, &request, &policy)?
+        .body;
+    assert_eq!(replayed["tools"], body["tools"]);
+    assert_eq!(replayed["tool_choice"], body["tool_choice"]);
+    Ok(())
+}
+
+/// A required tool choice is dropped when every tool was a server tool, and
+/// kept when a client-run tool remains.
+#[test]
+fn a_required_choice_is_dropped_when_only_server_tools_were_offered() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let server_tool = json!({"type": "web_search_20250305", "name": "web_search"});
+    let client_tool = json!({"name": "edit", "input_schema": {"type": "object"}});
+    let body = |tools: Value| {
+        json!({
+            "model": "route", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+            "tool_choice": {"type": "any"}
+        })
+    };
+    for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+        let only_server = engine
+            .translate_request(
+                WireFormat::AnthropicMessages,
+                target,
+                &body(json!([server_tool])),
+                &policy,
+            )?
+            .body;
+        assert!(only_server.get("tools").is_none(), "{target:?}");
+        assert!(only_server.get("tool_choice").is_none(), "{target:?}");
+
+        let mixed = engine
+            .translate_request(
+                WireFormat::AnthropicMessages,
+                target,
+                &body(json!([server_tool, client_tool])),
+                &policy,
+            )?
+            .body;
+        assert_eq!(mixed["tools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(mixed["tool_choice"], "required", "{target:?}");
     }
     Ok(())
 }
