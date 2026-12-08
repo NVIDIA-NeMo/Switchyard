@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -19,6 +20,15 @@ RUNNER = ROOT / "benchmark/nemo_gym/run.sh"
 def _write_executable(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
     path.chmod(0o755)
+
+
+def _free_port() -> int:
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port != 11000:
+            return port
 
 
 @pytest.fixture
@@ -147,6 +157,7 @@ printf '%040d-dirty\\n' 2
                 gym_dir / "benchmarks/mmlu-redux/data/mmlu-redux_benchmark.jsonl"
             ),
             "FAKE_COMPARE_PATH": str(ROOT / "benchmark/nemo_gym/compare.py"),
+            "LITELLM_PORT": str(_free_port()),
             "REAL_PYTHON": sys.executable,
         }
     )

@@ -374,3 +374,55 @@ func TestWasmTranslatorIsReplacedAfterFailure(t *testing.T) {
 		t.Fatalf("translator was not replaced: %v", err)
 	}
 }
+
+// A stream fails cleanly after a trap replaces its guest, and Close leaves the new guest alone.
+func TestWasmStreamIsLostAfterGuestFailure(t *testing.T) {
+	request := []byte(`{"format":"openai_chat","body":{"messages":[]}}`)
+	stream, err := NewStreamTranslator("openai_chat", "anthropic_messages", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	translator := defaultWasmTranslator.value
+	translator.mu.Lock()
+	err = translator.guest.module.Close(context.Background())
+	translator.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Translate(json.RawMessage(`{"choices":[]}`)); err == nil {
+		t.Fatal("translation on a closed instance succeeded")
+	}
+	if _, err := wasmTranslate("sy_decode_request", request); err != nil {
+		t.Fatalf("translator was not replaced: %v", err)
+	}
+	if _, err := stream.Translate(json.RawMessage(`{"choices":[]}`)); !errors.Is(err, errStreamLost) {
+		t.Fatalf("err=%v, want errStreamLost", err)
+	}
+	stream.Close()
+	if _, err := wasmTranslate("sy_decode_request", request); err != nil {
+		t.Fatalf("Close disturbed the new guest: %v", err)
+	}
+}
+
+// A call that needs JSON input fails in Go without it, before reaching the guest, so the
+// guest and its streams keep working.
+func TestWasmCallWithoutRequiredInput(t *testing.T) {
+	stream, err := NewStreamTranslator("openai_chat", "anthropic_messages", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	handle := stream.state.handle.(*wasmStream)
+	_, err = handle.call(func(guest *guestModule) ([]byte, error) {
+		return guest.callJSON(context.Background(), "sy_stream_translate", nil, uint64(handle.ptr))
+	})
+	if !errors.Is(err, errWasmInputMissing) {
+		t.Fatalf("err=%v, want errWasmInputMissing", err)
+	}
+	if _, err := stream.Translate(json.RawMessage(`{"id":"1","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`)); err != nil {
+		t.Fatalf("translate after the rejected call: %v", err)
+	}
+	if _, err := stream.Finish(); err != nil {
+		t.Fatalf("finish after the rejected call: %v", err)
+	}
+}

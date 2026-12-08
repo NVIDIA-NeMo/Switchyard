@@ -26,12 +26,12 @@ The miner fetches merged PRs from the GitHub API and scores by structural heuris
 
 ```bash
 # Run with a profile (pauses after evaluate for review)
-craft-taskgen run \
+craft-taskgen \
     --profile profiles/craft-tools-v4.toml \
     --candidates candidates/*.json
 
 # Run fully unattended (skip checkpoint after evaluate)
-craft-taskgen run \
+craft-taskgen \
     --profile profiles/craft-tools-v4.toml \
     --candidates candidates/*.json --no-checkpoint
 

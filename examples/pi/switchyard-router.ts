@@ -21,10 +21,10 @@ const POLICY = {
     cutoff: 0.6,
   },
   stage: {
-    efficient_first: { threshold: 0.4, recent_window: 3, capable_hold_turns: 2, efficient_hold_turns: 0 },
+    efficient_first: { threshold: 0.4, recent_window: 3, hold_turns: 2 },
     // After the first switch to efficient, stay there until the next user turn.
     capable_first: {
-      threshold: 0.0, recent_window: 3, capable_hold_turns: 0, efficient_hold_turns: -1,
+      threshold: 0.0, recent_window: 3, hold_turns: 0, efficient_sticky: true,
       capable_system_prompt: PLANNING_PROMPT,
     },
   },

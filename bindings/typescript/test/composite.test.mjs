@@ -88,9 +88,10 @@ test("serialized state preserves capable holds until they expire", async () => {
 });
 
 test("capable-first pins efficient by default and accepts an explicit opt-out", async () => {
-  for (const turns of [undefined, 0]) {
+  for (const sticky of [undefined, false]) {
     const config = structuredClone(options);
-    config.stage.capable_first.efficient_hold_turns = turns;
+    config.stage.capable_first.hold_turns = 0;
+    config.stage.capable_first.efficient_sticky = sticky;
     const router = CompositeRouter.create(config);
     const initial = await router.route(messages, { decide: async () => response(0.61) });
     assert.equal(initial.model, options.targets.capable);
@@ -105,7 +106,7 @@ test("capable-first pins efficient by default and accepts an explicit opt-out", 
     for (let i = 0; i < 3; i++) {
       assert.ok(state);
       selected = await router.route(failed, { state: JSON.parse(JSON.stringify(state)), decide: unexpectedDecision });
-      assert.equal(selected.model, turns === 0 ? options.targets.capable : options.targets.efficient);
+      assert.equal(selected.model, sticky === false ? options.targets.capable : options.targets.efficient);
       state = selected.state ?? state;
     }
   }
@@ -144,7 +145,8 @@ test("validation and decision failure policy", async () => {
     (config) => { config.classifier.cutoff = 1.5; },
     (config) => { config.stage.efficient_first.picker = "capable_first"; },
     (config) => { config.classifier.classify_trigger = "every_request"; },
-    (config) => { config.stage.capable_first.efficient_hold_turns = -2; },
+    (config) => { config.stage.capable_first.hold_turns = -1; },
+    (config) => { config.stage.capable_first.capable_hold_turns = 2; },
   ]) {
     const config = structuredClone(options);
     change(config);
