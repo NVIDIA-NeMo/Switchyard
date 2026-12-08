@@ -252,30 +252,52 @@ check runs after Stage picks a model and before the route binds the pick. It
 reads the session's routing history, which records the target that served every
 completed call with the call's agent ID and turn ID.
 The agent's latest call names the current target. The check estimates the cost
-of the next call on that target and on the proposed destination.
+of the next call on that target and on the proposed destination. It also prices
+the current target's predicted tokens at the destination's rates.
 
 ```text
-extra_cost = estimated_cost(destination) − estimated_cost(current)
-overhead = extra_cost / estimated_cost(destination)
+same_usage_cost = cost(current target's predicted tokens, destination's rates)
+cache_penalty = estimated_cost(destination) / same_usage_cost
 ```
+
+The penalty is 1 when the destination is predicted to use the same tokens as
+the current target. It rises when the destination counts more tokens for the
+same prompt, reads less of the prompt from its cache, writes more to its cache,
+or writes a longer reply. Both costs use the destination's rates, so a price
+difference between the two models does not change the penalty.
 
 | Pick | Destination | Result |
 |---|---|---|
 | A hard recovery override or a hold | None | The pick stands. |
-| Moves the agent to another model | The pick | The agent stays when the overhead exceeds `max_switch_cost_overhead`. The check reports `cache_stay`. |
+| Moves the agent to another model | The pick | The agent stays when the move costs more than staying and the penalty exceeds `max_cache_penalty`. The check reports `cache_stay`. |
 | Keeps the agent on its current target | None | The pick stands. |
 
-The limit ranges from 0 to 1 and defaults to 0.10. At the limit, Stage follows
-its pick. If staying costs 9¢ and switching costs 10¢, overhead is 10% and
-the switch goes through at the default limit. A cheaper or free destination
-always passes the cost check.
+The limit is a finite number, 1 or greater, and defaults to 1. At the limit,
+Stage follows its pick. A destination that costs no more than staying always
+passes the cost check.
+
+For example, suppose the destination's own estimate is 10¢, which is more than
+a stay costs, and the current target's predicted tokens cost 8¢ at the
+destination's rates. The penalty is 1.25. The agent stays at the default limit,
+and the switch goes through at a limit of 1.25 or more.
+
+With the default limit, the agent stays when the move costs more than staying
+and the penalty is above 1. When every rate of the destination is 100 times the
+current target's rate, the agent stays if the move would cost more than 100
+times a stay.
+
+When the current target's predicted tokens cost nothing at the destination's
+rates, the agent stays if the move costs more than staying, and the log reports
+`cache_penalty` as `null`.
 
 Stage binds its handoff note and its capable hold to the final pick. When the
 check keeps the agent on the efficient model, the escalation note does not reach
 that model and no capable hold starts.
 
 The Switchyard cost API estimates usage for both targets from the session's
-completed calls. Stage compares the two quotes:
+completed calls and prices it. Stage compares three prices: the stay, the
+switch, and the current target's predicted tokens at the destination's rates.
+The check builds them in these steps:
 
 1. Prompt tokens. For each target, the check multiplies the incoming prompt's
    byte count by the median tokens per byte from that target's 32 most recent
@@ -290,6 +312,11 @@ completed calls. Stage compares the two quotes:
 4. Estimated cost. The cost API prices fresh input, cache reads, observed cache
    writes, and output at each provider model's rates. The server uses bundled
    prices or the table supplied with `--pricing-file`.
+5. Current target's tokens at the destination's rates. The cost API prices the
+   current target's predicted usage at the destination's rates. When the
+   destination has no rate for one-hour cache writes, the check prices the
+   current target's predicted one-hour cache writes at the destination's
+   ordinary cache-write rate.
 
 The pick stands when either candidate lacks a usage estimate or applicable rates. The check
 needs three measured prompts per target, two earlier stays on the current
@@ -297,7 +324,7 @@ target, and two earlier returns to the destination. If either target has too
 few output samples, the check compares input cost for both targets.
 
 The `cache-aware check` log carries both predictions, the estimated costs,
-the signed overhead, and the decision. It logs a veto at info level and an
+the cache penalty, and the decision. It logs a veto at info level and an
 allowed switch at debug level.
 `/metrics` counts vetoes in
 `switchyard_cache_aware_decisions_total`, by `decision` and by the `target_name`
@@ -351,7 +378,7 @@ required columns.
 | `pool.positions` | even spacing | Optional anchor positions in `[0.0, 1.0]`, starting at `0.0`, ending at `1.0`, and strictly increasing with distinct midpoints. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
 | `cache_aware` | `false` | Checks proposed switches against the estimated cost of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
-| `max_switch_cost_overhead` | `0.10` | Maximum extra cost as a fraction of the destination's estimated bill. Applies when `cache_aware` is enabled. |
+| `max_cache_penalty` | `1.0` | Largest allowed cache penalty for a switch that costs more than staying. The penalty is the destination's estimated bill divided by the bill for the current target's predicted tokens at the destination's rates. A finite number, `1` or greater. At the limit, the proposed switch goes through. Applies when `cache_aware` is enabled. |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |

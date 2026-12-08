@@ -2695,8 +2695,8 @@ confidence_threshold = 0.5
 /// buffered answer, and 7 of 12 on a stream. A call on a model whose earlier calls
 /// were buffered then has 10 prompt tokens and 3 of them uncached, and a call on a
 /// model whose earlier calls were streams has 12 and 5. A move from the first to
-/// the second adds five paid tokens with the test rates, half of its estimated
-/// bill. The opposite move is cheaper.
+/// the second costs twice as much as a stay with the test rates. Both models
+/// share those rates, so the cache penalty is 2. The opposite move is cheaper.
 #[tokio::test]
 async fn stage_checks_estimated_switch_cost_using_the_server_pricing_file() -> TestResult {
     const PLANNER: &str = "cache/planner";
@@ -2729,10 +2729,7 @@ editor = {{ id = "{EDITOR}", llm_client = "local" }}
     for (route, cache_aware) in [
         ("off", ""),
         ("on", "cache_aware = true"),
-        (
-            "loose",
-            "cache_aware = true\nmax_switch_cost_overhead = 0.6",
-        ),
+        ("loose", "cache_aware = true\nmax_cache_penalty = 2.5"),
     ] {
         config.push_str(&format!(
             r#"
@@ -2793,7 +2790,7 @@ hold_turns = 0
     let conversations = [
         // Without `cache_aware`, each write goes back to Editor.
         ("off", "plain", writes(vec![(WRITE, true, EDITOR); 2])),
-        // The default 10% limit vetoes both switches.
+        // The default limit of 1 vetoes both switches.
         ("on", "held", writes(vec![(WRITE, true, PLANNER); 2])),
         ("loose", "allowed", writes(vec![(WRITE, true, EDITOR); 2])),
         ("on", "default-stay", defaults),
