@@ -9,9 +9,11 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use switchyard_protocol::{ContentBlock, LlmRequest, Message, Role, ToolResult};
+use switchyard_protocol::{ContentBlock, LlmRequest, Message, Role, ToolCall, ToolResult};
 
-use crate::trajectory::{self, Category, ContentSource, Event, EventKind};
+use crate::trajectory::{
+    self, Category, ContentSource, Event, EventKind, Operation, ToolResultUpdate, ToolStatus,
+};
 
 use super::SessionCall;
 
@@ -29,21 +31,45 @@ pub struct CallAnnotations {
 #[derive(Clone, Default)]
 pub(super) struct TrajectoryHistory {
     agents: HashMap<Option<String>, AgentHistory>,
+    pub(super) result_updates: Vec<ToolResultUpdate>,
 }
 
 impl TrajectoryHistory {
     pub(super) fn annotate(&mut self, call: &SessionCall, call_index: usize) -> CallAnnotations {
+        let agent_id = call.agent_id();
         self.agents
-            .entry(call.agent_id().map(str::to_owned))
+            .entry(agent_id.map(str::to_owned))
             .or_default()
-            .annotate(call, call_index)
+            .annotate(call, call_index, &mut self.result_updates)
     }
+
+    pub(super) fn observe_result(
+        &mut self,
+        agent_id: Option<&str>,
+        turn_id: Option<&str>,
+        result: &ToolResult,
+    ) -> Option<&ToolResultUpdate> {
+        let agent = self.agents.get_mut(&agent_id.map(str::to_owned))?;
+        let index = agent.record_result(agent_id, turn_id, result, &mut self.result_updates)?;
+        self.result_updates.get(index)
+    }
+}
+
+#[derive(Clone)]
+struct PendingTool {
+    call_index: usize,
+    name: String,
+    tool: ToolCall,
+    operations: Vec<Operation>,
 }
 
 #[derive(Clone, Default)]
 struct AgentHistory {
     seen_turns: HashSet<String>,
-    pending_tools: HashMap<String, usize>,
+    pending_tools: HashMap<String, PendingTool>,
+    result_indices: HashMap<String, usize>,
+    attached_results: HashSet<usize>,
+    running_processes: HashMap<String, PendingTool>,
     previous_request: Option<Arc<LlmRequest>>,
 }
 
@@ -69,12 +95,83 @@ fn blocks(messages: &[Message]) -> impl Iterator<Item = (Role, &ContentBlock)> {
 }
 
 impl AgentHistory {
-    fn result(&mut self, result: &ToolResult, source: ContentSource, events: &mut Vec<Event>) {
-        if let Some(origin) = self.pending_tools.remove(&result.tool_call_id) {
+    fn record_result(
+        &mut self,
+        agent_id: Option<&str>,
+        turn_id: Option<&str>,
+        result: &ToolResult,
+        updates: &mut Vec<ToolResultUpdate>,
+    ) -> Option<usize> {
+        let id = &result.tool_call_id;
+        if let Some(&index) = self.result_indices.get(id) {
+            return Some(index);
+        }
+        let tool = self.pending_tools.remove(id)?;
+        let poll_session = (tool.name == "write_stdin")
+            .then(|| tool.tool.arguments.get("session_id"))
+            .flatten()
+            .and_then(|id| {
+                id.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| id.as_u64().map(|id| id.to_string()))
+            });
+        let process = poll_session
+            .as_ref()
+            .and_then(|id| self.running_processes.remove(id));
+        let origin = process.as_ref().unwrap_or(&tool);
+        let (mut execution, artifact) =
+            trajectory::result::evidence(&origin.name, &origin.tool, &origin.operations, result);
+        if execution.process_session_id.is_none() {
+            execution.process_session_id = poll_session;
+        }
+        let index = updates.len();
+        let update = ToolResultUpdate {
+            index,
+            agent_id: agent_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            tool_call_id: id.clone(),
+            origin_call_index: tool.call_index,
+            process_origin_tool_call_id: process.as_ref().map(|origin| origin.tool.id.clone()),
+            execution,
+            artifact,
+        };
+        if let Some(session_id) = &update.execution.process_session_id {
+            match update.execution.status {
+                ToolStatus::Running => {
+                    self.running_processes
+                        .insert(session_id.clone(), process.unwrap_or(tool));
+                }
+                ToolStatus::Unknown => {
+                    if let Some(process) = process {
+                        self.running_processes.insert(session_id.clone(), process);
+                    }
+                }
+                ToolStatus::Succeeded | ToolStatus::Failed => {}
+            }
+        }
+        updates.push(update);
+        self.result_indices.insert(id.clone(), index);
+        Some(index)
+    }
+
+    fn result(
+        &mut self,
+        result: &ToolResult,
+        source: ContentSource,
+        call: &SessionCall,
+        updates: &mut Vec<ToolResultUpdate>,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(index) = self.record_result(call.agent_id(), call.turn_id(), result, updates)
+        else {
+            return;
+        };
+        if self.attached_results.insert(index) {
             let (status, session_id) = trajectory::result_status(result);
             events.push(Event {
                 source: Some(source),
-                origin_call_index: Some(origin),
+                origin_call_index: Some(updates[index].origin_call_index),
+                result_update_index: Some(index),
                 status: Some(status),
                 session_id,
                 ..Event::new(EventKind::Result)
@@ -82,7 +179,12 @@ impl AgentHistory {
         }
     }
 
-    fn annotate(&mut self, call: &SessionCall, call_index: usize) -> CallAnnotations {
+    fn annotate(
+        &mut self,
+        call: &SessionCall,
+        call_index: usize,
+        updates: &mut Vec<ToolResultUpdate>,
+    ) -> CallAnnotations {
         let mut annotations = CallAnnotations::default();
         let is_new_turn = call
             .turn_id()
@@ -162,6 +264,8 @@ impl AgentHistory {
                             blocks: message_offset + segment.len() - 1
                                 ..message_offset + segment.len(),
                         },
+                        call,
+                        updates,
                         &mut annotations.events,
                     );
                 }
@@ -194,7 +298,17 @@ impl AgentHistory {
                                 }
                             }
                             if !tool.id.is_empty() {
-                                self.pending_tools.insert(tool.id.clone(), call_index);
+                                self.result_indices.remove(&tool.id);
+                                self.pending_tools.insert(
+                                    tool.id.clone(),
+                                    PendingTool {
+                                        call_index,
+                                        name: trajectory::tool_name(tool, &observed.request)
+                                            .to_owned(),
+                                        tool: tool.clone(),
+                                        operations: operations.clone(),
+                                    },
+                                );
                             }
                             annotations.events.push(Event {
                                 source: Some(source),
@@ -204,7 +318,7 @@ impl AgentHistory {
                             continue;
                         }
                         (Role::Assistant | Role::Tool, ContentBlock::ToolResult(result)) => {
-                            self.result(result, source, &mut annotations.events);
+                            self.result(result, source, call, updates, &mut annotations.events);
                             continue;
                         }
                         _ => continue,

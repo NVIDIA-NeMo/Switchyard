@@ -3243,6 +3243,7 @@ dependencies = [
 name = "switchyard-costs"
 version = "0.4.0"
 dependencies = [
+ "blake3",
  "chrono",
  "regex",
  "ruff_python_ast",

@@ -5,6 +5,7 @@
 //! Tool categories describe intent. Shell and Python inspection is heuristic.
 
 mod python;
+pub(crate) mod result;
 mod shell;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,10 @@ use std::ops::Range;
 use switchyard_observability::ObservedCall;
 use switchyard_protocol::{ContentBlock, LlmRequest, StopReason, ToolCall, ToolResult};
 
+pub use result::{
+    ArtifactChange, ArtifactContent, ArtifactState, ChangeKind, ExecutionState, GitDiffObservation,
+    Replacement, ToolResultUpdate, ToolStatus,
+};
 pub use shell::{Operation, shell_operations};
 
 /// Activity labels, ordered by display priority when a call has several actions.
@@ -88,6 +93,9 @@ pub struct Event {
     pub source: Option<ContentSource>,
     /// For a result, the session call that issued its tool invocation.
     pub origin_call_index: Option<usize>,
+    /// Index in the session's result history, including results observed before routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_update_index: Option<usize>,
     /// Classified operations, populated for tool events.
     pub operations: Vec<Operation>,
     pub status: Option<String>,
@@ -102,6 +110,7 @@ impl Event {
             kind,
             source: None,
             origin_call_index: None,
+            result_update_index: None,
             operations: Vec::new(),
             status: None,
             session_id: None,
@@ -111,13 +120,51 @@ impl Event {
     }
 }
 
-pub(crate) fn tool_operations(call: &ToolCall, request: &LlmRequest) -> Vec<Operation> {
-    use Category::*;
+/// An explicitly named file access inferred from tool arguments or source text.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FileAccess {
+    pub path: String,
+    pub kind: FileAccessKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAccessKind {
+    Read,
+    Write,
+}
+
+/// Parsed shell syntax. A command may contain several instructions.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ParsedInstruction {
+    pub text: String,
+    pub words: Vec<String>,
+    pub cwd: String,
+    pub separator: String,
+}
+
+pub(crate) fn tool_name<'a>(call: &'a ToolCall, request: &'a LlmRequest) -> &'a str {
     use switchyard_protocol::codex_namespaces::{split_qualified_name, tool_namespaces};
-    let name = tool_namespaces(&request.extensions)
+    tool_namespaces(&request.extensions)
         .and_then(|namespaces| split_qualified_name(namespaces, &call.name))
         .map(|(name, _)| name)
-        .unwrap_or(&call.name);
+        .unwrap_or(&call.name)
+}
+
+pub(crate) fn tool_cwd(call: &ToolCall) -> &str {
+    [call.arguments.get("cwd"), call.arguments.get("workdir")]
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+pub(crate) fn tool_operations(call: &ToolCall, request: &LlmRequest) -> Vec<Operation> {
+    use Category::*;
+    use FileAccessKind::{Read, Write};
+    let name = tool_name(call, request);
+    let cwd = tool_cwd(call);
     if name == "apply_patch" {
         let patch = call
             .arguments
@@ -126,20 +173,19 @@ pub(crate) fn tool_operations(call: &ToolCall, request: &LlmRequest) -> Vec<Oper
             .as_str()
             .unwrap_or("");
         let paths = patch_files(patch)
-            .map(|(_, path)| shell::resolve(path.trim(), ""))
+            .map(|(_, path)| shell::resolve(path.trim(), cwd))
             .collect::<Vec<_>>();
         return vec![Operation {
             command: patch_label(patch),
-            category: shell::scratch_category(Some(ArtifactEditing), &paths, ""),
+            category: shell::scratch_category(Some(ArtifactEditing), &paths, cwd),
+            instructions: Vec::new(),
+            file_accesses: paths
+                .into_iter()
+                .map(|path| FileAccess { path, kind: Write })
+                .collect(),
         }];
     }
     let inputs = &call.arguments;
-    let cwd = [inputs.get("cwd"), inputs.get("workdir")]
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
     let command = match name {
         "exec_command" => inputs.get("cmd"),
         "Bash" => inputs.get("command"),
@@ -184,6 +230,22 @@ pub(crate) fn tool_operations(call: &ToolCall, request: &LlmRequest) -> Vec<Oper
     vec![Operation {
         command: description,
         category: shell::scratch_category(Some(category), &paths, cwd),
+        instructions: Vec::new(),
+        file_accesses: paths
+            .into_iter()
+            .flat_map(|path| {
+                let kinds: &[FileAccessKind] = match name {
+                    "Read" | "Grep" | "Glob" => &[Read],
+                    "Write" => &[Write],
+                    "Edit" | "MultiEdit" => &[Read, Write],
+                    _ => &[],
+                };
+                kinds.iter().map(move |&kind| FileAccess {
+                    path: path.clone(),
+                    kind,
+                })
+            })
+            .collect(),
     }]
 }
 
@@ -202,13 +264,17 @@ fn block_text(block: &ContentBlock) -> Option<&str> {
     }
 }
 
-pub(crate) fn result_status(result: &ToolResult) -> (String, Option<String>) {
-    let text = result
+pub(crate) fn result_text(result: &ToolResult) -> String {
+    result
         .content
         .iter()
         .filter_map(block_text)
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+pub(crate) fn result_status(result: &ToolResult) -> (String, Option<String>) {
+    let text = result_text(result);
     let (parsed_status, session_id) = text_status(&text);
     let status = match result.is_error {
         Some(false) if session_id.is_some() => "Running".into(),

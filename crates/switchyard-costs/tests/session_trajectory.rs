@@ -8,7 +8,9 @@ use switchyard_costs::{
     session::{
         CallAnnotations, Metadata, ModelCallObservation, ObservedCall, SessionCall, SessionState,
     },
-    trajectory::{Category, Event, EventKind},
+    trajectory::{
+        ArtifactContent, Category, ChangeKind, Event, EventKind, FileAccessKind, ToolStatus,
+    },
 };
 use switchyard_protocol::{
     AggLlmResponse, ContentBlock, LlmRequest, LlmResponseChunk, Message, ResponseAccumulator,
@@ -892,4 +894,198 @@ fn overwritten_script_drops_remembered_content() {
         operations(&annotations).last().unwrap().category,
         Some(Category::ExperimentMeasurement)
     );
+}
+
+#[test]
+fn tool_result_updates_before_routing_and_append_reuses_it() {
+    let mut state = SessionState::new("session", Vec::new());
+    let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch";
+    let issued = call(
+        LlmRequest::default(),
+        Some(response(
+            vec![tool("edit", "apply_patch", json!({"input": patch}))],
+            StopReason::ToolUse,
+        )),
+        Some("turn"),
+    );
+    state.append_call(issued).unwrap();
+    let parsed = result_block("edit", "Success. Updated the following files:", Some(false));
+    let ContentBlock::ToolResult(result) = &parsed else {
+        unreachable!()
+    };
+    let wrong_session = Metadata {
+        session_id: Some("other".into()),
+        ..Metadata::default()
+    };
+    assert!(
+        state
+            .observe_tool_result(Some(&wrong_session), result)
+            .is_err()
+    );
+    let metadata = Metadata {
+        session_id: Some("session".into()),
+        turn_id: Some("turn".into()),
+        ..Metadata::default()
+    };
+    let update = state
+        .observe_tool_result(Some(&metadata), result)
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.index, 0);
+    assert_eq!(update.turn_id.as_deref(), Some("turn"));
+    assert_eq!(update.execution.status, ToolStatus::Succeeded);
+    assert_eq!(update.execution.confirmed_operation_indices, vec![0]);
+    let change = &update.artifact.changes[0];
+    assert_eq!(
+        (change.path.as_str(), change.action),
+        ("src/lib.rs", ChangeKind::Modify)
+    );
+    assert!(change.write_confirmed);
+    assert_eq!(
+        change.content,
+        Some(ArtifactContent::Patch {
+            text: "*** Update File: src/lib.rs\n@@\n-old\n+new\n".into()
+        })
+    );
+    assert_eq!(state.calls().len(), 1);
+    assert_eq!(
+        state
+            .observe_tool_result(Some(&metadata), result)
+            .unwrap()
+            .unwrap()
+            .index,
+        0
+    );
+
+    let next = call(
+        LlmRequest {
+            messages: vec![Message::new(Role::Tool, vec![parsed])],
+            ..Default::default()
+        },
+        None,
+        Some("turn"),
+    );
+    let appended = state.append_call(next).unwrap();
+    assert_eq!(
+        event(appended, EventKind::Result).result_update_index,
+        Some(0)
+    );
+    assert_eq!(state.tool_result_updates().len(), 1);
+}
+
+#[test]
+fn shell_failures_keep_inferred_writes_separate_from_execution() {
+    let mut state = SessionState::new("session", Vec::new());
+    let issued = call(
+        LlmRequest::default(),
+        Some(response(
+            vec![tool(
+                "compound",
+                "exec_command",
+                json!({"cmd": "cat src/lib.rs && cargo test > tests.log", "workdir": "/repo"}),
+            )],
+            StopReason::ToolUse,
+        )),
+        Some("turn"),
+    );
+    let operations = operations(state.append_call(issued).unwrap().annotations());
+    assert_eq!(operations[0].instructions[0].words, ["cat", "src/lib.rs"]);
+    assert_eq!(operations[0].instructions[0].cwd, "/repo");
+    assert!(
+        operations[0]
+            .file_accesses
+            .iter()
+            .any(|access| access.path == "/repo/src/lib.rs" && access.kind == FileAccessKind::Read)
+    );
+    assert!(
+        operations[1]
+            .file_accesses
+            .iter()
+            .any(|access| access.path == "/repo/tests.log" && access.kind == FileAccessKind::Write)
+    );
+
+    let block = result_block(
+        "compound",
+        "Process exited with code 1\nOutput:\nerror: test 42 failed",
+        Some(false),
+    );
+    let ContentBlock::ToolResult(result) = &block else {
+        unreachable!()
+    };
+    let update = state.observe_tool_result(None, result).unwrap().unwrap();
+    assert_eq!(update.execution.status, ToolStatus::Failed);
+    assert_eq!(update.execution.exit_code, Some(1));
+    assert!(update.execution.error_signature.is_some());
+    assert!(update.execution.confirmed_operation_indices.is_empty());
+    assert_eq!(update.artifact.changes[0].path, "/repo/tests.log");
+    assert!(!update.artifact.changes[0].write_confirmed);
+}
+
+#[test]
+fn poll_adds_evidence_to_the_process_without_mutating_earlier_updates() {
+    let mut state = SessionState::new("session", Vec::new());
+    state
+        .append_call(call(
+            LlmRequest::default(),
+            Some(response(
+                vec![tool(
+                    "origin",
+                    "exec_command",
+                    json!({"cmd": "git diff --cached"}),
+                )],
+                StopReason::ToolUse,
+            )),
+            Some("turn"),
+        ))
+        .unwrap();
+    let running = result(
+        "origin",
+        "Process running with session ID 42\nOutput:\n",
+        Some(false),
+    );
+    state
+        .append_call(call(
+            LlmRequest {
+                messages: vec![running],
+                ..Default::default()
+            },
+            Some(response(
+                vec![tool(
+                    "poll",
+                    "write_stdin",
+                    json!({"session_id": 42, "chars": ""}),
+                )],
+                StopReason::ToolUse,
+            )),
+            Some("turn"),
+        ))
+        .unwrap();
+    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new";
+    let block = result_block(
+        "poll",
+        &format!("Process exited with code 0\nOutput:\n{diff}"),
+        Some(false),
+    );
+    let ContentBlock::ToolResult(result) = &block else {
+        unreachable!()
+    };
+    let update = state.observe_tool_result(None, result).unwrap().unwrap();
+    assert_eq!(update.index, 1);
+    assert_eq!(
+        update.process_origin_tool_call_id.as_deref(),
+        Some("origin")
+    );
+    assert_eq!(update.execution.process_session_id.as_deref(), Some("42"));
+    assert_eq!(update.execution.confirmed_operation_indices, vec![0]);
+    assert!(update.artifact.changes.is_empty());
+    let observed = update.artifact.git_diff.as_ref().unwrap();
+    assert_eq!(
+        (&*observed.command, &*observed.text),
+        ("git diff --cached", diff)
+    );
+    assert_eq!(
+        state.tool_result_updates()[0].execution.status,
+        ToolStatus::Running
+    );
+    assert!(state.tool_result_updates()[0].artifact.git_diff.is_none());
 }

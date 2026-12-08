@@ -16,10 +16,11 @@ pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHor
 pub use prefill::UsagePrediction;
 pub use switchyard_observability::{ModelCallObservation, ObservedCall};
 pub use switchyard_protocol::{
-    AggLlmResponse, InputCacheUsage, LlmRequest, Metadata, ModelId, ToolCall, Usage,
+    AggLlmResponse, InputCacheUsage, LlmRequest, Metadata, ModelId, ToolCall, ToolResult, Usage,
 };
 pub use trajectory::CallAnnotations;
 
+use crate::trajectory::ToolResultUpdate;
 use trajectory::TrajectoryHistory;
 
 /// A completed harness call and the evidence retained for it.
@@ -155,22 +156,47 @@ impl SessionState {
         &self.session_id
     }
 
+    /// Observe a tool result before routing the next model call. Use the same
+    /// agent identity as the call that issued the tool. A replay of a recorded
+    /// result returns its existing update. An unknown tool ID returns `None`.
+    pub fn observe_tool_result(
+        &mut self,
+        metadata: Option<&Metadata>,
+        result: &ToolResult,
+    ) -> Result<Option<&ToolResultUpdate>, SessionMismatch> {
+        self.validate_metadata(metadata)?;
+        let agent_id = metadata
+            .and_then(|metadata| metadata.agent_id.as_deref())
+            .filter(|id| !id.is_empty());
+        let turn_id = metadata
+            .and_then(|metadata| metadata.turn_id.as_deref())
+            .filter(|id| !id.is_empty());
+        Ok(self.trajectory.observe_result(agent_id, turn_id, result))
+    }
+
+    /// Borrow the session's append-only tool evidence in result-arrival order.
+    /// A prefix ending at an update gives the evidence available at that point.
+    pub fn tool_result_updates(&self) -> &[ToolResultUpdate] {
+        &self.trajectory.result_updates
+    }
+
+    fn validate_metadata(&self, metadata: Option<&Metadata>) -> Result<(), SessionMismatch> {
+        if let Some(id) = metadata.and_then(|metadata| metadata.session_id.as_ref())
+            && *id != self.session_id
+        {
+            return Err(SessionMismatch {
+                expected: self.session_id.clone(),
+                actual: id.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// Append once per completed harness call, after retries and any response stream
     /// have settled. Include the final status, elapsed time, and any reported usage.
     pub fn append_call(&mut self, mut call: SessionCall) -> Result<&SessionCall, SessionMismatch> {
-        for metadata in [&call.request_metadata, &call.response_metadata]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(id) = &metadata.session_id
-                && *id != self.session_id
-            {
-                return Err(SessionMismatch {
-                    expected: self.session_id.clone(),
-                    actual: id.clone(),
-                });
-            }
-        }
+        self.validate_metadata(call.request_metadata.as_ref())?;
+        self.validate_metadata(call.response_metadata.as_ref())?;
         let call_index = self.calls.len();
         call.call_index = Some(call_index);
         call.annotations = self.trajectory.annotate(&call, call_index);
