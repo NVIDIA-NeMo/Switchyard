@@ -14,10 +14,10 @@ use libsy::{
     CategoricalFallback, ClassifierContractConfig, ClassifierResponseFormat, ClassifyTrigger,
     CompositeJudgeConfig, CompositeRouter, CustomClassifierConfig, CustomClassifierPolicy,
     DEFAULT_UNMATCHED_STEPS, DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig,
-    EscalationJudgeConfig, GateTrigger, HandoffNoteConfig, LlmCapabilityConfig,
-    LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, Passthrough, PickerMode, Random,
-    RuntimeModels, StageRouter, StageRouterConfig, SubagentRouter, SubagentRouterConfig,
-    TargetPool, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
+    EscalationJudgeConfig, GateTrigger, HandoffNoteConfig, HandoffRouter, HandoffStateFormat,
+    LlmCapabilityConfig, LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, Passthrough,
+    PickerMode, Random, RuntimeModels, StageRouter, StageRouterConfig, SubagentRouter,
+    SubagentRouterConfig, TargetPool, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
 };
 use serde::Deserialize;
 use strum_macros::IntoStaticStr;
@@ -417,6 +417,20 @@ pub enum AlgorithmSpec {
         /// Judge and tier settings, written directly in the route table.
         #[serde(flatten)]
         config: LlmClassifierRouteConfig,
+    },
+    /// Starts capable and hands off once a native decision judge finds the task ready.
+    Handoff {
+        /// Model used until readiness is established, including judge failure.
+        capable_target: String,
+        /// Model used after handoff.
+        efficient_target: String,
+        /// Native decision target serving the trained handoff model.
+        judge_target: String,
+        /// d3 uses json_string (default); Nemotron Decide uses json_object.
+        #[serde(default)]
+        state_format: HandoffStateFormat,
+        /// P(READY) must exceed this value. Defaults to 0.5.
+        ready_threshold: Option<f64>,
     },
     /// Picks a tier per turn by scoring signals from recent tool results.
     StageRouter {
@@ -1169,6 +1183,9 @@ impl AlgorithmSpec {
             .filter(|(_, decision)| decision.is_some())
             .map(|(target, _)| target)
             .collect();
+        if let Self::Handoff { judge_target, .. } = self {
+            names.push(judge_target);
+        }
         if let Self::LlmClassifier { config, .. } = self
             && matches!(config.classifier_mode(), ClassifierMode::Direct)
             && let Some(models) = &config.models
@@ -1243,6 +1260,11 @@ impl AlgorithmSpec {
             Self::Auto {
                 capable_target,
                 efficient_target,
+            }
+            | Self::Handoff {
+                capable_target,
+                efficient_target,
+                ..
             } => vec![capable_target.as_str(), efficient_target.as_str()],
             Self::Composite {
                 stage, subagents, ..
@@ -1290,6 +1312,7 @@ impl AlgorithmSpec {
     pub fn judge_target_names(&self) -> Vec<&str> {
         let mut names = Vec::new();
         match self {
+            Self::Handoff { judge_target, .. } => names.push(judge_target.as_str()),
             // Custom and direct modes name their judge in `models.judge`; the other
             // two modes use the top-level `classifier_target`.
             Self::LlmClassifier { config, .. } => {
@@ -1342,6 +1365,20 @@ impl AlgorithmSpec {
     /// Target names grouped as the runtime [`Driver`](libsy::Driver) expects them.
     fn runtime_model_names(&self, route_name: &str) -> AlgorithmResult<RuntimeModelNames> {
         let parent = match self {
+            Self::Handoff {
+                capable_target,
+                efficient_target,
+                judge_target,
+                ..
+            } => category_models([
+                (Category::Capable, vec![capable_target.clone()]),
+                (Category::Efficient, vec![efficient_target.clone()]),
+                (Category::Judge, vec![judge_target.clone()]),
+                (
+                    Category::Any,
+                    vec![capable_target.clone(), efficient_target.clone()],
+                ),
+            ]),
             Self::Noop { .. } => HashMap::new(),
             Self::Random { targets, .. } | Self::PrefillRouter { targets, .. } => {
                 category_models([(Category::Any, targets.clone())])
@@ -1482,6 +1519,7 @@ impl AlgorithmSpec {
             )),
             Self::Noop { .. }
             | Self::Random { .. }
+            | Self::Handoff { .. }
             | Self::Passthrough { .. }
             | Self::LlmClassifier { .. }
             | Self::StageRouter { .. }
@@ -2009,6 +2047,28 @@ fn build_algorithm(
 ) -> AlgorithmResult<Arc<dyn Algorithm>> {
     match config {
         AlgorithmSpec::Noop { .. } => Ok(Arc::new(Noop {})),
+        AlgorithmSpec::Handoff {
+            capable_target,
+            efficient_target,
+            ready_threshold,
+            state_format,
+            ..
+        } => {
+            if capable_target == efficient_target {
+                return Err(AlgorithmConfigError::new(
+                    "handoff requires distinct capable and efficient targets",
+                ));
+            }
+            let algorithm =
+                HandoffRouter::new_with_state_format(ready_threshold.unwrap_or(0.5), *state_format)
+                    .map_err(|error| {
+                        AlgorithmConfigError::with_source(
+                            format!("handoff route {route_name}: {error}"),
+                            error,
+                        )
+                    })?;
+            Ok(Arc::new(algorithm))
+        }
         AlgorithmSpec::Random {
             targets: names,
             weights,

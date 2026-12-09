@@ -479,7 +479,7 @@ async fn call_first_available<'a>(
             {
                 Some(RoutingFallbackReason::Unavailable)
             } else {
-                fallback_reason(&error, fallback_request.is_none())
+                fallback_reason(&error, fallback_request.is_none() && algorithm != "handoff")
             } {
                 Some(reason) => tracing::info!(
                     from = %target,

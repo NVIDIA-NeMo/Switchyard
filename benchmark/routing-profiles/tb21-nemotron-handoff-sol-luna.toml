@@ -1,0 +1,35 @@
+# Native vLLM Nemotron Decide checkpoint-300; nemotron-judge must resolve from Switchyard.
+schema_version = 1
+
+[llm_clients.inference]
+format = "openai_chat"
+base_url = "https://inference-api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+timeout_ms = 120000
+
+[targets.capable]
+id = "azure/openai/gpt-5.6-sol"
+llm_client = "inference"
+
+[targets.efficient]
+id = "azure/openai/gpt-5.6-luna"
+llm_client = "inference"
+
+[decision_clients.nemotron]
+format = "system_one"
+endpoint = "http://nemotron-judge:8002/v1/systemone"
+api_key_env = "SWITCHYARD_CLASSIFIER_API_KEY"
+timeout_ms = 120000
+
+[decision_targets.nemotron_handoff]
+id = "nemotron-lora-checkpoint-300"
+decision_client = "nemotron"
+
+[routes.handoff]
+id = "switchyard/handoff"
+type = "handoff"
+capable_target = "capable"
+efficient_target = "efficient"
+judge_target = "nemotron_handoff"
+ready_threshold = 0.5
+state_format = "json_object"
