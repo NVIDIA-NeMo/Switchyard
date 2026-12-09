@@ -9,7 +9,7 @@ use crate::Usage;
 
 mod buffered;
 pub(crate) mod stream;
-pub use stream::AmazonConverseStreamCodec;
+pub use stream::{AmazonConverseStreamCodec, encode_frame};
 
 pub(super) use buffered::inline_image_part;
 pub use buffered::{
