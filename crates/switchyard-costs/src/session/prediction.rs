@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Predictions based on the completed calls in a session.
+//!
+//! The request selects the horizon and method. Each method turns session evidence
+//! into the same prediction fields, so pricing and routing can use the result
+//! without knowing how it was estimated.
 
 mod calibration;
 mod quote;
@@ -24,7 +28,7 @@ pub enum PredictionHorizon {
     EndOfTask,
 }
 
-/// Method used to predict token usage at the requested horizon.
+/// Technique selected by the caller, independent of the prediction horizon.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PredictionMethod {
@@ -120,6 +124,7 @@ struct UsagePredictionFields {
 impl<'de> Deserialize<'de> for UsagePrediction {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let usage = UsagePredictionFields::deserialize(deserializer)?;
+        // Each nested count is a subset of the previous one. Pricing uses their differences.
         if usage.uncached > usage.input
             || usage.cache_write > usage.uncached
             || usage.cache_write_1h > usage.cache_write
@@ -151,6 +156,7 @@ impl UsagePrediction {
 
 impl SessionState {
     /// Request predictions at the current session boundary. A bare horizon requests labels.
+    /// Usage stays unset when the method lacks evidence for that target.
     pub fn predict_cost<'a>(&self, request: impl Into<PredictionRequest<'a>>) -> CostPrediction {
         let (horizon, usage) = match request.into() {
             PredictionRequest::Horizon(horizon) => (horizon, None),
@@ -162,7 +168,7 @@ impl SessionState {
             } => {
                 let usage = match method {
                     PredictionMethod::CalibrationSamples => {
-                        calibration::estimate(self, agent_id, target, prompt_bytes)
+                        self.predict_usage(agent_id, target, prompt_bytes)
                     }
                 };
                 (PredictionHorizon::NextCall, usage)
@@ -174,21 +180,5 @@ impl SessionState {
             derived_complexity: None,
             usage,
         }
-    }
-
-    /// Estimates the next call's usage with this session's calibration samples.
-    pub fn predict_usage(
-        &self,
-        agent: Option<&str>,
-        target: &ModelId,
-        prompt_bytes: u64,
-    ) -> Option<UsagePrediction> {
-        self.predict_cost(PredictionRequest::NextCall {
-            agent_id: agent,
-            target,
-            prompt_bytes,
-            method: PredictionMethod::CalibrationSamples,
-        })
-        .usage
     }
 }

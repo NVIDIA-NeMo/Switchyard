@@ -24,56 +24,65 @@ const REUSE_WINDOW: SampleWindow = SampleWindow {
     recent: 8,
 };
 
-/// Sizes use the target's samples across agents. Reuse matches this agent's
-/// previous stays or returns. Missing output leaves just that estimate unknown.
-pub(super) fn estimate(
-    session: &SessionState,
-    agent: Option<&str>,
-    target: &ModelId,
-    prompt_bytes: u64,
-) -> Option<UsagePrediction> {
-    if prompt_bytes == 0 {
-        return None;
-    }
+impl SessionState {
+    /// Estimates next-call token usage from this session's calibration samples.
+    /// Prompt and reply sizes use this model's history across agents. Cache reuse
+    /// uses this agent's previous stays on or returns to the target. `None` as
+    /// the agent identifies the root agent.
+    ///
+    /// Returns `None` without enough prompt size or cache evidence. Missing reply
+    /// sizes leave only the output estimate unknown.
+    pub fn predict_usage(
+        &self,
+        agent: Option<&str>,
+        target: &ModelId,
+        prompt_bytes: u64,
+    ) -> Option<UsagePrediction> {
+        if prompt_bytes == 0 {
+            return None;
+        }
 
-    let calls = session
-        .calls()
-        .iter()
-        .rev()
-        .filter(|call| call.served_model() == target);
-    // Native Responses continuations can report input tokens for provider-held
-    // history. Dispatch only measures the prompt it sends, so these calls can
-    // inflate the tokens-per-byte estimate.
-    let mut ratios: Vec<_> = calls
-        .clone()
-        .filter_map(|call| Some(call.prompt_tokens()? as f64 / call.sent_prompt_bytes()? as f64))
-        .take(SIZE_WINDOW.recent)
-        .collect();
-    let size_samples = ratios.len();
-    let input = (prompt_bytes as f64 * median(&mut ratios, SIZE_WINDOW.minimum)?).round() as u64;
-    let (cache, reuse_samples) = predict_cache(session, agent, target, input)?;
-    let mut outputs: Vec<_> = calls
-        .filter_map(|call| {
-            let usage = call
-                .observed
-                .outcome
-                .usage
-                .as_ref()
-                .filter(|_| call.observed.outcome.is_success)?;
-            Some(usage.output_tokens? as f64)
+        let calls = self
+            .calls()
+            .iter()
+            .rev()
+            .filter(|call| call.served_model() == target);
+        // Require a recorded prompt size. Some Responses continuations use provider-held
+        // history and have no comparable byte count for the reported tokens.
+        let mut ratios: Vec<_> = calls
+            .clone()
+            .filter_map(|call| {
+                Some(call.prompt_tokens()? as f64 / call.sent_prompt_bytes()? as f64)
+            })
+            .take(SIZE_WINDOW.recent)
+            .collect();
+        let size_samples = ratios.len();
+        let input =
+            (prompt_bytes as f64 * median(&mut ratios, SIZE_WINDOW.minimum)?).round() as u64;
+        let (cache, reuse_samples) = predict_cache(self, agent, target, input)?;
+        let mut outputs: Vec<_> = calls
+            .filter_map(|call| {
+                let usage = call
+                    .observed
+                    .outcome
+                    .usage
+                    .as_ref()
+                    .filter(|_| call.observed.outcome.is_success)?;
+                Some(usage.output_tokens? as f64)
+            })
+            .take(SIZE_WINDOW.recent)
+            .collect();
+        let output = median(&mut outputs, SIZE_WINDOW.minimum).map(|value| value.round() as u64);
+        Some(UsagePrediction {
+            input,
+            uncached: input - cache.read,
+            output,
+            cache_write: cache.write,
+            cache_write_1h: cache.write_1h,
+            size_samples,
+            reuse_samples,
         })
-        .take(SIZE_WINDOW.recent)
-        .collect();
-    let output = median(&mut outputs, SIZE_WINDOW.minimum).map(|value| value.round() as u64);
-    Some(UsagePrediction {
-        input,
-        uncached: input - cache.read,
-        output,
-        cache_write: cache.write,
-        cache_write_1h: cache.write_1h,
-        size_samples,
-        reuse_samples,
-    })
+    }
 }
 
 struct CacheTokens {

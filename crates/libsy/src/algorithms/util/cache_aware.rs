@@ -87,7 +87,8 @@ impl CacheAware {
         ) else {
             return;
         };
-        // Comparing USD avoids division by zero and allows equality within rounding error.
+        // Stage owns the cutoff. Comparing dollar amounts handles free moves and
+        // lets the rounding tolerance preserve equality at the boundary.
         let rounding = 4.0 * f64::EPSILON * cost.switch_usd.max(cost.stay_usd);
         let stay = cost.delta_usd - self.max_overhead * cost.switch_usd > rounding;
         let decision = if stay { "cache_stay" } else { "keep_pick" };

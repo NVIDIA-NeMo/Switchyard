@@ -24,31 +24,26 @@ pub struct EstimatedCostComparison {
 
 impl Pricing {
     /// Prices two usage predictions with each provider model's catalog rates.
-    /// Compares input only when either prediction lacks output tokens.
+    /// Uses input-only quotes if either predictor lacked an output estimate, so
+    /// the difference always compares the same billing components.
     pub fn compare_estimates(
         &self,
-        current: (&str, &UsagePrediction),
-        destination: (&str, &UsagePrediction),
+        (current_model, current): (&str, &UsagePrediction),
+        (destination_model, destination): (&str, &UsagePrediction),
     ) -> Option<EstimatedCostComparison> {
-        // If either reply size is unknown, compare input cost on both targets.
-        let includes_output = current.1.output.is_some() && destination.1.output.is_some();
+        let includes_output = current.output.is_some() && destination.output.is_some();
         let stay_usd = self
-            .estimate(current.0, &current.1.usage(includes_output))?
+            .estimate(current_model, &current.usage(includes_output))?
             .usd;
         let switch_usd = self
-            .estimate(destination.0, &destination.1.usage(includes_output))?
+            .estimate(destination_model, &destination.usage(includes_output))?
             .usd;
         let delta_usd = switch_usd - stay_usd;
-        let overhead = if switch_usd > 0.0 {
-            Some(delta_usd / switch_usd)
-        } else {
-            None
-        };
         Some(EstimatedCostComparison {
             stay_usd,
             switch_usd,
             delta_usd,
-            overhead,
+            overhead: (switch_usd > 0.0).then(|| delta_usd / switch_usd),
             includes_output,
         })
     }
@@ -77,10 +72,9 @@ mod tests {
             size_samples: 3,
             reuse_samples: 2,
         };
-        let current = ("current", &usage);
-        let quote = pricing
-            .compare_estimates(current, ("destination", &usage))
-            .unwrap();
+        let compare =
+            |model, prediction| pricing.compare_estimates(("current", &usage), (model, prediction));
+        let quote = compare("destination", &usage).unwrap();
         assert!(quote.includes_output);
         assert_eq!(
             (quote.stay_usd, quote.switch_usd, quote.delta_usd),
@@ -92,22 +86,10 @@ mod tests {
             output: None,
             ..usage
         };
-        let quote = pricing
-            .compare_estimates(current, ("destination", &no_output))
-            .unwrap();
+        let quote = compare("destination", &no_output).unwrap();
         assert!(!quote.includes_output);
         assert_eq!((quote.stay_usd, quote.switch_usd), (1.5, 0.5));
-        assert_eq!(
-            pricing
-                .compare_estimates(current, ("free", &usage))
-                .unwrap()
-                .overhead,
-            None
-        );
-        assert!(
-            pricing
-                .compare_estimates(current, ("unknown", &usage))
-                .is_none()
-        );
+        assert_eq!(compare("free", &usage).unwrap().overhead, None);
+        assert!(compare("unknown", &usage).is_none());
     }
 }
