@@ -158,7 +158,7 @@ rewards, if its accuracy is 96% and you accept one percentage point of loss, use
 minimum mean reward of `0.95`.
 
 ```bash
-uv run python -m ssim tune \
+uv run python -m ssim tune decision \
   efficient=baseline_a.json capable=baseline_b.json routing.toml \
   --mode threshold \
   --objectives '{"minimize":"mean_recorded_cost_usd","constraints":{"mean_reward":{"min":0.95}}}'
@@ -187,7 +187,7 @@ Install the optional dependencies, then run prompt optimization alone:
 
 ```bash
 uv sync --group ssim-prompt
-uv run --group ssim-prompt python -m ssim tune \
+uv run --group ssim-prompt python -m ssim tune decision \
   efficient=baseline_a.json capable=baseline_b.json routing.toml \
   --mode prompt --reflection-model "<provider/model>" \
   --max-metric-calls 1000 --output-dir ./prompt-result
@@ -217,7 +217,7 @@ evaluating held-out tasks. It does not accept reward/cost objectives.
 Use `--optimize-prompt` with an objective to follow prompt selection with cutoff tuning:
 
 ```bash
-uv run --group ssim-prompt python -m ssim tune \
+uv run --group ssim-prompt python -m ssim tune decision \
   efficient=baseline_a.json capable=baseline_b.json routing.toml \
   --optimize-prompt --reflection-model "<provider/model>" \
   --max-metric-calls 1000 --output-dir ./tuning-result \
@@ -286,3 +286,76 @@ also record split task IDs and hashes of the inputs and selected prompt.
 
 Use fresh held-out tasks for a final comparison. Repeatedly adjusting a prompt or
 objective against the same held-out results turns those tasks into development data.
+
+## Tune Stage's cache-penalty limit
+
+```bash
+python -m ssim tune cache-penalty CONFIG.json > results.json
+```
+
+Stage's cache-aware check stops a move to another model when the move costs
+more than staying and its cache penalty is above the limit,
+`max_cache_penalty`. This command replays recorded Stage sessions, once with
+the check off and once at each limit in the config. For each limit it reports
+the estimated cost and the number of moves that the check stopped. The command
+calls no model and runs without Switchyard's Python bindings.
+
+SSIM does not record sessions. Run your tasks with `cache_aware = false` and
+build the `histories` file from your own logs, with one session on each line.
+This example session is wrapped for reading:
+
+```json
+{"label": "check-off", "session": "s1", "complete": true,
+ "calls": [{"t": 0.0, "target": "capable", "conf": 0.6, "model": "large",
+            "usage": {"input": 20000, "cached": 0, "written": 0, "output": 500}}]}
+```
+
+`complete` is `true` when the line has every call of the session. The command
+skips a session whose `complete` is `false`. `t` is the call's start time in
+seconds. `target` is Stage's pick for the call, `capable` or `efficient`, and
+`conf` is Stage's confidence in that pick. `model` is the model that served the
+call. `usage` has the prompt tokens (`input`), the parts read from the cache
+(`cached`) and written to it (`written`), and the reply tokens (`output`).
+
+The config must have exactly the keys in this example:
+
+```json
+{
+  "histories": "histories.jsonl",
+  "label_prefix": "",
+  "models": {"capable": "large", "efficient": "small"},
+  "prices": {
+    "large": {"input": 10, "output": 10, "cache_read": 0, "cache_write": 10},
+    "small": {"input": 1, "output": 1, "cache_read": 0, "cache_write": 1}
+  },
+  "limits": [1.2, 1.25],
+  "drop": 0,
+  "rescue": 0
+}
+```
+
+The command uses the sessions whose label starts with `label_prefix`. `prices`
+are in USD per million tokens. `drop` and `rescue` are your assumptions about
+what Stage picks after the check stops a move to the capable model. The
+recording cannot show those picks. Each is a probability, and the replay uses
+it on each later call where the recorded pick is the capable model again. With
+probability `rescue` the move goes through. With probability `drop` the
+efficient model serves the calls that follow. It serves them until the next
+recorded pick of the efficient model, or until the prompt shrinks to less than
+half, which the replay treats as a context compaction. In every other case the
+check runs again. Start with `0` for both.
+
+The report has one entry in `arms` for `off` and one for each limit:
+
+- `cost_per_session` is the estimated mean cost of a session in USD.
+- `calls_changed` counts the calls whose serving model differs from the
+  recording. `sessions_changed` counts the sessions that have such a call.
+- `blocked_to_capable` and `blocked_to_efficient` count the moves to each
+  model that the check stopped.
+
+The replay has its own Python version of the check, and a live Stage server can
+decide differently. Unlike Stage, the replay uses the recorded prompt tokens,
+prices every cache write at the `cache_write` rate, and treats all calls of a
+session as one agent. It produces no new model replies, so it does not estimate
+task success. Test the limits that you pick in live runs, as in
+[Choosing a limit](../routing_algorithms/stage_router_routing.md#choosing-a-limit).

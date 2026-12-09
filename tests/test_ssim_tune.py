@@ -154,6 +154,7 @@ def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
             "-m",
             "ssim",
             "tune",
+            "decision",
             f"b={tmp_path / 'b.json'}",
             f"a={tmp_path / 'a.json'}",
             str(path),
@@ -183,6 +184,7 @@ def test_tune_cli(decision_route, tmp_path, status, capsys, monkeypatch):
         main(
             [
                 "tune",
+                "decision",
                 f"a={tmp_path / 'a.json'}",
                 f"b={tmp_path / 'b.json'}",
                 str(path),
