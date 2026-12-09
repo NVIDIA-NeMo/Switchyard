@@ -172,16 +172,20 @@ mod tests {
             let mut session = SessionState::new("s", vec![]);
             for (target, read) in &history[..calls] {
                 let tokens = if *target == "strong" { prompt } else { 20_000 };
-                let mut call = SessionCall::new(switchyard_observability::ModelCallObservation {
-                    selected_model: format!("provider/{target}").into(),
-                    is_success: true,
-                    duration: std::time::Duration::ZERO,
-                    usage: Some(Usage {
-                        input_tokens: Some(tokens - read),
-                        output_tokens: if *target == "strong" { output } else { short },
-                        cache: Usage::cache_details(Some(*read), None),
-                        ..Default::default()
-                    }),
+                let mut call = SessionCall::new(switchyard_observability::ObservedCall {
+                    outcome: switchyard_observability::ModelCallObservation {
+                        selected_model: format!("provider/{target}").into(),
+                        is_success: true,
+                        duration: std::time::Duration::ZERO,
+                        usage: Some(Usage {
+                            input_tokens: Some(tokens - read),
+                            output_tokens: if *target == "strong" { output } else { short },
+                            cache: Usage::cache_details(Some(*read), None),
+                            ..Default::default()
+                        }),
+                    },
+                    request: Default::default(),
+                    response: None,
                 });
                 call.request_metadata = Some(Metadata::default());
                 call.response_metadata = Some(Metadata {

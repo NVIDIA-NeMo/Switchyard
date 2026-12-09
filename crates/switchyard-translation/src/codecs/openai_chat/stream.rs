@@ -245,7 +245,8 @@ fn encode_openai_chat_stream(
             state.saw_message_start = true;
             if state.emitted_message_start
                 || (!state_source_is(state, WireFormat::AnthropicMessages)
-                    && !state_source_is(state, WireFormat::OpenAiResponses))
+                    && !state_source_is(state, WireFormat::OpenAiResponses)
+                    && !state_source_is(state, WireFormat::AmazonConverse))
             {
                 Vec::new()
             } else {

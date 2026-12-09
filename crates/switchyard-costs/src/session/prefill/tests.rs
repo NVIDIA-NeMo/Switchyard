@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use crate::session::{Metadata, ModelCallObservation, SessionCall, SessionState, Usage};
+use crate::session::{
+    Metadata, ModelCallObservation, ObservedCall, SessionCall, SessionState, Usage,
+};
 
 const K: u64 = 1_000;
 
@@ -46,11 +48,15 @@ fn session(calls: &[Call]) -> SessionState {
             cache: Usage::cache_details(read, Some(fresh - fresh / 2)),
             ..Default::default()
         };
-        let mut record = SessionCall::new(ModelCallObservation {
-            selected_model: "provider-model".into(),
-            is_success: !call.failed,
-            duration: Duration::ZERO,
-            usage: Some(usage),
+        let mut record = SessionCall::new(ObservedCall {
+            outcome: ModelCallObservation {
+                selected_model: "provider-model".into(),
+                is_success: !call.failed,
+                duration: Duration::ZERO,
+                usage: Some(usage),
+            },
+            request: Default::default(),
+            response: None,
         });
         record.request_metadata = Some(Metadata {
             agent_id: call.agent.map(str::to_owned),

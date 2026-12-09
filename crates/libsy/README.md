@@ -44,6 +44,23 @@ contracts come from `switchyard-protocol`.
 The [Dynamo PreProc example](https://github.com/NVIDIA-NeMo/Switchyard/blob/main/examples/dynamo-preproc/README.md)
 adds an optional queue-depth check after task classification.
 
+## Route from observed activity
+
+The [trajectory routing example](examples/trajectory_routing.rs) implements an
+`Algorithm` that reads activity labels collected by `SessionState::append_call`.
+Exploration and verification use the efficient model. Planning tools (labeled
+`Orchestration`), editing, mixed exploration/planning, and unknown activity use
+the capable model. New turns and failed calls also default to capable.
+
+```sh
+cargo run -p switchyard-libsy --example trajectory_routing
+```
+
+The example uses scripted responses and makes no provider calls. The host records
+finalized request and response IR before routing the next request. These labels
+describe the latest completed call; they do not predict the next activity. Each
+router instance serves one session and agent.
+
 ## Concurrent calls and cancellation
 
 An algorithm can poll several `Driver::call_model` or `Driver::call_decision` futures

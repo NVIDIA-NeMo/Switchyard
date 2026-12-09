@@ -3389,7 +3389,8 @@ fn structured_output_enforcement_survives_translation_or_is_diagnosed() -> TestR
     let mut sibling_constraints = city_schema();
     sibling_constraints["properties"]["city"] = json!({
         "anyOf": [city_schema()],
-        "properties": {"optional": {"type": "string"}}
+        "properties": {"optional": {"type": "string"}},
+        "additionalProperties": false
     });
     let mut nested = city_schema();
     for _ in 1..10 {

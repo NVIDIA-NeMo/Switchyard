@@ -313,6 +313,37 @@ pub fn exact_preserved_response(
         .flatten()
 }
 
+/// Rewrites a caller-supplied reasoning effort using the selected target's map.
+///
+/// Apply this to the outgoing provider body after translation. Supported formats
+/// are `openai_chat`, `openai_responses`, `anthropic_messages`, and
+/// `gemini_generate_content`. Unknown formats, absent efforts, and efforts with
+/// no matching key leave the body unchanged. Keys are case-sensitive.
+pub fn remap_reasoning_effort(
+    body: &mut Value,
+    format: &str,
+    effort_map: &BTreeMap<String, String>,
+) {
+    if effort_map.is_empty() {
+        return;
+    }
+    let pointer = match format {
+        "openai_chat" if body.get("reasoning_effort").is_some_and(Value::is_string) => {
+            "/reasoning_effort"
+        }
+        "openai_chat" | "openai_responses" => "/reasoning/effort",
+        "anthropic_messages" => "/output_config/effort",
+        "gemini_generate_content" => "/generationConfig/thinkingConfig/thinkingLevel",
+        _ => return,
+    };
+    let Some(effort) = body.pointer_mut(pointer) else {
+        return;
+    };
+    if let Some(mapped) = effort.as_str().and_then(|effort| effort_map.get(effort)) {
+        *effort = Value::String(mapped.clone());
+    }
+}
+
 /// Applies a selected target model.
 ///
 /// Preserved built-in bodies get the new model so exact replay keeps caller fields that are not
@@ -521,7 +552,39 @@ fn stable_suffix(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{desanitize_anthropic_tool_use_id, sanitize_anthropic_tool_use_id};
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::{
+        desanitize_anthropic_tool_use_id, remap_reasoning_effort, sanitize_anthropic_tool_use_id,
+    };
+
+    #[test]
+    fn chat_effort_map_uses_the_same_precedence_as_the_decoder() {
+        let map = BTreeMap::from([("minimal".into(), "low".into())]);
+        for (mut body, expected) in [
+            (
+                json!({"reasoning": {"effort": "minimal"}}),
+                json!({"reasoning": {"effort": "low"}}),
+            ),
+            (
+                json!({"reasoning_effort": null, "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": null, "reasoning": {"effort": "low"}}),
+            ),
+            (
+                json!({"reasoning_effort": "minimal", "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": "low", "reasoning": {"effort": "minimal"}}),
+            ),
+            (
+                json!({"reasoning_effort": "high", "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": "high", "reasoning": {"effort": "minimal"}}),
+            ),
+        ] {
+            remap_reasoning_effort(&mut body, "openai_chat", &map);
+            assert_eq!(body, expected);
+        }
+    }
 
     // Keeps ordinary provider IDs unchanged while making unsafe IDs reversible.
     #[test]

@@ -69,6 +69,51 @@ fn tools_and_explicit_history_translate_in_both_directions() -> Result<()> {
         assert_eq!(rebuilt["messages"], body["messages"], "{target:?}");
         assert_eq!(rebuilt["toolConfig"], body["toolConfig"], "{target:?}");
     }
+
+    let mut anthropic = engine
+        .encode_request(WireFormat::AnthropicMessages, &request, &policy)?
+        .body;
+    anthropic["messages"][2]["content"][0]["content"] = json!([]);
+    let empty_result = engine.translate_request(
+        WireFormat::AnthropicMessages,
+        WireFormat::AmazonConverse,
+        &anthropic,
+        &policy,
+    )?;
+    assert_eq!(
+        empty_result.body["messages"][2]["content"][0]["toolResult"],
+        json!({"toolUseId":"call_1","content":[{"text":""}]})
+    );
+
+    for pointer in [
+        "/toolConfig/tools/0/toolSpec/name",
+        "/toolConfig/toolChoice/tool/name",
+        "/messages/1/content/0/toolUse/name",
+        "/messages/1/content/0/toolUse/toolUseId",
+        "/messages/2/content/0/toolResult/toolUseId",
+    ] {
+        let mut at_limit = body.clone();
+        let field = at_limit
+            .pointer_mut(pointer)
+            .expect("tool field in test fixture");
+        *field = json!("a".repeat(64));
+        let request = decode_request(&at_limit, &policy)?.request;
+        encode_request(&request, &policy)?;
+
+        let field = at_limit
+            .pointer_mut(pointer)
+            .expect("tool field in test fixture");
+        *field = json!("a".repeat(65));
+        let request = decode_request(&at_limit, &policy)?.request;
+        assert!(
+            matches!(
+                encode_request(&request, &policy),
+                Err(switchyard_translation::TranslationError::InvalidValue { message, .. })
+                    if message.contains("64 characters")
+            ),
+            "{pointer}"
+        );
+    }
     Ok(())
 }
 
@@ -188,7 +233,8 @@ fn prompt_variables_require_explicit_target_support_when_rebuilding() -> Result<
 #[test]
 fn model_fields_remain_opaque_and_schema_and_sampling_are_portable() -> Result<()> {
     let policy = normalized();
-    let schema = json!({"type":"object","properties":{"n":{"type":"integer"}}});
+    let schema =
+        json!({"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false});
     let mut body = user(json!([{"text":"Count."}]));
     body["inferenceConfig"] =
         json!({"maxTokens":100,"temperature":0.5,"topP":0.8,"stopSequences":["END"]});
@@ -222,6 +268,41 @@ fn model_fields_remain_opaque_and_schema_and_sampling_are_portable() -> Result<(
     assert_eq!(output["reasoning_effort"], "high");
     assert!(output.get("additionalModelRequestFields").is_none());
     assert!(output.get("user").is_none());
+    Ok(())
+}
+
+#[test]
+fn rebuilding_closes_nested_output_schemas_and_preserves_literal_data() -> Result<()> {
+    let mut schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "child": {"type": "object", "additionalProperties": true},
+            "other": {"type": "object"}
+        },
+        "default": {"type": "object"},
+        "examples": [{"type": "object", "additionalProperties": true}]
+    });
+    let mut request = user(json!([{"text":"Return an object."}]));
+    request["outputConfig"] = json!({"textFormat":{"type":"json_schema","structure":{
+        "jsonSchema":{"name":"result","schema":schema.to_string()}
+    }}});
+    let ir = decode_request(&request, &normalized())?.request;
+    let encoded = encode_request(&ir, &normalized())?;
+    let [warning] = encoded.diagnostics.as_slice() else {
+        panic!("expected one schema diagnostic");
+    };
+    assert_eq!(warning.code, "lossy_conversion");
+    assert!(warning.message.contains("additionalProperties"));
+    assert!(matches!(encode_request(&ir, &strict()),
+        Err(switchyard_translation::TranslationError::LossyConversion(message)) if message == warning.message));
+    schema["properties"]["child"]["additionalProperties"] = json!(false);
+    schema["properties"]["other"]["additionalProperties"] = json!(false);
+    let wire = &encoded.body["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"];
+    assert_eq!(
+        serde_json::from_str::<Value>(wire.as_str().unwrap())?,
+        schema
+    );
     Ok(())
 }
 
@@ -336,6 +417,36 @@ fn parallel_calls_share_one_user_turn_and_keep_their_ids() -> Result<()> {
         &strict(),
     )?;
     assert!(plain.body.get("toolConfig").is_none());
+
+    let mut namespaced = json!({
+        "input": "Search for jobs.",
+        "tools": [
+            {"type": "namespace", "name": "a", "tools": [
+                {"type": "function", "name": "b__search", "parameters": {}}
+            ]},
+            {"type": "namespace", "name": "a__b", "tools": [
+                {"type": "function", "name": "search", "parameters": {}}
+            ]}
+        ]
+    });
+    let translate = |body: &Value| {
+        engine.translate_request(
+            WireFormat::OpenAiResponses,
+            WireFormat::AmazonConverse,
+            body,
+            &strict(),
+        )
+    };
+    assert!(matches!(
+        translate(&namespaced),
+        Err(switchyard_translation::TranslationError::InvalidValue { path, message })
+            if path == "$.toolConfig.tools" && message == "duplicate tool name: \"a__b__search\""
+    ));
+    namespaced["tools"][1]["tools"][0]["name"] = json!("lookup");
+    let distinct = translate(&namespaced)?.body;
+    let tools = &distinct["toolConfig"]["tools"];
+    assert_eq!(tools[0]["toolSpec"]["name"], "a__b__search");
+    assert_eq!(tools[1]["toolSpec"]["name"], "a__b__lookup");
     Ok(())
 }
 

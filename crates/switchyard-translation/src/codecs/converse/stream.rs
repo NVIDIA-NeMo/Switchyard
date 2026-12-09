@@ -313,7 +313,9 @@ fn start_message(state: &mut StreamTranslationState, out: &mut Vec<Value>) {
 }
 
 fn delta_event(index: usize, body: Value) -> Value {
-    json!({"contentBlockDelta":{"contentBlockIndex":index,"delta":body}})
+    let mut event = json!({"contentBlockDelta":{"contentBlockIndex":index}});
+    event["contentBlockDelta"]["delta"] = body;
+    event
 }
 
 fn emit_block_delta(
@@ -414,11 +416,13 @@ pub(crate) fn frame_event(frame: &event_stream::Message) -> Result<Value, LlmCli
     // Modeled Bedrock exceptions use the Exception suffix. An unfamiliar exception
     // still signals failure even if its name follows a different convention.
     if message_type == "exception" && !kind.ends_with("Exception") {
-        return Ok(
-            json!({"error":{"code":kind,"message":payload.get("message"),"payload":payload}}),
-        );
+        let mut event = json!({"error":{"code":kind,"message":payload.get("message")}});
+        event["error"]["payload"] = payload;
+        return Ok(event);
     }
-    Ok(json!({(kind):payload}))
+    let mut event = json!({});
+    event[kind] = payload;
+    Ok(event)
 }
 
 /// Reads complete messages from arbitrarily chunked response bytes.

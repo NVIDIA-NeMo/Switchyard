@@ -121,7 +121,7 @@ func TestSelectionAndTranslation(t *testing.T) {
 			if err != nil || len(outcome.SelectedModelIDs) == 0 || outcome.SelectedModelIDs[0] != tc.expected {
 				t.Fatalf("outcome=%+v err=%v", outcome, err)
 			}
-			wire, err := EncodeRequest("openai_chat", outcome.Request, tc.expected)
+			wire, err := EncodeRequest(FormatOpenAIChat, outcome.Request, tc.expected)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,11 +140,11 @@ func TestSelectionAndTranslation(t *testing.T) {
 			}
 		})
 	}
-	request, err := DecodeRequest("openai_chat", json.RawMessage(`{"model":"route","messages":[{"role":"user","content":"hello"}],"store":false}`))
+	request, err := DecodeRequest(FormatOpenAIChat, json.RawMessage(`{"model":"route","messages":[{"role":"user","content":"hello"}],"store":false}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := EncodeRequest("openai_chat", request, "actual-target")
+	wire, err := EncodeRequest(FormatOpenAIChat, request, "actual-target")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,8 +153,8 @@ func TestSelectionAndTranslation(t *testing.T) {
 		t.Fatalf("wire=%s err=%v", wire, err)
 	}
 	for _, tc := range []struct{ format, body string }{
-		{"openai_chat", `{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`},
-		{"amazon_converse", `{"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3},"metrics":{"latencyMs":1}}`},
+		{FormatOpenAIChat, `{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`},
+		{FormatAmazonConverse, `{"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3},"metrics":{"latencyMs":1}}`},
 	} {
 		t.Run(tc.format, func(t *testing.T) {
 			response, err := DecodeResponse(tc.format, json.RawMessage(tc.body))
@@ -169,7 +169,7 @@ func TestSelectionAndTranslation(t *testing.T) {
 			if err := json.Unmarshal(response, &decoded); err != nil || len(decoded.Outputs) != 1 || len(decoded.Outputs[0].Content) != 1 || decoded.Outputs[0].Content[0].Text != "hello" {
 				t.Fatalf("response=%s err=%v", response, err)
 			}
-			reply, err := EncodeResponse("anthropic_messages", response, nil)
+			reply, err := EncodeResponse(FormatAnthropicMessages, response, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -248,6 +248,57 @@ func TestStreamTranslator(t *testing.T) {
 	}
 }
 
+// A same-format stream replays each event unchanged, so Anthropic thinking signatures survive.
+func TestStreamTranslatorSameFormatKeepsEvents(t *testing.T) {
+	stream, err := NewStreamTranslator("anthropic_messages", "anthropic_messages", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	source := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+		`{"type":"message_stop"}`,
+	}
+	var events []json.RawMessage
+	for _, event := range source {
+		translated, err := stream.Translate(json.RawMessage(event))
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, translated...)
+	}
+	closing, err := stream.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	events = append(events, closing...)
+	// Re-encoding through any gives both sides the same key order.
+	canonical := func(raw []byte) string {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			t.Fatal(err)
+		}
+		out, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	if len(events) != len(source) {
+		t.Fatalf("got %d events, want %d: %s", len(events), len(source), events)
+	}
+	for i, event := range events {
+		if got, want := canonical(event), canonical([]byte(source[i])); got != want {
+			t.Fatalf("event %d = %s, want %s", i, got, want)
+		}
+	}
+}
+
 // A "[DONE]" marker completes a stream only when the source format treats it as final.
 func TestStreamTranslatorDoneMarker(t *testing.T) {
 	finish := func(source, target, event string, sawDone bool) ([]json.RawMessage, error) {
@@ -290,7 +341,7 @@ func TestStreamTranslatorDoneMarker(t *testing.T) {
 // namespaced function workspace.apply_patch, and returns its extensions.
 func toolExtensions(t *testing.T) json.RawMessage {
 	t.Helper()
-	request, err := DecodeRequest("openai_responses", json.RawMessage(`{"model":"m","input":"hi","tools":[
+	request, err := DecodeRequest(FormatOpenAIResponses, json.RawMessage(`{"model":"m","input":"hi","tools":[
 		{"type":"custom","name":"apply_patch","description":"Apply a patch"},
 		{"type":"namespace","name":"workspace","description":"Workspace tools","tools":[
 			{"type":"function","name":"apply_patch","description":"Apply a structured patch",

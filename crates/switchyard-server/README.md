@@ -363,7 +363,7 @@ name to a compatible target, rewrite the upstream model ID, and use that target'
 `POST /v1/decision` accepts `{"input_format": "openai_chat", "request": {...}}`, where the
 nested request names the route in `model`. It executes required classifier or judge calls, then
 returns the selected target and ordered fallbacks with their model, format, base URL, and
-`extra_body`. It does not make a post-routing answer call. Routing-time calls still execute, and
+`extra_body`. Each target also includes its `reasoning_effort` or `reasoning_effort_map` when configured. It does not make a post-routing answer call. Routing-time calls still execute, and
 response-dependent algorithms such as escalation and advisor routing may produce an answer while
 deciding. When they do, the endpoint includes the buffered answer as `response`, encoded in
 `input_format`; otherwise the field is omitted. When the algorithm attaches outcome metadata, the

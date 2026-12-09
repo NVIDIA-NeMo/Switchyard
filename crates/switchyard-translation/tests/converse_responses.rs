@@ -171,7 +171,7 @@ fn normalizes_stop_reasons_and_keeps_native_distinctions_without_preservation() 
 fn keeps_reported_usage_separate_from_missing_counts() -> Result<()> {
     let mut body = response(json!([{"text":"done"}]));
     body["usage"] = json!({"inputTokens":2, "outputTokens":3, "totalTokens":35,
-        "cacheReadInputTokens":10,"cacheWriteInputTokens":20,
+        "cacheReadInputTokens":10,
         "cacheDetails":[{"ttl":"1h","inputTokens":12},{"ttl":"5m","inputTokens":8}]
     });
     let usage = decode_response(&body, &TranslationPolicy::default())?
@@ -187,6 +187,12 @@ fn keeps_reported_usage_separate_from_missing_counts() -> Result<()> {
         usage.cache.unwrap().cache_creation_1h_input_tokens,
         Some(12)
     );
+
+    body["usage"]["cacheWriteInputTokens"] = json!(0);
+    let usage = decode_response(&body, &TranslationPolicy::default())?
+        .response
+        .usage;
+    assert_eq!(usage.cache_creation_input_tokens(), Some(0));
 
     body["usage"] = json!({"inputTokens":0, "cacheReadInputTokens":0});
     let usage = decode_response(&body, &TranslationPolicy::default())?
