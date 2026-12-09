@@ -72,16 +72,12 @@ fn with_response(request: &LlmRequest, response: &AggLlmResponse) -> LlmRequest 
     next
 }
 
-fn tool_result(id: &str, text: &str, is_error: Option<bool>) -> ToolResult {
-    ToolResult {
+fn result_block(id: &str, text: &str, is_error: Option<bool>) -> ContentBlock {
+    ContentBlock::ToolResult(ToolResult {
         tool_call_id: id.into(),
         content: vec![ContentBlock::Text { text: text.into() }],
         is_error,
-    }
-}
-
-fn result_block(id: &str, text: &str, is_error: Option<bool>) -> ContentBlock {
-    ContentBlock::ToolResult(tool_result(id, text, is_error))
+    })
 }
 
 fn result(id: &str, text: &str, is_error: Option<bool>) -> Message {
@@ -901,40 +897,31 @@ fn overwritten_script_drops_remembered_content() {
 }
 
 #[test]
-fn tool_result_event_is_available_before_routing_and_attached_once() {
+fn append_records_execution_and_artifact_on_the_result_event() {
     let mut state = SessionState::new("session", Vec::new());
     let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch";
     let edit = tool("edit", "apply_patch", json!({"input": patch}));
     state
         .append_call(issuing_tool(LlmRequest::default(), edit))
         .unwrap();
-    let result = tool_result("edit", "Success. Updated the following files:", Some(false));
-    let wrong_session = Metadata {
-        session_id: Some("other".into()),
-        ..Metadata::default()
+    let request = LlmRequest {
+        messages: vec![result(
+            "edit",
+            "Success. Updated the following files:",
+            Some(false),
+        )],
+        ..Default::default()
     };
-    assert!(
-        state
-            .observe_tool_result(Some(&wrong_session), &result)
-            .is_err()
-    );
-    let metadata = Metadata {
-        session_id: Some("session".into()),
-        turn_id: Some("turn".into()),
-        ..Metadata::default()
-    };
-    let early = state
-        .observe_tool_result(Some(&metadata), &result)
-        .unwrap()
-        .unwrap()
-        .clone();
-    assert_eq!(early.kind, EventKind::Result);
-    assert_eq!(early.origin_call_index, Some(0));
-    assert!(early.source.is_none());
-    let execution = early.execution.as_ref().unwrap();
+    let appended = state
+        .append_call(call(request, None, Some("turn")))
+        .unwrap();
+    let attached = event(appended, EventKind::Result);
+    assert_eq!(attached.origin_call_index, Some(0));
+    assert_eq!(raw_result(appended, attached).tool_call_id, "edit");
+    let execution = attached.execution.as_ref().unwrap();
     assert_eq!(execution.status, ToolStatus::Succeeded);
     assert_eq!(execution.confirmed_operation_indices, vec![0]);
-    let change = &early.artifact.as_ref().unwrap().changes[0];
+    let change = &attached.artifact.as_ref().unwrap().changes[0];
     assert_eq!(
         (change.path.as_str(), change.action),
         ("src/lib.rs", ChangeKind::Modify)
@@ -946,28 +933,6 @@ fn tool_result_event_is_available_before_routing_and_attached_once() {
             text: "*** Update File: src/lib.rs\n@@\n-old\n+new\n".into()
         })
     );
-    assert_eq!(state.calls().len(), 1);
-    assert_eq!(
-        state.observe_tool_result(Some(&metadata), &result).unwrap(),
-        Some(&early)
-    );
-
-    let next = call(
-        LlmRequest {
-            messages: vec![Message::new(
-                Role::Tool,
-                vec![ContentBlock::ToolResult(result.clone())],
-            )],
-            ..Default::default()
-        },
-        None,
-        Some("turn"),
-    );
-    let appended = state.append_call(next).unwrap();
-    let attached = event(appended, EventKind::Result);
-    assert_eq!(raw_result(appended, attached), &result);
-    assert_eq!(attached.execution, early.execution);
-    assert_eq!(attached.artifact, early.artifact);
     let mut serialized = serde_json::to_value(attached).unwrap();
     assert_eq!(serialized["execution"]["status"], "succeeded");
     assert_eq!(serialized["artifact"]["changes"][0]["path"], "src/lib.rs");
@@ -976,12 +941,6 @@ fn tool_result_event_is_available_before_routing_and_attached_once() {
     fields.remove("artifact");
     let original: Event = serde_json::from_value(serialized.clone()).unwrap();
     assert_eq!(serde_json::to_value(original).unwrap(), serialized);
-    assert!(
-        state
-            .observe_tool_result(Some(&metadata), &result)
-            .unwrap()
-            .is_none()
-    );
 }
 
 fn issuing_tool(request: LlmRequest, tool: ContentBlock) -> SessionCall {
@@ -1019,12 +978,18 @@ fn shell_failures_keep_inferred_writes_separate_from_execution() {
             .any(|access| access.path == "/repo/tests.log" && access.kind == FileAccessKind::Write)
     );
 
-    let result = tool_result(
-        "compound",
-        "Process exited with code 1\nOutput:\nerror: test 42 failed",
-        Some(false),
-    );
-    let event = state.observe_tool_result(None, &result).unwrap().unwrap();
+    let request = LlmRequest {
+        messages: vec![result(
+            "compound",
+            "Process exited with code 1\nOutput:\nerror: test 42 failed",
+            Some(false),
+        )],
+        ..Default::default()
+    };
+    let appended = state
+        .append_call(call(request, None, Some("turn")))
+        .unwrap();
+    let event = event(appended, EventKind::Result);
     let execution = event.execution.as_ref().unwrap();
     assert_eq!(execution.status, ToolStatus::Failed);
     assert_eq!(execution.exit_code, Some(1));
@@ -1062,12 +1027,18 @@ fn poll_adds_evidence_to_the_process_without_mutating_earlier_events() {
     );
     state.append_call(issuing_tool(request, poll)).unwrap();
     let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new";
-    let result = tool_result(
-        "poll",
-        &format!("Process exited with code 0\nOutput:\n{diff}"),
-        Some(false),
-    );
-    let current = state.observe_tool_result(None, &result).unwrap().unwrap();
+    let request = LlmRequest {
+        messages: vec![result(
+            "poll",
+            &format!("Process exited with code 0\nOutput:\n{diff}"),
+            Some(false),
+        )],
+        ..Default::default()
+    };
+    let appended = state
+        .append_call(call(request, None, Some("turn")))
+        .unwrap();
+    let current = event(appended, EventKind::Result);
     assert_eq!(current.origin_call_index, Some(1));
     assert_eq!(current.session_id.as_deref(), Some("42"));
     let execution = current.execution.as_ref().unwrap();

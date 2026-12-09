@@ -39,20 +39,6 @@ impl TrajectoryHistory {
             .or_default()
             .annotate(call, call_index)
     }
-
-    pub(super) fn observe_result(
-        &mut self,
-        agent_id: Option<&str>,
-        result: &ToolResult,
-    ) -> Option<&Event> {
-        let agent = self.agents.get_mut(&agent_id.map(str::to_owned))?;
-        let id = &result.tool_call_id;
-        if !agent.pending_results.contains_key(id) {
-            let event = agent.result_event(result)?;
-            agent.pending_results.insert(id.clone(), event);
-        }
-        agent.pending_results.get(id)
-    }
 }
 
 #[derive(Clone)]
@@ -66,8 +52,6 @@ struct PendingTool {
 struct AgentHistory {
     seen_turns: HashSet<String>,
     pending_tools: HashMap<String, PendingTool>,
-    // Hold early result events until a model call supplies their content source.
-    pending_results: HashMap<String, Event>,
     running_processes: HashMap<String, PendingTool>,
     previous_request: Option<Arc<LlmRequest>>,
 }
@@ -94,8 +78,10 @@ fn blocks(messages: &[Message]) -> impl Iterator<Item = (Role, &ContentBlock)> {
 }
 
 impl AgentHistory {
-    fn result_event(&mut self, result: &ToolResult) -> Option<Event> {
-        let tool = self.pending_tools.remove(&result.tool_call_id)?;
+    fn result(&mut self, result: &ToolResult, source: ContentSource, events: &mut Vec<Event>) {
+        let Some(tool) = self.pending_tools.remove(&result.tool_call_id) else {
+            return;
+        };
         let poll_session = (tool.tool.name == "write_stdin")
             .then(|| tool.tool.arguments.get("session_id"))
             .flatten()
@@ -124,18 +110,8 @@ impl AgentHistory {
         if let Some((session_id, active)) = event.session_id.as_ref().zip(active) {
             self.running_processes.insert(session_id.clone(), active);
         }
-        Some(event)
-    }
-
-    fn result(&mut self, result: &ToolResult, source: ContentSource, events: &mut Vec<Event>) {
-        if let Some(mut event) = self
-            .pending_results
-            .remove(&result.tool_call_id)
-            .or_else(|| self.result_event(result))
-        {
-            event.source = Some(source);
-            events.push(event);
-        }
+        event.source = Some(source);
+        events.push(event);
     }
 
     fn annotate(&mut self, call: &SessionCall, call_index: usize) -> CallAnnotations {
