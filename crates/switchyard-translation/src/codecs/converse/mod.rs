@@ -54,12 +54,17 @@ fn usage_fields(usage: &Usage) -> Value {
 }
 
 fn decode_usage(value: &Value) -> Usage {
-    let mut cache = Usage::cache_details(
-        value["cacheReadInputTokens"].as_u64(),
-        value["cacheWriteInputTokens"].as_u64(),
-    );
-    if let Some(tokens) = value["cacheDetails"]
-        .as_array()
+    let cache_details = value["cacheDetails"].as_array();
+    let cache_writes = value["cacheWriteInputTokens"].as_u64().or_else(|| {
+        cache_details.map(|details| {
+            details
+                .iter()
+                .filter_map(|detail| detail["inputTokens"].as_u64())
+                .fold(0_u64, u64::saturating_add)
+        })
+    });
+    let mut cache = Usage::cache_details(value["cacheReadInputTokens"].as_u64(), cache_writes);
+    if let Some(tokens) = cache_details
         .and_then(|details| details.iter().find(|entry| entry["ttl"] == "1h"))
         .and_then(|entry| entry["inputTokens"].as_u64())
     {
