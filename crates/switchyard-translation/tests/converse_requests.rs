@@ -233,7 +233,8 @@ fn prompt_variables_require_explicit_target_support_when_rebuilding() -> Result<
 #[test]
 fn model_fields_remain_opaque_and_schema_and_sampling_are_portable() -> Result<()> {
     let policy = normalized();
-    let schema = json!({"type":"object","properties":{"n":{"type":"integer"}}});
+    let schema =
+        json!({"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false});
     let mut body = user(json!([{"text":"Count."}]));
     body["inferenceConfig"] =
         json!({"maxTokens":100,"temperature":0.5,"topP":0.8,"stopSequences":["END"]});

@@ -349,7 +349,16 @@ impl FormatCodec for AmazonConverseCodec {
                     )?;
                 }
                 let source = &format["json_schema"];
-                let mut definition = json!({"schema": source["schema"].to_string()});
+                let mut schema = Cow::Borrowed(&source["schema"]);
+                if has_open_structured_output_object(&schema) {
+                    push_lossy(
+                        &mut diagnostics,
+                        policy,
+                        "Converse structured output changed object schemas to use additionalProperties: false",
+                    )?;
+                    close_structured_output_objects(schema.to_mut());
+                }
+                let mut definition = json!({"schema": schema.to_string()});
                 for key in ["name", "description"] {
                     if let Some(value) = source.get(key) {
                         definition[key] = value.clone();
@@ -516,6 +525,81 @@ pub fn encode_request(request: &LlmRequest, policy: &TranslationPolicy) -> Resul
 
 pub fn decode_response(body: &Value, policy: &TranslationPolicy) -> Result<DecodedResponse> {
     AmazonConverseCodec.decode_response(body, policy)
+}
+
+// Visit schema positions only. Defaults, examples, and enum values are data.
+const SCHEMA_MAPS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+const SCHEMA_ARRAYS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
+const SCHEMA_CHILDREN: &[&str] = &["items", "contains", "not", "if", "then", "else"];
+
+fn is_open_schema_object(schema: &Map<String, Value>) -> bool {
+    let is_object = schema.get("type").is_some_and(|kind| {
+        kind == "object"
+            || kind
+                .as_array()
+                .is_some_and(|types| types.iter().any(|kind| kind == "object"))
+    }) || schema.contains_key("properties")
+        || schema.contains_key("patternProperties")
+        || schema.get("additionalProperties") == Some(&Value::Bool(true));
+    is_object
+        && schema
+            .get("additionalProperties")
+            .is_none_or(|value| value == true)
+}
+
+fn has_open_structured_output_object(schema: &Value) -> bool {
+    let Some(schema) = schema.as_object() else {
+        return false;
+    };
+    is_open_schema_object(schema)
+        || SCHEMA_MAPS
+            .iter()
+            .filter_map(|key| schema.get(*key).and_then(Value::as_object))
+            .flat_map(Map::values)
+            .any(has_open_structured_output_object)
+        || SCHEMA_ARRAYS
+            .iter()
+            .filter_map(|key| schema.get(*key).and_then(Value::as_array))
+            .flatten()
+            .any(has_open_structured_output_object)
+        || SCHEMA_CHILDREN
+            .iter()
+            .filter_map(|key| schema.get(*key))
+            .any(has_open_structured_output_object)
+}
+
+fn close_structured_output_objects(schema: &mut Value) {
+    let Some(schema) = schema.as_object_mut() else {
+        return;
+    };
+    if is_open_schema_object(schema) {
+        schema.insert("additionalProperties".into(), Value::Bool(false));
+    }
+    for &key in SCHEMA_MAPS {
+        if let Some(children) = schema.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                close_structured_output_objects(child);
+            }
+        }
+    }
+    for &key in SCHEMA_ARRAYS {
+        if let Some(children) = schema.get_mut(key).and_then(Value::as_array_mut) {
+            for child in children {
+                close_structured_output_objects(child);
+            }
+        }
+    }
+    for &key in SCHEMA_CHILDREN {
+        if let Some(child) = schema.get_mut(key) {
+            close_structured_output_objects(child);
+        }
+    }
 }
 
 fn decode_stop_reason(reason: &str) -> StopReason {
