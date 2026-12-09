@@ -128,7 +128,7 @@ mod tests {
     use crate::core::algorithm::RuntimeModels;
 
     #[test]
-    fn cost_veto_includes_output_and_allows_the_boundary() -> Result<()> {
+    fn cost_veto_uses_the_cache_penalty_and_allows_a_move_at_the_limit() -> Result<()> {
         // `strong` costs `rate` times as much as `weak` for every kind of token.
         let driver = |rate: f64| -> Result<Driver> {
             let price = |model: &str, rate: f64| {
@@ -227,8 +227,8 @@ mod tests {
             (1.0, strong, 20_000, (18_700, 18_249), 0, short, 9, weak),
             // A $0.002250 move costs exactly 1.25 times as much as the stay and goes through.
             (1.0, strong, 20_000, (18_700, 18_250), 0, short, 9, strong),
-            // The check prices both calls at the destination's rates, so a
-            // destination with rates 100 times higher gets the same two decisions.
+            // The penalty divides two bills that both use the destination's rates, so
+            // a destination with rates 100 times higher gets the same two decisions.
             (100.0, strong, 20_000, (18_700, 18_249), 0, short, 9, weak),
             (100.0, strong, 20_000, (18_700, 18_250), 0, short, 9, strong),
             // When `strong`'s rates are a hundredth of `weak`'s, the move costs less

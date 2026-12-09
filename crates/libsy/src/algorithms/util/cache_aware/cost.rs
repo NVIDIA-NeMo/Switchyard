@@ -5,7 +5,8 @@ use serde::Serialize;
 use switchyard_costs::Pricing;
 use switchyard_costs::session::UsagePrediction;
 
-/// Compares like-for-like catalog quotes for staying and switching.
+/// Holds the estimated bills for a stay, for a switch, and for the current
+/// model's predicted tokens at the destination's rates.
 #[derive(Serialize)]
 pub(super) struct SwitchCost {
     stay_usd: f64,
@@ -36,9 +37,11 @@ impl SwitchCost {
         let same_usage_usd = pricing
             .estimate(destination.0, &current_usage)
             .or_else(|| {
-                // `estimate` returns `None` when the destination has no one-hour
-                // cache-write rate. The destination bills its own writes at its
-                // ordinary write rate, so price these one-hour writes at that rate.
+                // The first estimate can return `None` here only when the current model's
+                // prediction has one-hour cache writes and the destination's price entry
+                // has no one-hour cache-write rate. With the one-hour count cleared, the
+                // retry prices all of those writes at the destination's ordinary
+                // cache-write rate.
                 current_usage.cache.as_mut()?.cache_creation_1h_input_tokens = None;
                 pricing.estimate(destination.0, &current_usage)
             })?

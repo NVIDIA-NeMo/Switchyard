@@ -255,13 +255,10 @@ impl StageRouterConfig {
             pool: None,
             confidence_threshold,
             cache_aware: false,
-            // The agent stays when a move costs more than a stay and its cache
-            // penalty is above 2.5. As an example, count input cost only, price
-            // cache reads at a tenth of the input rate, and let the current
-            // model read the whole prompt from its cache. The penalty is then 1
-            // when the destination also reads the whole prompt from its cache,
-            // and 2.5 when the destination processes one sixth of the prompt
-            // again.
+            // A move has a penalty of 2.5 in this example, which counts input cost
+            // only. Cache reads cost a tenth of the input rate. The current model reads
+            // the whole prompt from its cache. The destination reads five sixths of the
+            // prompt from its cache and pays the full input rate for the other sixth.
             max_cache_penalty: 2.5,
             capable_first_threshold: 0.0,
             recent_window: None,
@@ -772,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_cache_penalty_limit_below_one() {
+    fn rejects_an_invalid_cache_penalty_limit() {
         for limit in [0.99, f64::NAN, f64::INFINITY] {
             let mut config = config();
             config.max_cache_penalty = limit;
