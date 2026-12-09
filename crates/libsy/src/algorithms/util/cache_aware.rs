@@ -4,14 +4,11 @@
 //! Veto a switch when its extra estimated cost exceeds a share of the
 //! destination's bill. Switchyard's cost API prices both candidates.
 
-mod cost;
-
 use opentelemetry::KeyValue;
 use switchyard_costs::Pricing;
-use switchyard_costs::session::{SessionState, prompt_bytes};
+use switchyard_costs::session::{PredictionMethod, PredictionRequest, SessionState, prompt_bytes};
 use switchyard_protocol::{Category, Request};
 
-use self::cost::SwitchCost;
 use crate::core::algorithm::Driver;
 use crate::core::classifier::Score;
 use crate::observability::meter;
@@ -66,7 +63,16 @@ impl CacheAware {
         // Use the original prompt for both estimates. We assume the tier and target
         // instructions and handoff note added later are small relative to the prompt.
         let bytes = prompt_bytes(&request.llm_request);
-        let estimate = |target| session.predict_usage(agent, target, bytes);
+        let estimate = |target| {
+            session
+                .predict_cost(PredictionRequest::NextCall {
+                    agent_id: agent,
+                    target,
+                    prompt_bytes: bytes,
+                    method: PredictionMethod::CalibrationSamples,
+                })
+                .usage
+        };
         let (Some(current_usage), Some(destination_usage)) =
             (estimate(current), estimate(destination))
         else {
@@ -74,14 +80,16 @@ impl CacheAware {
         };
         let current_model = driver.provider_model(current);
         let destination_model = driver.provider_model(destination);
-        let Some(cost) = SwitchCost::quote(
-            driver.pricing().unwrap_or(&self.bundled_pricing),
+        let pricing = driver.pricing().unwrap_or(&self.bundled_pricing);
+        let Some(cost) = pricing.compare_estimates(
             (current_model.as_str(), &current_usage),
             (destination_model.as_str(), &destination_usage),
         ) else {
             return;
         };
-        let stay = cost.exceeds(self.max_overhead);
+        // Comparing USD avoids division by zero and allows equality within rounding error.
+        let rounding = 4.0 * f64::EPSILON * cost.switch_usd.max(cost.stay_usd);
+        let stay = cost.delta_usd - self.max_overhead * cost.switch_usd > rounding;
         let decision = if stay { "cache_stay" } else { "keep_pick" };
         let evidence = serde_json::json!({
             "decision": decision,
