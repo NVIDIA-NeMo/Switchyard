@@ -241,9 +241,10 @@ describes the same format and credential rules.
 
 ### Header Forwarding
 
-Caller headers are forwarded upstream except credentials and headers owned by
-the HTTP client, such as connection and content headers. Authentication and
-configured extra headers follow the selected client's settings in the
+With deployment-owned credentials, the plugin forwards only the caller's
+`x-request-id` and `x-session-id` headers upstream. It drops either header if
+the caller lists it in `Connection`. Authentication and configured extra
+headers follow the selected client's settings in the
 [TOML schema](../reference/toml_schema.md).
 
 ### Streaming

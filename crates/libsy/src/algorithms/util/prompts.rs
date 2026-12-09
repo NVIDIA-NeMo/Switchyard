@@ -183,6 +183,15 @@ mod tests {
                     ], "metadata":{"user_id":"keep"}
                 }),
             ),
+            (
+                WireFormat::AmazonConverse,
+                json!({
+                    "system":[{"text":"Keep this instruction."}],
+                    "messages":[{"role":"user","content":[{"text":"Keep this message."}]}],
+                    "requestMetadata":{"caller":"keep"},
+                    "inferenceConfig":{"maxTokens":32}
+                }),
+            ),
         ];
         for (format, original) in fixtures {
             let mut request = engine.decode_request(format, &original, &policy)?.request;
@@ -193,7 +202,7 @@ mod tests {
                 WireFormat::OpenAiChat => expected["messages"].as_array_mut().ok_or("messages")?.push(json!({"role":"user","content":[{"type":"text","text":"Reassess the failure."}]})),
                 WireFormat::OpenAiResponses => expected["input"].as_array_mut().ok_or("input")?.push(json!({"role":"user","content":[{"type":"input_text","text":"Reassess the failure."}]})),
                 WireFormat::AnthropicMessages => expected["messages"][1]["content"].as_array_mut().ok_or("content")?.push(json!({"type":"text","text":"Reassess the failure."})),
-                _ => unreachable!("TODO: add the expected note for {format}"),
+                WireFormat::AmazonConverse => expected["messages"].as_array_mut().ok_or("messages")?.push(json!({"role":"user","content":[{"text":"Reassess the failure."}]})),
             }
             assert_eq!(encoded, expected, "{format}: only the note may change");
             prepend_system_prompt(&mut request, "Use the capable tier.");
@@ -213,6 +222,13 @@ mod tests {
                 assert_eq!(edited[key], encoded[key]);
             }
             assert_eq!(edited["metadata"], original["metadata"]);
+            if format == WireFormat::AmazonConverse {
+                assert_eq!(edited["requestMetadata"], original["requestMetadata"]);
+                assert_eq!(
+                    edited["system"],
+                    json!([{"text":"Use the capable tier."},{"text":"Keep this instruction."}])
+                );
+            }
         }
         Ok(())
     }

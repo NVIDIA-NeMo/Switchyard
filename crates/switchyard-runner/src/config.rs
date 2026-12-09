@@ -155,6 +155,10 @@ pub(crate) struct DeploymentConfig {
     #[serde(default)]
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
     routes: BTreeMap<String, RouteConfig>,
+    /// The source document, kept to show each route's configuration in its model description.
+    /// A second parse keeps field-level error locations in the typed parse.
+    #[serde(skip)]
+    pub(crate) source: toml::Table,
 }
 
 #[derive(Debug)]
@@ -705,6 +709,7 @@ impl DeploymentConfig {
             base_url: client.base_url.as_str().to_string(),
             extra_body: target.extra_body.clone(),
             reasoning_effort: target.reasoning_effort.clone(),
+            reasoning_effort_map: target.reasoning_effort_map.clone(),
         })
     }
 
@@ -912,12 +917,14 @@ impl DeploymentConfig {
                         .map(String::as_str),
                 );
             }
+            let config_toml = self.route_config_toml(route_name, &target_names);
             let route_targets = target_names
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_infra(config.infra.clone())
+                .with_config_toml(config_toml)
                 .with_classifier_mode(match &config.algorithm {
                     AlgorithmSpec::LlmClassifier { config, .. } => Some(config.classifier_mode()),
                     _ => None,
@@ -945,6 +952,32 @@ impl DeploymentConfig {
             .with_provider_api_keys(provider_api_keys)
             .with_model_properties_probes(model_properties_probes);
         Ok(runner)
+    }
+
+    // Returns `None` when the config was parsed without its source document.
+    fn route_config_toml(&self, route_name: &str, target_names: &BTreeSet<&str>) -> Option<String> {
+        let section = |key: &str| self.source.get(key).and_then(toml::Value::as_table);
+        let route = section("routes")?.get(route_name)?.clone();
+
+        let mut doc = toml::Table::new();
+        doc.insert(
+            "routes".to_owned(),
+            toml::Value::Table(toml::Table::from_iter([(route_name.to_owned(), route)])),
+        );
+        for key in ["targets", "decision_targets"] {
+            let Some(all) = section(key) else { continue };
+            let used: toml::Table = target_names
+                .iter()
+                .filter_map(|&name| Some((name.to_owned(), all.get(name)?.clone())))
+                .collect();
+            if !used.is_empty() {
+                doc.insert(key.to_owned(), toml::Value::Table(used));
+            }
+        }
+
+        toml::to_string_pretty(&doc)
+            .ok()
+            .map(|text| text.trim_end().to_owned())
     }
 
     // Alternatives preserve the router's existing roles and never chain.
@@ -1156,6 +1189,11 @@ impl DeploymentConfig {
                     RunnerError::configuration("validated llm client was not initialized")
                 })?;
             if let Some(effort) = &target.reasoning_effort {
+                if !target.reasoning_effort_map.is_empty() {
+                    return Err(RunnerError::configuration(format!(
+                        "target {target_name} cannot set both reasoning_effort and reasoning_effort_map"
+                    )));
+                }
                 if effort.trim().is_empty() {
                     return Err(RunnerError::configuration(format!(
                         "target {target_name} reasoning_effort must not be empty"
@@ -1171,6 +1209,21 @@ impl DeploymentConfig {
                     )));
                 }
             }
+            for (requested, mapped) in &target.reasoning_effort_map {
+                if requested.trim().is_empty() || mapped.trim().is_empty() {
+                    return Err(RunnerError::configuration(format!(
+                        "target {target_name} reasoning_effort_map keys and values must not be empty"
+                    )));
+                }
+                if matches!(client_config.format, ClientFormat::AnthropicMessages)
+                    && !ANTHROPIC_EFFORTS.contains(&mapped.as_str())
+                {
+                    return Err(RunnerError::configuration(format!(
+                        "target {target_name} reasoning_effort_map value {mapped:?} is not an anthropic_messages effort. Use one of {}",
+                        ANTHROPIC_EFFORTS.join(", ")
+                    )));
+                }
+            }
             let mut model_config = ModelConfig::new(
                 target_name.as_str(),
                 build_backend(
@@ -1182,6 +1235,7 @@ impl DeploymentConfig {
                 )?,
                 None,
             )
+            .with_reasoning_effort_map(target.reasoning_effort_map.clone())
             .with_responses_reasoning(client_config.responses_reasoning.unwrap_or_default())
             .with_provider_model(target.id.clone());
             if let Some(media) = &target.media {
@@ -1605,6 +1659,8 @@ struct TargetConfig {
     system_prompt: Option<String>,
     /// Reasoning effort forced on every request to this target, replacing the caller's value.
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning_effort_map: BTreeMap<String, String>,
     /// Media preparation for every outgoing call to this target.
     media: Option<MediaConfig>,
 }
@@ -3188,6 +3244,32 @@ classify_trigger"#,
             "{valid}\n[targets.duplicate]\nid = \"strong/model\"\nllm_client = \"responses\"\nmedia = {{ video = \"frames\", video_max_frames = 1 }}\n"
         );
         assert!(runner_from_toml(&distinct).is_ok());
+    }
+
+    #[test]
+    fn target_reasoning_effort_map_checks_the_mapped_value() -> RunnerResult<()> {
+        let weak = "[targets.weak]\nid = \"weak/model\"\nllm_client = \"anthropic\"";
+        let config = |setting| VALID_CONFIG.replace(weak, &format!("{weak}\n{setting}"));
+        runner_from_toml(&config(r#"reasoning_effort_map = { minimal = "low" }"#))?;
+
+        for (setting, expected) in [
+            (
+                "reasoning_effort_map = { minimal = \"low\" }\nreasoning_effort = \"high\"",
+                "cannot set both reasoning_effort and reasoning_effort_map",
+            ),
+            (
+                r#"reasoning_effort_map = { minimal = "" }"#,
+                "reasoning_effort_map keys and values must not be empty",
+            ),
+            (
+                r#"reasoning_effort_map = { low = "minimal" }"#,
+                "reasoning_effort_map value \"minimal\" is not an anthropic_messages effort",
+            ),
+        ] {
+            let message = error_message(&config(setting));
+            assert!(message.contains(expected), "{message}");
+        }
+        Ok(())
     }
 
     #[test]

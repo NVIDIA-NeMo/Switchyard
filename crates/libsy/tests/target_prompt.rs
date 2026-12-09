@@ -87,7 +87,8 @@ fn openai_target_prompt_preserves_native_request_fields() -> TestResult {
             WireFormat::OpenAiResponses => {
                 expected["instructions"] = json!("target prompt\n\ncaller prompt");
             }
-            _ => unreachable!("TODO: add the expected target prompt for {format}"),
+            WireFormat::AnthropicMessages => unreachable!(),
+            WireFormat::AmazonConverse => unreachable!(),
         }
 
         let mut request = engine.decode_request(format, &body, &policy)?.request;
@@ -181,15 +182,28 @@ fn anthropic_target_prompt_preserves_native_request_fields() -> TestResult {
         "speed": "fast",
         "diagnostics": {"previous_message_id": "msg_previous"}
     });
-    for source in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+    for source in [
+        WireFormat::OpenAiChat,
+        WireFormat::OpenAiResponses,
+        WireFormat::AmazonConverse,
+    ] {
         for has_fields in [true, false] {
             let mut body = match source {
                 WireFormat::OpenAiChat => json!({
                     "model": "route",
-                    "messages": [{"role": "user", "content": "hi"}]
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stop": ["FALLBACK"]
                 }),
-                WireFormat::OpenAiResponses => json!({"model": "route", "input": "hi"}),
-                _ => unreachable!("TODO: add a request fixture for {source}"),
+                WireFormat::OpenAiResponses => json!({
+                    "model": "route",
+                    "input": "hi",
+                    "stop": ["FALLBACK"]
+                }),
+                WireFormat::AnthropicMessages => unreachable!(),
+                WireFormat::AmazonConverse => json!({
+                    "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+                    "inferenceConfig": {"stopSequences": ["FALLBACK"]}
+                }),
             };
             if has_fields {
                 for (key, value) in fields.as_object().ok_or("expected fields object")? {
@@ -198,7 +212,6 @@ fn anthropic_target_prompt_preserves_native_request_fields() -> TestResult {
             }
             // Caller-supplied extensions must not spoof Anthropic provenance.
             body[ANTHROPIC_REQUEST_KEY] = json!(true);
-            body["stop"] = json!(["FALLBACK"]);
             let mut request = engine.decode_request(source, &body, &policy)?.request;
             prepare(&mut request, "target/model", "target prompt");
             let output = engine

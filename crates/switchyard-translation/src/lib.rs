@@ -36,5 +36,5 @@ pub use policy::*;
 pub use stream::*;
 pub use util::{
     PRESERVATION_METADATA_KEY, normalize_anthropic_tool_use_ids, prepare_request_for_target,
-    sanitize_anthropic_tool_use_id,
+    remap_reasoning_effort, sanitize_anthropic_tool_use_id,
 };

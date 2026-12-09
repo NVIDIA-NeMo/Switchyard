@@ -46,6 +46,7 @@ nav:
           - tuning/index.md
           - Foundations: tuning/foundations.md
           - Examples: tuning/examples.md
+          - SSIM: tuning/ssim.md
   - Local Demo:
       - Run the Reference Server: operations/local_evaluation.md
       - Local Agents:

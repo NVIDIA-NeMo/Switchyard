@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
@@ -268,7 +269,9 @@ impl FormatCodec for AmazonConverseCodec {
             {
                 blocks.extend(content);
             } else {
-                messages.push(json!({"role": role, "content": content}));
+                let mut message = json!({"role": role});
+                message["content"] = Value::Array(content);
+                messages.push(message);
             }
             previous_tool_result = tool_result;
         }
@@ -489,10 +492,9 @@ impl FormatCodec for AmazonConverseCodec {
             .filter(|raw| decode_stop_reason(raw) == reason)
             .unwrap_or_else(|| encode_stop_reason(reason));
         body.insert("stopReason".into(), stop_reason.into());
-        body.insert(
-            "output".into(),
-            json!({"message":{"role":"assistant","content":content}}),
-        );
+        let mut wire_output = json!({"message":{"role":"assistant"}});
+        wire_output["message"]["content"] = Value::Array(content);
+        body.insert("output".into(), wire_output);
         body.insert(
             "usage".into(),
             encode_usage(&response.usage, &mut diagnostics, policy)?,
@@ -643,18 +645,21 @@ fn encode_url_citations(
         let text_blocks: Vec<_> = blocks.by_ref().take(run.len()).collect();
         let parts = text_blocks
             .iter()
-            .map(|block| block["text"].as_str().expect("encoded text block"));
-        let run_end = offset
-            + parts
-                .clone()
-                .map(|part| part.chars().count())
-                .sum::<usize>();
+            .map(|block| {
+                block["text"].as_str().ok_or_else(|| {
+                    TranslationError::Other(
+                        "Expected a text block while encoding Converse citations".into(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let run_end = offset + parts.iter().map(|part| part.chars().count()).sum::<usize>();
         if spans.peek().is_none_or(|((start, _), _)| *start >= run_end) {
             encoded.extend(text_blocks);
             offset = run_end;
             continue;
         }
-        let mut parts = parts.peekable();
+        let mut parts = parts.into_iter().peekable();
         let mut take_parts = |mut count: usize| {
             let mut result = Vec::new();
             while let Some(part) = parts.peek_mut().filter(|_| count > 0) {
@@ -728,12 +733,43 @@ fn encode_tools(
         return Ok(None);
     }
     let mut definitions = Vec::new();
-    for tool in tools {
+    let mut names = std::collections::HashSet::new();
+    for (index, tool) in tools.iter().enumerate() {
         match tool {
             Tool::Function(f) => {
-                let mut spec = json!({"name": f.name, "inputSchema":{"json":f.parameters}});
-                if let Some(description) = &f.description {
-                    spec["description"] = description.clone().into();
+                if !names.insert(f.name.as_str()) {
+                    return Err(TranslationError::InvalidValue {
+                        path: "$.toolConfig.tools".to_string(),
+                        message: format!("duplicate tool name: {:?}", f.name),
+                    });
+                }
+                validate_tool_field_length(
+                    &f.name,
+                    format_args!("$.toolConfig.tools[{index}].toolSpec.name"),
+                )?;
+                if f.parameters.is_null() {
+                    return Err(TranslationError::LossyConversion(format!(
+                        "Converse tool {:?} has null parameters and requires an object input schema",
+                        f.name
+                    )));
+                }
+                let mut spec = json!({"name": f.name});
+                let is_empty = f.parameters.as_object().is_some_and(Map::is_empty);
+                spec["inputSchema"] = if is_empty {
+                    json!({
+                        "json": {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": false
+                        }
+                    })
+                } else {
+                    json!({"json": f.parameters})
+                };
+                if let Some(description) = f.description.as_deref()
+                    && !description.is_empty()
+                {
+                    spec["description"] = description.into();
                 }
                 if let Some(strict) = f.strict {
                     spec["strict"] = strict.into();
@@ -767,11 +803,25 @@ fn encode_tools(
     match choice {
         Some(ToolChoice::Auto) => config["toolChoice"] = json!({"auto":{}}),
         Some(ToolChoice::Required) => config["toolChoice"] = json!({"any":{}}),
-        Some(ToolChoice::Tool { name }) => config["toolChoice"] = json!({"tool":{"name":name}}),
+        Some(ToolChoice::Tool { name }) => {
+            validate_tool_field_length(name, "$.toolConfig.toolChoice.tool.name")?;
+            config["toolChoice"] = json!({"tool":{"name":name}});
+        }
         Some(ToolChoice::Raw(value)) => config["toolChoice"] = value.clone(),
         _ => {}
     }
     Ok(Some(config))
+}
+
+fn validate_tool_field_length(value: &str, path: impl Display) -> Result<()> {
+    const MAX_LENGTH: usize = 64;
+    if value.chars().nth(MAX_LENGTH).is_some() {
+        return Err(TranslationError::InvalidValue {
+            path: path.to_string(),
+            message: format!("Converse allows at most {MAX_LENGTH} characters"),
+        });
+    }
+    Ok(())
 }
 
 fn string_field(value: &Value, path: impl Display) -> Result<&str> {
@@ -914,10 +964,21 @@ fn encode_blocks(
                     json!({"text": json_string(raw)})
                 }
             }
-            ContentBlock::ToolCall(call) if role == Role::Assistant => json!({"toolUse":{
-                "toolUseId":call.id, "name":call.name, "input":call.arguments
-            }}),
+            ContentBlock::ToolCall(call) if role == Role::Assistant => {
+                validate_tool_field_length(&call.name, format_args!("{block_path}.toolUse.name"))?;
+                validate_tool_field_length(
+                    &call.id,
+                    format_args!("{block_path}.toolUse.toolUseId"),
+                )?;
+                json!({"toolUse":{
+                    "toolUseId":call.id, "name":call.name, "input":call.arguments
+                }})
+            }
             ContentBlock::ToolResult(result) if role == Role::User => {
+                validate_tool_field_length(
+                    &result.tool_call_id,
+                    format_args!("{block_path}.toolResult.toolUseId"),
+                )?;
                 let mut values = Vec::new();
                 for (index, part) in result.content.iter().enumerate() {
                     let value = match part {
@@ -942,6 +1003,10 @@ fn encode_blocks(
                         }
                     };
                     values.push(value);
+                }
+                if values.is_empty() {
+                    // Converse rejects tool results with an empty content array.
+                    values.push(json!({"text":""}));
                 }
                 let mut value = json!({"toolUseId":result.tool_call_id, "content":values});
                 if let Some(error) = result.is_error {
@@ -1083,14 +1148,17 @@ const VIDEO: &[(&str, &str)] = &[
 ];
 
 fn mime<'a>(formats: &'a [(&str, &str)], format: &str) -> Option<&'a str> {
-    formats.iter().find(|(f, _)| *f == format).map(|(_, m)| *m)
+    formats
+        .iter()
+        .find(|(format_name, _)| *format_name == format)
+        .map(|(_, media_type)| *media_type)
 }
 
 fn format_for<'a>(formats: &'a [(&str, &str)], mime: &str) -> Result<&'a str> {
     formats
         .iter()
-        .find(|(_, m)| *m == mime)
-        .map(|(f, _)| *f)
+        .find(|(_, media_type)| *media_type == mime)
+        .map(|(format_name, _)| *format_name)
         .ok_or_else(|| {
             TranslationError::LossyConversion(format!("Unsupported Converse media type: {mime}"))
         })
@@ -1145,11 +1213,11 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
         let citations_enabled = doc["citations"]["enabled"].as_bool() == Some(true);
         let file = if !citations_enabled
             && let Some((format, mime)) = format.and_then(|f| mime(DOCUMENTS, f).map(|m| (f, m)))
-            && let Some(data) = source["bytes"]
-                .as_str()
-                .map(String::from)
-                .or_else(|| source["text"].as_str().map(|text| STANDARD.encode(text)))
-        {
+            && let Some(data) = source["bytes"].as_str().map(Cow::Borrowed).or_else(|| {
+                source["text"]
+                    .as_str()
+                    .map(|text| Cow::Owned(STANDARD.encode(text)))
+            }) {
             FileSource::FileData {
                 filename: Some(format!("{name}.{format}")),
                 data: format!("data:{mime};base64,{data}"),
@@ -1169,13 +1237,15 @@ fn encode_media(
     policy: &TranslationPolicy,
 ) -> Result<Value> {
     match block {
-        ContentBlock::Image {
-            source: ImageSource::Raw(raw),
-        } if raw.get("image").is_some() => Ok(raw.clone()),
         ContentBlock::Image { source } => {
-            let payload = image_payload(source).ok_or_else(|| unsupported_media_source("image"))?;
-            let image = inline_image_part(&payload.url)?;
-            if payload.detail.is_some() {
+            let image = encode_image(source)?;
+            if matches!(
+                source,
+                ImageSource::Url {
+                    detail: Some(_),
+                    ..
+                }
+            ) {
                 push_lossy(
                     diagnostics,
                     policy,
@@ -1229,9 +1299,30 @@ fn encode_media(
     }
 }
 
+fn encode_image(source: &ImageSource) -> Result<Value> {
+    match source {
+        ImageSource::Raw(raw) if raw.get("image").is_some() => Ok(raw.clone()),
+        ImageSource::Url { url, .. } => inline_image_part(url),
+        ImageSource::Base64 {
+            media_type: Some(mime),
+            data,
+        } if !mime.is_empty() && !mime.contains([';', ',']) && !data.contains('%') => {
+            inline_image_bytes(mime, data)
+        }
+        _ => {
+            let payload = image_payload(source).ok_or_else(|| unsupported_media_source("image"))?;
+            inline_image_part(&payload.url)
+        }
+    }
+}
+
 pub(crate) fn inline_image_part(url: &str) -> Result<Value> {
     let (mime, data) =
         split_base64_data_uri(url).ok_or_else(|| unsupported_media_source("image"))?;
+    inline_image_bytes(mime, data)
+}
+
+fn inline_image_bytes(mime: &str, data: &str) -> Result<Value> {
     Ok(json!({"image":{"format":format_for(IMAGES, mime)?, "source":{"bytes":data}}}))
 }
 

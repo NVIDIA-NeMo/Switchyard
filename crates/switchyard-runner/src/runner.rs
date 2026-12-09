@@ -31,6 +31,7 @@ pub struct ModelInfo<'a> {
     pub id: &'a ModelId,
     pub algorithm: &'a str,
     pub capabilities: ModelCapabilities,
+    pub config_toml: Option<&'a str>,
 }
 
 /// Fully resolved routing decision.
@@ -51,6 +52,8 @@ pub struct DecisionTarget {
     pub extra_body: BTreeMap<String, Value>,
     /// Effort the target forces, so a caller that dispatches the call itself can apply it.
     pub reasoning_effort: Option<String>,
+    /// Rewrites caller effort when a decision consumer dispatches the request.
+    pub reasoning_effort_map: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -130,6 +133,7 @@ impl Runner {
             id,
             algorithm: route.algorithm_name(),
             capabilities: route.capabilities().clone(),
+            config_toml: route.config_toml(),
         })
     }
 
