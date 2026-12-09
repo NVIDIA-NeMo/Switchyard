@@ -10,9 +10,9 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
-    is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    scale_temperature, text_from_blocks,
+    OPENAI_REQUEST_KEY, collect_responses_reasoning_text, encrypted_reasoning_data,
+    encrypted_reasoning_item_id, is_anthropic_request, is_known_role_name, provider_extensions,
+    reasoning_text_from_blocks, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -159,6 +159,10 @@ impl FormatCodec for OpenAiResponsesCodec {
                 "stream",
             ],
         );
+        request
+            .extensions
+            .fields
+            .insert(OPENAI_REQUEST_KEY.to_string(), Value::Bool(true));
         crate::codex_namespaces::attach_tool_namespaces(&mut request.extensions, tool_namespaces);
         crate::codex_custom_tools::attach_custom_tools(&mut request.extensions, custom_tools);
         crate::codex_custom_tools::attach_custom_call_outputs(

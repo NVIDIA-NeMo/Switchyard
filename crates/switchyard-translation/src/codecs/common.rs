@@ -17,9 +17,28 @@ pub(crate) fn scale_temperature(temperature: f64, source_max: f64, target_max: f
     (temperature / source_max) * target_max
 }
 
+/// Request extension key that marks a request decoded from an OpenAI wire body.
+pub(crate) const OPENAI_REQUEST_KEY: &str = "switchyard_openai_request";
+
 /// Returns true when the request was decoded from an Anthropic Messages body.
 pub(crate) fn is_anthropic_request(request: &LlmRequest) -> bool {
     request.extensions.fields.get(ANTHROPIC_REQUEST_KEY) == Some(&Value::Bool(true))
+}
+
+/// Returns true when the request was decoded from an OpenAI Chat or Responses body.
+pub(crate) fn is_openai_request(request: &LlmRequest) -> bool {
+    request.extensions.fields.get(OPENAI_REQUEST_KEY) == Some(&Value::Bool(true))
+}
+
+/// Returns true when `prompt_cache_options.mode` is `"explicit"` on the request.
+pub fn is_prompt_caching_explicit(request: &LlmRequest) -> bool {
+    request
+        .extensions
+        .fields
+        .get("prompt_cache_options")
+        .and_then(|options| options.get("mode"))
+        .and_then(Value::as_str)
+        == Some("explicit")
 }
 
 /// Converts an OpenAI allowed-tools policy to a restricted function list and mode.
@@ -232,6 +251,7 @@ pub(crate) fn provider_extensions(
     for (key, value) in object {
         if key != ANTHROPIC_REQUEST_KEY
             && key != CONVERSE_NATIVE_FIELDS_KEY
+            && key != OPENAI_REQUEST_KEY
             && !known.contains(&key.as_str())
         {
             extensions.insert(key.clone(), value.clone());

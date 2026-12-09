@@ -455,7 +455,9 @@ impl TranslatingLlmClient {
             if nvidia_inference_api_backend(backend) {
                 strip_anthropic_tool_strict(&mut body);
             }
-            enable_anthropic_prompt_caching(&mut body, llm_request.temporary_note_count);
+            if !switchyard_translation::is_prompt_caching_explicit(&llm_request) {
+                enable_anthropic_guidance_caching(&mut body, llm_request.temporary_note_count);
+            }
         }
         if matches!(
             backend,
@@ -1358,15 +1360,18 @@ fn count_cache_control_blocks(value: &Value) -> usize {
     }
 }
 
-// This helper marks the final caller content block before any temporary notes, if policy permits.
-fn enable_anthropic_prompt_caching(body: &mut Value, temporary_note_count: usize) {
+// Marks the final caller content block before any temporary guidance notes so
+// the next turn can still reuse the prefix once those notes are gone.
+fn enable_anthropic_guidance_caching(body: &mut Value, temporary_note_count: usize) {
+    if temporary_note_count == 0 {
+        return;
+    }
     // Anthropic rejects a fifth cache marker with HTTP 400.
     // This check preserves the caller's markers when the request has reached that limit.
     if count_cache_control_blocks(body) >= MAX_CACHE_CONTROL_BLOCKS {
         return;
     }
-    // Requests with only a top-level `1h` policy can return HTTP 400.
-    // New block markers match the caller's TTL on turns with or without notes.
+    // New block markers match the caller's top-level TTL policy when present.
     let marker = body
         .get("cache_control")
         .cloned()
@@ -1979,13 +1984,19 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_prompt_caching_marks_final_message() {
+    fn anthropic_guidance_caching_marks_block_before_temporary_notes() {
         let caller_managed = json!({
             "cache_control": {"type": "ephemeral", "ttl": "1h"},
-            "messages": [{"role": "user", "content": "hello"}]
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "user", "content": "temporary guidance"}
+            ]
         });
         let mut body = caller_managed.clone();
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 0);
+        assert_eq!(body, caller_managed);
+
+        enable_anthropic_guidance_caching(&mut body, 1);
         assert_eq!(body["cache_control"], caller_managed["cache_control"]);
         assert_eq!(
             body["messages"][0]["content"],
@@ -1994,12 +2005,16 @@ mod tests {
                 "cache_control": {"type": "ephemeral", "ttl": "1h"}
             }])
         );
+        assert_eq!(body["messages"][1]["content"], "temporary guidance");
 
         let mut body = json!({
-            "messages": [{"role": "user", "content": "hello"}]
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "user", "content": "temporary guidance"}
+            ]
         });
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         assert_eq!(
             body["messages"][0]["content"][0]["cache_control"],
@@ -2029,17 +2044,18 @@ mod tests {
                     {"type": "text", "text": "old", "cache_control": {"type": "ephemeral"}}
                 ]},
                 {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
-                {"role": "user", "content": [{"type": "text", "text": "new"}]}
+                {"role": "user", "content": [{"type": "text", "text": "new"}]},
+                {"role": "user", "content": [{"type": "text", "text": "temporary guidance"}]}
             ]
         })
     }
 
     #[test]
-    fn anthropic_prompt_caching_abstains_at_the_cache_control_limit() {
+    fn anthropic_guidance_caching_abstains_at_the_cache_control_limit() {
         let mut body = body_at_the_cache_control_limit();
         assert_eq!(cache_control_blocks(&body), 4);
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         // Anthropic and Bedrock both reject a fifth marker with HTTP 400, which
         // would fail a request that was valid before it reached us.
@@ -2052,19 +2068,68 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_prompt_caching_still_marks_one_below_the_limit() {
+    fn anthropic_guidance_caching_still_marks_one_below_the_limit() {
         let mut body = body_at_the_cache_control_limit();
         // Free one breakpoint, so there is room for ours.
         body["system"].as_array_mut().unwrap().pop();
         assert_eq!(cache_control_blocks(&body), 3);
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         assert_eq!(cache_control_blocks(&body), 4);
         assert_eq!(
             body["messages"][2]["content"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_prompt_caching_respects_openai_explicit_opt_out()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = TranslatingLlmClient::new(&anthropic_map(&server.uri()))?;
+        let raw = json!({
+            "model": "client-facing",
+            "prompt_cache_key": "codex-session-1",
+            "prompt_cache_options": {"mode": "explicit"},
+            "input": "hello"
+        });
+        // Include a temporary guidance note so both translation and client opt-out checks run.
+        let mut request = wire_request(raw, None, WireFormat::OpenAiResponses)?;
+        request
+            .llm_request
+            .messages
+            .push(switchyard_protocol::Message::text(
+                switchyard_protocol::Role::User,
+                "temporary guidance",
+            ));
+        request.llm_request.temporary_note_count = 1;
+
+        client
+            .call_rewrite_model(request, Some(&ModelId::from("claude")))
+            .await?;
+
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        let body: Value = serde_json::from_slice(&calls[0].body)?;
+        assert_eq!(cache_control_blocks(&body), 0);
+        assert_eq!(body["messages"][0]["content"], "hello");
+        assert_eq!(body["messages"][1]["content"], "temporary guidance");
+        Ok(())
     }
 
     // A request that pins `format` in its metadata, so the client resolves that

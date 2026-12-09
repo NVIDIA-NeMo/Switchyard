@@ -223,6 +223,10 @@ fn anthropic_target_prompt_preserves_native_request_fields() -> TestResult {
             for (key, _value) in fields.as_object().ok_or("expected fields object")? {
                 if key == "stop_sequences" {
                     assert_eq!(output[key], json!(["FALLBACK"]));
+                } else if key == "cache_control"
+                    && matches!(source, WireFormat::OpenAiChat | WireFormat::OpenAiResponses)
+                {
+                    assert_eq!(output[key], json!({"type": "ephemeral"}));
                 } else {
                     assert!(output.get(key).is_none(), "{source:?}: {key}");
                 }
