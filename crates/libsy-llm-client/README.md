@@ -32,17 +32,21 @@ resize images, and decode video frames. The client formats the result for each p
   derefs to `str`, compares against string literals, and converts from `&str` or
   `String` with `.into()`. Anywhere below that takes `impl Into<ModelId>` accepts a
   bare literal; the borrowed positions need a `ModelId` value to reference.
-- **Backends.** A [`Backend`] is one of `OpenAiChat`, `OpenAiResponses`, or
-  `Anthropic`, each wrapping an [`HttpBackendConfig`] (`base_url`, `api_key`,
+- **Backends.** A [`Backend`] is one of `OpenAiChat`, `OpenAiResponses`,
+  `Anthropic`, or `AmazonConverse`, each wrapping an [`HttpBackendConfig`] (`base_url`, `api_key`,
   static `extra_headers`, default `extra_body` fields, and `max_retries`). The
   variant fixes the URL path and auth scheme (Bearer vs `x-api-key` +
   `anthropic-version`).
-- **Model rewrite.** The selected target's provider model ID replaces the request's
-  `model` field. If no provider model is configured, the target name is used.
-- **Streaming is chosen by the encoded request body.** If the body has
-  `stream: true` after `extra_body` is applied, you get `LlmResponse::Stream`; otherwise
-  `LlmResponse::Agg`. OpenAI Chat streaming requests default
-  `stream_options.include_usage` to `true`; an explicit caller value is preserved.
+- **Model rewrite.** OpenAI and Anthropic backends put the selected provider model ID
+  in the JSON `model` field. If no provider model is configured, the client uses the
+  target name. Converse puts that same ID in the request URL.
+- **Streaming.** OpenAI and Anthropic backends read the JSON `stream` field after
+  applying `extra_body`. Streaming calls return `LlmResponse::Stream` and buffered
+  calls return `LlmResponse::Agg`. OpenAI Chat defaults `stream_options.include_usage`
+  to `true` for streaming requests and preserves an explicit caller value.
+  For Converse, `LlmRequest.stream` selects the URL suffix `converse-stream` or
+  `converse`. The client removes `model` and `stream` from the JSON body, including
+  values supplied in `extra_body`. See the [Converse configuration example](../../docs/reference/toml_schema.md#amazon-bedrock-converse).
 
 ## Add the dependency
 
@@ -242,7 +246,7 @@ fn build_multi_format_client(
 
 ## Headers & auth
 
-- The `Backend` variant sets auth: OpenAI formats send `Authorization: Bearer <key>`;
+- OpenAI and Converse backends send `Authorization: Bearer <key>` with a configured key.
   Anthropic sends `x-api-key: <key>` plus `anthropic-version`.
 - By default, the client forwards caller-supplied `x-request-id` and `x-session-id`
   from `request.metadata.http_headers` unless the caller marks them as connection-specific.
@@ -253,14 +257,15 @@ fn build_multi_format_client(
   normalize `authorization`, `chatgpt-account-id`, and `x-openai-fedramp`.
   Anthropic backends forward `authorization` or `x-api-key`; they also keep
   `oauth-*` values from `anthropic-beta` and remove other caller-supplied beta values.
-  The forwarding backends in one route must use one credential family (OpenAI or
-  Anthropic) unless they all use the same scheme, host, and port, such as one LLM
+  Converse backends forward the caller's `authorization` header.
+  The forwarding backends in one route must use one credential family (OpenAI,
+  Anthropic, or Amazon Bedrock) unless they all use the same scheme, host, and port, such as one LLM
   gateway that accepts the caller's gateway key on every endpoint. Such a route
   serves Chat Completions and Responses callers and forwards their bearer token
   to every forwarding backend. Backends that send a configured key are not restricted.
   Headers owned by other providers are preserved as application headers.
 - Per-backend custom headers go in `HttpBackendConfig::extra_headers`. Set credentials with
-  `api_key`. OpenAI backends reject `Authorization`; Anthropic backends reject `x-api-key`
+  `api_key`. OpenAI and Converse backends reserve `Authorization`. Anthropic backends reject `x-api-key`
   and `anthropic-version`. Header names are case-insensitive. Configured values replace
   caller values for the same header name.
 - Per-target top-level request defaults go in `HttpBackendConfig::extra_body`.

@@ -81,7 +81,10 @@ For byte streams, `decode_stream` reads Amazon EventStream frames for
 `amazon_converse` and SSE for the other built-in formats. `encode_stream` returns
 parsed events. Each Converse event has one key, such as
 `{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"hello"}}}`.
-The caller supplies the HTTP response framing.
+The caller supplies the HTTP response framing. For Converse, pass each event to
+<a href="../../../rust/switchyard_translation/codecs/converse/fn.encode_frame.html"><code>codecs::converse::encode_frame</code></a>
+and write the returned bytes to the response body in order. The Switchyard
+server does this for `/model/{modelId}/converse-stream`.
 
 Converse can send token usage in a `metadata` event after `messageStop`. Read
 through the end of the stream to receive it. When encoding usage from another
