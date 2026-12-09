@@ -1,4 +1,11 @@
-# Evaluate and tune routing with SSIM
+# Evaluate and tune routing with Switchyard Sim
+
+!!! tip "Start here"
+    Use Switchyard Sim (SSIM) to answer: can routing reduce cost on my workload
+    while preserving acceptable task quality?
+    First collect comparable, scored outcomes for both candidates; then evaluate
+    configurations, tune on development data, and validate a frozen candidate on
+    held-out tasks.
 
 SSIM evaluates routing configurations using recorded task outcomes from two models.
 It calls the configured judge for each task, then scores the selected model using
@@ -24,6 +31,11 @@ a routing TOML, and credentials for the judge endpoint. Prompt optimization also
 requires a reflection model that proposes revised instructions.
 
 ## Prepare paired baselines
+
+Run the same evaluation tasks with each candidate model configuration, then export
+each task's input, reward and cost into the format below. Keep agent settings,
+tools, environment and evaluator comparable across runs. Confirm that each
+baseline matches the model configuration named in the routing TOML.
 
 Each file is a JSON list of records from one model. For example, `baseline_a.json`:
 
@@ -136,17 +148,24 @@ evaluation coverage alongside accuracy. Recorded cost excludes judge calls;
 `routing_cost_usd` is currently unknown. Judge failures and fallback decisions are
 reported as errors rather than scored as successful routing choices.
 
+To measure net deployment savings, add recurring judge cost to recorded task cost.
+Reflection calls are a separate tuning expense.
+
 ## Tune a decision cutoff
+
+Set the quality floor from the capable model's measured baseline. For binary
+rewards, if its accuracy is 96% and you accept one percentage point of loss, use a
+minimum mean reward of `0.95`.
 
 ```bash
 uv run python -m ssim tune \
   efficient=baseline_a.json capable=baseline_b.json routing.toml \
   --mode threshold \
-  --objectives '{"minimize":"mean_recorded_cost_usd","constraints":{"mean_reward":{"min":0.85}}}'
+  --objectives '{"minimize":"mean_recorded_cost_usd","constraints":{"mean_reward":{"min":0.95}}}'
 ```
 
-This selects the cheapest cutoff that meets the mean reward target. To maximize
-reward under a cost limit, use
+This selects the cutoff with the lowest recorded task cost that meets the mean
+reward target. To maximize reward under a cost limit, use
 `{"maximize":"mean_reward","constraints":{"mean_recorded_cost_usd":{"max":0.10}}}`.
 Constraints are optional; specify one objective.
 
@@ -159,6 +178,10 @@ Threshold-only splitting uses task IDs. Supply independent tasks: related record
 with different IDs are not grouped in this mode.
 
 ## Optimize a decision prompt
+
+For a held-out check against reward and cost targets, use the
+[combined workflow](#optimize-the-prompt-and-cutoff-together). Prompt-only
+optimization below selects an intermediate prompt using a validation score.
 
 Install the optional dependencies, then run prompt optimization alone:
 
@@ -198,7 +221,7 @@ uv run --group ssim-prompt python -m ssim tune \
   efficient=baseline_a.json capable=baseline_b.json routing.toml \
   --optimize-prompt --reflection-model "<provider/model>" \
   --max-metric-calls 1000 --output-dir ./tuning-result \
-  --objectives '{"minimize":"mean_recorded_cost_usd","constraints":{"mean_reward":{"min":0.85}}}'
+  --objectives '{"minimize":"mean_recorded_cost_usd","constraints":{"mean_reward":{"min":0.95}}}'
 ```
 
 SSIM reuses the selected prompt's validation probabilities to fit the cutoff.
@@ -251,11 +274,15 @@ directory and write `prompt.txt` and `result.json`.
 Exit code `0` indicates `selected`; `1` indicates another result status. Invalid
 arguments or input data return `2`.
 
-The source TOML is unchanged. Copy the saved instructions and, for combined
-tuning, the selected cutoff to the setting paths in `result.json`. Inspect the
-status before applying them: a saved prompt from an incomplete run is a recovery
-artifact, not a completed evaluation. The report also records split task IDs and
-hashes of the inputs and selected prompt.
+The source TOML is unchanged. Apply results using the paths in the full report:
+
+- Threshold-only: use `--json` and copy `selected_cutoff` to the TOML path in `setting_path`.
+- Prompt-only: copy the contents of `prompt.txt` to the TOML path in `prompt.setting_path` from `result.json`, then validate task reward and cost on held-out tasks.
+- Combined: apply both the instructions and selected cutoff using the paths in `result.json`.
+
+Keep the existing deployment after a `heldout_target_miss`. A saved prompt from an
+`incomplete` run is a recovery artifact, not a completed evaluation. Prompt reports
+also record split task IDs and hashes of the inputs and selected prompt.
 
 Use fresh held-out tasks for a final comparison. Repeatedly adjusting a prompt or
 objective against the same held-out results turns those tasks into development data.
