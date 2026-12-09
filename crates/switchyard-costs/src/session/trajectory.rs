@@ -48,11 +48,17 @@ struct PendingTool {
     operations: Vec<Operation>,
 }
 
+#[derive(Clone)]
+struct RunningProcess {
+    origin: PendingTool,
+    diff_started: bool,
+}
+
 #[derive(Clone, Default)]
 struct AgentHistory {
     seen_turns: HashSet<String>,
     pending_tools: HashMap<String, PendingTool>,
-    running_processes: HashMap<String, PendingTool>,
+    running_processes: HashMap<String, RunningProcess>,
     previous_request: Option<Arc<LlmRequest>>,
 }
 
@@ -93,22 +99,37 @@ impl AgentHistory {
         let process = poll_session
             .as_ref()
             .and_then(|id| self.running_processes.remove(id));
-        let origin = process.as_ref().unwrap_or(&tool);
+        let origin = process.as_ref().map_or(&tool, |process| &process.origin);
+        let diff_started = process.as_ref().is_some_and(|process| process.diff_started);
         let mut event = trajectory::result::event(
             &origin.tool,
             &origin.operations,
             result,
-            process.as_ref().map(|origin| origin.tool.id.clone()),
+            process
+                .as_ref()
+                .map(|process| process.origin.tool.id.clone()),
+            diff_started,
         );
         event.origin_call_index = Some(tool.call_index);
         event.session_id = event.session_id.or(poll_session);
+        let diff_started = diff_started
+            || event
+                .artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.git_diff.is_some());
         let active = match event.execution.as_ref().map(|execution| execution.status) {
-            Some(ToolStatus::Running) => Some(process.unwrap_or(tool)),
-            Some(ToolStatus::Unknown) => process,
+            Some(ToolStatus::Running) => Some(process.map_or(tool, |process| process.origin)),
+            Some(ToolStatus::Unknown) => process.map(|process| process.origin),
             _ => None,
         };
-        if let Some((session_id, active)) = event.session_id.as_ref().zip(active) {
-            self.running_processes.insert(session_id.clone(), active);
+        if let Some((session_id, origin)) = event.session_id.as_ref().zip(active) {
+            self.running_processes.insert(
+                session_id.clone(),
+                RunningProcess {
+                    origin,
+                    diff_started,
+                },
+            );
         }
         event.source = Some(source);
         events.push(event);

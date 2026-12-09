@@ -188,8 +188,8 @@ pub(crate) fn tool_operations(call: &ToolCall) -> Vec<Operation> {
     let cwd = tool_cwd(call);
     if name == "apply_patch" {
         let patch = patch_input(call).unwrap_or_default();
-        let paths = patch_files(patch)
-            .map(|(_, path)| shell::resolve(path.trim(), cwd))
+        let paths = patch_paths(patch)
+            .map(|path| shell::resolve(path, cwd))
             .collect::<Vec<_>>();
         return vec![Operation {
             command: patch_label(patch),
@@ -324,10 +324,21 @@ fn patch_files(text: &str) -> impl Iterator<Item = (ChangeKind, &str)> {
     text.lines().filter_map(patch_header)
 }
 
+fn patch_move(line: &str) -> Option<&str> {
+    let path = line.strip_prefix("*** Move to: ")?.trim();
+    (!path.is_empty()).then_some(path)
+}
+
+fn patch_paths(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|line| {
+        patch_header(line)
+            .map(|(_, path)| path)
+            .or_else(|| patch_move(line))
+    })
+}
+
 fn patch_targets(text: &str) -> Vec<String> {
-    let mut paths: Vec<_> = patch_files(text)
-        .map(|(_, path)| path.trim().to_owned())
-        .collect();
+    let mut paths: Vec<_> = patch_paths(text).map(str::to_owned).collect();
     for (old, new) in text.split('\n').zip(text.split('\n').skip(1)) {
         if let Some((old, new)) = old.strip_prefix("--- ").zip(new.strip_prefix("+++ ")) {
             let clean = |path: &str| {

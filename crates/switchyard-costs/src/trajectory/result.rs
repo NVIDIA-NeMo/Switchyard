@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Evidence captured when a tool result becomes available.
+//! Evidence captured when a completed model call carries a tool result.
 
 use serde::{Deserialize, Serialize};
 use switchyard_protocol::{ToolCall, ToolResult};
 
 use super::{
     Category, Event, EventKind, FileAccessKind, Operation, ParsedInstruction, patch_header,
-    patch_input, result_status, result_text,
+    patch_input, patch_move, result_status, result_text,
     shell::{applies_patch, is_git_diff, regex, resolve},
     shell_command, tool_cwd,
 };
@@ -79,7 +79,7 @@ pub struct Replacement {
     pub replace_all: bool,
 }
 
-/// Output from a standalone Git comparison. The trace may contain only part of it.
+/// Output from one result of a standalone Git comparison. Polls may carry fragments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiffObservation {
     pub command: String,
@@ -103,17 +103,25 @@ pub(crate) fn event(
     operations: &[Operation],
     result: &ToolResult,
     process_origin_tool_call_id: Option<String>,
+    diff_started: bool,
 ) -> Event {
     let output = result_text(result);
     let (reported, process_session_id, exit_code) = result_status(result, &output);
-    let body = output
+    let output_body = output
         .split_once("\nOutput:\n")
-        .map_or(output.as_str(), |(_, body)| body);
+        .or_else(|| output.split_once("\nFinal output:\n"))
+        .map(|(_, body)| body);
+    let body = output_body.unwrap_or(&output);
     let shell = matches!(tool.name.as_str(), "exec_command" | "Bash");
+    // Responses tool outputs do not carry an error flag.
+    let patch_succeeded = tool.name == "apply_patch"
+        && result.is_error.is_none()
+        && output.lines().next() == Some("Success. Updated the following files:");
     let status = match reported.as_str() {
         "Running" => ToolStatus::Running,
         "Success" if shell && exit_code.is_some_and(|code| code != 0) => ToolStatus::Failed,
         "Success" => ToolStatus::Succeeded,
+        "Unknown" if patch_succeeded => ToolStatus::Succeeded,
         failure if failure.starts_with("Failure") => ToolStatus::Failed,
         _ => ToolStatus::Unknown,
     };
@@ -140,7 +148,7 @@ pub(crate) fn event(
             !inst.words.is_empty() && !inst.text.contains(['\n', '`', '$', '(', ')', '{', '}'])
         });
     let native_succeeded = status == ToolStatus::Succeeded
-        && result.is_error == Some(false)
+        && (result.is_error == Some(false) || patch_succeeded)
         && !shell
         && operations.len() == 1;
     let confirmed_operation_indices = if native_succeeded || shell_ran {
@@ -150,7 +158,10 @@ pub(crate) fn event(
     };
     let git_diff = standalone
         .filter(|inst| is_git_diff(inst))
-        .filter(|_| body.lines().any(|line| line.starts_with("diff --git ")))
+        .filter(|_| {
+            (diff_started && output_body.is_some_and(|body| !body.is_empty()))
+                || body.lines().any(|line| line.starts_with("diff --git "))
+        })
         .map(|inst| GitDiffObservation {
             command: inst.text.clone(),
             text: body.into(),
@@ -266,10 +277,21 @@ fn patch_changes(patch: &str, cwd: &str, confirmed: bool) -> Vec<ArtifactChange>
             });
         } else if line.trim_end() == "*** End Patch" {
             changes.extend(current.take());
-        } else if let Some(ArtifactContent::Patch { text }) =
-            current.as_mut().and_then(|change| change.content.as_mut())
-        {
-            text.push_str(line);
+        } else if let Some(change) = current.as_mut() {
+            if change.action == ChangeKind::Modify
+                && let Some(path) = patch_move(line)
+            {
+                changes.push(ArtifactChange {
+                    path: std::mem::replace(&mut change.path, resolve(path, cwd)),
+                    action: ChangeKind::Delete,
+                    write_confirmed: confirmed,
+                    content: None,
+                });
+                change.action = ChangeKind::Add;
+            }
+            if let Some(ArtifactContent::Patch { text }) = change.content.as_mut() {
+                text.push_str(line);
+            }
         }
     }
     changes.extend(current);

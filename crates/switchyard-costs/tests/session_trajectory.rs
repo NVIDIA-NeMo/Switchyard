@@ -907,8 +907,8 @@ fn append_records_execution_and_artifact_on_the_result_event() {
     let request = LlmRequest {
         messages: vec![result(
             "edit",
-            "Success. Updated the following files:",
-            Some(false),
+            "Success. Updated the following files:\nM src/lib.rs",
+            None,
         )],
         ..Default::default()
     };
@@ -917,6 +917,7 @@ fn append_records_execution_and_artifact_on_the_result_event() {
         .unwrap();
     let attached = event(appended, EventKind::Result);
     assert_eq!(attached.origin_call_index, Some(0));
+    assert_eq!(attached.status.as_deref(), Some("Unknown"));
     assert_eq!(raw_result(appended, attached).tool_call_id, "edit");
     let execution = attached.execution.as_ref().unwrap();
     assert_eq!(execution.status, ToolStatus::Succeeded);
@@ -941,6 +942,51 @@ fn append_records_execution_and_artifact_on_the_result_event() {
     fields.remove("artifact");
     let original: Event = serde_json::from_value(serialized.clone()).unwrap();
     assert_eq!(serde_json::to_value(original).unwrap(), serialized);
+}
+
+#[test]
+fn patch_move_records_both_artifact_paths() {
+    let mut state = SessionState::new("session", Vec::new());
+    let patch = "*** Begin Patch\n*** Update File: src/old.rs\n*** Move to: src/new.rs\n@@\n-old\n+new\n*** End Patch";
+    let edit = tool("edit", "apply_patch", json!({"input": patch}));
+    let issued = state
+        .append_call(issuing_tool(LlmRequest::default(), edit))
+        .unwrap();
+    let accesses = &event(issued, EventKind::Tool).operations[0].file_accesses;
+    assert_eq!(accesses.len(), 2);
+    assert_eq!(accesses[0].path, "src/old.rs");
+    assert_eq!(accesses[1].path, "src/new.rs");
+    let request = LlmRequest {
+        messages: vec![result(
+            "edit",
+            "Success. Updated the following files:\nM src/new.rs",
+            Some(false),
+        )],
+        ..Default::default()
+    };
+    let appended = state
+        .append_call(call(request, None, Some("turn")))
+        .unwrap();
+    let changes = &event(appended, EventKind::Result)
+        .artifact
+        .as_ref()
+        .unwrap()
+        .changes;
+    let [removed, added] = changes.as_slice() else {
+        panic!("expected both paths of the move")
+    };
+    assert_eq!(
+        (removed.path.as_str(), removed.action),
+        ("src/old.rs", ChangeKind::Delete)
+    );
+    assert_eq!(
+        (added.path.as_str(), added.action),
+        ("src/new.rs", ChangeKind::Add)
+    );
+    assert!(removed.write_confirmed && added.write_confirmed);
+    assert!(
+        matches!(&added.content, Some(ArtifactContent::Patch { text }) if text.contains("*** Move to: src/new.rs"))
+    );
 }
 
 fn issuing_tool(request: LlmRequest, tool: ContentBlock) -> SessionCall {
@@ -1001,7 +1047,7 @@ fn shell_failures_keep_inferred_writes_separate_from_execution() {
 }
 
 #[test]
-fn poll_adds_evidence_to_the_process_without_mutating_earlier_events() {
+fn poll_preserves_diff_fragments_without_mutating_earlier_events() {
     let mut state = SessionState::new("session", Vec::new());
     let origin = tool(
         "origin",
@@ -1011,9 +1057,10 @@ fn poll_adds_evidence_to_the_process_without_mutating_earlier_events() {
     state
         .append_call(issuing_tool(LlmRequest::default(), origin))
         .unwrap();
+    let header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
     let running = result(
         "origin",
-        "Process running with session ID 42\nOutput:\n",
+        &format!("Process running with session ID 42\nOutput:\n{header}"),
         Some(false),
     );
     let request = LlmRequest {
@@ -1026,11 +1073,11 @@ fn poll_adds_evidence_to_the_process_without_mutating_earlier_events() {
         json!({"session_id": 42, "chars": ""}),
     );
     state.append_call(issuing_tool(request, poll)).unwrap();
-    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new";
+    let hunk = "@@ -1 +1 @@\n-old\n+new";
     let request = LlmRequest {
         messages: vec![result(
             "poll",
-            &format!("Process exited with code 0\nOutput:\n{diff}"),
+            &format!("Process exited with code 0\nFinal output:\n{hunk}"),
             Some(false),
         )],
         ..Default::default()
@@ -1052,12 +1099,19 @@ fn poll_adds_evidence_to_the_process_without_mutating_earlier_events() {
     let observed = artifact.git_diff.as_ref().unwrap();
     assert_eq!(
         (&*observed.command, &*observed.text),
-        ("git diff --cached", diff)
+        ("git diff --cached", hunk)
     );
     let original = event(&state.calls()[1], EventKind::Result);
     assert_eq!(
         original.execution.as_ref().unwrap().status,
         ToolStatus::Running
     );
-    assert!(original.artifact.is_none());
+    let original_diff = original
+        .artifact
+        .as_ref()
+        .unwrap()
+        .git_diff
+        .as_ref()
+        .unwrap();
+    assert_eq!(original_diff.text, header);
 }
