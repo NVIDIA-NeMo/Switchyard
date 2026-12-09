@@ -131,7 +131,7 @@ routing logging is disabled.
 
 The routing log saves each call's reported charge in USD. When the upstream reports no
 charge, the server estimates it using [bundled rates](../switchyard-costs/prices.toml).
-A reported charge, including zero, takes precedence over the bundled rates.
+A reported charge, including zero, takes precedence over configured rates.
 Bundled rates stay fixed until you install a version with updated rates.
 The table includes text-token rates for OpenAI, Claude, Gemini, and DeepSeek models, plus
 OpenRouter rates for other popular models. Model IDs match exactly, including provider
@@ -143,7 +143,13 @@ day. Billed charges can differ when a gateway selects another provider or a prom
 ends. The table lists the Gemini promotion end dates.
 Use `--pricing-file prices.toml` to replace the entire bundled table with your own rates.
 Cache-aware Stage routes also use this price table for their switch estimates.
-Use a `.toml` file with quoted served model IDs and rates in USD per million tokens:
+Use `--pricing-overrides-file negotiated-prices.toml` to change selected models while
+retaining the other rates. Overrides apply to `--pricing-file` when supplied, otherwise
+to the bundled table. Each entry replaces all rates for its exact model IDs; new IDs
+are added.
+
+For example, put this illustrative entry in `negotiated-prices.toml`. Rates are in USD
+per million tokens:
 
 ```toml
 ["upstream/model"]
@@ -153,15 +159,22 @@ cache_read = 0.1
 cache_write = 2
 ```
 
+```bash
+switchyard-server --config routes.toml \
+  --pricing-overrides-file negotiated-prices.toml
+```
+
 The `.toml` extension check ignores case. Other filenames are read as JSON, so existing
 JSON overrides still work. TOML and JSON also accept groups of exact IDs that share
 one set of rates, as shown in the [pi guide](../../docs/integrations/pi.md#estimate-the-cost).
 The bundled table uses this grouped format and can be supplied to `--pricing-file`.
 
 Session stats include cost totals. Missing usage or rates leave cost unknown; `known_usd`
-keeps the priced subtotal and `total_usd` is null when any cost is unknown. Rates load once
-at startup, and saved costs do not change when prices change. An unreadable or invalid
-`--pricing-file` stops startup; the server does not use bundled rates instead.
+keeps the priced subtotal and `total_usd` is null when any cost is unknown. Rates load at
+startup. On Unix, `SIGHUP` reloads the deployment and both pricing files. Each reload starts
+from the base table, so removing an override restores the base rate. An unreadable or invalid
+pricing file stops startup or leaves the current configuration active during reload.
+Saved costs do not change when prices change.
 
 The [pi guide](../../docs/integrations/pi.md#estimate-the-cost) explains how to supply
 rates for your own models. The desktop app uses the same bundled rates by default.

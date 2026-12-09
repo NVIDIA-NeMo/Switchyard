@@ -2698,7 +2698,7 @@ confidence_threshold = 0.5
 /// the second adds five paid tokens with the test rates, half of its estimated
 /// bill. The opposite move is cheaper.
 #[tokio::test]
-async fn stage_checks_estimated_switch_cost_using_the_server_pricing_file() -> TestResult {
+async fn stage_checks_estimated_switch_cost_using_server_pricing_overrides() -> TestResult {
     const PLANNER: &str = "cache/planner";
     const EDITOR: &str = "cache/editor";
     const START: &[(&str, &str)] = &[];
@@ -2753,13 +2753,27 @@ hold_turns = 0
         pricing.path(),
         serde_json::to_vec(&json!({
             "prices": [{
-                "models": [PLANNER, EDITOR], "input": 10, "output": 10,
+                "models": [EDITOR], "input": 10, "output": 10,
                 "cache_read": 0, "cache_write": 10
+            }, {
+                "models": [PLANNER], "input": 1, "output": 1,
+                "cache_read": 0, "cache_write": 1
             }]
         }))?,
     )?;
-    let app =
-        build_switchyard_router(load_test_config(&config)?.with_pricing_file(pricing.path())?);
+    let overrides = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        overrides.path(),
+        serde_json::to_vec(&json!({"prices": [{
+            "models": [PLANNER], "input": 10, "output": 10,
+            "cache_read": 0, "cache_write": 10
+        }]}))?,
+    )?;
+    let app = build_switchyard_router(
+        load_test_config(&config)?
+            .with_pricing_file(pricing.path())?
+            .with_pricing_overrides_file(overrides.path())?,
+    );
 
     // Each step gives the latest tool results, whether the answer streams, and the
     // model that serves the request. Planner answers buffered and keeps the agent

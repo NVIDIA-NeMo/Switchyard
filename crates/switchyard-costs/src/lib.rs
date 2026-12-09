@@ -149,6 +149,12 @@ impl RecordedCost {
 }
 
 impl Pricing {
+    /// Replace matching model entries with these rates and add new models.
+    /// Optional rates omitted by an override do not inherit the previous value.
+    pub fn apply_overrides(&mut self, overrides: Pricing) {
+        self.0.extend(overrides.0);
+    }
+
     /// This method reports whether the file includes rates for a model.
     pub fn contains(&self, model: &str) -> bool {
         self.0.contains_key(model)

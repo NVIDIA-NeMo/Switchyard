@@ -21,14 +21,22 @@ switchyard-server --config <deployment.toml> [options]
 | `--shutdown-timeout SHUTDOWN_TIMEOUT` | `30s` | Maximum time active requests may drain during shutdown. |
 | `--dry-run` | Off | Validate the deployment without binding a socket. |
 | `--routing-log-file PATH` | None | Append durable per-request routing records to this JSONL file. |
-| `--pricing-file PATH` | None | Estimate unreported call costs from a TOML or JSON file of USD rates per million tokens; requires `--routing-log-file`. |
+| `--pricing-file PATH` | None | Replace bundled model prices with TOML or JSON rates in USD per million tokens. |
+| `--pricing-overrides-file PATH` | None | Override selected models in the base price table, using the same format as `--pricing-file`. |
 | `--tls-cert PATH` | None | PEM certificate path; requires `--tls-key`. |
 | `--tls-key PATH` | None | PEM private-key path; requires `--tls-cert`. |
 | `-h, --help` | — | Print command help. |
 | `-V, --version` | — | Print the server version and build Git SHA. |
 
-Saved routing records use bundled model prices by default. `--pricing-file` replaces
-the entire bundled table, so include every model you want to price.
+Saved routing records and cache-aware Stage estimates use bundled model prices by default.
+`--pricing-file` replaces the entire bundled table, so include every model you want to price.
+`--pricing-overrides-file` applies complete model entries on top of that file, or on top of
+the bundled table when no replacement file is supplied. Unmentioned models keep their base
+rates; new model IDs are added. Reported charges, including zero, take precedence over estimates.
+See the [pricing example](../crates/switchyard-server/README.md#session-routing-log).
+
+On Unix, `SIGHUP` reloads the deployment and both pricing files. An invalid reload leaves
+the current configuration active. Saved call costs retain their original amounts.
 
 Validate a deployment, then start the proxy:
 

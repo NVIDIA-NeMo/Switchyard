@@ -61,6 +61,10 @@ pub(crate) struct ServerArgs {
     #[arg(long, value_name = "PATH")]
     pricing_file: Option<PathBuf>,
 
+    /// Override selected models with complete rate entries from this TOML or JSON file.
+    #[arg(long, value_name = "PATH")]
+    pricing_overrides_file: Option<PathBuf>,
+
     /// TLS certificate path in PEM format.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -84,6 +88,9 @@ impl ServerArgs {
         }
         if let Some(path) = self.pricing_file {
             state = state.with_pricing_file(path)?;
+        }
+        if let Some(path) = self.pricing_overrides_file {
+            state = state.with_pricing_overrides_file(path)?;
         }
         let tls = match (self.tls_cert, self.tls_key) {
             (Some(cert), Some(key)) => {

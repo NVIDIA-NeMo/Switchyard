@@ -23,7 +23,7 @@ use std::fmt::{Display, Formatter};
 use std::future::Future;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -221,6 +221,7 @@ pub struct ServerState {
     deployment: Arc<parking_lot::RwLock<ActiveDeployment>>,
     config_path: Option<PathBuf>,
     pricing_path: Option<PathBuf>,
+    pricing_overrides_path: Option<PathBuf>,
     fallback_http: reqwest::Client,
     metrics: prometheus::Registry,
     stats: StatsAccumulator,
@@ -297,6 +298,7 @@ impl ServerState {
             deployment: Arc::new(parking_lot::RwLock::new(ActiveDeployment::new(runner))),
             config_path: None,
             pricing_path: None,
+            pricing_overrides_path: None,
             fallback_http,
             metrics,
             stats,
@@ -330,9 +332,19 @@ impl ServerState {
     /// Loads rates in USD per million tokens for routing and saved call records.
     pub fn with_pricing_file(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
         let path = path.into();
-        let pricing = switchyard_costs::Pricing::load(&path).map_err(ServerError::new)?;
+        let pricing = load_pricing(Some(&path), self.pricing_overrides_path.as_deref())?;
         self.set_pricing(&mut self.deployment.write(), pricing);
         self.pricing_path = Some(path);
+        Ok(self)
+    }
+
+    /// Overrides complete model rate entries on the configured or bundled prices.
+    /// Returns an error without changing active prices if either file is invalid.
+    pub fn with_pricing_overrides_file(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
+        let path = path.into();
+        let pricing = load_pricing(self.pricing_path.as_deref(), Some(&path))?;
+        self.set_pricing(&mut self.deployment.write(), pricing);
+        self.pricing_overrides_path = Some(path);
         Ok(self)
     }
 
@@ -350,12 +362,14 @@ impl ServerState {
     /// A state built without a config file keeps its runner.
     pub fn reload(&self) -> ServerResult<()> {
         let runner = self.config_path.as_deref().map(Runner::load).transpose()?;
-        let pricing = self
-            .pricing_path
-            .as_deref()
-            .map(switchyard_costs::Pricing::load)
-            .transpose()
-            .map_err(ServerError::new)?;
+        let pricing = if self.pricing_path.is_some() || self.pricing_overrides_path.is_some() {
+            Some(load_pricing(
+                self.pricing_path.as_deref(),
+                self.pricing_overrides_path.as_deref(),
+            )?)
+        } else {
+            None
+        };
         let mut deployment = self.deployment.write();
         if let Some(runner) = runner {
             self.stats
@@ -390,6 +404,22 @@ impl ServerState {
             .ok_or_else(|| ServerError::new(format!("unknown route model {model:?}")))?;
         Ok(route.caller_auth().map(|kind| kind.as_str()))
     }
+}
+
+/// Builds a fresh table so removing an override restores the base rate on reload.
+fn load_pricing(
+    base_file: Option<&Path>,
+    overrides_file: Option<&Path>,
+) -> ServerResult<switchyard_costs::Pricing> {
+    let mut pricing = match base_file {
+        Some(path) => switchyard_costs::Pricing::load(path),
+        None => switchyard_costs::Pricing::bundled(),
+    }
+    .map_err(ServerError::new)?;
+    if let Some(path) = overrides_file {
+        pricing.apply_overrides(switchyard_costs::Pricing::load(path).map_err(ServerError::new)?);
+    }
+    Ok(pricing)
 }
 
 fn decision_response(
@@ -2080,6 +2110,96 @@ mod tests {
     use tokio::sync::{Notify, oneshot};
 
     use super::*;
+
+    /// Both builder orders and reloads apply the overlay to a fresh base table.
+    #[test]
+    fn pricing_overrides_reload_without_retaining_removed_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("base.json");
+        let overrides = dir.path().join("overrides.json");
+        std::fs::write(
+            &base,
+            r#"{"prices":[{"models":["model/a","model/b"],"input":2,"output":0,"cache_read":0,"cache_write":0}]}"#,
+        )?;
+        let entry = |input| {
+            serde_json::to_vec(&json!({"prices":[{
+                "models":["model/a"], "input":input, "output":0,
+                "cache_read":0, "cache_write":0
+            }]}))
+        };
+        let rate = |pricing: &switchyard_costs::Pricing, model| {
+            pricing
+                .estimate(
+                    model,
+                    &Usage {
+                        input_tokens: Some(1_000_000),
+                        output_tokens: Some(0),
+                        ..Usage::default()
+                    },
+                )
+                .map(|cost| cost.usd)
+        };
+        for overrides_first in [false, true] {
+            std::fs::write(&overrides, entry(7)?)?;
+            let runner = Runner::from_toml(
+                r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+[targets.only]
+id = "model/a"
+llm_client = "local"
+[routes.only]
+id = "only"
+type = "passthrough"
+target = "only"
+"#,
+            )?;
+            let state = ServerState::from_runner(runner)?;
+            // Logging can be configured before or after pricing.
+            let state = if overrides_first {
+                state
+                    .with_pricing_overrides_file(&overrides)?
+                    .with_pricing_file(&base)?
+                    .with_routing_log(dir.path().join("routing.jsonl"))?
+            } else {
+                state
+                    .with_routing_log(dir.path().join("routing.jsonl"))?
+                    .with_pricing_file(&base)?
+                    .with_pricing_overrides_file(&overrides)?
+            };
+            let assert_prices = |expected| {
+                let deployment = state.deployment();
+                let pricing = deployment.pricing.as_ref().expect("configured pricing");
+                assert_eq!(rate(pricing, "model/a"), Some(expected));
+                assert_eq!(rate(pricing, "model/b"), Some(2.0));
+                let log = state
+                    .routing_log
+                    .as_ref()
+                    .expect("routing log")
+                    .writer
+                    .lock();
+                assert_eq!(rate(&log.pricing, "model/a"), Some(expected));
+                assert_eq!(rate(&log.pricing, "model/b"), Some(2.0));
+            };
+            assert_prices(7.0);
+
+            std::fs::write(&overrides, entry(9)?)?;
+            state.reload()?;
+            assert_prices(9.0);
+
+            std::fs::write(&overrides, "{}")?;
+            state.reload()?;
+            assert_prices(2.0);
+
+            std::fs::write(&overrides, "invalid JSON")?;
+            assert!(state.reload().is_err());
+            assert_prices(2.0);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn decision_continues_incoming_w3c_trace_context() {

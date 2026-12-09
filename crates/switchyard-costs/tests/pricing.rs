@@ -79,6 +79,56 @@ fn grouped_and_keyed_files_price_the_same_usage() -> TestResult {
     Ok(())
 }
 
+/// An override replaces one exact model entry, including its optional rates.
+#[test]
+fn overrides_replace_complete_entries_and_keep_unmentioned_models() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let base_path = dir.path().join("prices.toml");
+    std::fs::write(&base_path, GROUPED_TOML)?;
+    let mut prices = Pricing::load(&base_path)?;
+    let overrides = Pricing::parse(
+        br#"{"prices":[
+            {"models":["provider/model"],"input":3,"output":4,"cache_read":0.2,"cache_write":1.5},
+            {"models":["custom/free"],"input":0,"output":0,"cache_read":0,"cache_write":0}
+        ]}"#,
+    )?;
+    prices.apply_overrides(overrides);
+
+    let mut usage = Usage {
+        input_tokens: Some(1_000_000),
+        output_tokens: Some(1_000_000),
+        cache: Some(Box::new(InputCacheUsage {
+            cached_input_tokens: Some(1_000_000),
+            cache_creation_input_tokens: Some(1_000_000),
+            cache_creation_1h_input_tokens: None,
+        })),
+        ..Usage::default()
+    };
+    for (model, expected) in [
+        ("provider/model", 8.7),
+        ("direct", 4.35),
+        ("custom/free", 0.0),
+    ] {
+        let estimate = prices.estimate(model, &usage).ok_or("missing model")?;
+        assert!((estimate.usd - expected).abs() < 1e-9, "{model}");
+        assert_eq!(estimate.source, CostSource::Estimated);
+    }
+
+    // Omitting the optional one-hour rate removes it rather than inheriting the base rate.
+    usage
+        .cache
+        .as_mut()
+        .ok_or("missing cache usage")?
+        .cache_creation_1h_input_tokens = Some(1_000_000);
+    assert_eq!(prices.estimate("provider/model", &usage), None);
+    let retained = prices
+        .estimate("direct", &usage)
+        .ok_or("missing base rate")?;
+    assert!((retained.usd - 5.1).abs() < 1e-9);
+    assert_eq!(prices.estimate("unknown/model", &usage), None);
+    Ok(())
+}
+
 // These fixtures keep repeated fields in JSON text so decoding cannot erase them first.
 #[test]
 fn rejects_invalid_groups_and_preserved_raw_json_fields() {
