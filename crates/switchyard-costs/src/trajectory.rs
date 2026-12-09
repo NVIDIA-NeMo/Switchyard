@@ -160,18 +160,30 @@ pub(crate) fn tool_cwd(call: &ToolCall) -> &str {
         .unwrap_or_default()
 }
 
-pub(crate) fn tool_operations(call: &ToolCall, request: &LlmRequest) -> Vec<Operation> {
+fn shell_command(call: &ToolCall) -> Option<&str> {
+    call.arguments
+        .get(match call.name.as_str() {
+            "exec_command" => "cmd",
+            "Bash" => "command",
+            _ => return None,
+        })?
+        .as_str()
+}
+
+fn patch_input(call: &ToolCall) -> Option<&str> {
+    call.arguments
+        .get("input")
+        .unwrap_or(&call.arguments)
+        .as_str()
+}
+
+pub(crate) fn tool_operations(call: &ToolCall) -> Vec<Operation> {
     use Category::*;
     use FileAccessKind::{Read, Write};
-    let name = tool_name(call, request);
+    let name = call.name.as_str();
     let cwd = tool_cwd(call);
     if name == "apply_patch" {
-        let patch = call
-            .arguments
-            .get("input")
-            .unwrap_or(&call.arguments)
-            .as_str()
-            .unwrap_or("");
+        let patch = patch_input(call).unwrap_or_default();
         let paths = patch_files(patch)
             .map(|(_, path)| shell::resolve(path.trim(), cwd))
             .collect::<Vec<_>>();
@@ -186,15 +198,7 @@ pub(crate) fn tool_operations(call: &ToolCall, request: &LlmRequest) -> Vec<Oper
         }];
     }
     let inputs = &call.arguments;
-    let command = match name {
-        "exec_command" => inputs.get("cmd"),
-        "Bash" => inputs.get("command"),
-        _ => None,
-    };
-    if let Some(command) = command
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(command) = shell_command(call).filter(|s| !s.trim().is_empty()) {
         return shell::operations_in(command, cwd, cwd);
     }
     let category = match name {
@@ -273,9 +277,13 @@ pub(crate) fn result_text(result: &ToolResult) -> String {
         .join("\n")
 }
 
-pub(crate) fn result_status(result: &ToolResult) -> (String, Option<String>) {
-    let text = result_text(result);
-    let (parsed_status, session_id) = text_status(&text);
+pub(crate) fn result_status(
+    result: &ToolResult,
+    text: &str,
+) -> (String, Option<String>, Option<i64>) {
+    let (parsed_status, session_id) = text_status(text);
+    let failure_code = |status: &str| status.strip_prefix("Failure, exit code ")?.parse().ok();
+    let code = failure_code(&parsed_status).or_else(|| (parsed_status == "Success").then_some(0));
     let status = match result.is_error {
         Some(false) if session_id.is_some() => "Running".into(),
         Some(false) => "Success".into(),
@@ -291,17 +299,25 @@ pub(crate) fn result_status(result: &ToolResult) -> (String, Option<String>) {
         }
         None => parsed_status,
     };
-    (status, session_id)
+    let code = failure_code(&status).or(code);
+    (status, session_id, code)
 }
 
-fn patch_files(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    text.split('\n').filter_map(|line| {
-        ["Add", "Update", "Delete"].iter().find_map(|action| {
-            line.strip_prefix(&format!("*** {action} File: "))
-                .filter(|path| !path.is_empty())
-                .map(|path| (*action, path))
-        })
+fn patch_header(line: &str) -> Option<(ChangeKind, &str)> {
+    [
+        ("*** Add File: ", ChangeKind::Add),
+        ("*** Update File: ", ChangeKind::Modify),
+        ("*** Delete File: ", ChangeKind::Delete),
+    ]
+    .into_iter()
+    .find_map(|(prefix, action)| {
+        let path = line.strip_prefix(prefix)?.trim();
+        (!path.is_empty()).then_some((action, path))
     })
+}
+
+fn patch_files(text: &str) -> impl Iterator<Item = (ChangeKind, &str)> {
+    text.lines().filter_map(patch_header)
 }
 
 fn patch_targets(text: &str) -> Vec<String> {
@@ -343,9 +359,9 @@ fn patch_label(text: &str) -> String {
     let mut files = Vec::new();
     for (action, path) in patch_files(text) {
         let action = match action {
-            "Add" => "Create",
-            "Update" => "Edit",
-            _ => "Delete",
+            ChangeKind::Add => "Create",
+            ChangeKind::Delete => "Delete",
+            _ => "Edit",
         };
         let file = format!("{action} {}", path.trim());
         if !files.contains(&file) {

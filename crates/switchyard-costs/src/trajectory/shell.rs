@@ -978,15 +978,9 @@ pub(super) fn is_git_diff(instruction: &ParsedInstruction) -> bool {
 }
 
 pub(super) fn applies_patch(instruction: &ParsedInstruction) -> bool {
-    let words = executable_words(&instruction.words);
-    words.first().is_some_and(|base| {
-        member(base, "apply_patch patch")
-            || base == "git"
-                && skip_options(&words[1..], "-C -c --git-dir --work-tree --namespace")
-                    .first()
-                    .is_some_and(|word| word == "apply")
-                && !contains(&words, "--check")
-    })
+    executable_words(&instruction.words)
+        .first()
+        .is_some_and(|word| word == "apply_patch")
 }
 
 #[derive(Default)]

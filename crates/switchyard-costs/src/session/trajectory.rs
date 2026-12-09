@@ -58,17 +58,20 @@ impl TrajectoryHistory {
 #[derive(Clone)]
 struct PendingTool {
     call_index: usize,
-    name: String,
     tool: ToolCall,
     operations: Vec<Operation>,
+}
+
+#[derive(Clone)]
+enum ToolRecord {
+    Pending(PendingTool),
+    Observed { index: usize, attached: bool },
 }
 
 #[derive(Clone, Default)]
 struct AgentHistory {
     seen_turns: HashSet<String>,
-    pending_tools: HashMap<String, PendingTool>,
-    result_indices: HashMap<String, usize>,
-    attached_results: HashSet<usize>,
+    tools: HashMap<String, ToolRecord>,
     running_processes: HashMap<String, PendingTool>,
     previous_request: Option<Arc<LlmRequest>>,
 }
@@ -103,11 +106,13 @@ impl AgentHistory {
         updates: &mut Vec<ToolResultUpdate>,
     ) -> Option<usize> {
         let id = &result.tool_call_id;
-        if let Some(&index) = self.result_indices.get(id) {
-            return Some(index);
+        if let Some(ToolRecord::Observed { index, .. }) = self.tools.get(id) {
+            return Some(*index);
         }
-        let tool = self.pending_tools.remove(id)?;
-        let poll_session = (tool.name == "write_stdin")
+        let (id, ToolRecord::Pending(tool)) = self.tools.remove_entry(id)? else {
+            return None;
+        };
+        let poll_session = (tool.tool.name == "write_stdin")
             .then(|| tool.tool.arguments.get("session_id"))
             .flatten()
             .and_then(|id| {
@@ -120,10 +125,8 @@ impl AgentHistory {
             .and_then(|id| self.running_processes.remove(id));
         let origin = process.as_ref().unwrap_or(&tool);
         let (mut execution, artifact) =
-            trajectory::result::evidence(&origin.name, &origin.tool, &origin.operations, result);
-        if execution.process_session_id.is_none() {
-            execution.process_session_id = poll_session;
-        }
+            trajectory::result::evidence(&origin.tool, &origin.operations, result);
+        execution.process_session_id = execution.process_session_id.or(poll_session);
         let index = updates.len();
         let update = ToolResultUpdate {
             index,
@@ -135,22 +138,23 @@ impl AgentHistory {
             execution,
             artifact,
         };
-        if let Some(session_id) = &update.execution.process_session_id {
-            match update.execution.status {
-                ToolStatus::Running => {
-                    self.running_processes
-                        .insert(session_id.clone(), process.unwrap_or(tool));
-                }
-                ToolStatus::Unknown => {
-                    if let Some(process) = process {
-                        self.running_processes.insert(session_id.clone(), process);
-                    }
-                }
-                ToolStatus::Succeeded | ToolStatus::Failed => {}
-            }
+        let active = match update.execution.status {
+            ToolStatus::Running => Some(process.unwrap_or(tool)),
+            ToolStatus::Unknown => process,
+            _ => None,
+        };
+        if let Some((session_id, active)) = update.execution.process_session_id.as_ref().zip(active)
+        {
+            self.running_processes.insert(session_id.clone(), active);
         }
         updates.push(update);
-        self.result_indices.insert(id.clone(), index);
+        self.tools.insert(
+            id,
+            ToolRecord::Observed {
+                index,
+                attached: false,
+            },
+        );
         Some(index)
     }
 
@@ -162,16 +166,20 @@ impl AgentHistory {
         updates: &mut Vec<ToolResultUpdate>,
         events: &mut Vec<Event>,
     ) {
-        let Some(index) = self.record_result(call.agent_id(), call.turn_id(), result, updates)
+        self.record_result(call.agent_id(), call.turn_id(), result, updates);
+        let Some(ToolRecord::Observed { index, attached }) =
+            self.tools.get_mut(&result.tool_call_id)
         else {
             return;
         };
-        if self.attached_results.insert(index) {
-            let (status, session_id) = trajectory::result_status(result);
+        if !*attached {
+            *attached = true;
+            let (status, session_id, _) =
+                trajectory::result_status(result, &trajectory::result_text(result));
             events.push(Event {
                 source: Some(source),
-                origin_call_index: Some(updates[index].origin_call_index),
-                result_update_index: Some(index),
+                origin_call_index: Some(updates[*index].origin_call_index),
+                result_update_index: Some(*index),
                 status: Some(status),
                 session_id,
                 ..Event::new(EventKind::Result)
@@ -291,23 +299,24 @@ impl AgentHistory {
                             | ContentBlock::Refusal { .. },
                         ) => EventKind::Step,
                         (Role::Assistant, ContentBlock::ToolCall(tool)) => {
-                            let operations = trajectory::tool_operations(tool, &observed.request);
+                            let tool = ToolCall {
+                                name: trajectory::tool_name(tool, &observed.request).to_owned(),
+                                ..tool.clone()
+                            };
+                            let operations = trajectory::tool_operations(&tool);
                             for state in operations.iter().filter_map(|op| op.category) {
                                 if !annotations.states.contains(&state) {
                                     annotations.states.push(state);
                                 }
                             }
                             if !tool.id.is_empty() {
-                                self.result_indices.remove(&tool.id);
-                                self.pending_tools.insert(
+                                self.tools.insert(
                                     tool.id.clone(),
-                                    PendingTool {
+                                    ToolRecord::Pending(PendingTool {
                                         call_index,
-                                        name: trajectory::tool_name(tool, &observed.request)
-                                            .to_owned(),
-                                        tool: tool.clone(),
+                                        tool,
                                         operations: operations.clone(),
-                                    },
+                                    }),
                                 );
                             }
                             annotations.events.push(Event {

@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use switchyard_protocol::{ToolCall, ToolResult};
 
 use super::{
-    Category, FileAccessKind, Operation, ParsedInstruction, result_status, result_text,
+    Category, FileAccessKind, Operation, ParsedInstruction, patch_header, patch_input,
+    result_status, result_text,
     shell::{applies_patch, is_git_diff, regex, resolve},
-    text_status, tool_cwd,
+    shell_command, tool_cwd,
 };
 
 /// One immutable update in the session's tool-result history.
@@ -99,17 +100,7 @@ pub struct GitDiffObservation {
     pub text: String,
 }
 
-fn raw_command<'a>(name: &str, tool: &'a ToolCall) -> Option<&'a str> {
-    let field = match name {
-        "exec_command" => "cmd",
-        "Bash" => "command",
-        _ => return None,
-    };
-    tool.arguments.get(field)?.as_str()
-}
-
 fn standalone_instruction<'a>(
-    name: &str,
     tool: &ToolCall,
     operations: &'a [Operation],
 ) -> Option<&'a ParsedInstruction> {
@@ -117,28 +108,21 @@ fn standalone_instruction<'a>(
     let [instruction] = operation.instructions.as_slice() else {
         return None;
     };
-    (instruction.separator.is_empty() && raw_command(name, tool)?.trim() == instruction.text)
+    (instruction.separator.is_empty() && shell_command(tool)?.trim() == instruction.text)
         .then_some(instruction)
 }
 
 pub(crate) fn evidence(
-    name: &str,
     tool: &ToolCall,
     operations: &[Operation],
     result: &ToolResult,
 ) -> (ExecutionState, ArtifactState) {
-    let (reported, process_session_id) = result_status(result);
     let output = result_text(result);
+    let (reported, process_session_id, exit_code) = result_status(result, &output);
     let body = output
         .split_once("\nOutput:\n")
         .map_or(output.as_str(), |(_, body)| body);
-    let (parsed, _) = text_status(&output);
-    let failure_code =
-        |status: &str| -> Option<i64> { status.strip_prefix("Failure, exit code ")?.parse().ok() };
-    let exit_code = failure_code(&parsed)
-        .or_else(|| failure_code(&reported))
-        .or_else(|| (parsed == "Success").then_some(0));
-    let shell = matches!(name, "exec_command" | "Bash");
+    let shell = matches!(tool.name.as_str(), "exec_command" | "Bash");
     let status = match reported.as_str() {
         "Running" => ToolStatus::Running,
         "Success" if shell && exit_code.is_some_and(|code| code != 0) => ToolStatus::Failed,
@@ -156,26 +140,17 @@ pub(crate) fn evidence(
         })
         .take(12)
         .collect();
-    let error_signature = (status == ToolStatus::Failed || verification && !diagnostics.is_empty())
-        .then(|| {
-            let text = if diagnostics.is_empty() {
-                reported.clone()
-            } else {
-                diagnostics.join("\n")
-            };
+    let error_signature =
+        (!diagnostics.is_empty() && (status == ToolStatus::Failed || verification)).then(|| {
+            let text = diagnostics.join("\n");
             let normalized = regex!(r"0x[0-9a-fA-F]+|\d+").replace_all(&text, "<n>");
             blake3::hash(normalized.as_bytes()).to_hex().to_string()
         });
-    let standalone = standalone_instruction(name, tool, operations);
+    let standalone = standalone_instruction(tool, operations);
     let shell_ran = status == ToolStatus::Succeeded
         && exit_code == Some(0)
         && standalone.is_some_and(|inst| {
-            !inst.words.is_empty()
-                && !inst.text.contains(['\n', '`', '$', '(', ')', '{', '}'])
-                && !matches!(
-                    inst.words[0].as_str(),
-                    "bash" | "sh" | "zsh" | "if" | "while" | "for"
-                )
+            !inst.words.is_empty() && !inst.text.contains(['\n', '`', '$', '(', ')', '{', '}'])
         });
     let native_succeeded = status == ToolStatus::Succeeded
         && result.is_error == Some(false)
@@ -194,7 +169,7 @@ pub(crate) fn evidence(
             text: body.into(),
         });
     let artifact = ArtifactState {
-        changes: artifact_changes(name, tool, operations, native_succeeded),
+        changes: artifact_changes(tool, operations, native_succeeded),
         git_diff,
     };
     (
@@ -210,16 +185,16 @@ pub(crate) fn evidence(
 }
 
 fn artifact_changes(
-    name: &str,
     tool: &ToolCall,
     operations: &[Operation],
     confirmed: bool,
 ) -> Vec<ArtifactChange> {
+    let name = tool.name.as_str();
     let cwd = tool_cwd(tool);
     let inputs = &tool.arguments;
     let mut changes = Vec::new();
     if name == "apply_patch" {
-        if let Some(patch) = inputs.get("input").unwrap_or(inputs).as_str() {
+        if let Some(patch) = patch_input(tool) {
             changes.extend(patch_changes(patch, cwd, confirmed));
         }
     } else if let Some(path) = inputs.get("file_path").and_then(serde_json::Value::as_str) {
@@ -293,23 +268,14 @@ fn patch_changes(patch: &str, cwd: &str, confirmed: bool) -> Vec<ArtifactChange>
     let mut changes = Vec::new();
     let mut current: Option<ArtifactChange> = None;
     for line in patch.split_inclusive('\n') {
-        let header = [
-            ("*** Add File: ", ChangeKind::Add),
-            ("*** Update File: ", ChangeKind::Modify),
-            ("*** Delete File: ", ChangeKind::Delete),
-        ]
-        .into_iter()
-        .find_map(|(prefix, action)| line.strip_prefix(prefix).map(|path| (path.trim(), action)));
-        if let Some((path, action)) = header {
+        if let Some((action, path)) = patch_header(line) {
             changes.extend(current.take());
-            if !path.is_empty() {
-                current = Some(ArtifactChange {
-                    path: resolve(path, cwd),
-                    action,
-                    write_confirmed: confirmed,
-                    content: Some(ArtifactContent::Patch { text: line.into() }),
-                });
-            }
+            current = Some(ArtifactChange {
+                path: resolve(path, cwd),
+                action,
+                write_confirmed: confirmed,
+                content: Some(ArtifactContent::Patch { text: line.into() }),
+            });
         } else if line.trim_end() == "*** End Patch" {
             changes.extend(current.take());
         } else if let Some(ArtifactContent::Patch { text }) =

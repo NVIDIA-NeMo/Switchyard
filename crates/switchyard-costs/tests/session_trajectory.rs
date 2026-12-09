@@ -72,12 +72,16 @@ fn with_response(request: &LlmRequest, response: &AggLlmResponse) -> LlmRequest 
     next
 }
 
-fn result_block(id: &str, text: &str, is_error: Option<bool>) -> ContentBlock {
-    ContentBlock::ToolResult(ToolResult {
+fn tool_result(id: &str, text: &str, is_error: Option<bool>) -> ToolResult {
+    ToolResult {
         tool_call_id: id.into(),
         content: vec![ContentBlock::Text { text: text.into() }],
         is_error,
-    })
+    }
+}
+
+fn result_block(id: &str, text: &str, is_error: Option<bool>) -> ContentBlock {
+    ContentBlock::ToolResult(tool_result(id, text, is_error))
 }
 
 fn result(id: &str, text: &str, is_error: Option<bool>) -> Message {
@@ -900,26 +904,18 @@ fn overwritten_script_drops_remembered_content() {
 fn tool_result_updates_before_routing_and_append_reuses_it() {
     let mut state = SessionState::new("session", Vec::new());
     let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch";
-    let issued = call(
-        LlmRequest::default(),
-        Some(response(
-            vec![tool("edit", "apply_patch", json!({"input": patch}))],
-            StopReason::ToolUse,
-        )),
-        Some("turn"),
-    );
-    state.append_call(issued).unwrap();
-    let parsed = result_block("edit", "Success. Updated the following files:", Some(false));
-    let ContentBlock::ToolResult(result) = &parsed else {
-        unreachable!()
-    };
+    let edit = tool("edit", "apply_patch", json!({"input": patch}));
+    state
+        .append_call(issuing_tool(LlmRequest::default(), edit))
+        .unwrap();
+    let result = tool_result("edit", "Success. Updated the following files:", Some(false));
     let wrong_session = Metadata {
         session_id: Some("other".into()),
         ..Metadata::default()
     };
     assert!(
         state
-            .observe_tool_result(Some(&wrong_session), result)
+            .observe_tool_result(Some(&wrong_session), &result)
             .is_err()
     );
     let metadata = Metadata {
@@ -928,7 +924,7 @@ fn tool_result_updates_before_routing_and_append_reuses_it() {
         ..Metadata::default()
     };
     let update = state
-        .observe_tool_result(Some(&metadata), result)
+        .observe_tool_result(Some(&metadata), &result)
         .unwrap()
         .unwrap();
     assert_eq!(update.index, 0);
@@ -950,7 +946,7 @@ fn tool_result_updates_before_routing_and_append_reuses_it() {
     assert_eq!(state.calls().len(), 1);
     assert_eq!(
         state
-            .observe_tool_result(Some(&metadata), result)
+            .observe_tool_result(Some(&metadata), &result)
             .unwrap()
             .unwrap()
             .index,
@@ -959,7 +955,10 @@ fn tool_result_updates_before_routing_and_append_reuses_it() {
 
     let next = call(
         LlmRequest {
-            messages: vec![Message::new(Role::Tool, vec![parsed])],
+            messages: vec![Message::new(
+                Role::Tool,
+                vec![ContentBlock::ToolResult(result)],
+            )],
             ..Default::default()
         },
         None,
@@ -973,22 +972,26 @@ fn tool_result_updates_before_routing_and_append_reuses_it() {
     assert_eq!(state.tool_result_updates().len(), 1);
 }
 
+fn issuing_tool(request: LlmRequest, tool: ContentBlock) -> SessionCall {
+    call(
+        request,
+        Some(response(vec![tool], StopReason::ToolUse)),
+        Some("turn"),
+    )
+}
+
 #[test]
 fn shell_failures_keep_inferred_writes_separate_from_execution() {
     let mut state = SessionState::new("session", Vec::new());
-    let issued = call(
-        LlmRequest::default(),
-        Some(response(
-            vec![tool(
-                "compound",
-                "exec_command",
-                json!({"cmd": "cat src/lib.rs && cargo test > tests.log", "workdir": "/repo"}),
-            )],
-            StopReason::ToolUse,
-        )),
-        Some("turn"),
+    let compound = tool(
+        "compound",
+        "exec_command",
+        json!({"cmd": "cat src/lib.rs && cargo test > tests.log", "workdir": "/repo"}),
     );
-    let operations = operations(state.append_call(issued).unwrap().annotations());
+    let issued = state
+        .append_call(issuing_tool(LlmRequest::default(), compound))
+        .unwrap();
+    let operations = operations(issued.annotations());
     assert_eq!(operations[0].instructions[0].words, ["cat", "src/lib.rs"]);
     assert_eq!(operations[0].instructions[0].cwd, "/repo");
     assert!(
@@ -1004,15 +1007,12 @@ fn shell_failures_keep_inferred_writes_separate_from_execution() {
             .any(|access| access.path == "/repo/tests.log" && access.kind == FileAccessKind::Write)
     );
 
-    let block = result_block(
+    let result = tool_result(
         "compound",
         "Process exited with code 1\nOutput:\nerror: test 42 failed",
         Some(false),
     );
-    let ContentBlock::ToolResult(result) = &block else {
-        unreachable!()
-    };
-    let update = state.observe_tool_result(None, result).unwrap().unwrap();
+    let update = state.observe_tool_result(None, &result).unwrap().unwrap();
     assert_eq!(update.execution.status, ToolStatus::Failed);
     assert_eq!(update.execution.exit_code, Some(1));
     assert!(update.execution.error_signature.is_some());
@@ -1024,52 +1024,36 @@ fn shell_failures_keep_inferred_writes_separate_from_execution() {
 #[test]
 fn poll_adds_evidence_to_the_process_without_mutating_earlier_updates() {
     let mut state = SessionState::new("session", Vec::new());
+    let origin = tool(
+        "origin",
+        "exec_command",
+        json!({"cmd": "git diff --cached"}),
+    );
     state
-        .append_call(call(
-            LlmRequest::default(),
-            Some(response(
-                vec![tool(
-                    "origin",
-                    "exec_command",
-                    json!({"cmd": "git diff --cached"}),
-                )],
-                StopReason::ToolUse,
-            )),
-            Some("turn"),
-        ))
+        .append_call(issuing_tool(LlmRequest::default(), origin))
         .unwrap();
     let running = result(
         "origin",
         "Process running with session ID 42\nOutput:\n",
         Some(false),
     );
-    state
-        .append_call(call(
-            LlmRequest {
-                messages: vec![running],
-                ..Default::default()
-            },
-            Some(response(
-                vec![tool(
-                    "poll",
-                    "write_stdin",
-                    json!({"session_id": 42, "chars": ""}),
-                )],
-                StopReason::ToolUse,
-            )),
-            Some("turn"),
-        ))
-        .unwrap();
+    let request = LlmRequest {
+        messages: vec![running],
+        ..Default::default()
+    };
+    let poll = tool(
+        "poll",
+        "write_stdin",
+        json!({"session_id": 42, "chars": ""}),
+    );
+    state.append_call(issuing_tool(request, poll)).unwrap();
     let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new";
-    let block = result_block(
+    let result = tool_result(
         "poll",
         &format!("Process exited with code 0\nOutput:\n{diff}"),
         Some(false),
     );
-    let ContentBlock::ToolResult(result) = &block else {
-        unreachable!()
-    };
-    let update = state.observe_tool_result(None, result).unwrap().unwrap();
+    let update = state.observe_tool_result(None, &result).unwrap().unwrap();
     assert_eq!(update.index, 1);
     assert_eq!(
         update.process_origin_tool_call_id.as_deref(),
