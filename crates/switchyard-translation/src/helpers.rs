@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use futures::Stream;
 use serde_json::Value;
-use switchyard_protocol::LlmClientError;
+use switchyard_protocol::{LlmClientError, ProviderExtensions};
 
 use crate::{
     AggLlmResponse, LlmRequest, LlmResponseStream, RawEventStream, Result, TranslationEngine,
@@ -43,44 +43,23 @@ pub fn decode_aggregated_response(body: &Value, wire_format: WireFormat) -> Resu
         .response)
 }
 
-/// Encodes a buffered aggregate into `wire_format`'s JSON body, stamping
-/// `served_model` over the encoded id so the caller sees which model answered.
-/// Passing `None` leaves the id the upstream reported.
-pub fn encode_aggregated_response(
-    agg: &AggLlmResponse,
-    wire_format: WireFormat,
-    served_model: Option<&str>,
-) -> Result<Value> {
-    encode_aggregated_response_with_extensions(
-        agg,
-        wire_format,
-        served_model,
-        &switchyard_protocol::ProviderExtensions::default(),
-    )
-}
-
-/// Encodes an aggregated response, honouring request extensions.
+/// Encodes a buffered neutral aggregate into `wire_format`'s JSON response body.
 ///
-/// Identical to [`encode_aggregated_response`] except that Codex tool
-/// namespaces recorded on the request are restored on the encoded body.
-pub fn encode_aggregated_response_with_extensions(
-    agg: &AggLlmResponse,
+/// `request_extensions` come from the decoded request. They restore details the
+/// provider did not see, such as Codex tool namespaces.
+pub fn encode_aggregated_response(
+    response: &AggLlmResponse,
     wire_format: WireFormat,
-    served_model: Option<&str>,
-    request_extensions: &switchyard_protocol::ProviderExtensions,
+    request_extensions: &ProviderExtensions,
 ) -> Result<Value> {
-    let mut body = DEFAULT_TRANSLATION_ENGINE
+    Ok(DEFAULT_TRANSLATION_ENGINE
         .encode_response_with_extensions(
             wire_format,
-            agg,
+            response,
             request_extensions,
             &DEFAULT_TRANSLATION_POLICY,
         )?
-        .body;
-    if let (Some(model), Value::Object(object)) = (served_model, &mut body) {
-        object.insert("model".to_string(), Value::String(model.to_string()));
-    }
-    Ok(body)
+        .body)
 }
 
 /// Encodes a stream of IR chunks into a stream of target-format wire events.
@@ -191,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregated_response_round_trips_and_stamps_the_served_model() -> Result<(), BoxError> {
+    fn aggregated_response_round_trips_from_openai_chat() -> Result<(), BoxError> {
         let body = json!({
             "id": "1",
             "model": "upstream",
@@ -205,11 +184,10 @@ mod tests {
         let agg = decode_aggregated_response(&body, WireFormat::OpenAiChat)?;
         assert_eq!(completion_text(&agg), "Hi there");
 
-        // `served_model` overrides the id the upstream reported.
         let encoded =
-            encode_aggregated_response(&agg, WireFormat::OpenAiChat, Some("served/model"))?;
-        assert_eq!(encoded["model"], "served/model");
-        assert_eq!(encoded["choices"][0]["message"]["content"], "Hi there");
+            encode_aggregated_response(&agg, WireFormat::AnthropicMessages, &Default::default())?;
+        assert_eq!(encoded["content"][0]["text"], "Hi there");
+        assert_eq!(encoded["stop_reason"], "end_turn");
         Ok(())
     }
 
@@ -524,17 +502,29 @@ mod tests {
 
     #[test]
     fn decode_stream_reassembles_frames_split_across_chunks() -> Result<(), BoxError> {
-        // A multi-byte codepoint and the frame boundaries are split across
-        // one-byte chunks; the BufReader must reassemble them losslessly.
-        let payload = json!({"choices": [{"delta": {"content": "café"}}]});
-        let sse = format!("data: {payload}\n\ndata: [DONE]\n\n");
-        let bytes = stream::iter(
-            sse.into_bytes()
-                .into_iter()
-                .map(|byte| Ok::<Vec<u8>, LlmClientError>(vec![byte])),
-        );
-        let chunks = decode_all(bytes, WireFormat::OpenAiChat)?;
-        assert_eq!(text_of(&chunks), "café");
+        let payloads = [
+            (
+                r#"data: {"choices":[{"delta":{"content":"café"}}]}"#,
+                "café",
+            ),
+            (
+                concat!(
+                    "\u{FEFF}",
+                    r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#
+                ),
+                "Hello",
+            ),
+        ];
+        for (payload, expected) in payloads {
+            let sse = format!("{payload}\n\ndata: [DONE]\n\n");
+            let bytes = stream::iter(
+                sse.into_bytes()
+                    .into_iter()
+                    .map(|byte| Ok::<Vec<u8>, LlmClientError>(vec![byte])),
+            );
+            let chunks = decode_all(bytes, WireFormat::OpenAiChat)?;
+            assert_eq!(text_of(&chunks), expected);
+        }
         Ok(())
     }
 

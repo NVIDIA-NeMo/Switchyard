@@ -5,16 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::format::FormatId;
-
-/// Controls how unknown provider fields are handled.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum UnknownFieldPolicy {
-    Preserve,
-    DropWithWarning,
-    Reject,
-}
-
 /// Controls whether known lossy conversions are allowed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LossyConversionPolicy {
@@ -57,20 +47,15 @@ pub struct TargetCapabilities {
     pub supports_code_execution: Option<bool>,
     pub supports_safety_settings: Option<bool>,
     pub openai_compatible: Option<bool>,
-}
-
-/// Provider-level profile that can be used to configure target capabilities.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ProviderProfile {
-    pub format: Option<FormatId>,
-    pub provider: Option<String>,
-    pub capabilities: TargetCapabilities,
+    /// Allows Bedrock managed-prompt variables when explicitly enabled by the caller.
+    pub supports_bedrock_prompt_management: Option<bool>,
+    /// Allows Bedrock guardrail configuration and guarded content when explicitly enabled.
+    pub supports_bedrock_guardrails: Option<bool>,
 }
 
 /// End-to-end policy applied by request, response, and stream translation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TranslationPolicy {
-    pub unknown_field_policy: UnknownFieldPolicy,
     pub lossy_conversion_policy: LossyConversionPolicy,
     pub deterministic_ids: DeterministicIdPolicy,
     pub preservation: PreservationPolicy,
@@ -80,7 +65,6 @@ pub struct TranslationPolicy {
 impl Default for TranslationPolicy {
     fn default() -> Self {
         Self {
-            unknown_field_policy: UnknownFieldPolicy::Preserve,
             lossy_conversion_policy: LossyConversionPolicy::AllowWithDiagnostics,
             deterministic_ids: DeterministicIdPolicy::GenerateStable {
                 prefix: "sw".to_string(),

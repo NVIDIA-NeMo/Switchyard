@@ -9,26 +9,35 @@ const requests = {
   openai_chat: { model: "example", messages: [{ role: "user", content: "Hello" }], max_completion_tokens: 64 },
   openai_responses: { model: "example", input: "Hello", max_output_tokens: 64 },
   anthropic_messages: { model: "example", messages: [{ role: "user", content: "Hello" }], max_tokens: 64 },
+  amazon_converse: { messages: [{ role: "user", content: [{ text: "Hello" }] }], inferenceConfig: { maxTokens: 64 } },
 };
 const responses = {
   openai_chat: {
     id: "response-1", model: "example",
     choices: [{ message: { role: "assistant", content: "Hello" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
   },
   openai_responses: {
     id: "response-1", model: "example", status: "completed",
     output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Hello" }] }],
+    usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 },
   },
   anthropic_messages: {
     id: "response-1", model: "example", type: "message", role: "assistant",
     content: [{ type: "text", text: "Hello" }], stop_reason: "end_turn",
+    usage: { input_tokens: 2, output_tokens: 1 },
+  },
+  amazon_converse: {
+    output: { message: { role: "assistant", content: [{ text: "Hello" }] } }, stopReason: "end_turn",
+    usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
   },
 };
 
-test("buffered methods accept plain JSON objects across the three formats", () => {
+test("buffered methods accept plain JSON objects across all built-in formats", () => {
   const engine = new TranslationEngine();
   const formats = Object.values(WireFormat);
-  for (const [index, format] of formats.entries()) {
+  assert.deepEqual(formats.toSorted(), Object.keys(requests).toSorted());
+  for (const format of formats) {
     const request = engine.decodeRequest(format, requests[format]);
     const response = engine.decodeResponse(format, responses[format]);
     assert.deepEqual([request.diagnostics, response.diagnostics], [[], []]);
@@ -38,12 +47,13 @@ test("buffered methods accept plain JSON objects across the three formats", () =
     assert.deepEqual(engine.encodeResponse(format, JSON.parse(JSON.stringify(response.response))), {
       body: responses[format], diagnostics: [],
     });
-    const target = formats[(index + 1) % formats.length];
-    const translatedRequest = engine.translateRequest(format, target, requests[format]);
-    const translatedResponse = engine.translateResponse(format, target, responses[format]);
-    assert.deepEqual([translatedRequest.diagnostics, translatedResponse.diagnostics], [[], []]);
-    assert.equal(engine.decodeRequest(target, translatedRequest.body).request.messages[0].content[0].text, "Hello");
-    assert.equal(engine.decodeResponse(target, translatedResponse.body).response.outputs[0].content[0].text, "Hello");
+    for (const target of formats.filter((other) => other !== format)) {
+      const translatedRequest = engine.translateRequest(format, target, requests[format]);
+      const translatedResponse = engine.translateResponse(format, target, responses[format]);
+      assert.deepEqual([translatedRequest.diagnostics, translatedResponse.diagnostics], [[], []]);
+      assert.equal(engine.decodeRequest(target, translatedRequest.body).request.messages[0].content[0].text, "Hello");
+      assert.equal(engine.decodeResponse(target, translatedResponse.body).response.outputs[0].content[0].text, "Hello");
+    }
   }
 });
 
@@ -96,5 +106,13 @@ test("diagnostics and structured translation errors match the Python boundary", 
     return true;
   });
   assert.throws(() => engine.decodeRequest(WireFormat.OPENAI_CHAT, "{}"), TypeError);
+  assert.throws(() => engine.decodeRequest(WireFormat.AMAZON_CONVERSE, {
+    messages: [{ role: "user", content: {} }],
+  }), (error) => {
+    assert.ok(error instanceof TranslationError);
+    assert.equal(error.kind, "InvalidType");
+    assert.deepEqual(error.details, { path: "$.messages[0].content", expected: "array" });
+    return true;
+  });
   assert.throws(() => engine.encodeRequest(WireFormat.OPENAI_CHAT, { messages: "not a list" }), { code: "ERR_INVALID_REQUEST" });
 });

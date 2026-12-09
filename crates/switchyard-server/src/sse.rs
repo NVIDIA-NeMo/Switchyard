@@ -93,6 +93,7 @@ fn frame_event(
                 .to_string();
             Ok(Event::default().event(event_type).data(data))
         }
+        WireFormat::AmazonConverse => unreachable!("Converse does not support SSE streaming"),
     }
 }
 
@@ -128,6 +129,7 @@ fn error_event(target_format: WireFormat, message: String, redactor: &Redactor) 
                 ),
             )
         }
+        WireFormat::AmazonConverse => unreachable!("Converse does not support SSE streaming"),
     }
 }
 
@@ -239,6 +241,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: axum::http::StatusCode::BAD_GATEWAY,
                     body: format!("upstream failed: {LEAKED}"),
+                    headers: Box::default(),
                 },
             ))]))
         })?;

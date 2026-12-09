@@ -5,20 +5,37 @@ Description=Switchyard Server
 # Create a temporary user to run as, extra security
 DynamicUser=yes
 
+# Remove after systemd 260+
+SupplementaryGroups=switchyard-config-owner
+
 # systemd loads these for us and makes them accessible
-LoadCredential=config.toml:/etc/switchyard/config.toml
+#
+# Put this back in once we have systemd v260+
+#LoadCredential=config.toml:/etc/switchyard/config.toml
 LoadCredential=tls-key.pem:/etc/switchyard/key.pem
 LoadCredential=tls-cert.pem:/etc/switchyard/cert.pem
+
+# systemd copies the credentials only at start, so `systemctl reload` sees the old files.
+# Uncomment this to copy them again on reload. It needs systemd v260 or newer.
+#RefreshOnReload=credentials
+
+# Put this back in ExecStart once we have systemd v260+
+#--config %d/config.toml \
 
 # %d is where systemd put those files
 ExecStart=/usr/local/bin/switchyard-server \
     -p 443 \
-    --config %d/config.toml \
+    --host 0.0.0.0 \
+    --config /etc/switchyard/config.toml \
     --tls-key %d/tls-key.pem \
     --tls-cert %d/tls-cert.pem
+ExecReload=/bin/kill -HUP $MAINPID
 
 Restart=on-failure
-Environment="NVIDIA_API_KEY=<PUT-THE-KEY-HERE>"
+
+# Format: one env=val line for each API key the TOML you are using needs. e.g:
+# NVIDIA_API_KEY=<PUT-THE-KEY-HERE>
+EnvironmentFile=/etc/switchyard/server.env
 
 PrivateDevices=yes
 ProtectHome=yes
@@ -32,5 +49,4 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
-
 

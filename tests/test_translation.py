@@ -10,23 +10,74 @@ import pytest
 from switchyard.translation import TranslationEngine, TranslationError, WireFormat
 
 
-def test_translate_request() -> None:
+@pytest.mark.parametrize(
+    "target,expected",
+    [
+        (
+            "anthropic_messages",
+            {
+                "model": "example",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 64,
+            },
+        ),
+        (
+            WireFormat.AMAZON_CONVERSE,
+            {
+                "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+                "inferenceConfig": {"maxTokens": 64},
+            },
+        ),
+    ],
+)
+def test_translate_request(target, expected) -> None:
     body = {
         "model": "example",
         "messages": [{"role": "user", "content": "Hello"}],
         "max_completion_tokens": 64,
     }
-    result = TranslationEngine().translate_request(
-        WireFormat.OPENAI_CHAT, "anthropic_messages", body
-    )
-    assert result == {
-        "body": {
-            "model": "example",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "max_tokens": 64,
-        },
-        "diagnostics": [],
+    result = TranslationEngine().translate_request(WireFormat.OPENAI_CHAT, target, body)
+    assert result == {"body": expected, "diagnostics": []}
+
+
+@pytest.mark.parametrize(
+    "target,container",
+    [(WireFormat.OPENAI_RESPONSES, "reasoning"), (WireFormat.ANTHROPIC_MESSAGES, "output_config")],
+)
+def test_remap_translated_chat_effort(target: WireFormat, container: str) -> None:
+    engine = TranslationEngine()
+    request = {"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "minimal"}
+    body = engine.translate_request(WireFormat.OPENAI_CHAT, target, request)["body"]
+    assert body[container]["effort"] == "minimal"
+    mapped = engine.remap_reasoning_effort(target, body, {"minimal": "low"})
+    assert mapped == {**body, container: {**body[container], "effort": "low"}}
+
+
+@pytest.mark.parametrize(
+    "effort,expected_effort", [("MINIMAL", "LOW"), ("HIGH", "HIGH"), (None, None)]
+)
+def test_remap_gemini_reasoning_effort(effort: str | None, expected_effort: str | None) -> None:
+    thinking: dict[str, bool | str] = {"includeThoughts": True}
+    expected_thinking: dict[str, bool | str] = {"includeThoughts": True}
+    if effort is not None:
+        thinking["thinkingLevel"] = effort
+    if expected_effort is not None:
+        expected_thinking["thinkingLevel"] = expected_effort
+    contents = [{"role": "user", "parts": [{"text": "Hello"}]}]
+    body = {
+        "contents": contents,
+        "generationConfig": {"thinkingConfig": thinking, "maxOutputTokens": 64},
     }
+
+    result = TranslationEngine().remap_reasoning_effort(
+        "gemini_generate_content", body, {"MINIMAL": "LOW"}
+    )
+
+    assert result == {
+        "contents": contents,
+        "generationConfig": {"thinkingConfig": expected_thinking, "maxOutputTokens": 64},
+    }
+    assert thinking.get("thinkingLevel") == effort
 
 
 @pytest.mark.parametrize(
@@ -82,6 +133,23 @@ def test_translate_response(kwargs) -> None:
             "openai_responses",
             "anthropic_messages",
             id="response",
+        ),
+        pytest.param(
+            "translate_request",
+            (
+                WireFormat.AMAZON_CONVERSE,
+                WireFormat.OPENAI_CHAT,
+                {
+                    "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+                    "additionalModelRequestFields": {"top_k": 40},
+                },
+            ),
+            {},
+            "Parameters in $.additionalModelRequestFields are not portable across models. "
+            "Other wire formats have no equivalent field for passing model-specific parameters.",
+            "amazon_converse",
+            "openai_chat",
+            id="converse-model-fields",
         ),
         pytest.param(
             "decode_request",
@@ -143,14 +211,25 @@ def test_unknown_format_raises_translation_error(method, args) -> None:
     assert caught.value.details == {"message": "no codec registered for custom"}
 
 
-def test_translation_error_has_readable_message_and_structured_details() -> None:
+@pytest.mark.parametrize(
+    "source,body,path",
+    [
+        (WireFormat.OPENAI_CHAT, {"messages": {}}, "$.messages"),
+        (
+            WireFormat.AMAZON_CONVERSE,
+            {"messages": [{"role": "user", "content": {}}]},
+            "$.messages[0].content",
+        ),
+    ],
+)
+def test_translation_error_has_readable_message_and_structured_details(source, body, path) -> None:
     with pytest.raises(TranslationError) as caught:
-        TranslationEngine().translate_request("openai_chat", "openai_responses", {"messages": {}})
+        TranslationEngine().translate_request(source, WireFormat.OPENAI_RESPONSES, body)
 
     error = caught.value
     assert error.kind == "InvalidType"
-    assert error.details == {"path": "$.messages", "expected": "array"}
-    assert error.args == ("expected array at $.messages",)
+    assert error.details == {"path": path, "expected": "array"}
+    assert error.args == (f"expected array at {path}",)
     assert str(error) == error.args[0]
 
 
@@ -251,6 +330,54 @@ def test_response_ir_restores_request_tool_extensions(method) -> None:
             {},
             ValueError,
             id="request",
+        ),
+        pytest.param(
+            "translate_request",
+            (
+                "openai_responses",
+                "openai_chat",
+                {
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "a__b",
+                            "tools": [{"type": "function", "name": "c", "parameters": {}}],
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "a",
+                            "tools": [{"type": "function", "name": "b__c", "parameters": {}}],
+                        },
+                    ],
+                },
+            ),
+            {},
+            TranslationError,
+            id="namespace-tool-name-collision",
+        ),
+        pytest.param(
+            "translate_request",
+            (
+                "openai_responses",
+                "anthropic_messages",
+                {
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "a__b",
+                            "tools": [{"type": "function", "name": "c", "parameters": {}}],
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "a",
+                            "tools": [{"type": "function", "name": "b__c", "parameters": {}}],
+                        },
+                    ],
+                },
+            ),
+            {},
+            TranslationError,
+            id="namespace-tool-name-collision-anthropic",
         ),
         pytest.param(
             "encode_response",

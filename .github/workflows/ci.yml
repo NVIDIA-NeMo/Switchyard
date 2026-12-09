@@ -131,6 +131,10 @@ jobs:
         run: cargo test --workspace --locked
       - name: cargo test (prefill-router)
         run: cargo test -p switchyard-runner --features prefill-router --locked
+      - name: cargo clippy (media)
+        run: cargo clippy --workspace --all-targets --features switchyard-py/media --locked -- -D warnings
+      - name: cargo test (media)
+        run: cargo test --workspace --features switchyard-py/media --locked
 
   go:
     name: Go bindings
@@ -152,6 +156,7 @@ jobs:
           cache-dependency-path: |
             bindings/typescript/package-lock.json
             examples/pi/package-lock.json
+            examples/vscode/package-lock.json
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           cache-bin: false
@@ -163,6 +168,8 @@ jobs:
       - run: npm --prefix examples/pi ci
       - run: npm --prefix examples/pi run typecheck
       - run: npm --prefix examples/pi test
+      - run: npm --prefix examples/vscode ci --omit=dev
+      - run: npm --prefix examples/vscode test
 
   typecheck:
     name: Typecheck (mypy)
@@ -200,9 +207,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --locked
+      - run: uv sync --locked --group ssim-prompt
       - name: pytest
-        run: uv run pytest tests/ -v -m "not integration"
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: uv run --no-sync pytest tests/ -v -m "not integration"
 
   litellm:
     name: LiteLLM tests (no live providers)
@@ -297,3 +306,8 @@ jobs:
       - name: Verify all jobs succeeded
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.full_ci == 'false'
+      - name: Check documentation links
+        if: needs.changes.outputs.full_ci == 'false'
+        run: pipx run --spec 'pytest>=9,<10' pytest -q tests/test_mkdocs_repository_links.py

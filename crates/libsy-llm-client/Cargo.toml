@@ -16,15 +16,26 @@ documentation = "https://docs.rs/switchyard-llm-client"
 keywords = ["llm", "client", "openai", "anthropic"]
 publish = ["crates-io"]
 
+[features]
+media = ["dep:dynamo-multimodal", "dep:image", "dep:base64", "dep:url"]
+
 [dependencies]
+base64 = { workspace = true, optional = true }
+dynamo-multimodal = { version = "0.2.0", default-features = false, features = ["fetch", "video-decode"], optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
+thiserror.workspace = true
+url = { version = "2", optional = true }
+async-stream.workspace = true
+switchyard-costs.workspace = true
 switchyard-libsy.workspace = true
+switchyard-observability.workspace = true
 switchyard-protocol.workspace = true
 switchyard-translation.workspace = true
 reqwest.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 futures-util.workspace = true
-opentelemetry = { version = "0.32", default-features = false, features = ["metrics"] }
+opentelemetry = { workspace = true, features = ["metrics"] }
 parking_lot.workspace = true
 http.workspace = true
 httpdate.workspace = true
@@ -37,7 +48,6 @@ tracing-opentelemetry.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 # SDK + in-memory exporter to assert what the observability layer records.
-opentelemetry_sdk = { version = "0.32", features = ["metrics", "testing", "trace"] }
-thiserror.workspace = true
+opentelemetry_sdk = { workspace = true, default-features = true, features = ["metrics", "testing", "trace"] }
 tracing-subscriber.workspace = true
-wiremock = "0.6"
+wiremock.workspace = true

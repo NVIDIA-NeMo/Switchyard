@@ -15,6 +15,7 @@ class WireFormat(str, Enum):
     OPENAI_CHAT = "openai_chat"
     OPENAI_RESPONSES = "openai_responses"
     ANTHROPIC_MESSAGES = "anthropic_messages"
+    AMAZON_CONVERSE = "amazon_converse"
 
 
 if TYPE_CHECKING:
@@ -69,6 +70,12 @@ if TYPE_CHECKING:
             self, source: WireFormat | str, target: WireFormat | str, body: dict[str, Any]
         ) -> dict[str, Any]:
             """Return a dictionary with body and diagnostics entries."""
+            ...
+
+        def remap_reasoning_effort(
+            self, format: WireFormat | str, body: dict[str, Any], effort_map: dict[str, str]
+        ) -> dict[str, Any]:
+            """Return a copy of the body with the selected target's effort map applied."""
             ...
 
         def translate_response(

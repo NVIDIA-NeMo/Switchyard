@@ -19,25 +19,26 @@
 //! targets it retains the canonical history needed to materialize the continuation.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use switchyard_costs::session::{SessionCall, prompt_bytes};
 use switchyard_libsy::{
     Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
-    RoutingOutcome, RuntimeModels, drive,
+    RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
 };
+use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
 use switchyard_protocol::{
     AggLlmResponse, LlmClientError, LlmResponse, LlmResponseChunk, LlmResponseStream, Message,
-    ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient, RoutedLlmClient,
-    RoutingFallbackReason, Usage, WireFormat,
+    Metadata, ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient,
+    RoutedLlmClient, RoutingFallbackReason, Usage, WireFormat,
 };
-use switchyard_translation::prepare_request_for_target;
+use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
 
-use crate::observation::{ModelCallObservation, RunObservation, RunObserver};
 use crate::{metrics, observability};
 
 /// Run one request to completion, serving every offloaded model call with `client`.
@@ -92,6 +93,9 @@ pub async fn run(
     {
         observer(RunObservation::Outcome(metadata));
     }
+    let tracks_calls = algorithm.tracks_calls(&outcome.request);
+    // Prompt size of the target that answered, including a successful fallback.
+    let mut sent_bytes = None;
     let result = if let Some(response) = outcome.response {
         let result = clients.remember_state_owner(&outcome.request, response);
         let served_model = result
@@ -115,25 +119,126 @@ pub async fn run(
             &outcome.candidate_requests,
             &outcome.selected_model_ids,
             &observe,
+            tracks_calls,
         )
         .await
-        .and_then(|(request, response)| clients.remember_state_owner(request, response))
+        .and_then(|(request, response, bytes)| {
+            sent_bytes = bytes;
+            clients.remember_state_owner(request, response)
+        })
     };
     if let Some(observer) = &observer {
         observer(RunObservation::RoutingOverhead(overhead));
     }
     let mut response = result?;
-    if algorithm.tracks_answers()
-        && let Some(session) = session_id(&outcome.request)
+    if let Some(session) = outcome
+        .request
+        .metadata
+        .as_ref()
+        .and_then(|m| m.session_id.as_deref())
+        .filter(|s| !s.is_empty())
     {
-        response = report_answer(algorithm, session, response).await;
+        if tracks_calls {
+            let target = response.served_model().unwrap_or(&selected_model_id);
+            let mut call = SessionCall::new(ModelCallObservation {
+                selected_model: clients.provider_model(target).clone(),
+                is_success: true,
+                duration: std::time::Duration::ZERO,
+                usage: None,
+            });
+            // The stored call keeps the IDs that the cost API reads: with the served
+            // target, they record which model served each turn of each agent. It
+            // keeps none of the caller's headers.
+            let metadata = outcome.request.metadata.as_ref();
+            call.request_metadata = metadata.map(|metadata| Metadata {
+                session_id: metadata.session_id.clone(),
+                agent_id: metadata.agent_id.clone(),
+                turn_id: metadata.turn_id.clone(),
+                ..Default::default()
+            });
+            call.response_metadata = Some(Metadata {
+                served_model: Some(target.clone()),
+                ..Default::default()
+            });
+            // A response that the algorithm produced while routing has no recorded request.
+            if let Some(bytes) = sent_bytes {
+                call.record_sent_request(bytes);
+            }
+            response = report_call(
+                Arc::clone(&algorithm),
+                session.to_owned(),
+                call,
+                run_started,
+                response,
+            )
+            .await;
+        }
+        if algorithm.tracks_answers() {
+            response = report_answer(algorithm, session.to_owned(), response).await;
+        }
     }
     Ok((selected_model_id, response))
 }
 
-fn session_id(request: &Request) -> Option<String> {
-    let session = request.metadata.as_ref()?.session_id.as_deref()?;
-    (!session.is_empty()).then(|| session.to_string())
+/// Reports a completed answer call to the algorithm, once, with the usage that the
+/// answer reported. A stream can report its usage after its finish reason.
+async fn report_call(
+    algorithm: Arc<dyn Algorithm>,
+    session: String,
+    call: SessionCall,
+    started: Instant,
+    mut response: Response,
+) -> Response {
+    let report = async move |mut call: SessionCall, usage: Option<Usage>| {
+        call.outcome.usage = usage;
+        call.outcome.duration = started.elapsed();
+        algorithm.observe_call(&session, call).await;
+    };
+    match response.llm_response {
+        LlmResponse::Agg(ref answer) => report(call, Some(answer.usage.clone())).await,
+        LlmResponse::Stream(mut upstream) => {
+            response.llm_response = LlmResponse::Stream(Box::pin(async_stream::stream! {
+                static CODECS: LazyLock<StreamCodecRegistry> = LazyLock::new(StreamCodecRegistry::with_builtins);
+                let mut usage = None;
+                let mut stopped = false;
+                let mut failed = false;
+                // Empty once the call is reported.
+                let mut call = Some(call);
+                while let Some(item) = upstream.next().await {
+                    match &item {
+                        Ok(event) => for chunk in event.normalized() {
+                            match chunk {
+                                LlmResponseChunk::Usage(value) => usage = Some(value.clone()),
+                                LlmResponseChunk::MessageStop { .. } => stopped = true,
+                                LlmResponseChunk::StreamError { .. } | LlmResponseChunk::DecodeError { .. } => failed = true,
+                                _ => {}
+                            }
+                        },
+                        Err(_) => failed = true,
+                    }
+                    // Native clients can drop the stream on its terminal event. Chat's
+                    // finish reason can precede usage or an error, so wait for its EOF.
+                    if stopped && !failed && let Ok(event) = &item
+                        && let Some(frame) = event.preservation()
+                        && CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
+                            codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
+                        })
+                        && let Some(call) = call.take()
+                    {
+                        report(call, usage.clone()).await;
+                    }
+                    yield item;
+                }
+                // A decoder returns an error when its stream ends before the terminal
+                // event, so a clean end is a completed answer. Some Chat providers send
+                // no finish reason before it.
+                if !failed && let Some(call) = call {
+                    report(call, usage).await;
+                }
+            }));
+        }
+    }
+    response
 }
 
 /// Reports the served answer to the algorithm; a stream reports it before its final chunk
@@ -313,6 +418,7 @@ async fn serve(
 }
 
 /// Try candidates in order until one succeeds or a failure stops fallback.
+#[allow(clippy::too_many_arguments)]
 async fn call_first_available<'a>(
     clients: &ClientRouter,
     algorithm: &str,
@@ -321,7 +427,9 @@ async fn call_first_available<'a>(
     candidate_requests: &'a HashMap<ModelId, Request>,
     models: &[ModelId],
     observe: &(dyn Fn(ModelCallObservation) + Send + Sync),
-) -> Result<(&'a Request, Response)> {
+    // Whether to measure the prepared prompt of the target that answers.
+    sized: bool,
+) -> Result<(&'a Request, Response, Option<u64>)> {
     for (index, target) in models.iter().enumerate() {
         let request = candidate_requests
             .get(target)
@@ -330,6 +438,7 @@ async fn call_first_available<'a>(
                 _ => request,
             });
         let prepared = clients.prepare_completion_request(request.clone(), target);
+        let bytes = sized.then(|| prompt_bytes(&prepared.llm_request));
         match call_one(
             clients,
             target,
@@ -342,7 +451,7 @@ async fn call_first_available<'a>(
         )
         .await
         {
-            Ok(response) => return Ok((request, response)),
+            Ok(response) => return Ok((request, response, bytes)),
             Err(error) if index + 1 == models.len() => return Err(error),
             Err(error)
                 if clients.rate_limit_fallback_disabled.contains(target)
@@ -352,7 +461,15 @@ async fn call_first_available<'a>(
             {
                 return Err(error);
             }
-            Err(error) => match fallback_reason(&error, fallback_request.is_none()) {
+            Err(error) => match if algorithm == "vgr"
+                && fallback_request.is_some()
+                && matches!(&error, LibsyError::ClientCall { source, .. }
+                    if source.is_attachment_rejection())
+            {
+                Some(RoutingFallbackReason::Unavailable)
+            } else {
+                fallback_reason(&error, fallback_request.is_none())
+            } {
                 Some(reason) => tracing::info!(
                     from = %target,
                     to = %models[index + 1],
@@ -462,7 +579,7 @@ async fn call_one(
         // Observe dispatch and live I/O once; buffering must not re-observe replay.
         let mut response = observability::observe_client_call(response)?;
         if is_routing && let LlmResponse::Stream(chunks) = response.llm_response {
-            let (chunks, usage) = buffer_routing_stream(chunks)
+            let (chunks, usage) = buffer_routing_stream(chunks, &response.upstream_headers)
                 .await
                 .map_err(|source| LibsyError::client_call(model_id.clone(), source))?;
             routing_usage = usage;
@@ -504,6 +621,7 @@ async fn call_one(
 // Routing logs need the final usage, but replay must keep signed provider events intact.
 async fn buffer_routing_stream(
     mut chunks: LlmResponseStream,
+    upstream_headers: &http::HeaderMap,
 ) -> std::result::Result<(LlmResponseStream, Option<Usage>), LlmClientError> {
     let mut events = Vec::new();
     let mut usage = None;
@@ -518,6 +636,7 @@ async fn buffer_routing_stream(
                     return Err(LlmClientError::UpstreamHttp {
                         status: StatusCode::BAD_GATEWAY,
                         body: message.clone(),
+                        headers: Box::new(upstream_headers.clone()),
                     });
                 }
                 _ => {}
@@ -541,7 +660,7 @@ fn fallback_reason(
         LlmClientError::Transport { .. } | LlmClientError::TemporarilyUnavailable => {
             Some(RoutingFallbackReason::Unavailable)
         }
-        LlmClientError::UpstreamHttp { status, body } => {
+        LlmClientError::UpstreamHttp { status, body, .. } => {
             let policy_denial = serde_json::from_str::<Value>(body).is_ok_and(|value| {
                 value["error"]["code"].as_str() == Some("content_policy_violation")
             });
@@ -1107,19 +1226,21 @@ impl ClientRouter {
 
     /// Prepare a completion candidate with its configured target prompt.
     fn prepare_completion_request(&self, mut request: Request, target: &ModelId) -> Request {
-        let prompt = self.inner.target_prompts.get(target).map(String::as_str);
-        prepare_request_for_target(&mut request.llm_request, target, prompt);
+        prepare_request_for_target(&mut request.llm_request, target);
+        if let Some(prompt) = self.inner.target_prompts.get(target) {
+            prepend_system_prompt(&mut request.llm_request, prompt);
+        }
         request
     }
 
     /// Prepare a routing call, adding a target prompt only when it generates a candidate answer.
     fn prepare_routing_request(&self, mut request: Request, target: &ModelId) -> Request {
-        let prompt = if self.inner.routing_answer_target.as_ref() == Some(target) {
-            self.inner.target_prompts.get(target).map(String::as_str)
-        } else {
-            None
-        };
-        prepare_request_for_target(&mut request.llm_request, target, prompt);
+        prepare_request_for_target(&mut request.llm_request, target);
+        if self.inner.routing_answer_target.as_ref() == Some(target)
+            && let Some(prompt) = self.inner.target_prompts.get(target)
+        {
+            prepend_system_prompt(&mut request.llm_request, prompt);
+        }
         request
     }
 }
@@ -1254,10 +1375,12 @@ mod tests {
                     FirstOutcome::ContentPolicy(status) => Err(LlmClientError::UpstreamHttp {
                         status,
                         body: r#"{"error":{"code":"content_policy_violation","message":"request blocked by content policy","type":"invalid_request_error"},"metadata":{"documentation_section":"context window"}}"#.to_string(),
+                        headers: Box::default(),
                     }),
                     FirstOutcome::Unauthorized => Err(LlmClientError::UpstreamHttp {
                         status: StatusCode::UNAUTHORIZED,
                         body: "unauthorized".to_string(),
+                        headers: Box::default(),
                     }),
                     FirstOutcome::StreamSuccess => Ok(stream_response(vec![
                         LlmResponseChunk::TextDelta {
@@ -1344,6 +1467,7 @@ mod tests {
         let mixed: DecisionRequest = serde_json::from_value(json!({
             "model": "judge", "input": [Message::text(Role::User, "A simple task")],
             "questions": {
+                "refused": {"instructions": "Is it safe?", "kind": {"type": "boolean", "data": {}}},
                 "boolean": {"instructions": "Is it simple?", "kind": {"type": "boolean", "data": {
                     "true_description": ["Simple"], "false_description": null
                 }}},
@@ -1358,6 +1482,7 @@ mod tests {
         let mut body = json!({
             "model": "jev-1.13.0", "usage": {"input_tokens": 42, "output_tokens": 3},
             "answers": {
+                "refused": {"type": "refusal"},
                 "boolean": {"type": "noul", "noul": 0.9},
                 "route": {"type": "choice", "choice": "efficient", "confidence": 0.7,
                     "probabilities": {"capable": 0.2, "efficient": 0.8}},
@@ -1383,6 +1508,7 @@ mod tests {
             .mount(&server)
             .await;
         let response = client.call(mixed.clone()).await?;
+        assert_eq!(response.answers["refused"].value, DecisionValue::Refusal);
         assert_eq!(response.model.as_deref(), Some("jev-1.13.0"));
         assert_eq!(response.id, None);
         assert_eq!(response.usage.input_tokens, Some(42));
@@ -1455,16 +1581,18 @@ mod tests {
 
         body["answers"].as_object_mut().unwrap().remove("boolean");
         body["answers"].as_object_mut().unwrap().remove("score");
+        body["answers"].as_object_mut().unwrap().remove("refused");
         let models = Arc::new(RuntimeModels::new(HashMap::from([
             (Category::Judge, vec!["judge".into()]),
             (Category::Capable, vec!["capable".into()]),
             (Category::Efficient, vec!["efficient".into()]),
             (Category::Any, vec!["efficient".into(), "capable".into()]),
         ])));
-        let algorithm = || -> Result<Arc<dyn Algorithm>> {
+        let algorithm = |fail_open| -> Result<Arc<dyn Algorithm>> {
             Ok(Arc::new(LlmTaskClassifier::new(
                 LlmClassifierConfig::Capability {
                     config: TaskClassifierConfig {
+                        fail_open,
                         judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig {
                             cutoff: Some(0.4),
                             ..DecisionJudgeConfig::default()
@@ -1474,23 +1602,50 @@ mod tests {
                 },
             )?))
         };
-        for (template, expected, is_success) in [
+        let route_response = |answer| {
+            let mut body = body.clone();
+            body["answers"]["route"] = answer;
+            ResponseTemplate::new(200).set_body_json(body)
+        };
+        for (template, expected, is_success, strict_error) in [
             (
                 ResponseTemplate::new(200).set_body_json(&body),
                 "efficient",
                 true,
+                None,
+            ),
+            (
+                route_response(json!({"type": "refusal"})),
+                "capable",
+                true,
+                Some("route question was refused"),
+            ),
+            (
+                route_response(json!({"type": "choice", "choice": "capable", "confidence": 0.9})),
+                "capable",
+                true,
+                Some("missing probability for capable"),
+            ),
+            (
+                route_response(
+                    json!({"type": "choice", "choice": "capable", "probabilities": {"efficient": 0.1}}),
+                ),
+                "capable",
+                true,
+                Some("missing probability for capable"),
             ),
             (
                 ResponseTemplate::new(503).set_body_string("unavailable"),
                 "capable",
                 false,
+                None,
             ),
         ] {
             server.reset().await;
             Mock::given(method("POST"))
                 .and(path("/v1/systemone"))
                 .respond_with(template)
-                .expect(2)
+                .expect(if strict_error.is_some() { 3 } else { 2 })
                 .mount(&server)
                 .await;
             let llm = Arc::new(CandidateClient {
@@ -1505,13 +1660,26 @@ mod tests {
                     client.clone() as Arc<dyn RoutedDecisionClient>,
                 )]),
             );
-            let outcome = decide(algorithm()?, clients.clone(), request(), models.clone()).await?;
+            if let Some(reason) = strict_error {
+                let result = decide(
+                    algorithm(false)?,
+                    clients.clone(),
+                    request(),
+                    models.clone(),
+                )
+                .await;
+                assert!(
+                    matches!(result, Err(LibsyError::InvalidDecision { message, .. }) if message == reason)
+                );
+            }
+            let outcome =
+                decide(algorithm(true)?, clients.clone(), request(), models.clone()).await?;
             assert_eq!(outcome.selected_model_id()?, expected);
             assert!(llm.calls.lock().is_empty());
             let events = Arc::new(Mutex::new(Vec::new()));
             let captured = events.clone();
             let (selected, _) = run(
-                algorithm()?,
+                algorithm(true)?,
                 clients,
                 request(),
                 models.clone(),
@@ -1622,6 +1790,240 @@ mod tests {
             RunObservation::RoutingOverhead(_)
         ));
         assert_eq!(observations.len(), 3);
+        Ok(())
+    }
+
+    fn feedback_call(model: &str) -> SessionCall {
+        let mut call = SessionCall::new(ModelCallObservation {
+            selected_model: model.into(),
+            is_success: true,
+            duration: std::time::Duration::ZERO,
+            usage: None,
+        });
+        call.request_metadata = Some(switchyard_protocol::Metadata {
+            session_id: Some("chat".into()),
+            agent_id: Some("agent".into()),
+            ..Default::default()
+        });
+        call
+    }
+
+    #[derive(Default)]
+    struct UsageRecorder {
+        /// The served model and the cache reads of each reported call.
+        calls: Mutex<Vec<(ModelId, Option<u64>)>>,
+        /// What the host recorded about the request of each reported call.
+        requests: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+        /// The turn ID and the served target of each reported call.
+        turns: Mutex<Vec<(Option<String>, ModelId)>>,
+    }
+
+    #[async_trait]
+    impl Algorithm for UsageRecorder {
+        fn name(&self) -> &str {
+            "usage_test"
+        }
+
+        async fn route(
+            self: Arc<Self>,
+            driver: Driver,
+            request: Request,
+        ) -> Result<RoutingOutcome> {
+            Arc::new(CandidateAlgorithm {}).route(driver, request).await
+        }
+
+        fn tracks_calls(&self, _: &Request) -> bool {
+            true
+        }
+
+        async fn observe_call(&self, session: &str, call: SessionCall) {
+            assert_eq!(session, "chat");
+            let served = call.served_model().clone();
+            let request = call.request_metadata.unwrap_or_default();
+            self.turns.lock().push((request.turn_id.clone(), served));
+            assert_eq!(request.agent_id.as_deref(), Some("agent"));
+            assert!(
+                request.http_headers.is_none(),
+                "a stored call keeps no headers"
+            );
+            let usage = call.outcome.usage.as_ref();
+            self.calls.lock().push((
+                call.outcome.selected_model,
+                usage.and_then(Usage::cached_input_tokens),
+            ));
+            let extra = request.extra_metadata.unwrap_or_default();
+            self.requests.lock().push(extra);
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_feedback_uses_the_served_model_and_trailing_stream_usage()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let recorder = Arc::new(UsageRecorder::default());
+        let client = Arc::new(CandidateClient {
+            calls: Mutex::default(),
+            requests: Mutex::default(),
+            first: FirstOutcome::ContextWindow,
+        });
+        let mut req = request();
+        let key = http::HeaderValue::from_static("Bearer secret");
+        req.metadata = Some(switchyard_protocol::Metadata {
+            session_id: Some("chat".into()),
+            agent_id: Some("agent".into()),
+            turn_id: Some("turn-1".into()),
+            http_headers: Some([(http::header::AUTHORIZATION, key)].into_iter().collect()),
+            ..Default::default()
+        });
+        // The host adds a prompt for `strong`.
+        let routed: Arc<dyn RoutedLlmClient> = client.clone();
+        let clients = ClientRouter::new_with_target_prompts(
+            HashMap::from([
+                ("weak".into(), Arc::clone(&routed)),
+                ("strong".into(), routed),
+            ]),
+            HashMap::from([(
+                "strong".into(),
+                "a prompt for the strong target".to_string(),
+            )]),
+            None,
+        );
+        let models =
+            RuntimeModels::new([(Category::Any, vec!["weak".into(), "strong".into()])].into());
+        run(recorder.clone(), clients, req, Arc::new(models), None).await?;
+        assert_eq!(&*recorder.calls.lock(), &[("strong".into(), None)]);
+        // The cost API learns which target served the turn.
+        assert_eq!(
+            &*recorder.turns.lock(),
+            &[(Some("turn-1".to_string()), ModelId::from("strong"))]
+        );
+        // The call records the request that `strong` received, after those changes.
+        let sent = prompt_bytes(&client.requests.lock()[1].llm_request);
+        assert!(sent > prompt_bytes(&request().llm_request));
+        assert_eq!(
+            recorder.requests.lock()[0],
+            [("kv_prompt_bytes".to_string(), sent.to_string())].into()
+        );
+
+        let mut usage = Usage::default();
+        usage.set_cached_input_tokens(73);
+        for failed in [false, true] {
+            let mut chunks = vec![
+                LlmResponseChunk::MessageStop {
+                    reason: Some("stop".into()),
+                },
+                LlmResponseChunk::Usage(usage.clone()),
+            ];
+            if failed {
+                chunks.push(LlmResponseChunk::StreamError {
+                    message: "interrupted".into(),
+                });
+            }
+            let response = report_call(
+                recorder.clone(),
+                "chat".into(),
+                feedback_call("weak"),
+                Instant::now(),
+                stream_response(chunks),
+            )
+            .await;
+            let LlmResponse::Stream(stream) = response.llm_response else {
+                panic!("expected stream")
+            };
+            let _ = stream.try_collect::<Vec<_>>().await?;
+        }
+        assert_eq!(
+            &*recorder.calls.lock(),
+            &[("strong".into(), None), ("weak".into(), Some(73))]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usage_feedback_is_available_when_the_client_sees_the_native_terminal()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use switchyard_translation::TranslationEngine;
+
+        for (format, frames) in [
+            (
+                WireFormat::OpenAiResponses,
+                vec![json!({
+                    "type": "response.completed", "response": {"usage": {
+                        "input_tokens": 100, "input_tokens_details": {"cached_tokens": 73}
+                    }}
+                })],
+            ),
+            (
+                WireFormat::AnthropicMessages,
+                vec![
+                    json!({"type":"message_start", "message":{"usage": {
+                        "input_tokens": 27, "cache_read_input_tokens": 73
+                    }}}),
+                    json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"}, "usage":{"output_tokens":3}}),
+                    json!({"type":"message_stop"}),
+                ],
+            ),
+            (
+                WireFormat::OpenAiChat,
+                vec![
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    json!({"choices":[], "usage": {"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":73}}}),
+                ],
+            ),
+            // Some providers send usage and then [DONE] with no finish reason.
+            (
+                WireFormat::OpenAiChat,
+                vec![json!({"choices":[{"index":0,"delta":{"content":"done"}}],
+                    "usage": {"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":73}}})],
+            ),
+        ] {
+            let mut bytes = String::new();
+            for frame in &frames {
+                bytes.push_str(&format!("data: {frame}\n\n"));
+            }
+            bytes.push_str("data: [DONE]\n\n");
+            let upstream = TranslationEngine::default()
+                .decode_stream(format, stream::iter([Ok(bytes.into_bytes())]))?;
+            let upstream = if format == WireFormat::OpenAiChat {
+                upstream
+            } else {
+                upstream.chain(stream::pending()).boxed()
+            };
+            let recorder = Arc::new(UsageRecorder::default());
+            let response = report_call(
+                recorder.clone(),
+                "chat".into(),
+                feedback_call("weak"),
+                Instant::now(),
+                Response {
+                    llm_response: LlmResponse::Stream(upstream),
+                    metadata: None,
+                    upstream_headers: Default::default(),
+                },
+            )
+            .await;
+            let LlmResponse::Stream(mut stream) = response.llm_response else {
+                panic!("expected stream")
+            };
+            for _ in 1..frames.len() {
+                assert!(stream.try_next().await?.is_some());
+                assert!(recorder.calls.lock().is_empty());
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), stream.try_next())
+                    .await??
+                    .is_some()
+            );
+            if format == WireFormat::OpenAiChat {
+                // Chat clients receive [DONE] after the encoder consumes EOF.
+                assert!(stream.try_next().await?.is_none());
+            }
+            drop(stream);
+            assert_eq!(
+                &*recorder.calls.lock(),
+                &[("weak".into(), Some(73))],
+                "{format}"
+            );
+        }
         Ok(())
     }
 
@@ -2385,6 +2787,84 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn fallback_media_is_prepared_from_the_original_request() -> Result<()> {
+        use crate::{MediaConfig, VideoMode};
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(|request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            if body["model"] == "weak" {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id":"r", "model":"strong", "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
+                }))
+            }
+        }).expect(2).mount(&server).await;
+        let backend = Backend::OpenAiChat(HttpBackendConfig {
+            base_url: format!("{}/v1", server.uri()),
+            api_key: None,
+            forward_auth: false,
+            extra_headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
+            omit_body_fields: BTreeSet::new(),
+            reasoning_effort: None,
+            max_retries: 0,
+            failure_cooldown: std::time::Duration::ZERO,
+            timeout: None,
+        });
+        let client = Arc::new(
+            TranslatingLlmClient::new(&[
+                ModelConfig::new("weak", backend.clone(), None).with_media(MediaConfig {
+                    max_images: Some(0),
+                    video: VideoMode::Omit,
+                    ..Default::default()
+                }),
+                ModelConfig::new("strong", backend, None).with_media(MediaConfig {
+                    video: VideoMode::File,
+                    ..Default::default()
+                }),
+            ])
+            .unwrap(),
+        );
+        let body = json!({"messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
+            {"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}
+        ]}]});
+        let request = Request {
+            llm_request: switchyard_translation::decode_request(WireFormat::OpenAiChat, &body)
+                .unwrap(),
+            ..Default::default()
+        };
+        let (model, response) = run(
+            Arc::new(CandidateAlgorithm {}),
+            ClientRouter::single(client),
+            request,
+            to_category_map(&["weak", "strong"]),
+            None,
+        )
+        .await?;
+        assert_eq!(model, ModelId::from("weak"));
+        assert_eq!(response.served_model().map(ModelId::as_str), Some("strong"));
+        let calls = server.received_requests().await.unwrap();
+        let first: Value = serde_json::from_slice(&calls[0].body).unwrap();
+        let second: Value = serde_json::from_slice(&calls[1].body).unwrap();
+        assert_eq!(
+            first["messages"][0]["content"][0]["text"],
+            "[image omitted]"
+        );
+        assert_eq!(
+            second["messages"][0]["content"][0],
+            body["messages"][0]["content"][0]
+        );
+        assert_eq!(
+            second["messages"][0]["content"][1]["file"]["file_id"],
+            "https://example.com/a.mp4"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn each_fallback_candidate_receives_only_its_own_prompt() -> Result<()> {
         let client = Arc::new(CandidateClient {
@@ -2512,6 +2992,7 @@ mod tests {
                     &error(LlmClientError::UpstreamHttp {
                         status,
                         body: "failed".to_string(),
+                        headers: Box::default(),
                     }),
                     true
                 ),
@@ -2535,6 +3016,7 @@ mod tests {
                     &error(LlmClientError::UpstreamHttp {
                         status: StatusCode::BAD_REQUEST,
                         body: body.to_string(),
+                        headers: Box::default(),
                     }),
                     true
                 ),
@@ -2555,6 +3037,7 @@ mod tests {
                     &error(LlmClientError::UpstreamHttp {
                         status,
                         body: "failed".to_string(),
+                        headers: Box::default(),
                     }),
                     true
                 ),
@@ -2985,6 +3468,264 @@ mod tests {
             .await
             .map_err(|source| LibsyError::client_call("weak", source))?;
         assert_eq!(completion_text(&aggregate), "");
+        Ok(())
+    }
+    struct MediaFailureClient {
+        fail_efficient: bool,
+        status: StatusCode,
+        body: String,
+        calls: Mutex<Vec<ModelId>>,
+    }
+
+    #[async_trait]
+    impl RoutedLlmClient for MediaFailureClient {
+        async fn call(&self, request: Request) -> std::result::Result<Response, LlmClientError> {
+            let target = request.model_id().unwrap();
+            self.calls.lock().push(target.clone());
+            if (self.fail_efficient && target == "efficient")
+                || (!self.fail_efficient && target == "capable")
+            {
+                return Err(LlmClientError::UpstreamHttp {
+                    status: self.status,
+                    body: self.body.clone(),
+                    headers: Default::default(),
+                });
+            }
+            Ok(Response {
+                llm_response: LlmResponse::Agg(switchyard_protocol::text_response(
+                    Some(target.to_string()),
+                    if target == "judge" { "no" } else { "Red" },
+                )),
+                metadata: None,
+                upstream_headers: Default::default(),
+            })
+        }
+    }
+
+    async fn check_vgr_media_rejections(fail_efficient: bool, has_attachment: bool) -> Result<()> {
+        use switchyard_libsy::{ACTIVE_APPROVAL, ServingMode, Vgr, VgrConfig};
+        use switchyard_protocol::{ContentBlock, ImageSource};
+        for (status, body, succeeds) in [
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"unsupported content[].type"}}"#,
+                true,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"The image data you provided does not represent a valid image"}}"#,
+                true,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"code":"content_policy_violation","message":"invalid image"}}"#,
+                false,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":{"code":"content_policy_violation"}}"#,
+                false,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "injected failure",
+                fail_efficient && has_attachment,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"injected failure"}}"#,
+                fail_efficient && has_attachment,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid sampling parameter",
+                fail_efficient && has_attachment,
+            ),
+        ] {
+            let mut config = VgrConfig::new("efficient".into(), "capable".into());
+            config.mode = ServingMode::Active {
+                approval: ACTIVE_APPROVAL.into(),
+            };
+            config.task_typing = false;
+            config.efficient_supports_attachments = true;
+            config.targets.judge = Some("judge".into());
+            let client = Arc::new(MediaFailureClient {
+                fail_efficient,
+                status,
+                body: body.into(),
+                calls: Mutex::new(Vec::new()),
+            });
+            let mut input = request();
+            let mut content = vec![ContentBlock::Text {
+                text: "What color?".into(),
+            }];
+            if has_attachment {
+                content.push(ContentBlock::Image {
+                    source: ImageSource::Url {
+                        url: "https://example.test/red.bmp".into(),
+                        detail: None,
+                    },
+                });
+            }
+            input.llm_request.messages = vec![Message::new(Role::User, content)];
+            let result = run(
+                Arc::new(Vgr::new(config)?),
+                ClientRouter::single(client.clone()),
+                input,
+                to_category_map(&["efficient", "capable"]),
+                None,
+            )
+            .await;
+            if succeeds {
+                let (selected, response) = result?;
+                assert_eq!(selected.as_str(), "capable");
+                assert_eq!(
+                    response.served_model().map(ModelId::as_str),
+                    Some(if fail_efficient {
+                        "capable"
+                    } else {
+                        "efficient"
+                    })
+                );
+                assert_eq!(
+                    completion_text(
+                        &response
+                            .llm_response
+                            .into_agg()
+                            .await
+                            .map_err(|e| LibsyError::client_call(selected, e))?
+                    ),
+                    "Red"
+                );
+                let local_calls = client
+                    .calls
+                    .lock()
+                    .iter()
+                    .filter(|m| m.as_str() == "efficient")
+                    .count();
+                assert_eq!(local_calls, if fail_efficient { 1 } else { 2 });
+            } else {
+                assert!(result.is_err(), "{fail_efficient}, {status}, {body}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn efficient_attachment_bad_requests_escalate_without_bypassing_policy() -> Result<()> {
+        check_vgr_media_rejections(true, true).await
+    }
+
+    #[tokio::test]
+    async fn capable_media_rejections_allow_vgr_stand_in_without_hiding_other_bad_requests()
+    -> Result<()> {
+        check_vgr_media_rejections(false, true).await
+    }
+
+    #[tokio::test]
+    async fn efficient_text_bad_requests_remain_terminal() -> Result<()> {
+        check_vgr_media_rejections(true, false).await
+    }
+    #[tokio::test]
+    async fn failed_efficient_attachment_is_not_retried_after_capable_rejection() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use switchyard_libsy::{ACTIVE_APPROVAL, ServingMode, Vgr, VgrConfig};
+        use switchyard_protocol::{ContentBlock, ImageSource, Metadata};
+        struct Client {
+            reject_efficient: AtomicBool,
+            calls: Mutex<Vec<ModelId>>,
+        }
+        #[async_trait]
+        impl RoutedLlmClient for Client {
+            async fn call(
+                &self,
+                request: Request,
+            ) -> std::result::Result<Response, LlmClientError> {
+                let target = request.model_id().unwrap();
+                self.calls.lock().push(target.clone());
+                if target == "capable"
+                    || (target == "efficient" && self.reject_efficient.load(Ordering::Relaxed))
+                {
+                    return Err(LlmClientError::UpstreamHttp {
+                        status: if target == "efficient" {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        },
+                        body: if target == "efficient" {
+                            "cannot make GET request"
+                        } else {
+                            "invalid image"
+                        }
+                        .into(),
+                        headers: Default::default(),
+                    });
+                }
+                Ok(Response {
+                    llm_response: LlmResponse::Agg(switchyard_protocol::text_response(
+                        Some(target.to_string()),
+                        if target == "judge" { "no" } else { "Red" },
+                    )),
+                    metadata: None,
+                    upstream_headers: Default::default(),
+                })
+            }
+        }
+        let mut config = VgrConfig::new("efficient".into(), "capable".into());
+        config.mode = ServingMode::Active {
+            approval: ACTIVE_APPROVAL.into(),
+        };
+        config.task_typing = false;
+        config.efficient_supports_attachments = true;
+        config.targets.judge = Some("judge".into());
+        let algorithm: Arc<dyn Algorithm> = Arc::new(Vgr::new(config)?);
+        let client = Arc::new(Client {
+            reject_efficient: AtomicBool::new(true),
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut input = request();
+        input.metadata = Some(Metadata {
+            session_id: Some("media-recovery".into()),
+            ..Default::default()
+        });
+        input.llm_request.messages[0]
+            .content
+            .push(ContentBlock::Image {
+                source: ImageSource::Url {
+                    url: "https://example.invalid/image.png".into(),
+                    detail: None,
+                },
+            });
+        let result = run(
+            algorithm.clone(),
+            ClientRouter::single(client.clone()),
+            input.clone(),
+            to_category_map(&["efficient", "capable"]),
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(LibsyError::ClientCall {
+            target, source: LlmClientError::UpstreamHttp { status: StatusCode::BAD_REQUEST, .. },
+        }) if target == "capable"));
+        assert_eq!(
+            *client.calls.lock(),
+            vec![ModelId::new("efficient"), ModelId::new("capable")]
+        );
+        client.reject_efficient.store(false, Ordering::Relaxed);
+        client.calls.lock().clear();
+        run(
+            algorithm,
+            ClientRouter::single(client.clone()),
+            input,
+            to_category_map(&["efficient", "capable"]),
+            None,
+        )
+        .await?;
+        let calls = client.calls.lock();
+        assert_eq!(
+            calls.iter().filter(|m| m.as_str() == "efficient").count(),
+            2
+        );
         Ok(())
     }
 }

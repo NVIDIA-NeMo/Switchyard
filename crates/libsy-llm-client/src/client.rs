@@ -7,6 +7,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::ready;
+#[cfg(feature = "media")]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -14,26 +16,28 @@ use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use http::StatusCode;
 use reqwest::RequestBuilder;
-use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::{Map, Value, json};
 use switchyard_protocol::{
     LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, Metadata,
     ModelId, Request, Response, RoutedLlmClient,
 };
-use switchyard_translation::{
-    TranslationError, WireFormat, decode_stream, encode_stream_with_extensions,
-};
+use switchyard_translation::{TranslationError, WireFormat, decode_stream, remap_reasoning_effort};
+#[cfg(feature = "media")]
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::Instrument;
 
+use crate::MediaConfig;
 use crate::backend::{Backend, openai_url};
 use crate::error::{LlmClientError, Result};
+#[cfg(feature = "media")]
+use crate::media::{MediaError, MediaProcessor};
 use crate::metrics;
 use crate::observed_translation;
-use crate::raw::RawResponse;
 
 // Caller headers safe to send when caller auth forwarding is disabled.
-const ALLOWED_METADATA_HEADERS: &[&str] = &["x-request-id"];
+const ALLOWED_METADATA_HEADERS: &[&str] = &["x-request-id", "x-session-id"];
 
 // Headers tied to the inbound connection, destination, or body. The HTTP client
 // must rebuild these for the upstream request, even when forwarding auth.
@@ -67,6 +71,8 @@ pub struct ModelConfig {
     default_backend: Backend,
     other_backends: Option<Vec<Backend>>,
     responses_reasoning: crate::ResponsesReasoningPolicy,
+    reasoning_effort_map: BTreeMap<String, String>,
+    media: Option<MediaConfig>,
 }
 
 impl ModelConfig {
@@ -82,13 +88,29 @@ impl ModelConfig {
             default_backend,
             other_backends,
             responses_reasoning: crate::ResponsesReasoningPolicy::default(),
+            reasoning_effort_map: BTreeMap::new(),
+            media: None,
         }
+    }
+
+    /// Prepare outgoing media using settings specific to this model endpoint.
+    /// Client construction fails unless the `media` Cargo feature is enabled.
+    pub fn with_media(mut self, media: MediaConfig) -> Self {
+        self.media = Some(media);
+        self
     }
 
     /// Sets how Responses reasoning items are replayed to this target.
     #[must_use]
     pub fn with_responses_reasoning(mut self, policy: crate::ResponsesReasoningPolicy) -> Self {
         self.responses_reasoning = policy;
+        self
+    }
+
+    /// Remaps matching caller efforts for this target. A backend's fixed effort takes precedence.
+    #[must_use]
+    pub fn with_reasoning_effort_map(mut self, effort_map: BTreeMap<String, String>) -> Self {
+        self.reasoning_effort_map = effort_map;
         self
     }
 
@@ -146,6 +168,8 @@ pub struct TranslatingLlmClient {
     client: reqwest::Client,
     forward_auth_client: reqwest::Client,
     is_rate_limit_cooldown_enabled: bool,
+    #[cfg(feature = "media")]
+    media_processors: HashMap<ModelId, MediaProcessor>,
     cooldown_epoch: Instant,
     // Milliseconds since cooldown_epoch. Each atomic is independent, so relaxed ordering suffices.
     unavailable_until: HashMap<ModelId, AtomicU64>,
@@ -155,13 +179,44 @@ impl TranslatingLlmClient {
     /// Builds a client over the given [`ModelConfig`]s, with a fresh shared HTTP
     /// client and the built-in translation codecs.
     pub fn new(model_configs: &[ModelConfig]) -> Result<Self> {
+        let configs_by_target: HashMap<_, _> = model_configs
+            .iter()
+            .map(|config| (config.target_name.clone(), config.clone()))
+            .collect();
+        #[cfg(feature = "media")]
+        let slots = Arc::new(Semaphore::new(2));
+        #[cfg(feature = "media")]
+        let mut media_processors = HashMap::new();
         // Pre-populate so concurrent calls update only atomics and keep map access lock-free.
         let mut unavailable_until = HashMap::new();
-        for config in model_configs {
+        for config in configs_by_target.values() {
+            #[cfg(feature = "media")]
+            let media_error = |error: MediaError| LlmClientError::Configuration {
+                message: format!("target {}: {error}", config.target_name),
+            };
+            #[cfg(not(feature = "media"))]
+            if config.media.is_some() {
+                return Err(LlmClientError::Configuration {
+                    message: format!(
+                        "target {} media settings require the `media` Cargo feature",
+                        config.target_name
+                    ),
+                });
+            }
             for backend in std::iter::once(&config.default_backend)
                 .chain(config.other_backends.iter().flatten())
             {
                 backend.validate_configured_headers(&config.target_name)?;
+                #[cfg(feature = "media")]
+                if let Some(media) = &config.media {
+                    media.validate(backend.wire_format()).map_err(media_error)?;
+                }
+            }
+            #[cfg(feature = "media")]
+            if let Some(media) = &config.media {
+                let processor =
+                    MediaProcessor::new(media.clone(), slots.clone()).map_err(media_error)?;
+                media_processors.insert(config.target_name.clone(), processor);
             }
             unavailable_until.insert(config.target_name.clone(), AtomicU64::new(0));
         }
@@ -175,12 +230,10 @@ impl TranslatingLlmClient {
         // Forwarded credentials are sent only to the configured URL.
         let forward_auth_client =
             build_client(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))?;
-        let configs_by_target = model_configs
-            .iter()
-            .map(|config| (config.target_name.clone(), config.clone()))
-            .collect();
 
         Ok(Self {
+            #[cfg(feature = "media")]
+            media_processors,
             configs_by_target,
             client,
             forward_auth_client,
@@ -357,7 +410,7 @@ impl TranslatingLlmClient {
         let provider_model_id = self.provider_model(target_name);
         set_json_model(&mut body, provider_model_id);
         if matches!(backend, Backend::OpenAiResponses(_)) {
-            sanitize_openai_responses_provider_body(&mut body);
+            switchyard_translation::flatten_codex_namespaces_for_provider(&mut body);
         }
         // Strip before `merge_extra_body` so a target can reinstate either field
         // deliberately via `extra_body`.
@@ -366,6 +419,17 @@ impl TranslatingLlmClient {
             strip_unsigned_thinking_blocks(&mut body);
         }
         omit_configured_body_fields(&mut body, backend.omit_body_fields());
+        let target_config = self.configs_by_target.get(target_name);
+        if matches!(endpoint, UpstreamEndpoint::Completion)
+            && backend.reasoning_effort().is_none()
+            && let Some(config) = target_config
+        {
+            remap_reasoning_effort(
+                &mut body,
+                wire_format.as_str(),
+                &config.reasoning_effort_map,
+            );
+        }
         merge_extra_body(&mut body, backend.extra_body());
         if matches!(backend, Backend::OpenAiResponses(_)) {
             let outbound_model_id = body
@@ -373,8 +437,7 @@ impl TranslatingLlmClient {
                 .and_then(Value::as_str)
                 .unwrap_or(provider_model_id)
                 .to_owned();
-            self.configs_by_target
-                .get(target_name)
+            target_config
                 .map(|config| config.responses_reasoning)
                 .unwrap_or_default()
                 .normalize(&mut body, backend.base_url(), &outbound_model_id);
@@ -407,6 +470,25 @@ impl TranslatingLlmClient {
         }
         if matches!(backend, Backend::OpenAiChat(_)) {
             ensure_openai_stream_usage(&mut body);
+        }
+        // Work on the final owned wire body: preserve native controls and prepare once
+        // for all HTTP retries. The routing request remains available for other targets.
+        #[cfg(feature = "media")]
+        if let Some(processor) = self.media_processors.get(target_name) {
+            processor
+                .prepare(&mut body, wire_format)
+                .await
+                .map_err(|error| match error {
+                    MediaError::Timeout => LlmClientError::Timeout {
+                        source: Box::new(error),
+                    },
+                    MediaError::Fetch => LlmClientError::Transport {
+                        source: Box::new(error),
+                    },
+                    _ => LlmClientError::InvalidRequest {
+                        message: format!("media preparation: {error}"),
+                    },
+                })?;
         }
         let streaming = endpoint.allows_streaming()
             && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -644,6 +726,7 @@ impl TranslatingLlmClient {
         }
 
         let retry_after = retry_after_delay(response.headers());
+        let headers = Box::new(response.headers().clone());
         let body = match response.text().await {
             Ok(body) => body,
             Err(error) => {
@@ -664,7 +747,11 @@ impl TranslatingLlmClient {
                     message: body,
                 }
             } else {
-                LlmClientError::UpstreamHttp { status, body }
+                LlmClientError::UpstreamHttp {
+                    status,
+                    body,
+                    headers,
+                }
             };
         Err(AttemptFailure {
             error,
@@ -750,6 +837,7 @@ impl TranslatingLlmClient {
                                         metadata.as_ref(),
                                         backend.is_forwarding_auth(),
                                     ),
+                                    headers: Box::new(upstream_headers.clone()),
                                 }
                             }
                             error => LlmClientError::ResponseTranslation(error.to_string()),
@@ -772,78 +860,6 @@ impl TranslatingLlmClient {
             metadata,
             upstream_headers,
         })
-    }
-
-    /// The whole decode → call → encode path a wire endpoint needs, in one call.
-    ///
-    /// Decodes `raw_http_request` from `wire_format` to the neutral IR, serves it via
-    /// [`call_rewrite_model`](Self::call_rewrite_model) — the *upstream* wire format is
-    /// resolved there from the model's backend, independently of `wire_format` — then
-    /// encodes the neutral response back into `wire_format`. The result is a buffered
-    /// [`RawResponse::Buffered`] JSON body or a streamed [`RawResponse::Stream`] of
-    /// wire events (the caller frames the stream as SSE). The response's `model` is
-    /// restamped with the model that actually served the call, so the body names the
-    /// model that answered rather than the route the caller addressed.
-    ///
-    /// `http_headers` are carried through as the request's
-    /// [`Metadata::http_headers`]. Backends with `forward_auth` disabled forward only
-    /// allowed metadata headers; `forward_auth` backends forward all application
-    /// headers. The forwarding backends in one route must use one credential family
-    /// unless they all use the same scheme, host, and port. Transport headers are always
-    /// rebuilt. Pass `None` to forward nothing.
-    pub async fn call_rewrite_model_raw(
-        &self,
-        raw_http_request: Value,
-        http_headers: Option<http::HeaderMap>,
-        target_name: Option<&ModelId>,
-        wire_format: WireFormat,
-    ) -> Result<RawResponse> {
-        let llm_request = observed_translation::decode_request(wire_format, &raw_http_request)
-            .map_err(|error| LlmClientError::RequestTranslation(error.to_string()))?;
-        let request_extensions = llm_request.extensions.clone();
-        // Report the provider model for the same target selected by `call_rewrite_model`.
-        let served_model = target_name
-            .cloned()
-            .or_else(|| llm_request.model.clone().map(ModelId::from))
-            .map(|target_name| self.provider_model(&target_name).to_string());
-
-        let request = Request {
-            llm_request,
-            raw_request: None,
-            metadata: Some(Metadata {
-                session_id: None,
-                agent_id: None,
-                task_id: None,
-                correlation_id: None,
-                extra_metadata: None,
-                http_headers,
-                wire_format: None,
-                ..Default::default()
-            }),
-        };
-        let response = self.call_rewrite_model(request, target_name).await?;
-
-        match response.llm_response {
-            LlmResponse::Agg(agg) => {
-                let body = observed_translation::encode_response(
-                    &agg,
-                    wire_format,
-                    served_model.as_deref(),
-                    &request_extensions,
-                )
-                .map_err(|error| LlmClientError::ResponseTranslation(error.to_string()))?;
-                Ok(RawResponse::Buffered(body))
-            }
-            LlmResponse::Stream(chunks) => {
-                let events = encode_stream_with_extensions(
-                    chunks,
-                    wire_format,
-                    served_model,
-                    &request_extensions,
-                )?;
-                Ok(RawResponse::Stream(events))
-            }
-        }
     }
 }
 
@@ -926,6 +942,9 @@ impl AttemptFailure {
 }
 
 fn is_transient_failure(error: &LlmClientError) -> bool {
+    if error.is_attachment_rejection() {
+        return false;
+    }
     match error {
         LlmClientError::Transport { .. } | LlmClientError::Timeout { .. } => true,
         LlmClientError::UpstreamHttp { status, .. } => {
@@ -1086,25 +1105,27 @@ fn forward_metadata_headers(
     let mut forwarded = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
         let is_allowed = if backend.is_forwarding_auth() {
-            !is_non_forwardable_header(name.as_str(), headers)
-                && !backend.is_provider_owned_header(name.as_str())
+            !backend.is_provider_owned_header(name.as_str())
         } else {
             is_allowed_metadata_header(name.as_str())
         };
-        if !is_allowed {
-            continue;
+        if is_allowed && is_forwardable_header(name.as_str(), headers) {
+            forwarded.append(name, value.clone());
         }
-        forwarded.append(name, value.clone());
     }
     builder.headers(forwarded)
 }
 
-// Adds the backend's custom per-call headers.
-fn apply_extra_headers(mut builder: RequestBuilder, backend: &Backend) -> RequestBuilder {
+// Configured headers replace existing values for the same case-insensitive name.
+fn apply_extra_headers(builder: RequestBuilder, backend: &Backend) -> RequestBuilder {
+    let mut headers = HeaderMap::with_capacity(backend.extra_headers().len());
+    // Names and values are validated by TranslatingLlmClient::new.
     for (name, value) in backend.extra_headers() {
-        builder = builder.header(name, value);
+        let name = HeaderName::from_bytes(name.as_bytes()).expect("validated header name");
+        let value = HeaderValue::from_bytes(value.as_bytes()).expect("validated header value");
+        headers.insert(name, value);
     }
-    builder
+    builder.headers(headers)
 }
 
 // Overwrites the outbound body's `model` field with the resolved model id.
@@ -1128,7 +1149,7 @@ fn normalize_codex_string_input(url: &str, body: &mut Value) {
 }
 
 fn rejects_template_options(error: &LlmClientError) -> bool {
-    let LlmClientError::UpstreamHttp { status, body } = error else {
+    let LlmClientError::UpstreamHttp { status, body, .. } = error else {
         return false;
     };
     if !matches!(
@@ -1166,126 +1187,6 @@ fn rejects_template_options(error: &LlmClientError) -> bool {
             ]
             .iter()
             .any(|phrase| message.contains(phrase)))
-}
-
-const CODEX_NAMESPACE_SEPARATOR: &str = "__";
-
-/// Rewrites a Responses body into the shape OpenAI-compatible providers accept.
-///
-/// Codex extends Responses with namespace containers and namespaced function calls, and
-/// OpenAI-compatible providers expect a flat Responses tool namespace.
-fn sanitize_openai_responses_provider_body(body: &mut Value) {
-    let Value::Object(object) = body else {
-        return;
-    };
-    sanitize_openai_responses_input_for_provider(object.get_mut("input"));
-    sanitize_openai_responses_tools_for_provider(object.get_mut("tools"));
-    sanitize_openai_responses_tool_choice_for_provider(object.get_mut("tool_choice"));
-}
-
-fn sanitize_openai_responses_input_for_provider(input: Option<&mut Value>) {
-    let Some(Value::Array(items)) = input else {
-        return;
-    };
-    for item in items {
-        let Some(object) = item.as_object_mut() else {
-            continue;
-        };
-        if object.get("type").and_then(Value::as_str) == Some("function_call") {
-            qualify_responses_function_name(object);
-        }
-    }
-}
-
-fn sanitize_openai_responses_tools_for_provider(tools: Option<&mut Value>) {
-    let Some(Value::Array(tools)) = tools else {
-        return;
-    };
-    let mut flat_tools = Vec::with_capacity(tools.len());
-    for tool in std::mem::take(tools) {
-        push_sanitized_openai_responses_tool(&mut flat_tools, tool);
-    }
-    *tools = flat_tools;
-}
-
-fn push_sanitized_openai_responses_tool(out: &mut Vec<Value>, tool: Value) {
-    let Value::Object(mut object) = tool else {
-        out.push(tool);
-        return;
-    };
-    if object.get("type").and_then(Value::as_str) == Some("namespace") {
-        let namespace = object
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let Some(Value::Array(children)) = object.remove("tools") else {
-            out.push(Value::Object(object));
-            return;
-        };
-        for child in children {
-            push_sanitized_namespaced_tool(out, &namespace, child);
-        }
-        return;
-    }
-    ensure_responses_function_tool_description(&mut object);
-    out.push(Value::Object(object));
-}
-
-fn push_sanitized_namespaced_tool(out: &mut Vec<Value>, namespace: &str, tool: Value) {
-    let Value::Object(mut object) = tool else {
-        out.push(tool);
-        return;
-    };
-    if object.get("type").and_then(Value::as_str) == Some("function") {
-        qualify_responses_function_name_with_namespace(&mut object, namespace);
-        ensure_responses_function_tool_description(&mut object);
-    }
-    out.push(Value::Object(object));
-}
-
-fn sanitize_openai_responses_tool_choice_for_provider(tool_choice: Option<&mut Value>) {
-    let Some(Value::Object(object)) = tool_choice else {
-        return;
-    };
-    if object.get("type").and_then(Value::as_str) == Some("function") {
-        qualify_responses_function_name(object);
-    }
-}
-
-fn qualify_responses_function_name(object: &mut Map<String, Value>) {
-    let namespace = object
-        .remove("namespace")
-        .and_then(|value| value.as_str().map(ToOwned::to_owned));
-    let Some(namespace) = namespace.as_deref() else {
-        return;
-    };
-    qualify_responses_function_name_with_namespace(object, namespace);
-}
-
-fn qualify_responses_function_name_with_namespace(
-    object: &mut Map<String, Value>,
-    namespace: &str,
-) {
-    if namespace.is_empty() {
-        return;
-    }
-    let Some(name) = object.get("name").and_then(Value::as_str) else {
-        return;
-    };
-    let prefix = format!("{namespace}{CODEX_NAMESPACE_SEPARATOR}");
-    if name.starts_with(&prefix) {
-        return;
-    }
-    object.insert("name".to_string(), Value::String(format!("{prefix}{name}")));
-}
-
-fn ensure_responses_function_tool_description(object: &mut Map<String, Value>) {
-    if object.get("type").and_then(Value::as_str) == Some("function")
-        && !matches!(object.get("description"), Some(Value::String(_)))
-    {
-        object.insert("description".to_string(), Value::String(String::new()));
-    }
 }
 
 // Drops fields accepted by OpenAI-like APIs but rejected by Anthropic Messages.
@@ -1618,11 +1519,11 @@ fn is_allowed_metadata_header(name: &str) -> bool {
         .any(|allowed| name.eq_ignore_ascii_case(allowed))
 }
 
-fn is_non_forwardable_header(name: &str, headers: &HeaderMap) -> bool {
-    NON_FORWARDABLE_HEADERS
+fn is_forwardable_header(name: &str, headers: &HeaderMap) -> bool {
+    !NON_FORWARDABLE_HEADERS
         .iter()
         .any(|blocked| name.eq_ignore_ascii_case(blocked))
-        || headers.get_all("connection").iter().any(|value| {
+        && !headers.get_all("connection").iter().any(|value| {
             value
                 .as_bytes()
                 .split(|byte| *byte == b',')
@@ -1643,7 +1544,7 @@ fn redact_forwarded_headers(
         return body;
     };
     for (name, value) in headers {
-        if is_non_forwardable_header(name.as_str(), headers) {
+        if !is_forwardable_header(name.as_str(), headers) {
             continue;
         }
         let Ok(value) = value.to_str() else {
@@ -1667,11 +1568,40 @@ mod tests {
 
     use serde_json::json;
     use switchyard_protocol::{completion_text, text_request};
+    #[cfg(feature = "media")]
+    use switchyard_translation::{decode_request, encode_request};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    #[cfg(feature = "media")]
+    use crate::VideoMode;
     use crate::backend::HttpBackendConfig;
+
+    /// Decodes a wire body into a request, as a server endpoint does before calling the client.
+    fn wire_request(
+        body: Value,
+        http_headers: Option<http::HeaderMap>,
+        wire_format: WireFormat,
+    ) -> switchyard_translation::Result<Request> {
+        Ok(Request {
+            llm_request: switchyard_translation::decode_request(wire_format, &body)?,
+            raw_request: None,
+            metadata: Some(Metadata {
+                http_headers,
+                ..Default::default()
+            }),
+        })
+    }
+
+    fn assert_tool_call_name(agg: &switchyard_protocol::AggLlmResponse, name: &str) {
+        let Some(switchyard_protocol::ContentBlock::ToolCall(call)) =
+            agg.outputs[0].content.first()
+        else {
+            panic!("expected a tool call, got {:?}", agg.outputs[0].content);
+        };
+        assert_eq!(call.name, name);
+    }
 
     fn config(base_url: &str) -> HttpBackendConfig {
         HttpBackendConfig {
@@ -1686,6 +1616,81 @@ mod tests {
             failure_cooldown: Duration::ZERO,
             timeout: None,
         }
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn target_media_prepares_preserved_body_without_mutating_answer_or_controls()
+    -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(chat_success_response())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let backend = Backend::OpenAiChat(config(&format!("{}/v1", server.uri())));
+        let client = TranslatingLlmClient::new(&[
+            ModelConfig::new("judge", backend.clone(), None),
+            ModelConfig::new("judge", backend.clone(), None)
+                .with_provider_model("shared-model")
+                .with_media(MediaConfig {
+                    max_images: Some(0),
+                    video: VideoMode::Omit,
+                    ..Default::default()
+                }),
+            ModelConfig::new("answer", backend.clone(), None)
+                .with_provider_model("shared-model")
+                .with_media(MediaConfig {
+                    max_images: Some(0),
+                    video: VideoMode::Omit,
+                    ..Default::default()
+                }),
+            ModelConfig::new("answer", backend, None).with_provider_model("shared-model"),
+        ])?;
+        let body = json!({"model":"route", "temperature":0.2, "custom_control":{"keep":true}, "messages":[{"role":"user","content":[
+            {"type":"text","text":"question"},
+            {"type":"image_url","image_url":{"url":"https://example.com/image.png","detail":"high"}},
+            {"type":"video_url","video_url":{"url":"https://example.com/clip.mp4"}}
+        ]}]});
+        let request = Request {
+            llm_request: decode_request(WireFormat::OpenAiChat, &body)?,
+            ..Default::default()
+        };
+        client
+            .call_rewrite_model(request.clone(), Some(&ModelId::from("judge")))
+            .await?;
+        client
+            .call_rewrite_model(request.clone(), Some(&ModelId::from("answer")))
+            .await?;
+        assert_eq!(
+            encode_request(&request.llm_request, WireFormat::OpenAiChat)?,
+            body
+        );
+        let received = server.received_requests().await.unwrap();
+        let judge: Value = serde_json::from_slice(&received[0].body)?;
+        let answer: Value = serde_json::from_slice(&received[1].body)?;
+        assert_eq!(
+            judge["messages"][0]["content"][1]["text"],
+            "[image omitted]"
+        );
+        assert_eq!(
+            judge["messages"][0]["content"][2]["text"],
+            "[video omitted]"
+        );
+        assert_eq!(
+            answer["messages"][0]["content"][1],
+            body["messages"][0]["content"][1]
+        );
+        assert_eq!(
+            answer["messages"][0]["content"][2],
+            body["messages"][0]["content"][2]
+        );
+        for prepared in [judge, answer] {
+            assert_eq!(prepared["model"], "shared-model");
+            assert_eq!(prepared["custom_control"], body["custom_control"]);
+            assert_eq!(prepared["temperature"], body["temperature"]);
+        }
+        Ok(())
     }
 
     #[test]
@@ -2412,15 +2417,17 @@ mod tests {
             "max",
         ))?;
         client
-            .call_rewrite_model_raw(
-                json!({
-                    "model": "client-facing",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "reasoning_effort": "high"
-                }),
-                None,
+            .call_rewrite_model(
+                wire_request(
+                    json!({
+                        "model": "client-facing",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "reasoning_effort": "high"
+                    }),
+                    None,
+                    WireFormat::OpenAiChat,
+                )?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
             )
             .await?;
 
@@ -2452,17 +2459,74 @@ mod tests {
             "max",
         ))?;
         client
-            .call_rewrite_model_raw(
-                json!({
-                    "model": "client-facing",
-                    "input": [{"role": "user", "content": "hi"}],
-                    "reasoning": {"effort": "high", "summary": "auto"}
-                }),
-                None,
+            .call_rewrite_model(
+                wire_request(
+                    json!({
+                        "model": "client-facing",
+                        "input": [{"role": "user", "content": "hi"}],
+                        "reasoning": {"effort": "high", "summary": "auto"}
+                    }),
+                    None,
+                    WireFormat::OpenAiResponses,
+                )?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiResponses,
             )
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_map_only_rewrites_matching_effort_for_the_selected_target()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "1", "model": "gpt",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {}
+            })))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let backend = Backend::OpenAiChat(config(&format!("{}/v1", server.uri())));
+        let models = [
+            ModelConfig::new("mapped", backend.clone(), None)
+                .with_provider_model("gpt")
+                .with_reasoning_effort_map(BTreeMap::from([("minimal".into(), "low".into())])),
+            ModelConfig::new("unmapped", backend, None).with_provider_model("gpt"),
+        ];
+        let client = TranslatingLlmClient::new(&models)?;
+        let cases = [
+            ("mapped", Some("minimal"), Some("low")),
+            ("mapped", Some("high"), Some("high")),
+            ("mapped", None, None),
+            ("unmapped", Some("minimal"), Some("minimal")),
+        ];
+        for (target, effort, _) in cases {
+            let mut body = json!({
+                "model": "client-facing",
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            if let Some(effort) = effort {
+                body["reasoning_effort"] = json!(effort);
+            }
+            client
+                .call_rewrite_model(
+                    wire_request(body, None, WireFormat::OpenAiChat)?,
+                    Some(&ModelId::from(target)),
+                )
+                .await?;
+        }
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        for (call, (_, _, expected)) in calls.iter().zip(cases) {
+            let body: Value = serde_json::from_slice(&call.body)?;
+            assert_eq!(body["model"], "gpt");
+            assert_eq!(
+                body.get("reasoning_effort"),
+                expected.map(Value::from).as_ref()
+            );
+        }
         Ok(())
     }
 
@@ -2518,7 +2582,10 @@ mod tests {
         ];
         for (format, request) in requests {
             client
-                .call_rewrite_model_raw(request, None, Some(&ModelId::from("claude")), format)
+                .call_rewrite_model(
+                    wire_request(request, None, format)?,
+                    Some(&ModelId::from("claude")),
+                )
                 .await?;
         }
         for received in server.received_requests().await.unwrap_or_default() {
@@ -2581,11 +2648,9 @@ mod tests {
                 "reasoning_effort": "none", "logprobs": true, "top_logprobs": 8,
                 "chat_template_kwargs": {"enable_thinking": false}});
             let result = client
-                .call_rewrite_model_raw(
-                    raw.clone(),
-                    None,
+                .call_rewrite_model(
+                    wire_request(raw.clone(), None, WireFormat::OpenAiChat)?,
                     Some(&ModelId::from("gpt")),
-                    WireFormat::OpenAiChat,
                 )
                 .await;
             let rejects_field = message.starts_with("Unrecognized");
@@ -2636,12 +2701,14 @@ mod tests {
         let client =
             TranslatingLlmClient::new(&chat_map_with_retries(&format!("{}/v1", server.uri()), 1))?;
         client
-            .call_rewrite_model_raw(
-                json!({"model": "gpt", "messages": [{"role": "user", "content": "judge"}],
+            .call_rewrite_model(
+                wire_request(
+                    json!({"model": "gpt", "messages": [{"role": "user", "content": "judge"}],
                 "chat_template_kwargs": {"enable_thinking": false}}),
-                None,
+                    None,
+                    WireFormat::OpenAiChat,
+                )?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
             )
             .await?;
         assert_eq!(count.load(Ordering::SeqCst), 3);
@@ -2668,11 +2735,9 @@ mod tests {
                     "instructions": "Be brief.", "store": false, "metadata": {"task": "judge"},
                     "custom_field": {"keep": true}});
                 client
-                    .call_rewrite_model_raw(
-                        raw.clone(),
-                        None,
+                    .call_rewrite_model(
+                        wire_request(raw.clone(), None, WireFormat::OpenAiResponses)?,
                         Some(&ModelId::from("gpt")),
-                        WireFormat::OpenAiResponses,
                     )
                     .await?;
                 let mut expected = raw;
@@ -2758,16 +2823,18 @@ mod tests {
             None,
         )])?;
         client
-            .call_rewrite_model_raw(
-                json!({
-                    "model": "client-facing",
-                    "max_tokens": 7,
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "output_config": {"effort": "high", "format": format}
-                }),
-                None,
+            .call_rewrite_model(
+                wire_request(
+                    json!({
+                        "model": "client-facing",
+                        "max_tokens": 7,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "output_config": {"effort": "high", "format": format}
+                    }),
+                    None,
+                    WireFormat::AnthropicMessages,
+                )?,
                 Some(&ModelId::from("claude")),
-                WireFormat::AnthropicMessages,
             )
             .await?;
         Ok(())
@@ -2812,11 +2879,9 @@ mod tests {
         });
 
         client
-            .call_rewrite_model_raw(
-                raw,
-                None,
+            .call_rewrite_model(
+                wire_request(raw, None, WireFormat::OpenAiChat)?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
             )
             .await?;
         Ok(())
@@ -2856,11 +2921,9 @@ mod tests {
         });
 
         client
-            .call_rewrite_model_raw(
-                raw,
-                None,
+            .call_rewrite_model(
+                wire_request(raw, None, WireFormat::OpenAiChat)?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
             )
             .await?;
         Ok(())
@@ -2930,11 +2993,9 @@ mod tests {
         });
 
         client
-            .call_rewrite_model_raw(
-                raw,
-                None,
+            .call_rewrite_model(
+                wire_request(raw, None, WireFormat::AnthropicMessages)?,
                 Some(&ModelId::from("claude")),
-                WireFormat::AnthropicMessages,
             )
             .await?;
         Ok(())
@@ -2999,11 +3060,9 @@ mod tests {
                         request["store"] = json!(store);
                     }
                     client
-                        .call_rewrite_model_raw(
-                            request,
-                            None,
+                        .call_rewrite_model(
+                            wire_request(request, None, WireFormat::OpenAiResponses)?,
                             Some(&ModelId::from(model)),
-                            WireFormat::OpenAiResponses,
                         )
                         .await?;
                     let requests = server.received_requests().await.ok_or("missing requests")?;
@@ -3088,15 +3147,17 @@ mod tests {
             .resolve("inference-api.nvidia.com", *server.address())
             .build()?;
         client
-            .call_rewrite_model_raw(
-                json!({
-                    "model": "claude",
-                    "max_tokens": 7,
-                    "messages": [{"role": "user", "content": "hi"}]
-                }),
-                None,
+            .call_rewrite_model(
+                wire_request(
+                    json!({
+                        "model": "claude",
+                        "max_tokens": 7,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }),
+                    None,
+                    WireFormat::AnthropicMessages,
+                )?,
                 Some(&ModelId::from("claude")),
-                WireFormat::AnthropicMessages,
             )
             .await?;
 
@@ -3144,11 +3205,9 @@ mod tests {
         });
 
         client
-            .call_rewrite_model_raw(
-                raw,
-                None,
+            .call_rewrite_model(
+                wire_request(raw, None, WireFormat::AnthropicMessages)?,
                 Some(&ModelId::from("claude")),
-                WireFormat::AnthropicMessages,
             )
             .await?;
         Ok(())
@@ -3211,14 +3270,12 @@ mod tests {
         });
 
         let response = client
-            .call_rewrite_model_raw(
-                raw,
-                None,
+            .call_rewrite_model(
+                wire_request(raw, None, WireFormat::OpenAiChat)?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
             )
             .await?;
-        assert!(matches!(response, RawResponse::Stream(_)));
+        assert!(matches!(response.llm_response, LlmResponse::Stream(_)));
         Ok(())
     }
 
@@ -3307,7 +3364,8 @@ mod tests {
             error,
             LlmClientError::UpstreamHttp {
                 status: StatusCode::UNAUTHORIZED,
-                body
+                body,
+                ..
             } if body == "invalid key"
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -3388,10 +3446,46 @@ mod tests {
             error,
             LlmClientError::UpstreamHttp {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
-                body
+                body,
+                ..
             } if body == "attempt 3"
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    // The error keeps every header of the last attempt; consumers choose what to forward.
+    #[tokio::test]
+    async fn upstream_error_carries_headers_from_the_last_attempt()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        // A zero `retry-after` keeps the retry from sleeping.
+        let reply = |id: &str| {
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "0")
+                .insert_header("x-request-id", id)
+                .insert_header("set-cookie", "a=b")
+        };
+        Mock::given(method("POST"))
+            .respond_with(reply("first"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(reply("second"))
+            .mount(&server)
+            .await;
+        let client =
+            TranslatingLlmClient::new(&chat_map_with_retries(&format!("{}/v1", server.uri()), 1))?;
+        let Err(LlmClientError::UpstreamHttp { headers, .. }) = client
+            .call_rewrite_model(request_for(Some("gpt"), false), None)
+            .await
+        else {
+            panic!("expected an upstream HTTP error");
+        };
+        assert_eq!(headers["x-request-id"], "second");
+        assert_eq!(headers["retry-after"], "0");
+        assert_eq!(headers["set-cookie"], "a=b");
         Ok(())
     }
 
@@ -3498,6 +3592,7 @@ mod tests {
                 error: LlmClientError::UpstreamHttp {
                     status,
                     body: String::new(),
+                    headers: Box::default(),
                 },
                 status: Some(status),
                 retry_after: None,
@@ -3515,6 +3610,7 @@ mod tests {
                 error: LlmClientError::UpstreamHttp {
                     status,
                     body: String::new(),
+                    headers: Box::default(),
                 },
                 status: Some(status),
                 retry_after: None,
@@ -3682,6 +3778,7 @@ mod tests {
         let LlmClientError::UpstreamHttp {
             status,
             body: actual,
+            ..
         } = error
         else {
             panic!("expected the upstream HTTP error, got {error:?}");
@@ -3709,6 +3806,8 @@ mod tests {
 
         let mut headers = http::HeaderMap::new();
         headers.insert("x-request-id", http::HeaderValue::from_static("abc"));
+        let session_id = http::HeaderValue::from_static("conversation");
+        headers.insert("x-session-id", session_id.clone());
         headers.insert(
             "authorization",
             http::HeaderValue::from_static("Bearer client-key"),
@@ -3733,6 +3832,7 @@ mod tests {
             .await
             .ok_or("request recording should be enabled")?;
         let received = received.first().ok_or("expected one upstream request")?;
+        assert_eq!(received.headers.get("x-session-id"), Some(&session_id));
         assert!(!received.headers.contains_key("x-goog-api-key"));
         assert!(!received.headers.contains_key("x-custom-internal-secret"));
         Ok(())
@@ -3768,6 +3868,8 @@ mod tests {
             "x-goog-api-key",
             http::HeaderValue::from_static("client-google-key"),
         );
+        headers.append("x-custom", http::HeaderValue::from_static("caller-first"));
+        headers.append("x-custom", http::HeaderValue::from_static("caller-second"));
         headers.insert("host", http::HeaderValue::from_static("client.example"));
         headers.insert("content-type", http::HeaderValue::from_static("text/plain"));
         headers.insert("connection", http::HeaderValue::from_static("x-hop-by-hop"));
@@ -3776,7 +3878,11 @@ mod tests {
             http::HeaderValue::from_static("client-only"),
         );
         let request = request_with_headers("gpt", headers);
-        let backend_config = forwarding_config(&format!("{}/v1", server.uri()));
+        let mut backend_config = forwarding_config(&format!("{}/v1", server.uri()));
+        backend_config.extra_headers = BTreeMap::from([
+            ("X-Custom".into(), "configured".into()),
+            ("X-Configured-Only".into(), "static".into()),
+        ]);
         let client = TranslatingLlmClient::new(&[ModelConfig::new(
             "gpt",
             Backend::OpenAiChat(backend_config),
@@ -3793,6 +3899,9 @@ mod tests {
         assert_eq!(received.headers["content-type"], "application/json");
         assert!(!received.headers.contains_key("connection"));
         assert!(!received.headers.contains_key("x-hop-by-hop"));
+        assert_eq!(received.headers.get_all("x-custom").iter().count(), 1);
+        assert_eq!(received.headers["x-custom"], "configured");
+        assert_eq!(received.headers["x-configured-only"], "static");
         Ok(())
     }
 
@@ -3851,11 +3960,9 @@ mod tests {
         });
 
         let Err(LlmClientError::UpstreamHttp { body, .. }) = client
-            .call_rewrite_model_raw(
-                raw,
-                Some(headers),
+            .call_rewrite_model(
+                wire_request(raw, Some(headers), WireFormat::AnthropicMessages)?,
                 Some(&ModelId::from("claude")),
-                WireFormat::AnthropicMessages,
             )
             .await
         else {
@@ -3893,77 +4000,9 @@ mod tests {
         Ok(())
     }
 
+    // A Codex namespace is folded into the upstream tool name.
     #[tokio::test]
-    async fn invalid_raw_request_is_a_request_translation_error()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        let client = TranslatingLlmClient::new(&[])?;
-        let Err(error) = client
-            .call_rewrite_model_raw(
-                json!("invalid"),
-                None,
-                Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
-            )
-            .await
-        else {
-            panic!("expected request translation to fail");
-        };
-
-        assert!(matches!(
-            error,
-            LlmClientError::RequestTranslation(message) if !message.is_empty()
-        ));
-        Ok(())
-    }
-
-    // Raw path, buffered: decode an OpenAI Chat body -> call -> encode back to OpenAI
-    // Chat JSON, with the served `model` restamped over the id the caller addressed.
-    #[tokio::test]
-    async fn call_rewrite_model_raw_round_trips_buffered_json()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id": "chatcmpl-1",
-                "model": "gpt",
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "Hi there"},
-                    "finish_reason": "stop"
-                }],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
-            })))
-            .mount(&server)
-            .await;
-
-        let client = TranslatingLlmClient::new(&chat_map(&format!("{}/v1", server.uri())))?;
-        let raw = json!({
-            "model": "client-facing",
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        let RawResponse::Buffered(body) = client
-            .call_rewrite_model_raw(
-                raw,
-                None,
-                Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
-            )
-            .await?
-        else {
-            panic!("expected a buffered response");
-        };
-
-        assert_eq!(body["choices"][0]["message"]["content"], "Hi there");
-        // The client sees the model that answered, not the "client-facing" route id.
-        assert_eq!(body["model"], "gpt");
-        Ok(())
-    }
-
-    // A Codex namespace is folded into the upstream tool name, then split back
-    // into name and namespace on the Responses call that returns to Codex.
-    #[tokio::test]
-    async fn call_rewrite_model_raw_restores_codex_mcp_namespace()
+    async fn chat_backend_folds_codex_mcp_namespace_into_the_tool_name()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -4014,23 +4053,15 @@ mod tests {
             }]
         });
 
-        let RawResponse::Buffered(body) = client
-            .call_rewrite_model_raw(
-                raw,
-                None,
+        let response = client
+            .call_rewrite_model(
+                wire_request(raw, None, WireFormat::OpenAiResponses)?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiResponses,
             )
-            .await?
-        else {
-            panic!("expected a buffered response");
-        };
+            .await?;
+        let agg = response.llm_response.into_agg().await?;
 
-        assert_eq!(body["output"][0]["type"], "function_call");
-        assert_eq!(body["output"][0]["name"], "search");
-        assert_eq!(body["output"][0]["namespace"], "mcp__open_websearch");
-        // Arguments are parsed and re-serialized, so the spacing is normalized.
-        assert_eq!(body["output"][0]["arguments"], "{\"q\": \"rust\"}");
+        assert_tool_call_name(&agg, "mcp__open_websearch__search");
         Ok(())
     }
 
@@ -4084,17 +4115,13 @@ mod tests {
             }]
         });
 
-        let RawResponse::Buffered(body) = client
-            .call_rewrite_model_raw(
-                raw,
-                None,
+        let response = client
+            .call_rewrite_model(
+                wire_request(raw, None, WireFormat::OpenAiResponses)?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiResponses,
             )
-            .await?
-        else {
-            panic!("expected a buffered response");
-        };
+            .await?;
+        let agg = response.llm_response.into_agg().await?;
 
         let received = server
             .received_requests()
@@ -4120,10 +4147,7 @@ mod tests {
             "mcp__open_websearch__search"
         );
         assert!(request_body["input"][0].get("namespace").is_none());
-
-        assert_eq!(body["output"][0]["type"], "function_call");
-        assert_eq!(body["output"][0]["name"], "search");
-        assert_eq!(body["output"][0]["namespace"], "mcp__open_websearch");
+        assert_tool_call_name(&agg, "mcp__open_websearch__search");
         Ok(())
     }
 
@@ -4225,11 +4249,9 @@ mod tests {
             for store in [json!(false), json!(true)] {
                 let raw = json!({"model": "client-facing", "store": store, "input": input.clone()});
                 client
-                    .call_rewrite_model_raw(
-                        raw,
-                        None,
+                    .call_rewrite_model(
+                        wire_request(raw, None, WireFormat::OpenAiResponses)?,
                         Some(&ModelId::from(model)),
-                        WireFormat::OpenAiResponses,
                     )
                     .await?;
             }
@@ -4304,61 +4326,14 @@ mod tests {
         Ok(())
     }
 
-    // Raw path, streaming: an inbound `stream: true` request yields an unframed stream
-    // of OpenAI Chat chunk objects whose deltas reassemble the completion.
+    // Allowed caller headers reach the upstream.
     #[tokio::test]
-    async fn call_rewrite_model_raw_streams_wire_events()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        use futures::TryStreamExt;
-
-        let server = MockServer::start().await;
-        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n\
-             data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n\
-             data: [DONE]\n\n";
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
-            .mount(&server)
-            .await;
-
-        let client = TranslatingLlmClient::new(&chat_map(&format!("{}/v1", server.uri())))?;
-        let raw = json!({
-            "model": "client-facing",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": true
-        });
-        let RawResponse::Stream(stream) = client
-            .call_rewrite_model_raw(
-                raw,
-                None,
-                Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
-            )
-            .await?
-        else {
-            panic!("expected a streamed response");
-        };
-
-        let events: Vec<Value> = stream.try_collect().await?;
-        assert!(!events.is_empty(), "expected at least one wire event");
-        let content: String = events
-            .iter()
-            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
-            .collect();
-        assert_eq!(content, "Hello world");
-        // The mock frames carry no `model`, so every chunk's model comes from the
-        // served id rather than the "unknown" fallback or the caller's route id.
-        assert!(events.iter().all(|event| event["model"] == "gpt"));
-        Ok(())
-    }
-
-    // Raw path forwards allowed caller headers to the upstream.
-    #[tokio::test]
-    async fn call_rewrite_model_raw_forwards_headers()
+    async fn call_rewrite_model_forwards_caller_headers()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(wiremock::matchers::header("x-request-id", "abc"))
+            .and(|req: &wiremock::Request| !req.headers.contains_key("x-session-id"))
             // A forwarded authorization must NOT override the backend's bearer key.
             .and(wiremock::matchers::header("authorization", "Bearer secret"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -4371,6 +4346,8 @@ mod tests {
 
         let mut headers = http::HeaderMap::new();
         headers.insert("x-request-id", http::HeaderValue::from_static("abc"));
+        headers.insert("x-session-id", http::HeaderValue::from_static("local"));
+        headers.insert("connection", http::HeaderValue::from_static("X-Session-Id"));
         headers.insert(
             "authorization",
             http::HeaderValue::from_static("Bearer client-key"),
@@ -4381,13 +4358,64 @@ mod tests {
         // The allowed request id survives and caller authorization cannot replace
         // the backend's credential.
         client
-            .call_rewrite_model_raw(
-                raw,
-                Some(headers),
+            .call_rewrite_model(
+                wire_request(raw, Some(headers), WireFormat::OpenAiChat)?,
                 Some(&ModelId::from("gpt")),
-                WireFormat::OpenAiChat,
             )
             .await?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn bad_media_does_not_retry_or_cool_down_the_backend()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        use switchyard_protocol::{ContentBlock, ImageSource};
+        for retries in [0, 2] {
+            let server = MockServer::start().await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            Mock::given(method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    if String::from_utf8_lossy(&request.body).contains("image_url") {
+                        ResponseTemplate::new(500).set_body_json(json!({"error": {
+                            "message": "cannot make GET request to image URL", "type": "server_error"
+                        }}))
+                    } else { chat_success_response() }
+                }).mount(&server).await;
+            let backend = HttpBackendConfig {
+                failure_cooldown: Duration::from_secs(60),
+                ..config_with_retries(&format!("{}/v1", server.uri()), retries)
+            };
+            let client = TranslatingLlmClient::new(&[ModelConfig::new(
+                "gpt",
+                Backend::OpenAiChat(backend),
+                None,
+            )])?;
+            let mut broken = request_for(Some("gpt"), false);
+            broken.llm_request.messages[0]
+                .content
+                .push(ContentBlock::Image {
+                    source: ImageSource::Url {
+                        url: "https://example.invalid/missing.png".into(),
+                        detail: None,
+                    },
+                });
+            assert!(matches!(
+                client.call_rewrite_model(broken, None).await,
+                Err(LlmClientError::UpstreamHttp {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    ..
+                })
+            ));
+            let response = client
+                .call_rewrite_model(request_for(Some("gpt"), false), None)
+                .await?;
+            assert_eq!(
+                completion_text(&response.llm_response.into_agg().await?),
+                "recovered"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
         Ok(())
     }
 }

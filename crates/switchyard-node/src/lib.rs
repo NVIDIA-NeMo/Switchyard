@@ -67,13 +67,30 @@ struct StageOptions {
     capable_first: StageProfile,
 }
 
+fn reject_capable_hold_turns<'de, D>(deserializer: D) -> Result<Option<()>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "`capable_hold_turns` was renamed; use `hold_turns` instead",
+    ))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StageProfile {
     threshold: f64,
     recent_window: Option<usize>,
-    capable_hold_turns: Option<i64>,
-    efficient_hold_turns: Option<i64>,
+    hold_turns: Option<i64>,
+    #[serde(
+        rename = "capable_hold_turns",
+        default,
+        deserialize_with = "reject_capable_hold_turns"
+    )]
+    _capable_hold_turns: Option<()>,
+    capable_sticky: Option<bool>,
+    efficient_sticky: Option<bool>,
     capable_system_prompt: Option<String>,
 }
 
@@ -81,10 +98,13 @@ impl StageProfile {
     fn config(self, mode: PickerMode) -> StageRouterConfig {
         let mut config = StageRouterConfig::new(mode, self.threshold);
         config.recent_window = self.recent_window;
-        if let Some(turns) = self.capable_hold_turns {
-            config.capable_hold_turns = turns;
+        if let Some(turns) = self.hold_turns {
+            config.hold_turns = turns;
         }
-        config.efficient_hold_turns = self.efficient_hold_turns;
+        if let Some(sticky) = self.capable_sticky {
+            config.capable_sticky = sticky;
+        }
+        config.efficient_sticky = self.efficient_sticky;
         config.capable_system_prompt = self.capable_system_prompt;
         config
     }
@@ -112,7 +132,7 @@ impl NativeComposite {
             ));
         }
         // The judge's efficient tier selects profile 0 and its capable tier profile 1.
-        let router = CompositeRouter::new_with_profiles(
+        let router = CompositeRouter::new(
             CompositeJudgeConfig::Capability(TaskClassifierConfig {
                 judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig {
                     cutoff: classifier.cutoff,

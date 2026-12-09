@@ -29,6 +29,11 @@ use switchyard_protocol::{LlmClientError, Request, Response};
 
 /// Builds the classifier-specific message view presented to a structured judge.
 pub(crate) trait ClassifierInput: Send + Sync {
+    // Input limits must fail before judge execution so fail-open cannot bypass them.
+    fn validate_request(&self, _request: &Request) -> Result<()> {
+        Ok(())
+    }
+
     fn build_messages(&self, state: &State, request: &Request) -> Vec<Message>;
 }
 
@@ -176,6 +181,10 @@ where
 {
     type Verdict = D::Verdict;
 
+    fn validate_request(&self, request: &Request) -> Result<()> {
+        self.input.validate_request(request)
+    }
+
     fn build_request(&self, state: &State, request: &Request) -> Request {
         let messages = self.input.build_messages(state, request);
         Request {
@@ -211,6 +220,11 @@ where
 /// Builds and parses requests for one algorithm-specific LLM judge.
 pub trait Judge: Send + Sync {
     type Verdict: DeserializeOwned + Send + Sync;
+
+    /// Reject invalid input before calling the judge or applying verdict fallback.
+    fn validate_request(&self, _request: &Request) -> Result<()> {
+        Ok(())
+    }
 
     fn build_request(&self, state: &State, request: &Request) -> Request;
 
@@ -315,36 +329,41 @@ where
         tracing::info!(target = judge_model, "consulting llm judge");
         let judge_request = self.judge.build_request(state, request);
         let consult = async {
-            let response = driver
+            let response = match driver
                 .call_model_with_error_recovery(
                     judge_request,
                     judge_models.to_vec(),
                     self.recover_errors,
                 )
                 .await
-                .map_err(|error| {
-                    self.report_fail_open(
+            {
+                Ok(response) => response,
+                Err(error) if !self.recover_errors => return Err(error),
+                Err(error) => {
+                    return Ok(Err(self.report_fail_open(
                         driver,
                         safe_error_summary(&error),
                         libsy_error_reason(&error),
-                    )
-                })?;
-            let aggregate = response.llm_response.into_agg().await.map_err(|error| {
-                self.report_fail_open(
+                    )));
+                }
+            };
+            let verdict = match response.llm_response.into_agg().await {
+                Ok(aggregate) => self.judge.parse(&aggregate).map_err(|error| {
+                    self.report_fail_open(driver, safe_error_summary(&error), "parse_error")
+                }),
+                Err(error) => Err(self.report_fail_open(
                     driver,
                     safe_client_error(&error),
                     client_error_reason(&error),
-                )
-            })?;
-            self.judge.parse(&aggregate).map_err(|error| {
-                self.report_fail_open(driver, safe_error_summary(&error), "parse_error")
-            })
+                )),
+            };
+            Ok(verdict)
         };
         let verdict = match self.judge.deadline_ms() {
-            None => consult.await,
+            None => consult.await?,
             Some(deadline_ms) => {
                 match tokio::time::timeout(Duration::from_millis(deadline_ms), consult).await {
-                    Ok(verdict) => verdict,
+                    Ok(verdict) => verdict?,
                     Err(_) => {
                         let error = format!(
                             "judge consultation exceeded judge_deadline_ms of {deadline_ms}ms"
@@ -448,6 +467,7 @@ where
                 message: "no models available for category Judge".to_string(),
             });
         }
+        self.judge.validate_request(request)?;
         let verdict = self.verdict(state, request, driver, judge_models).await?;
         let classification = self.classify_verdict(&verdict, driver)?;
         // A judge consultation is a side call, never the turn's answer.
@@ -532,6 +552,7 @@ mod tests {
                 target: ModelId::from(target),
                 confidence: 1.0,
                 category: None,
+                target_locked: false,
             }]))
         }
     }
@@ -658,7 +679,9 @@ mod tests {
         let models = RuntimeModels::new([(Category::Judge, vec![ModelId::from("judge")])].into());
         let (driver, step_rx) = Driver::new("test", Arc::new(models));
         let mut steps = tokio_stream::wrappers::ReceiverStream::new(step_rx);
-        let classifier = classifier().with_evidence(|_, _| None);
+        let classifier = classifier()
+            .with_error_recovery(true)
+            .with_evidence(|_, _| None);
         driver.set_evidence(serde_json::json!({"reason_code": "earlier"}));
         let mut state = State::default();
         let mut request = request();
@@ -780,6 +803,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     body: "server error".to_string(),
+                    headers: Box::default(),
                 },
                 "upstream_5xx",
             ),
@@ -787,6 +811,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::FOUND,
                     body: "redirect".to_string(),
+                    headers: Box::default(),
                 },
                 "upstream_non_5xx",
             ),

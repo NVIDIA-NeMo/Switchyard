@@ -13,9 +13,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 
 use super::fall_through::FallThrough;
-use super::llm_class::{
-    CustomClassifierConfig, LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig,
-};
+use super::llm_class::{CustomClassifierConfig, LlmTaskClassifier, TaskClassifierConfig};
 use super::stage::{StageRouterConfig, build_stage_route};
 use super::util::affinity::{ClassifyTrigger, evict_if_full, has_new_user_turn, retention_key};
 use super::util::stage::{PickerMode, Tier, fall_open_tier, set_fall_open};
@@ -75,7 +73,7 @@ impl TierSetter {
         // matching how affinity retains an assignment.
         let writable = self.trigger == ClassifyTrigger::UserTurn || !tiers.contains_key(&identity);
         if writable {
-            evict_if_full(&mut tiers);
+            evict_if_full(&mut tiers, &identity);
             tiers.insert(identity, tier);
         }
     }
@@ -127,46 +125,29 @@ pub enum CompositeJudgeConfig {
     Custom(CustomClassifierConfig),
 }
 
-/// A judge stacked over a stage router.
-pub struct CompositeRouterConfig {
-    /// Judge settings, including how often `classify_trigger` runs it.
-    pub judge: CompositeJudgeConfig,
-    /// Serves the turns, with the tier the judge picked as its fall-open default.
-    pub stage: StageRouterConfig,
-}
-
 /// Runs a stage router with a tier the judge picks.
 pub struct CompositeRouter {
     route: FallThrough,
 }
 
 impl CompositeRouter {
-    /// Stacks the judge over a stage router across the same tier pair.
-    ///
-    /// Errors on a configuration either algorithm rejects and on `every_request`.
-    ///
-    /// A stage router carrying its own judge is allowed, but that judge sits ahead
-    /// of the fall-open tier and so answers most of the turns this one set a tier for.
-    pub fn new(config: CompositeRouterConfig) -> Result<Self> {
-        let setter = Self::tier_setter(config.judge, config.stage.mode.default_tier())?;
-        let route = build_stage_route(config.stage, setter.trigger == ClassifyTrigger::UserTurn)?
-            .with_name(COMPOSITE)
-            .with_processor(Arc::new(setter));
-        Ok(Self { route })
-    }
-
     /// Builds two independent stage profiles selected by the judge.
-    pub fn new_with_profiles(
+    ///
+    /// The judge's efficient tier selects `profile_0` and its capable tier `profile_1`.
+    /// Errors on a configuration either algorithm rejects and on `every_request`.
+    pub fn new(
         judge: CompositeJudgeConfig,
         mut profile_0: StageRouterConfig,
         mut profile_1: StageRouterConfig,
     ) -> Result<Self> {
         for profile in [&mut profile_0, &mut profile_1] {
+            // Only standalone Stage routes collect completed-call history.
+            profile.cache_aware = false;
             if profile.mode == PickerMode::CapableFirst {
-                profile.efficient_hold_turns.get_or_insert(-1);
+                profile.efficient_sticky.get_or_insert(true);
             }
         }
-        let setter = Self::tier_setter(judge, Tier::Efficient)?;
+        let setter = Self::tier_setter(judge)?;
         let reset_on_user_turn = setter.trigger == ClassifyTrigger::UserTurn;
         let profiles = StageProfiles([
             build_stage_route(profile_0, reset_on_user_turn)?,
@@ -179,7 +160,7 @@ impl CompositeRouter {
         Ok(Self { route })
     }
 
-    fn tier_setter(judge: CompositeJudgeConfig, default_tier: Tier) -> Result<TierSetter> {
+    fn tier_setter(judge: CompositeJudgeConfig) -> Result<TierSetter> {
         let (trigger, message_hash_fallback) = match &judge {
             CompositeJudgeConfig::Capability(judge) => {
                 (judge.classify_trigger, judge.message_hash_fallback)
@@ -196,13 +177,14 @@ impl CompositeRouter {
         let judge: Arc<dyn Classifier> = match judge {
             CompositeJudgeConfig::Capability(judge) => {
                 // Composite owns the trigger and retained verdict.
-                Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-                    config: TaskClassifierConfig {
+                Arc::new(LlmTaskClassifier::build_capability(
+                    TaskClassifierConfig {
                         classify_trigger: ClassifyTrigger::EveryRequest,
                         message_hash_fallback: false,
                         ..judge
                     },
-                })?)
+                    true,
+                )?)
             }
             CompositeJudgeConfig::Custom(config) => {
                 LlmTaskClassifier::custom_classifier(&config, true)?
@@ -212,7 +194,7 @@ impl CompositeRouter {
             judge,
             trigger,
             message_hash_fallback,
-            default_tier,
+            default_tier: Tier::Efficient,
             tiers: Mutex::new(HashMap::new()),
         })
     }
@@ -283,6 +265,7 @@ mod tests {
     use switchyard_protocol::{Category, LlmClientError, Message, ModelId, Role};
 
     use super::*;
+    use crate::algorithms::util::affinity::MAX_ASSIGNMENTS;
     use crate::algorithms::util::tier_fixtures::{JUDGE, Recorder, turn_request};
     use crate::core::testing::test_drive_with_models;
 
@@ -316,23 +299,83 @@ mod tests {
         request
     }
 
+    /// Builds a router with an efficient-first and a capable-first profile.
+    fn router_with_judge(judge: CompositeJudgeConfig) -> Result<Arc<CompositeRouter>> {
+        let efficient = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        let capable = StageRouterConfig::new(PickerMode::CapableFirst, 0.0);
+        Ok(Arc::new(CompositeRouter::new(judge, efficient, capable)?))
+    }
+
     fn hash_keyed_router() -> Result<Arc<CompositeRouter>> {
-        Ok(Arc::new(CompositeRouter::new(CompositeRouterConfig {
-            judge: CompositeJudgeConfig::Capability(TaskClassifierConfig {
-                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
-                    base_threshold: 0.5,
-                    ..LlmCapabilityConfig::default()
-                }),
-                classify_trigger: ClassifyTrigger::UserTurn,
-                message_hash_fallback: true,
-                ..Default::default()
+        router_with_judge(CompositeJudgeConfig::Capability(TaskClassifierConfig {
+            judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                base_threshold: 0.5,
+                ..LlmCapabilityConfig::default()
             }),
-            stage: StageRouterConfig::new(PickerMode::EfficientFirst, 0.5),
-        })?))
+            classify_trigger: ClassifyTrigger::UserTurn,
+            message_hash_fallback: true,
+            ..Default::default()
+        }))
     }
 
     fn router() -> Result<Arc<CompositeRouter>> {
         router_with_trigger(ClassifyTrigger::UserTurn)
+    }
+
+    #[test]
+    fn updates_at_capacity_preserve_other_sessions() -> Result<()> {
+        let setter =
+            CompositeRouter::tier_setter(CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::UserTurn,
+                ..TaskClassifierConfig::default()
+            }))?;
+        for index in 0..MAX_ASSIGNMENTS {
+            setter.retain(
+                RoutingIdentity::Session(format!("session-{index}")),
+                Tier::Efficient,
+            );
+        }
+        let identities: Vec<_> = setter.tiers.lock().keys().cloned().collect();
+        setter.retain(identities[1].clone(), Tier::Capable);
+        let tiers = setter.tiers.lock();
+        assert_eq!(tiers.len(), MAX_ASSIGNMENTS);
+        assert_eq!(tiers.get(&identities[0]), Some(&Tier::Efficient));
+        assert_eq!(tiers.get(&identities[1]), Some(&Tier::Capable));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decision_input_omits_inline_instructions() -> Result<()> {
+        let mut opening = turn_request(false);
+        opening.llm_request.messages.truncate(1);
+        for (classify_trigger, mut request) in [
+            (ClassifyTrigger::NewSession, opening),
+            (ClassifyTrigger::UserTurn, user_turn_request()),
+        ] {
+            let messages = &mut request.llm_request.messages;
+            let expected = serde_json::json!(messages);
+            messages.insert(0, Message::text(Role::Developer, "Permissions"));
+            messages.insert(0, Message::text(Role::System, "Instructions"));
+            let judge = CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                judge: CapabilityJudgeConfig::Decision(Default::default()),
+                classify_trigger,
+                ..Default::default()
+            });
+            let router = router_with_judge(judge)?;
+            let models = Arc::new(runtime_models().into());
+            let outcome = crate::drive(router, request.clone(), models, |call| async {
+                let crate::Call::Decision(call) = call else {
+                    panic!("expected a decision")
+                };
+                assert_eq!(call.request.input, expected);
+                crate::core::testing::serve_decision(*call).await
+            })
+            .await?;
+            assert_eq!(outcome.metadata.unwrap().judgments.len(), 1);
+            let solver = outcome.request.llm_request.messages;
+            assert_eq!(solver, request.llm_request.messages);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -357,12 +400,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capable_first_defaults_to_pinning_efficient_after_a_switch() -> Result<()> {
+    async fn efficient_sticky_pins_or_uses_hold_turns_after_a_switch() -> Result<()> {
         for capable_first in [false, true] {
-            for turns in [None, Some(0), Some(1), Some(-1)] {
-                let mut stage = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-                stage.efficient_hold_turns = turns;
-                let router = router_with_stage(ClassifyTrigger::UserTurn, stage)?;
+            for (hold_turns, sticky) in [
+                (0, None),
+                (0, Some(false)),
+                (1, Some(false)),
+                (0, Some(true)),
+            ] {
+                let mut efficient = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+                efficient.hold_turns = hold_turns;
+                efficient.efficient_sticky = sticky;
+                let mut capable = StageRouterConfig::new(PickerMode::CapableFirst, 0.0);
+                capable.hold_turns = hold_turns;
+                capable.efficient_sticky = sticky;
+                let router = Arc::new(CompositeRouter::new(
+                    CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                        judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                            base_threshold: 0.5,
+                            ..LlmCapabilityConfig::default()
+                        }),
+                        classify_trigger: ClassifyTrigger::UserTurn,
+                        ..Default::default()
+                    }),
+                    efficient,
+                    capable,
+                )?);
                 let recorder = Arc::new(Recorder::default());
                 *recorder.judge_p_solve.lock() = if capable_first { 0.0 } else { 1.0 };
                 let mut initial = turn_request(false);
@@ -373,16 +436,10 @@ mod tests {
                 {
                     call.name = "Write".into();
                 }
-                for request in [
-                    initial,
-                    turn_request(true),
-                    write.clone(),
-                    write.clone(),
-                    write,
-                    turn_request(true),
-                    turn_request(true),
-                    turn_request(true),
-                ] {
+                let mut requests = vec![initial, turn_request(true)];
+                requests.extend(std::iter::repeat_n(write, (hold_turns + 1) as usize));
+                requests.extend(std::iter::repeat_n(turn_request(true), 3));
+                for request in requests {
                     test_drive_with_models(
                         router.clone(),
                         request,
@@ -397,10 +454,12 @@ mod tests {
                     .map(|call| call.target)
                     .collect();
                 let initial = if capable_first { "strong" } else { "weak" };
-                let mut expected = vec![initial, "strong", "strong", "strong", "weak"];
-                let count = turns.unwrap_or(if capable_first { -1 } else { 0 });
+                let mut expected = vec![initial, "strong"];
+                expected.extend(std::iter::repeat_n("strong", hold_turns as usize));
+                expected.push("weak");
+                let effective_sticky = sticky.unwrap_or(capable_first);
                 expected.extend((0..3).map(|i| {
-                    if count == -1 || i < count {
+                    if effective_sticky || i < hold_turns {
                         "weak"
                     } else {
                         "strong"
@@ -408,7 +467,7 @@ mod tests {
                 }));
                 assert_eq!(
                     actual, expected,
-                    "capable_first={capable_first}, turns={turns:?}"
+                    "capable_first={capable_first}, hold_turns={hold_turns}, sticky={sticky:?}"
                 );
                 assert_eq!(recorder.judge_calls(), 1);
             }
@@ -417,27 +476,14 @@ mod tests {
     }
 
     fn router_with_trigger(classify_trigger: ClassifyTrigger) -> Result<Arc<CompositeRouter>> {
-        router_with_stage(
-            classify_trigger,
-            StageRouterConfig::new(PickerMode::EfficientFirst, 0.5),
-        )
-    }
-
-    fn router_with_stage(
-        classify_trigger: ClassifyTrigger,
-        stage: StageRouterConfig,
-    ) -> Result<Arc<CompositeRouter>> {
-        Ok(Arc::new(CompositeRouter::new(CompositeRouterConfig {
-            judge: CompositeJudgeConfig::Capability(TaskClassifierConfig {
-                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
-                    base_threshold: 0.5,
-                    ..LlmCapabilityConfig::default()
-                }),
-                classify_trigger,
-                ..Default::default()
+        router_with_judge(CompositeJudgeConfig::Capability(TaskClassifierConfig {
+            judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                base_threshold: 0.5,
+                ..LlmCapabilityConfig::default()
             }),
-            stage,
-        })?))
+            classify_trigger,
+            ..Default::default()
+        }))
     }
 
     #[tokio::test]
@@ -448,11 +494,11 @@ mod tests {
             (true, PickerMode::CapableFirst, "strong", "EF capable"),
         ] {
             let mut efficient = StageRouterConfig::new(picker, 0.5);
-            efficient.capable_hold_turns = -1;
+            efficient.hold_turns = 2;
             efficient.capable_system_prompt = Some("EF capable".into());
             efficient.efficient_system_prompt = Some("EF efficient".into());
             let mut capable = StageRouterConfig::new(PickerMode::CapableFirst, 0.0);
-            capable.capable_hold_turns = 0;
+            capable.hold_turns = 0;
             capable.capable_system_prompt = Some("CF capable".into());
             capable.efficient_system_prompt = Some("CF efficient".into());
             for stage in [&mut efficient, &mut capable] {
@@ -461,7 +507,7 @@ mod tests {
                     config: Default::default(),
                 });
             }
-            let router = Arc::new(CompositeRouter::new_with_profiles(
+            let router = Arc::new(CompositeRouter::new(
                 CompositeJudgeConfig::Capability(TaskClassifierConfig {
                     judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
                         base_threshold: 0.5,
@@ -534,12 +580,9 @@ mod tests {
                 crate::CustomClassifierPolicy::target_selector("/decision/target"),
             )),
         ] {
-            let error = CompositeRouter::new(CompositeRouterConfig {
-                judge,
-                stage: StageRouterConfig::new(PickerMode::EfficientFirst, 0.5),
-            })
-            .err()
-            .expect("every_request must be rejected for both classifier modes");
+            let error = router_with_judge(judge)
+                .err()
+                .expect("every_request must be rejected for both classifier modes");
             assert!(matches!(error, LibsyError::AlgorithmError { message }
                 if message == "composite: classify_trigger must be user_turn or new_session"));
         }
@@ -570,10 +613,11 @@ mod tests {
                         ..Default::default()
                     })
                 };
-                let router = Arc::new(CompositeRouter::new(CompositeRouterConfig {
+                let router = Arc::new(CompositeRouter::new(
                     judge,
-                    stage: StageRouterConfig::new(mode, 0.5),
-                })?);
+                    StageRouterConfig::new(mode, 0.5),
+                    StageRouterConfig::new(PickerMode::CapableFirst, 0.0),
+                )?);
                 let calls = Arc::new(Mutex::new(0));
                 let serve = {
                     let calls = calls.clone();
@@ -613,10 +657,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_custom_judge_sets_the_tier_and_retains_it_on_failure() -> Result<()> {
-        let router = Arc::new(CompositeRouter::new(CompositeRouterConfig {
-            judge: custom_judge(ClassifyTrigger::UserTurn),
-            stage: StageRouterConfig::new(PickerMode::EfficientFirst, 0.5),
-        })?);
+        let router = router_with_judge(custom_judge(ClassifyTrigger::UserTurn))?;
         let replies = Arc::new(Mutex::new(
             [
                 Some(r#"{"decision":{"target":"capable"}}"#),
@@ -812,6 +853,162 @@ mod tests {
             );
             assert_eq!(recorder.judge_calls(), 1, "{trigger:?}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn composite_with_three_target_pool_routes_neutral_signals_to_middle() -> Result<()> {
+        let pool = crate::TargetPool::new(
+            vec![
+                ModelId::from("weak"),
+                ModelId::from("middle"),
+                ModelId::from("strong"),
+            ],
+            vec![],
+        )?;
+        let mut ef = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        ef.pool = Some(pool.clone());
+        let mut cf = StageRouterConfig::new(PickerMode::CapableFirst, 0.5);
+        cf.pool = Some(pool);
+        let router = Arc::new(CompositeRouter::new(
+            CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::UserTurn,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig::default()),
+                ..TaskClassifierConfig::default()
+            }),
+            ef,
+            cf,
+        )?);
+        let mut models = runtime_models();
+        models.insert(
+            Category::Any,
+            vec![
+                ModelId::from("weak"),
+                ModelId::from("middle"),
+                ModelId::from("strong"),
+            ],
+        );
+        let recorder = Arc::new(Recorder::default());
+        *recorder.judge_p_solve.lock() = 0.9;
+
+        // First request is a user turn -> outer judge picks EF profile, resets signals -> fall open to weak.
+        let (first, _) = test_drive_with_models(
+            router.clone(),
+            user_turn_request(),
+            models.clone(),
+            recorder.serve(),
+        )
+        .await?;
+        assert_eq!(first.as_str(), "weak");
+
+        // Second request is a neutral tool step -> pool resolves 0.5 to middle.
+        let (second, _) =
+            test_drive_with_models(router, turn_request(false), models, recorder.serve()).await?;
+        assert_eq!(second.as_str(), "middle");
+        assert_eq!(recorder.judge_calls(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn composite_rejects_three_target_pool_with_binary_profile_fallback_at_construction() {
+        let pool = crate::TargetPool::new(
+            vec![
+                ModelId::from("weak"),
+                ModelId::from("middle"),
+                ModelId::from("strong"),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let mut ef = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        ef.pool = Some(pool.clone());
+        let mut cf = StageRouterConfig::new(PickerMode::CapableFirst, 0.5);
+        cf.pool = Some(pool);
+        cf.llm_fallback = Some(crate::LlmFallback {
+            target: None,
+            config: TaskClassifierConfig::default(),
+        });
+        assert!(
+            CompositeRouter::new(
+                CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                    classify_trigger: ClassifyTrigger::UserTurn,
+                    judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig::default()),
+                    ..TaskClassifierConfig::default()
+                }),
+                ef,
+                cf,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn composite_with_four_target_pool_applies_adjacent_fallback_per_profile() -> Result<()> {
+        let pool = crate::TargetPool::new(
+            vec![
+                ModelId::from("luna"),
+                ModelId::from("terra"),
+                ModelId::from("sol"),
+                ModelId::from("astra"),
+            ],
+            vec![],
+        )?;
+        let mut ef = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        ef.pool = Some(pool.clone());
+        let mut cf = StageRouterConfig::new(PickerMode::CapableFirst, 0.5);
+        cf.pool = Some(pool);
+        let router = Arc::new(CompositeRouter::new(
+            CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::UserTurn,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    base_threshold: 0.5,
+                    ..LlmCapabilityConfig::default()
+                }),
+                ..TaskClassifierConfig::default()
+            }),
+            ef,
+            cf,
+        )?);
+        let models: HashMap<Category, Vec<ModelId>> = [
+            (Category::Judge, vec![ModelId::from(JUDGE)]),
+            (Category::Efficient, vec![ModelId::from("luna")]),
+            (Category::Capable, vec![ModelId::from("astra")]),
+            (
+                Category::Any,
+                vec![
+                    ModelId::from("luna"),
+                    ModelId::from("terra"),
+                    ModelId::from("sol"),
+                    ModelId::from("astra"),
+                ],
+            ),
+        ]
+        .into();
+        let recorder = Arc::new(Recorder::default());
+
+        for (p_solve, opening_expected, tool_expected) in
+            [(0.9, "luna", "terra"), (0.1, "astra", "sol")]
+        {
+            *recorder.judge_p_solve.lock() = p_solve;
+            let (opening, _) = test_drive_with_models(
+                router.clone(),
+                user_turn_request(),
+                models.clone(),
+                recorder.serve(),
+            )
+            .await?;
+            assert_eq!(opening.as_str(), opening_expected);
+
+            let (tool_turn, _) = test_drive_with_models(
+                router.clone(),
+                turn_request(false),
+                models.clone(),
+                recorder.serve(),
+            )
+            .await?;
+            assert_eq!(tool_turn.as_str(), tool_expected);
+        }
+        assert_eq!(recorder.judge_calls(), 2);
         Ok(())
     }
 }

@@ -78,6 +78,16 @@ pub(crate) fn observe_client_call(result: Result<Response>) -> Result<Response> 
                     ),
                 ),
                 LibsyError::ClientCall {
+                    target,
+                    source: LlmClientError::ContextWindowExceeded { .. },
+                } => record_client_error(
+                    &span,
+                    &error_type,
+                    &format_args!(
+                        "client call to target {target:?} failed: context window exceeded"
+                    ),
+                ),
+                LibsyError::ClientCall {
                     source: LlmClientError::Host { .. },
                     ..
                 } => record_host_error(&span),
@@ -199,6 +209,7 @@ fn client_call_error_type(error: &LibsyError) -> Cow<'static, str> {
         LibsyError::ClientCall { source, .. } => llm_client_error_type(source),
         LibsyError::TargetNotFound { .. } => Cow::Borrowed("target_not_found"),
         LibsyError::NoTargets => Cow::Borrowed("no_targets"),
+        LibsyError::InvalidRequest { .. } => Cow::Borrowed("invalid_request"),
         LibsyError::AlgorithmError { .. } => Cow::Borrowed("algorithm_error"),
         LibsyError::InvalidDecision { .. } => Cow::Borrowed("invalid_decision"),
         LibsyError::Driver(_) => Cow::Borrowed("driver_error"),
@@ -300,6 +311,11 @@ impl ClientStreamObserver {
                         &self.span,
                         &error_type,
                         &format_args!("upstream HTTP {}", status.as_u16()),
+                    ),
+                    LlmClientError::ContextWindowExceeded { model, .. } => record_client_error(
+                        &self.span,
+                        &error_type,
+                        &format_args!("context window exceeded for model {model}"),
                     ),
                     _ => record_client_error(&self.span, &error_type, error),
                 }

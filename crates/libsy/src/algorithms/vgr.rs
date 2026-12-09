@@ -39,6 +39,8 @@ mod tests;
 pub struct Vgr {
     route: FallThrough,
     classifier: Arc<runtime::VgrClassifier>,
+    /// The escalation hold, which lives outside the route's per-session state.
+    affinity: Arc<AffinityRouter>,
 }
 
 impl Vgr {
@@ -65,10 +67,14 @@ impl Vgr {
         if classifier.config.mode != ServingMode::Shadow {
             route = route
                 .with_processor(affinity.clone())
-                .with_classifier(Arc::new(runtime::Held(affinity, reason)));
+                .with_classifier(Arc::new(runtime::Held(affinity.clone(), reason)));
         }
         let route = route.with_classifier(classifier.clone());
-        Ok(Self { route, classifier })
+        Ok(Self {
+            route,
+            classifier,
+            affinity,
+        })
     }
 }
 
@@ -85,14 +91,25 @@ impl Algorithm for Vgr {
             .classifier
             .efficient_may_stand_in(&request)
             .then(|| request.clone());
-        let mut outcome = self.route.execute(driver, request).await?;
+        let ended = request
+            .metadata
+            .as_ref()
+            .filter(|metadata| metadata.session_final == Some(true))
+            .and_then(|metadata| metadata.session_id.clone());
+        let routed = self.route.execute(driver.clone(), request).await;
+        // The route drops its own state for a final request; the hold must go with it.
+        if let Some(session) = ended {
+            self.affinity.release_session(&session);
+        }
+        let mut outcome = routed?;
         // Efficient answers are already buffered and have no fallback.
         outcome.selected_model_ids.truncate(1);
         let config = &self.classifier.config;
         if let Some(arrived) = arrived
             && outcome.response.is_none()
             && outcome.selected_model_ids.first() == Some(&config.targets.capable)
-            // The efficient tier may have failed while this request was routed.
+            // A failed generation must not be retried after the capable tier also rejects it.
+            && !driver.model_failed(&config.targets.efficient)
             && self.classifier.efficient_may_stand_in(&arrived)
         {
             outcome
@@ -150,13 +167,19 @@ struct Capabilities {
 }
 
 /// Derives capabilities from the router's own evidence, failing closed.
+///
+/// Media blocks fail closed unless `attachments_supported` sends them to the judge.
 fn derive_capabilities(
     request: &Request,
     attempt: &str,
     task_type: Option<TaskType>,
+    attachments_supported: bool,
 ) -> Capabilities {
     let (turns, unsupported) = text::turns(request);
-    if unsupported || text::user_task_text(&turns).trim().is_empty() || attempt.trim().is_empty() {
+    if (unsupported && !attachments_supported)
+        || text::user_task_text(&turns).trim().is_empty()
+        || attempt.trim().is_empty()
+    {
         return Capabilities::default();
     }
     let caps = |branch, transcript| Capabilities {

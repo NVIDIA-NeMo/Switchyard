@@ -197,10 +197,6 @@ Before making a change, identify the surface that owns it:
 - Put translated HTTP calls in `crates/libsy-llm-client`.
 - Put wire-format conversion in `crates/switchyard-translation`.
 - Put HTTP serving and deployment configuration in `crates/switchyard-server`.
-- Put source-neutral skill-distillation records and port traits in
-  `crates/switchyard-skill-distillation`; that crate does not own workflow
-  orchestration. Test its public contracts in
-  `crates/switchyard-skill-distillation/tests/contracts.rs`.
 - Put native Python bindings in `crates/switchyard-py`; keep Python wrappers in
   `switchyard/libsy` or `switchyard_rust`.
 
@@ -222,6 +218,42 @@ The Documentation workflow publishes a preview for same-repository pull
 requests. Open the workflow's **Deploy PR preview** summary to find its preview
 URL. The preview includes generated Rust crate documentation. The **docs-site**
 build artifact contains the same site and Rustdoc output for one day.
+
+### Fern documentation
+
+Edit the Markdown in `docs/` and the sidebar in `mkdocs.yml`. Once merged
+to `main`, guide changes appear in the **Dev** version. **Latest** shows the
+guides from the current stable GitHub release and opens by default.
+
+The local preview builds **Dev** from your working tree and **Latest** from
+the newest stable tag in your checkout. Fetch release tags first if you use a
+shallow clone. Run these commands from the repository root with uv, Node.js 24
+and npm installed.
+
+```bash
+make -C docs fern-check
+make -C docs fern-preview
+```
+
+Open the URL printed by Fern. After editing a source page, rerun
+`make -C docs fern-prepare` in another terminal to refresh the preview.
+The generated project lives in `build/fern-docs/`. Sign in with your own Fern
+account to see the NVIDIA theme locally or share a hosted preview. To create
+a hosted preview, run these commands from the repository root.
+
+```bash
+make -C docs fern-prepare
+cd build/fern-docs
+npm exec --yes --ignore-scripts --package=fern-api@latest -- fern login
+npm exec --yes --ignore-scripts --package=fern-api@latest -- fern generate --docs --preview
+```
+
+The **Fern documentation** workflow checks both versions on pull requests.
+It publishes the current `main` and the latest published stable release when
+docs changes merge, when a stable release is published, or when a maintainer
+runs the workflow from `main`. The publishing step uses `DOCS_FERN_TOKEN`.
+Released guides link to their crate versions on docs.rs. Dev guides link to
+the Rust API built by the Documentation workflow on GitHub Pages.
 
 ## Questions?
 

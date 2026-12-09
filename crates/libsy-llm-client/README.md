@@ -19,6 +19,9 @@ retries plus ordered candidate fallback.
 It depends on `switchyard-libsy`, `switchyard-protocol`, and
 `switchyard-translation`; no server, no provider SDK.
 
+With the opt-in `media` Cargo feature, per-target [media settings](MEDIA.md) use `dynamo-multimodal` to fetch media,
+resize images, and decode video frames. The client formats the result for each provider.
+
 ## Concepts
 
 - **Target configs.** Each [`ModelConfig`] has a target name, a default [`Backend`],
@@ -241,7 +244,8 @@ fn build_multi_format_client(
 
 - The `Backend` variant sets auth: OpenAI formats send `Authorization: Bearer <key>`;
   Anthropic sends `x-api-key: <key>` plus `anthropic-version`.
-- By default, only `x-request-id` from `request.metadata.http_headers` is forwarded.
+- By default, the client forwards caller-supplied `x-request-id` and `x-session-id`
+  from `request.metadata.http_headers` unless the caller marks them as connection-specific.
   With `forward_auth`, application headers are forwarded, while connection, destination,
   body, and the selected provider's owned headers are removed or rebuilt.
 - `HttpBackendConfig::forward_auth` uses the caller's credential instead of the
@@ -257,7 +261,8 @@ fn build_multi_format_client(
   Headers owned by other providers are preserved as application headers.
 - Per-backend custom headers go in `HttpBackendConfig::extra_headers`. Set credentials with
   `api_key`. OpenAI backends reject `Authorization`; Anthropic backends reject `x-api-key`
-  and `anthropic-version`. Header names are case-insensitive.
+  and `anthropic-version`. Header names are case-insensitive. Configured values replace
+  caller values for the same header name.
 - Per-target top-level request defaults go in `HttpBackendConfig::extra_body`.
   The merge is shallow and fields already present in the request take precedence.
 - Anthropic reconstruction preserves the caller's native `thinking` settings, including
@@ -328,9 +333,8 @@ after a stream has started does not count another attempt.
 | `Timeout { source }` | request or response body read exceeded its timeout |
 | `Transport { source }` | connection failure, including a connect timeout, or another transport failure |
 | `ContextWindowExceeded { model, message }` | upstream 400 detected as a context overflow (checked before `UpstreamHttp`, so callers can evict-and-retry) |
-| `UpstreamHttp { status, body }` | any other non-2xx upstream response |
+| `UpstreamHttp { status, body, headers }` | any other non-2xx upstream response |
 | `InvalidResponse { source }` | the upstream response could not be decoded |
-| `Other(source)` | a client-specific failure outside the shared categories |
 
 [`switchyard_protocol::Request`]: ../protocol
 [`switchyard_protocol::Response`]: ../protocol
