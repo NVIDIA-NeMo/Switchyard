@@ -241,132 +241,292 @@ running the full task set.
 
 ## Cache-aware switches
 
-A model can reuse the part of a prompt that it has already processed. It reports
-those tokens as cache reads. The rest is the prefill: the prompt tokens that the
-model has to process again. When Stage moves an agent to the other model, that
-model often holds little of the conversation, so the move makes it process most
-of a long prompt again.
+Moving an agent to another model in the middle of a long conversation can cost
+more than the two models' prices suggest. With `cache_aware = true`, Stage
+checks that cost before each move. It keeps the agent on its current model
+when the move would cost too much.
 
-Set `cache_aware = true` on a Stage route to check proposed switches. The
-check runs after Stage picks a model and before the route binds the pick. It
-reads the session's routing history, which records the target that served every
-completed call with the call's agent ID and turn ID.
-The agent's latest call names the current target. The check estimates the cost
-of the next call on that target and on the proposed destination. It also prices
-the current target's predicted tokens at the destination's rates.
+The extra cost comes from the prompt cache. A provider saves the prompt that a
+model has just processed. This saved copy is the model's cache. The provider
+charges a lower rate for the part of the next prompt that the model reads
+from its cache.
 
-```text
-same_usage_cost = cost(current target's predicted tokens, destination's rates)
-cache_penalty = estimated_cost(destination) / same_usage_cost
+A model that has not served the conversation for some time has less of the
+conversation in its cache. After a move to that model, the provider charges
+the full input rate for more of the prompt.
+
+The check is off by default. Turn it on for a `stage_router` route:
+
+```toml
+[routes.stage]
+type = "stage_router"
+# ... the route's other keys ...
+cache_aware = true
+max_cache_penalty = 2.5   # optional, defaults to 2.5
 ```
 
-The penalty is 1 when the destination is predicted to use the same tokens as
-the current target. It rises when the destination counts more tokens for the
-same prompt, reads less of the prompt from its cache, writes more to its cache,
-or writes a longer reply. Both costs use the destination's rates, so a price
-difference between the two models does not change the penalty.
+The check is meant for long sessions with large prompts. It does nothing
+until the session has enough calls on both models to estimate their cost. See
+[How the check estimates cost](#how-the-check-estimates-cost).
 
-| Pick | Destination | Result |
-|---|---|---|
-| A hard recovery override or a hold | None | The pick stands. |
-| Moves the agent to another model | The pick | The agent stays when the move costs more than staying and the penalty exceeds `max_cache_penalty`. The check reports `cache_stay`. |
-| Keeps the agent on its current target | None | The pick stands. |
+### How the check decides
 
-The limit is a finite number, 1 or greater, and defaults to 2.5. At the limit,
-Stage follows its pick. A destination that costs no more than staying always
-passes the cost check.
+The check runs after Stage picks a model and before the request goes to that
+model. This section uses these words:
 
-For example, suppose the destination's own estimate is 10¢, which is more than
-a stay costs, and the current target's predicted tokens cost 8¢ at the
-destination's rates. The penalty is 1.25, which is below the default limit of
-2.5, so the switch goes through. With a limit below 1.25, the agent stays.
+- The current model is the model that served the agent's latest call.
+- The destination is the model that Stage picked.
+- A move sends the agent's next call to the destination.
+- A stay sends the agent's next call to the current model again.
 
-A second example shows how the penalty changes with the share of the prompt
-that the destination reads from its cache. The example makes three
-assumptions: only input cost counts, the destination's cache-read rate is a
-tenth of its input rate, and the current target reads the whole prompt from its
-cache. The penalty is then 1 plus 9 times the share of the prompt that the
-destination processes again. It is 1 when the destination also reads the whole
-prompt from its cache, 2.5 when the destination processes one sixth of the
-prompt again, and 10 when the destination processes the whole prompt again.
+| What Stage picked | What the check does |
+|---|---|
+| The current model | Nothing. The agent stays on the current model. |
+| A model chosen by a hard override or a hold | Nothing. The agent goes to the model that Stage picked. |
+| Another model, for any other reason | Compares costs with the rule below. When the check stops the move, its log line and its metric record the decision `cache_stay`. |
 
-With a limit of 1, the agent stays whenever the move costs more than staying
-and the penalty is above 1. When every rate of the destination is 100 times
-the current target's rate, the agent stays at that limit if the move would cost
-more than 100 times a stay.
+The check estimates three costs for the agent's next call:
 
-When the current target's predicted tokens cost nothing at the destination's
-rates, the agent stays if the move costs more than staying, and the log reports
-`cache_penalty` as `null`.
+1. The cost of staying. This is the call on the current model, at the current
+   model's rates.
+2. The cost of moving. This is the call on the destination, at the
+   destination's rates.
+3. The cost of moving without a change in tokens. This is the destination's
+   rates applied to the tokens that the check expects the current model to
+   use: the same prompt tokens, cache reads, cache writes and reply.
 
-Stage binds its handoff note and its capable hold to the final pick. When the
-check keeps the agent on the efficient model, the escalation note does not reach
-that model and no capable hold starts.
+The check divides the second cost by the third. The result is the cache
+penalty:
 
-The Switchyard cost API estimates usage for both targets from the session's
-completed calls and prices it. Stage compares three prices: the stay, the
-switch, and the current target's predicted tokens at the destination's rates.
-The check builds them in these steps:
+```text
+cache_penalty = cost of moving / cost of moving without a change in tokens
+```
 
-1. Prompt tokens. For each target, the check multiplies the incoming prompt's
-   byte count by the median tokens per byte from that target's 32 most recent
-   measured prompts in the session.
+A penalty of 2.5 means that the move is expected to cost 2.5 times what it
+would cost if the destination used the same tokens as the current model.
+
+- The penalty is 1 when the check expects the destination to use the same
+  tokens as the current model.
+- The penalty is higher when the destination reads less of the prompt from
+  its cache.
+- The penalty is also higher when the destination counts more tokens for the
+  same prompt, writes more to its cache, or writes a longer reply.
+
+The second and third costs both use the destination's rates. The current
+model's rates are not part of the penalty, so the penalty does not show which
+model is cheaper. The first test in the rule below compares the two models'
+costs.
+
+The check stops the move, and the agent stays on its current model, when both
+of these are true:
+
+- The move costs more than staying. That is, the second cost is above the
+  first.
+- The cache penalty is above `max_cache_penalty`. This section calls that
+  value the limit.
+
+In every other case the agent moves to the destination:
+
+- A move with a penalty equal to the limit goes through.
+- A move that costs no more than staying goes through, whatever its penalty.
+
+The next table is an example. It assumes that:
+
+- only input cost counts,
+- the destination's cache-read rate is a tenth of its input rate,
+- the current model reads the whole prompt from its cache,
+- neither model writes to its cache,
+- both models count the same number of prompt tokens.
+
+With these assumptions, the penalty is 1 plus 9 times the share of the prompt
+that the destination does not read from its cache.
+
+| The destination reads from its cache | Cache penalty |
+|---|---|
+| the whole prompt | 1 |
+| five sixths of the prompt | 2.5 |
+| half of the prompt | 5.5 |
+| none of the prompt | 10 |
+
+In one case the check cannot compute a penalty. When the third cost is zero,
+there is nothing to divide by. The agent then stays when the move costs more
+than staying. The log line shows `cache_penalty` as `null`.
+
+Stage's [handoff note](#optional-handoff-notes) and its capable hold depend on
+the model that serves the request, not on the model that Stage picked. When
+the check keeps the agent on the efficient model, that model receives no
+escalation note and no capable hold starts. The escalation note is the
+handoff note for a move to the capable model.
+
+### Choosing a limit
+
+`max_cache_penalty` is the limit for the cache penalty. It must be a finite
+number, 1 or greater. The default is 2.5.
+
+With a limit of 2.5, the check stops a move that is expected to cost more than
+2.5 times what the call would cost if the destination used the same tokens as
+the current model. The move must also cost more than staying.
+
+A lower limit stops more moves, so the agent stays on its current model more
+often. A higher limit lets more moves through.
+
+The next table shows what a limit means in the example from
+[How the check decides](#how-the-check-decides). It applies to a move that
+costs more than staying. Your own rates and cache use give different numbers.
+
+| Limit | When the check stops the move |
+|---|---|
+| `1` | The destination reads less than the whole prompt from its cache. |
+| `2.5` | The destination reads less than five sixths of the prompt from its cache. |
+| `5` | The destination reads less than 56% of the prompt from its cache. |
+| `10` or more | Never. The penalty in this example cannot go above 10. |
+
+The default is a starting value. It is not tuned for any workload. To choose a
+limit for your own workload:
+
+1. Pick a sample of your usual tasks. Use tasks with long sessions. The check
+   does nothing until an agent has history on both models.
+2. Run the sample twice: once with `cache_aware = false`, and once with
+   `cache_aware = true` and the default limit.
+3. Compare the two runs. Note how many tasks succeed and what each run costs.
+4. Look at what the check did in the second run:
+    - `/metrics` counts the moves that the check stopped in
+      `switchyard_cache_aware_decisions_total`.
+    - The `cache-aware check` log line shows each move with its
+      `cache_penalty`. Switchyard logs a stopped move at info level and an
+      allowed move at debug level. To see the allowed moves, start the server
+      with the environment variable `RUST_LOG=debug`.
+    - When the debug log has no `cache-aware check` line for a session, the
+      check did nothing in that session.
+5. Change the limit and run the sample again:
+    - Raise the limit when fewer tasks succeed with the check on. Set it at
+      or above the `cache_penalty` of the stopped moves that you want to
+      allow. A move goes through when the limit is at or above its penalty.
+    - Lower the limit when the tasks still succeed and you want the check to
+      stop more moves. Set it below the `cache_penalty` of the allowed moves
+      that you want to stop. The check stops such a move only when it also
+      costs more than staying. The lowest limit is 1.
+6. Compare the new run with the earlier runs in the same way. Keep the limit
+   whose task success and cost you accept. If no limit gives a better result
+   than `cache_aware = false`, leave the check off.
+
+Watch task success when you lower the limit. When the check stops a move to
+the capable model, the efficient model serves the call. The check usually
+stops the same move again on the agent's next calls. Its estimate for the
+capable model comes from the agent's earlier returns to that model. That
+history does not change while the agent stays on the efficient model.
+
+Keep these points in mind:
+
+- The limit does not control how much you spend. The penalty compares two
+  costs at the destination's rates, so a more expensive destination does not
+  get a higher penalty. For example, suppose every rate of the destination is
+  100 times the matching rate of the current model. A move with a penalty of
+  1 then costs 100 times a stay and still goes through. To keep an expensive
+  model out of a route, leave it out of the route's targets.
+- Check the destination's rates before you choose a limit. Divide the
+  destination's input rate by its cache-read rate. Reading less from the
+  cache cannot by itself raise the penalty above that number. Cache writes,
+  longer replies and different token counts can add to it. For example, when
+  cache reads cost half the input rate, the number is 2. Reading less from
+  the cache then cannot by itself raise the penalty above the default limit
+  of 2.5. For such a model, try a limit between 1 and 2.
+- The check needs a price for both models. The server uses its bundled prices
+  or the table supplied with `--pricing-file`. Without a price for one of the
+  models, the check does nothing and Stage's pick stands.
+- The provider must report how many tokens each call read from its cache.
+  Without those counts, the check has no cache history. It does nothing and
+  Stage's pick stands.
+
+### How the check estimates cost
+
+The check reads the session's routing history. For every completed call, the
+history records the model that served it, the call's agent ID and its turn ID.
+From that history, Switchyard estimates the tokens of the next call on each
+model and prices them. The check builds its three costs in these steps:
+
+1. Prompt tokens. For each model, the check multiplies the size of the
+   incoming prompt in bytes by the model's usual number of tokens per byte.
+   The usual number is the median of the model's 32 most recent measured
+   prompts in the session.
 2. Output tokens. The check uses the median of the 32 most recent output
-   counts reported for the target in the session, with at least three samples.
-3. Cache reads and writes. The check estimates each as a token-weighted share
-   of the prompt on the agent's earlier calls of the same kind. For the current
-   model, those are the calls that stayed on it.
-   For the destination, those are the calls that returned to it after another
-   model had served the agent. The check reads the eight most recent of them.
-4. Estimated cost. The cost API prices fresh input, cache reads, observed cache
-   writes, and output at each provider model's rates. The server uses bundled
-   prices or the table supplied with `--pricing-file`.
-5. Current target's tokens at the destination's rates. The cost API prices the
-   current target's predicted usage at the destination's rates. When the
-   destination has no rate for one-hour cache writes, the check prices the
-   current target's predicted one-hour cache writes at the destination's
-   ordinary cache-write rate.
+   token counts that the model reported in the session. It needs at least
+   three counts.
+3. Cache reads and writes. The check divides the cache reads on some of the
+   agent's earlier calls by the prompt tokens of those calls. It applies that
+   share to the expected prompt. It does the same for cache writes. The
+   earlier calls are up to eight of the agent's most recent calls of the
+   same kind as the next call:
+    - For the current model, they are the calls that stayed on it.
+    - For the destination, they are the calls that returned to it after
+      another model had served the agent.
+4. Cost. Switchyard prices the input that is not read from the cache, the
+   cache reads, the cache writes, and the output at each model's rates.
+5. The cost of moving without a change in tokens. Switchyard prices the
+   current model's expected tokens again, at the destination's rates. A
+   price table can have a separate rate for cache writes that last one hour.
+   When the destination has no such rate, the check prices the current
+   model's one-hour cache writes at the destination's ordinary cache-write
+   rate.
 
-The pick stands when either candidate lacks a usage estimate or applicable rates. The check
-needs three measured prompts per target, two earlier stays on the current
-target, and two earlier returns to the destination. If either target has too
-few output samples, the check compares input cost for both targets.
+The check does nothing, and Stage's pick stands, when it lacks a token
+estimate or a price for one of the two models. For a token estimate, the
+check needs all of these:
 
-The `cache-aware check` log carries both predictions, the estimated costs,
-the cache penalty, and the decision. It logs a veto at info level and an
-allowed switch at debug level.
-`/metrics` counts vetoes in
-`switchyard_cache_aware_decisions_total`, by `decision` and by the `target_name`
-that the agent went to. Stage's own `decision_source` counts Stage's pick before
-the check.
+- three measured prompts on each model,
+- two earlier stays on the current model,
+- two earlier returns to the destination.
 
-The check has these limits:
+When one of the models has fewer than three output token counts, the check
+compares input cost only, for both models.
 
-- Use a stable session ID and distinct IDs for distinct sessions. The check reads
-  only the calls of the current session, so each session starts with no history.
-- The history lives in the memory of one Switchyard process, with the session's
-  other routing state. It is gone after the session's final request, after an
-  hour without a request, after a config reload, and after a restart. Each
-  replica sees only the calls that it served.
-- The session keeps one record per completed call, with its IDs, serving target,
-  usage (if reported), and measured prompt size (if available). It keeps no
-  prompt text or request headers. The 32- and 8-sample windows limit each
-  estimate, not memory use: the history can grow as long as the session stays active.
-- A successful call without usage still identifies the last model that served
-  the agent. It counts when distinguishing a stay from a return, but supplies
-  no token sample.
+### Logs and metrics
+
+The `cache-aware check` log line has both token estimates, the three costs,
+the cache penalty, and the decision. Switchyard logs a stopped move at info
+level and an allowed move at debug level.
+
+`/metrics` counts stopped moves in `switchyard_cache_aware_decisions_total`.
+The counter has two labels. `decision` is `cache_stay` for a stopped move.
+`target_name` is the model that the agent stayed on.
+
+Stage's own `decision_source` label records Stage's pick before the check.
+See [Decision sources](#decision-sources).
+
+### Limits of the check
+
+- Send the same session ID with every request of a session, and a different
+  ID for each session. The check reads only the calls of the current session,
+  so each session starts with no history.
+- Switchyard keeps the history in the memory of one process, with the
+  session's other routing state. The history is lost after the session's
+  final request, after an hour without a request, after a config reload, and
+  after a restart. When several Switchyard processes serve one session, each
+  process has only the calls that it served.
+- The session keeps one record per completed call. The record has the call's
+  IDs, the model that served it, its token counts (if reported), and its
+  measured prompt size (if available). It has no prompt text and no request
+  headers. The 32-sample and 8-sample limits apply to each estimate. They do
+  not limit memory use: the history grows for as long as the session stays
+  active.
+- A successful call without reported token counts still shows which model
+  served the agent last. The check uses it to tell a stay from a return. It
+  adds no token sample.
 - The check uses the same incoming instructions, messages and tools for both
-  estimates. It assumes the instructions and handoff notes added during routing
-  are small relative to the incoming prompt. Call history records the prepared
-  prompt's byte count at dispatch.
-- The check has no clock. A provider drops its cache after a time without use,
-  and the check assumes the reuse that earlier calls of the same kind measured.
-- While one model keeps the agent, the conversation grows, and the other model
-  has cached none of the growth. The check applies the reuse that earlier returns
-  measured, whatever the length of the stay.
-- Switchyard records a call when it makes the model call itself, as the server
-  does. A host that makes the calls through `run_stream`, such as the Python
-  bindings, records none, so the check has no effect there.
+  estimates. Routing can add instructions and a handoff note to the request.
+  The check assumes that these additions are small compared with the incoming
+  prompt. The history records the size in bytes of the prompt that Switchyard
+  sent, which includes these additions.
+- The check does not measure time. A provider deletes a cache that has not
+  been used for some time. After a long pause, the check still expects the
+  cache reads that earlier calls of the same kind had.
+- The check does not count how long the agent has stayed on one model. During
+  a stay the conversation grows, and the other model has none of the new part
+  in its cache. The check still expects the share of cache reads that earlier
+  returns had.
+- Switchyard records a call only when Switchyard makes the model call, as the
+  server does. A program that makes the calls through `run_stream`, such as
+  the Python bindings, records none, so the check has no effect there.
 
 ## Route configuration
 
@@ -387,7 +547,7 @@ required columns.
 | `pool.positions` | even spacing | Optional anchor positions in `[0.0, 1.0]`, starting at `0.0`, ending at `1.0`, and strictly increasing with distinct midpoints. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
 | `cache_aware` | `false` | Checks proposed switches against the estimated cost of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
-| `max_cache_penalty` | `2.5` | Largest allowed cache penalty for a switch that costs more than staying. The penalty is the destination's estimated bill divided by the bill for the current target's predicted tokens at the destination's rates. A finite number, `1` or greater. At the limit, the proposed switch goes through. Applies when `cache_aware` is enabled. |
+| `max_cache_penalty` | `2.5` | Limit for the cache penalty. Used with `cache_aware`. The agent stays on its current model when a move costs more than staying and the move's cache penalty is above this limit. A move with a penalty equal to the limit goes through. Must be a finite number, `1` or greater. See [Choosing a limit](#choosing-a-limit). |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
