@@ -272,6 +272,41 @@ fn model_fields_remain_opaque_and_schema_and_sampling_are_portable() -> Result<(
 }
 
 #[test]
+fn rebuilding_closes_nested_output_schemas_and_preserves_literal_data() -> Result<()> {
+    let mut schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "child": {"type": "object", "additionalProperties": true},
+            "other": {"type": "object"}
+        },
+        "default": {"type": "object"},
+        "examples": [{"type": "object", "additionalProperties": true}]
+    });
+    let mut request = user(json!([{"text":"Return an object."}]));
+    request["outputConfig"] = json!({"textFormat":{"type":"json_schema","structure":{
+        "jsonSchema":{"name":"result","schema":schema.to_string()}
+    }}});
+    let ir = decode_request(&request, &normalized())?.request;
+    let encoded = encode_request(&ir, &normalized())?;
+    let [warning] = encoded.diagnostics.as_slice() else {
+        panic!("expected one schema diagnostic");
+    };
+    assert_eq!(warning.code, "lossy_conversion");
+    assert!(warning.message.contains("additionalProperties"));
+    assert!(matches!(encode_request(&ir, &strict()),
+        Err(switchyard_translation::TranslationError::LossyConversion(message)) if message == warning.message));
+    schema["properties"]["child"]["additionalProperties"] = json!(false);
+    schema["properties"]["other"]["additionalProperties"] = json!(false);
+    let wire = &encoded.body["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"];
+    assert_eq!(
+        serde_json::from_str::<Value>(wire.as_str().unwrap())?,
+        schema
+    );
+    Ok(())
+}
+
+#[test]
 fn inline_documents_keep_enabled_citations_on_rebuild() -> Result<()> {
     let policy = normalized();
     let plain = json!({"document":{"name":"report","format":"pdf","source":{"bytes":"JVBERg=="}}});

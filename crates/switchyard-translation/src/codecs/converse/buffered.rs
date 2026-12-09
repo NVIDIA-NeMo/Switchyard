@@ -539,18 +539,16 @@ const SCHEMA_ARRAYS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
 const SCHEMA_CHILDREN: &[&str] = &["items", "contains", "not", "if", "then", "else"];
 
 fn is_open_schema_object(schema: &Map<String, Value>) -> bool {
-    let is_object = schema.get("type").is_some_and(|kind| {
+    if let Some(value) = schema.get("additionalProperties") {
+        return value == true;
+    }
+    schema.get("type").is_some_and(|kind| {
         kind == "object"
             || kind
                 .as_array()
                 .is_some_and(|types| types.iter().any(|kind| kind == "object"))
     }) || schema.contains_key("properties")
         || schema.contains_key("patternProperties")
-        || schema.get("additionalProperties") == Some(&Value::Bool(true));
-    is_object
-        && schema
-            .get("additionalProperties")
-            .is_none_or(|value| value == true)
 }
 
 fn has_open_structured_output_object(schema: &Value) -> bool {
