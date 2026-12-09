@@ -322,6 +322,7 @@ pub(crate) fn encode_response_stream_event(
             target_codec.observe_replayed_event(state, &raw, normalized);
             return vec![raw];
         }
+        state.source = Some(source);
     }
 
     normalized

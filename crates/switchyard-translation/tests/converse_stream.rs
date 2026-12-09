@@ -89,6 +89,20 @@ fn converse_replays_native_events_and_translates_supported_chunks() {
                 assert_eq!(wire, events);
                 continue;
             }
+            if target == WireFormat::OpenAiChat {
+                let mut state = StreamTranslationState::default();
+                let start = engine
+                    .translate_event(&mut state, CONVERSE, target, &events[0])
+                    .unwrap();
+                assert_eq!(start.len(), 1);
+                assert_eq!(start[0]["choices"][0]["delta"], json!({"role":"assistant"}));
+                assert_eq!(wire.first(), start.first());
+                assert!(
+                    wire[1..]
+                        .iter()
+                        .all(|event| event["choices"][0]["delta"].get("role").is_none())
+                );
+            }
             let sse: String = wire
                 .iter()
                 .map(|event| format!("data: {event}\n\n"))
