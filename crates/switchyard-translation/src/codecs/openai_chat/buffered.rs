@@ -8,8 +8,8 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    first_nonempty_string, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    reasoning_text_from_details, scale_temperature, text_from_blocks,
+    OPENAI_REQUEST_KEY, first_nonempty_string, is_known_role_name, provider_extensions,
+    reasoning_text_from_blocks, reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -193,6 +193,11 @@ impl FormatCodec for OpenAiChatCodec {
                 "tool_choice",
             ],
         );
+
+        request
+            .extensions
+            .fields
+            .insert(OPENAI_REQUEST_KEY.to_string(), Value::Bool(true));
 
         Ok(DecodedRequest {
             request,

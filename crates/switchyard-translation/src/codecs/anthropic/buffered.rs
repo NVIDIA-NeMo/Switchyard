@@ -8,8 +8,8 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, MAX_TEMPERATURE};
 use crate::codecs::common::{
-    is_anthropic_request, is_known_role_name, provider_extensions, scale_temperature,
-    text_from_blocks,
+    is_anthropic_request, is_known_role_name, is_openai_request, is_prompt_caching_explicit,
+    provider_extensions, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
@@ -323,6 +323,11 @@ impl FormatCodec for AnthropicMessagesCodec {
                     body.insert(field.to_string(), value.clone());
                 }
             }
+        }
+        // Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
+        // despite older Anthropic docs claiming Bedrock rejects it.
+        if let Some(cache_control) = anthropic_cache_control_from_openai(request) {
+            body.insert("cache_control".to_string(), cache_control);
         }
         if let Some(stop_sequences) =
             anthropic_stop_sequences_from_extensions(&request.extensions.fields)
@@ -1021,6 +1026,28 @@ fn encode_anthropic_messages(
     }
 
     Ok(encoded)
+}
+
+// OpenAI enables prompt caching by default; Anthropic requires explicit opt-in.
+// Keep caching on unless the OpenAI request explicitly disabled implicit caching.
+fn anthropic_cache_control_from_openai(request: &LlmRequest) -> Option<Value> {
+    if !is_openai_request(request) || is_prompt_caching_explicit(request) {
+        return None;
+    }
+    let ttl = request
+        .extensions
+        .fields
+        .get("prompt_cache_options")
+        .and_then(|options| options.get("ttl"))
+        .and_then(Value::as_str);
+    // Map OpenAI's 12h TTL to Anthropic's 1h TTL: 1h is Anthropic's maximum
+    // and carries a similar write cost multiple (2x vs OpenAI's 2.5x).
+    // OpenAI's 30m default maps to Anthropic's 5m default, the closest available option.
+    if ttl == Some("12h") {
+        Some(json!({"type": "ephemeral", "ttl": "1h"}))
+    } else {
+        Some(json!({"type": "ephemeral"}))
+    }
 }
 
 // Maps preserved OpenAI-style stop extensions to Anthropic stop sequences.

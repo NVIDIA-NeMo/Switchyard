@@ -5680,3 +5680,64 @@ fn openai_chat_decodes_nested_reasoning_effort_fallback() -> TestResult {
     assert_eq!(request.reasoning.effort.as_deref(), Some("low"));
     Ok(())
 }
+
+#[test]
+fn openai_prompt_caching_translates_to_anthropic_unless_explicitly_disabled() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+
+    let cases = [
+        (
+            WireFormat::OpenAiResponses,
+            json!({"model": "claude", "prompt_cache_key": "sess-1", "input": "hello"}),
+            Some(json!({"type": "ephemeral"})),
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({
+                "model": "claude",
+                "prompt_cache_options": {"ttl": "12h"},
+                "input": "hello"
+            }),
+            Some(json!({"type": "ephemeral", "ttl": "1h"})),
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({
+                "model": "claude",
+                "prompt_cache_key": "sess-1",
+                "prompt_cache_options": {"mode": "explicit", "ttl": "12h"},
+                "input": "hello"
+            }),
+            None,
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({
+                "model": "claude",
+                "prompt_cache_retention": "24h",
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            Some(json!({"type": "ephemeral"})),
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            json!({"model": "claude", "max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]}),
+            None,
+        ),
+        (
+            WireFormat::AmazonConverse,
+            json!({"messages": [{"role": "user", "content": [{"text": "hello"}]}]}),
+            None,
+        ),
+    ];
+
+    for (source, body, expected) in cases {
+        let output = engine
+            .translate_request(source, WireFormat::AnthropicMessages, &body, &policy)?
+            .body;
+        assert_eq!(output.get("cache_control"), expected.as_ref());
+        assert!(output.get("prompt_cache_key").is_none());
+    }
+    Ok(())
+}

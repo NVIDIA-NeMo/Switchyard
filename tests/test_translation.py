@@ -18,6 +18,7 @@ from switchyard.translation import TranslationEngine, TranslationError, WireForm
             {
                 "model": "example",
                 "messages": [{"role": "user", "content": "Hello"}],
+                "cache_control": {"type": "ephemeral"},
                 "max_tokens": 64,
             },
         ),

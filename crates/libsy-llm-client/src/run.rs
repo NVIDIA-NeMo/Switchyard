@@ -2512,7 +2512,8 @@ mod tests {
         assert_eq!(third["messages"][1]["content"][0]["type"], "tool_use");
         assert_eq!(third["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(third["messages"][3]["content"], "sunny");
-        assert_eq!(third["messages"][4]["content"][0]["text"], "thanks");
+        assert_eq!(third["messages"][4]["content"], "thanks");
+        assert_eq!(third["cache_control"], json!({"type": "ephemeral"}));
         Ok(())
     }
 
