@@ -53,6 +53,8 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
+    /// The host's override for estimated model charges.
+    pricing: Option<Arc<switchyard_costs::Pricing>>,
 }
 
 impl RuntimeModels {
@@ -63,12 +65,19 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
+            pricing: None,
         }
     }
 
     /// Supplies provider identities for telemetry while routing keeps using target keys.
     pub fn with_provider_models(mut self, models: HashMap<ModelId, ModelId>) -> Self {
         self.provider_models = models;
+        self
+    }
+
+    /// Uses the host's rate table when the algorithm estimates call costs.
+    pub fn with_pricing(mut self, pricing: Arc<switchyard_costs::Pricing>) -> Self {
+        self.pricing = Some(pricing);
         self
     }
 
@@ -409,6 +418,7 @@ impl AnswerSummary {
 
 #[derive(Default)]
 struct RunEvidence {
+    failed_models: Vec<ModelId>,
     outcome: Option<Value>,
     judgments: Vec<crate::JudgeDecision>,
 }
@@ -433,6 +443,7 @@ pub struct Driver {
     /// Which of those groups this driver reads.
     scope: Scope,
     judge: Option<ModelId>,
+    tier_targets: std::sync::OnceLock<[ModelId; 2]>,
 }
 
 impl Driver {
@@ -455,6 +466,7 @@ impl Driver {
                 state: Arc::new(Mutex::new(State::default())),
                 models,
                 scope: Scope::Parent,
+                tier_targets: Default::default(),
                 judge: None,
             },
             step_rx,
@@ -467,6 +479,15 @@ impl Driver {
 
     pub(crate) fn set_state(&self, state: State) {
         *self.state.lock() = state;
+    }
+
+    /// Record a generation failure for this run, independently of session or backend health.
+    pub(crate) fn record_model_failure(&self, model: ModelId) {
+        self.evidence.lock().failed_models.push(model);
+    }
+
+    pub(crate) fn model_failed(&self, model: &ModelId) -> bool {
+        self.evidence.lock().failed_models.contains(model)
     }
 
     /// Replace the current run's evidence when a component makes the final decision.
@@ -604,8 +625,29 @@ impl Driver {
         self.models.provider_model(target)
     }
 
+    pub(crate) fn pricing(&self) -> Option<&switchyard_costs::Pricing> {
+        self.models.pricing.as_deref()
+    }
+
+    /// Narrows stage selection and completion fallbacks for the rest of this request.
+    pub(crate) fn select_tier_targets(&self, targets: &[ModelId; 2]) -> Result<()> {
+        for target in targets {
+            ensure_model_is_target(self.models_for(&Category::Any), target)?;
+        }
+        self.tier_targets.get_or_init(|| targets.clone());
+        Ok(())
+    }
+
     /// The available models for this category, typically ordered best-first.
     pub fn models_for(&self, category: &Category) -> &[ModelId] {
+        if let Some(pair) = self.tier_targets.get() {
+            match category {
+                Category::Capable => return &pair[..1],
+                Category::Efficient => return &pair[1..],
+                Category::Any => return pair,
+                _ => {}
+            }
+        }
         if *category == Category::Judge
             && let Some(judge) = &self.judge
         {
@@ -643,6 +685,7 @@ impl Driver {
         }
         Ok(Self {
             scope: Scope::Subagent,
+            tier_targets: Default::default(),
             ..self.clone()
         })
     }
@@ -891,6 +934,21 @@ pub trait Algorithm: Send + Sync + 'static {
     /// [`run_stream`](Self::run_stream) runs this method and exposes its work to the host.
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome>;
 
+    /// Whether the host passes the model call that answered this request to
+    /// [`Self::observe_call`]. A route returns `true` when it routes later requests
+    /// from the session's completed calls, as a cache-aware route does.
+    fn tracks_calls(&self, _request: &Request) -> bool {
+        false
+    }
+
+    /// Receives the model call that answered a request of `session_id`, after the
+    /// answer finishes. The call names the route target that answered, carries the
+    /// usage that the answer reported, and records the size of
+    /// the request that the target received. It keeps the request's session, agent
+    /// and turn IDs, but no prompt text and no request headers.
+    async fn observe_call(&self, _session_id: &str, _call: switchyard_costs::session::SessionCall) {
+    }
+
     /// Whether the host should summarize served answers for [`Self::observe_answer`].
     fn tracks_answers(&self) -> bool {
         false
@@ -1025,6 +1083,7 @@ mod tests {
                     target: target.clone(),
                     category: Some(Category::Capable),
                     confidence: 1.0,
+                    target_locked: false,
                 }),
                 Some(serde_json::json!({"source": "judge"})),
             );

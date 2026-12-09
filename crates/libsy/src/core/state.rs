@@ -29,9 +29,17 @@ pub struct State {
     /// so routers must treat absence as "no signal yet".
     #[serde(skip)]
     pub tool_signals: Option<ToolSignals>,
+    /// The session's completed calls, in completion order. Each call names the
+    /// target that served it. `None` until the host reports the first call.
+    #[serde(skip)]
+    pub session: Option<switchyard_costs::session::SessionState>,
     /// Per-model prompts for this routing outcome, cleared after routing.
     #[serde(skip)]
     pub target_prompts: HashMap<switchyard_protocol::ModelId, String>,
+    /// Per-request handoff note for the classifier's pick. The route appends it
+    /// only if that model remains the final target.
+    #[serde(skip)]
+    pub pick_note: Option<(switchyard_protocol::ModelId, String)>,
     /// Algorithm-specific state keyed by stable internal names.
     #[serde(flatten)]
     pub extra: BTreeMap<String, StateValue>,
@@ -52,7 +60,7 @@ mod tests {
         let mut state = State::default();
         state
             .extra
-            .insert("capable_hold_turns".to_string(), StateValue::Count(2));
+            .insert("hold_turns".to_string(), StateValue::Count(2));
         state.extra.insert(
             "fall_open".to_string(),
             StateValue::String("capable".to_string()),
@@ -61,7 +69,7 @@ mod tests {
             .extra
             .insert("vgr_handoff_sent".to_string(), StateValue::Bool(true));
         let json = serde_json::json!({
-            "capable_hold_turns": {"count": 2},
+            "hold_turns": {"count": 2},
             "fall_open": {"string": "capable"},
             "vgr_handoff_sent": {"bool": true},
         });

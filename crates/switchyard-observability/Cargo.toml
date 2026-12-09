@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "switchyard-observability"
+version.workspace = true
+description = "Shared routing and model-call observations for Switchyard"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = ["crates-io"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+switchyard-protocol.workspace = true
+uuid.workspace = true

@@ -14,6 +14,10 @@ NUL-terminated JSON strings. Ownership and concurrency rules are in
 | `sy_run_respond` | `{response, served_model?}` or `{error}` |
 | `sy_decode_request`, `sy_decode_response` | `{format, body}` |
 | `sy_encode_request` | `{format, request, model}` |
+| `sy_encode_response` | `{format, response, request_extensions?}` |
+| `sy_stream_new` | `{source, target, request_extensions?}` |
+| `sy_stream_translate` | one source stream event |
+| `sy_stream_finish` | `saw_done`: 1 if the host read the SSE `[DONE]` marker, else 0 |
 
 `request` and model responses use Switchyard's normalized protocol JSON.
 `models` and `subagent_models` map category names to ordered model-ID lists.
@@ -40,5 +44,5 @@ Use `candidate_requests[model_id]` when present. Otherwise, use `fallback_reques
 for candidates after the first when it is non-null.
 Content-policy denials must not advance to those fallback candidates.
 
-Wire formats are `openai_chat`, `openai_responses`, and `anthropic_messages`.
+Wire formats are `openai_chat`, `openai_responses`, `anthropic_messages`, and `amazon_converse`.
 The translation functions use the existing Switchyard codecs.

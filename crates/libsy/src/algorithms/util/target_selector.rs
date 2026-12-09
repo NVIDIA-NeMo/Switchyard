@@ -56,6 +56,7 @@ impl JudgePolicy for TargetSelectorPolicy {
                 target,
                 confidence: 1.0,
                 category: Some(category),
+                target_locked: false,
             }])),
             None => Ok(Classification::Ambiguous(vec![])),
         }

@@ -132,6 +132,7 @@ for the server merge behavior.
 | `threshold_step` | `0.0` | Amount added for each boundary step. Must be finite and non-negative, and `base_threshold + 2 * threshold_step` must not exceed `1`. |
 | `unmatched_steps` | `1` | Boundary steps applied to an `unmatched` verdict. `0`, `1`, or `2`; `2` requires the same confidence as an `unsupported` verdict. |
 | `recent_turn_window` | unset | When unset, the judge sees the opening user task and the latest user message when they differ. When set to `N`, it sees the opening user task and the last `N` conversation messages after that task. `0` keeps only the opening task. Client system and developer instructions are not shown to the judge. |
+| `judge_max_images` | unset | Capability and custom modes only. Limits images attached to the latest user instruction message: `0` omits them from the judge input; `N` rejects requests with more than `N` in that message. See [Control images shown to the judge](#control-images-shown-to-the-judge). |
 | `classify_trigger` | `every_request` | When the judge runs. `every_request` judges every request, tool continuations included. `user_turn` judges each new user message and holds that target across the tool calls between. `new_session` judges once and reuses that target for the session. |
 | `message_hash_fallback` | `false` | When session metadata is absent, keys affinity from the first user-message text. Requires `classify_trigger = "new_session"` or `"user_turn"`. |
 | `prompt` | packaged capability prompt | Replaces the classifier's system prompt. The packaged verdict schema and routing policy remain active. |
@@ -140,6 +141,38 @@ for the server merge behavior.
 | `judge_deadline_ms` | unset | Bounds the whole judge consultation in milliseconds, the model call and the response drain included. On expiry the judge is treated as unavailable and follows `fail_open`: the route either falls back to the capable tier (default) or stops with a 504. Must be at least `1`. Unset leaves the consultation unbounded. |
 
 To compare candidate values on your workload, see [Tuning](../tuning/index.md).
+
+### Control images shown to the judge
+
+Capability and custom classifiers forward images from the selected messages.
+Set `judge_max_images` on the route to limit images attached to the latest user
+instruction message:
+
+- Unset: keep its images.
+- `0`: replace its images with text markers in the judge input.
+- A positive number: reject requests when that message exceeds the limit (HTTP 400), even when `fail_open` is enabled.
+
+Earlier messages and tool screenshots are unchanged and do not count toward the
+limit. Tool-result-only messages are not user instructions. The setting does not
+change which messages the judge sees or modify the answer request. It does not
+pick, resize, or reorder images. Escalation and direct modes reject this setting.
+
+Video blocks are separate. For a text-only judge receiving image or video requests,
+configure its target:
+
+```toml
+[targets.judge.media]
+max_images = 0
+video = "omit"
+```
+
+For a vision judge, the same table can resize images or extract video frames.
+Its `max_images` also counts the frames requested by `video_max_frames`. See the
+[media settings](../../crates/libsy-llm-client/MEDIA.md) for a judge/answer example.
+
+Use `classify_trigger = "every_request"` for independent image requests. The
+optional message-hash affinity key uses only text, so identical questions about
+different images must not share that key.
 
 ### Override the classifier prompt
 

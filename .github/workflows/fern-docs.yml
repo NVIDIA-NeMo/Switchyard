@@ -1,0 +1,100 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Fern documentation
+
+on:
+  pull_request:
+    paths: &fern_paths
+      - "docs/**"
+      - "fern/**"
+      - "mkdocs.yml"
+      - "mkdocs_hooks.py"
+      - "scripts/*fern*.py"
+      - "tests/*fern*.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/fern-docs.yml"
+  push:
+    branches: [main]
+    paths: *fern_paths
+  release:
+    types: [published]
+  # GITHUB_TOKEN suppresses the published event for automated releases.
+  workflow_run:
+    workflows: ["Build and publish release distributions"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    # The release workflow accepts stable versions and vX.Y.ZaN alphas.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.repository == 'NVIDIA-NeMo/Switchyard' &&
+       (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+         github.ref == 'refs/heads/main') ||
+        (github.event_name == 'release' && !github.event.release.prerelease) ||
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.event == 'push' &&
+         startsWith(github.event.workflow_run.head_branch, 'v') &&
+         !contains(github.event.workflow_run.head_branch, 'a'))))
+    concurrency:
+      group: fern-docs-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.sha || 'main' }}
+          persist-credentials: false
+      - name: Resolve current stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/NVIDIA-NeMo/Switchyard/releases/latest --jq '.tag_name')
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          then
+            echo "::error::Expected a stable Switchyard release, found $tag"
+            exit 1
+          fi
+          sha=$(gh api "repos/NVIDIA-NeMo/Switchyard/commits/refs/tags/$tag" --jq '.sha')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Check out released sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA-NeMo/Switchyard
+          ref: ${{ steps.release.outputs.sha }}
+          path: build/fern-release
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install Fern CLI
+        run: npm install --global --ignore-scripts --no-audit --no-fund fern-api@latest
+      - name: Test Fern project generation
+        run: uv run --locked --only-group docs --with 'pytest>=9,<10' pytest -q tests/test_fern_docs.py
+      - name: Check Fern docs
+        env:
+          FERN_RELEASE_ROOT: ${{ github.workspace }}/build/fern-release
+          FERN_RELEASE_REF: ${{ steps.release.outputs.tag }}
+        run: make -C docs fern-check FERN=fern
+      - name: Publish Fern docs
+        if: github.event_name != 'pull_request'
+        working-directory: build/fern-docs
+        env:
+          FERN_NO_VERSION_REDIRECTION: "true"
+          FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
+        run: fern generate --docs --no-prompt

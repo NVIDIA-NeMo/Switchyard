@@ -999,6 +999,7 @@ async fn successful_run_records_metrics_spans_and_outcome_metadata() -> switchya
         reasoning_tokens: Some(2),
         cache: Usage::cache_details(Some(3), Some(4)),
         provider_cost: None,
+        cost_details: None,
     };
     usage
         .cache
@@ -1310,6 +1311,20 @@ async fn stage_router_records_algorithm_owned_metrics() -> switchyard_libsy::Res
         usage: Usage::default(),
     }) as Arc<dyn RoutedLlmClient>;
 
+    const STAGE_HISTOGRAMS: [&str; 6] = [
+        "switchyard.stage_router.probability",
+        "switchyard.stage_router.confidence",
+        "switchyard.stage_router.severity",
+        "switchyard.stage_router.spinning",
+        "switchyard.stage_router.exploring",
+        "switchyard.stage_router.production_intensity",
+    ];
+    let before = flushed_metrics(exporter, provider);
+    let before_counts: Vec<u64> = STAGE_HISTOGRAMS
+        .iter()
+        .map(|name| f64_histogram_count(&before, name, &[]).unwrap_or(0))
+        .collect();
+
     let (selected_model, _) = switchyard_llm_client::run(
         algorithm,
         ClientRouter::single(client),
@@ -1339,15 +1354,12 @@ async fn stage_router_records_algorithm_owned_metrics() -> switchyard_libsy::Res
         ),
         Some(1)
     );
-    for name in [
-        "switchyard.stage_router.probability",
-        "switchyard.stage_router.confidence",
-        "switchyard.stage_router.severity",
-        "switchyard.stage_router.spinning",
-        "switchyard.stage_router.exploring",
-        "switchyard.stage_router.production_intensity",
-    ] {
-        assert_eq!(f64_histogram_count(&snapshots, name, &[]), Some(1));
+    for (name, before_count) in STAGE_HISTOGRAMS.iter().zip(before_counts) {
+        assert_eq!(
+            f64_histogram_count(&snapshots, name, &[]),
+            Some(before_count + 1),
+            "histogram {name}"
+        );
     }
     Ok(())
 }
@@ -1521,22 +1533,33 @@ async fn buffered_routing_closes_observation_before_replay() -> switchyard_libsy
     Ok(())
 }
 
-struct FailingStreamClient(bool);
+fn context_window_error(request: &Request) -> LlmClientError {
+    LlmClientError::ContextWindowExceeded {
+        model: request.model_id().unwrap_or_default(),
+        message: LEAKED_CONTENT.into(),
+    }
+}
+
+enum FailingStreamClient {
+    InBand,
+    UpstreamHttp,
+    ContextWindow,
+}
 
 #[async_trait]
 impl RoutedLlmClient for FailingStreamClient {
-    async fn call(&self, _request: Request) -> Result<Response, LlmClientError> {
-        let failure = if self.0 {
-            Err(LlmClientError::UpstreamHttp {
+    async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
+        let failure = match self {
+            Self::InBand => Ok(LlmResponseChunk::StreamError {
+                message: LEAKED_CONTENT.into(),
+            }
+            .into()),
+            Self::UpstreamHttp => Err(LlmClientError::UpstreamHttp {
                 status: http::StatusCode::BAD_GATEWAY,
                 body: LEAKED_CONTENT.into(),
                 headers: Box::default(),
-            })
-        } else {
-            Ok(LlmResponseChunk::StreamError {
-                message: LEAKED_CONTENT.into(),
-            }
-            .into())
+            }),
+            Self::ContextWindow => Err(context_window_error(&request)),
         };
         Ok(Response {
             llm_response: LlmResponse::Stream(
@@ -1561,12 +1584,26 @@ impl RoutedLlmClient for FailingStreamClient {
 async fn routing_stream_error_is_recorded_once_without_upstream_body() {
     let _guard = serialize_test().lock().await;
     let (_, _, _, exporter, _) = telemetry();
-    for http_error in [false, true] {
-        let model = if http_error {
-            "routing-http-stream-error"
-        } else {
-            "routing-in-band-error"
-        };
+    for (client, model, error_type, error) in [
+        (
+            FailingStreamClient::InBand,
+            "routing-in-band-error",
+            "502",
+            "upstream HTTP 502",
+        ),
+        (
+            FailingStreamClient::UpstreamHttp,
+            "routing-http-stream-error",
+            "502",
+            "upstream HTTP 502",
+        ),
+        (
+            FailingStreamClient::ContextWindow,
+            "routing-context-window-stream",
+            "context_window_exceeded",
+            "context window exceeded for model routing-context-window-stream",
+        ),
+    ] {
         let mut request = request_with_metadata(model, model);
         request.llm_request.stream = true;
         assert!(
@@ -1575,7 +1612,7 @@ async fn routing_stream_error_is_recorded_once_without_upstream_body() {
                     name: model.into(),
                     target: model.into()
                 }),
-                Arc::new(FailingStreamClient(http_error)),
+                Arc::new(client),
                 request,
             )
             .await
@@ -1584,8 +1621,8 @@ async fn routing_stream_error_is_recorded_once_without_upstream_body() {
         let call = find_otel_span(exporter, &format!("chat {model}"), model);
         for (key, expected) in [
             ("outcome", OtelValue::String("error".into())),
-            ("error.type", OtelValue::String("502".into())),
-            ("error", OtelValue::String("upstream HTTP 502".into())),
+            ("error.type", OtelValue::String(error_type.into())),
+            ("error", OtelValue::String(error.into())),
             ("gen_ai.usage.input_tokens", OtelValue::I64(11)),
             ("gen_ai.usage.output_tokens", OtelValue::I64(3)),
         ] {
@@ -1616,14 +1653,12 @@ impl RoutedLlmClient for TimeoutClient {
     }
 }
 
-struct HostErrorClient;
+struct BufferedErrorClient(fn(&Request) -> LlmClientError);
 
 #[async_trait]
-impl RoutedLlmClient for HostErrorClient {
-    async fn call(&self, _request: Request) -> Result<Response, LlmClientError> {
-        Err(LlmClientError::Host {
-            source: Box::new(TestError(LEAKED_CONTENT)),
-        })
+impl RoutedLlmClient for BufferedErrorClient {
+    async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
+        Err((self.0)(&request))
     }
 }
 
@@ -1754,26 +1789,50 @@ async fn typed_client_failure_records_semantic_error_type() {
     );
 }
 
-// Host error text must not appear in the client span.
 #[tokio::test]
-async fn host_error_source_is_redacted_from_the_client_call_span() {
+async fn buffered_client_error_is_redacted_from_the_client_call_span() {
     let _guard = serialize_test().lock().await;
     let (store, _, _, _, _) = telemetry();
-    const MODEL: &str = "obs-host-error-model";
-    let _ = run(
-        algo("obs-host-error-algo", MODEL),
-        Arc::new(HostErrorClient),
-        request_with_metadata("obs-host-error-session", "obs-host-error-corr"),
-    )
-    .await;
-
-    let spans = store.spans();
-    let client_span = find_span(&spans, "libsy.client_call", "selected_model", MODEL);
-    assert_eq!(
-        client_span.fields.get("error.type").map(String::as_str),
-        Some("host")
-    );
-    assert!(!format!("{client_span:?}").contains(LEAKED_CONTENT));
+    for (model, error_type, client) in [
+        (
+            "obs-host-error-model",
+            "host",
+            BufferedErrorClient(|_| LlmClientError::Host {
+                source: Box::new(TestError(LEAKED_CONTENT)),
+            }),
+        ),
+        (
+            "obs-context-window-model",
+            "context_window_exceeded",
+            BufferedErrorClient(context_window_error),
+        ),
+    ] {
+        let result = run(
+            algo(model, model),
+            Arc::new(client),
+            request_with_metadata(model, model),
+        )
+        .await;
+        let span = find_span(&store.spans(), "libsy.client_call", "selected_model", model);
+        assert_eq!(
+            span.fields.get("error.type").map(String::as_str),
+            Some(error_type)
+        );
+        assert!(!format!("{span:?}").contains(LEAKED_CONTENT), "{span:?}");
+        if error_type == "context_window_exceeded" {
+            assert!(matches!(
+                result,
+                Err(LibsyError::ClientCall {
+                    source: LlmClientError::ContextWindowExceeded { message, .. },
+                    ..
+                }) if message == LEAKED_CONTENT
+            ));
+            assert!(
+                span.fields["error"].contains("context window exceeded"),
+                "{span:?}"
+            );
+        }
+    }
 }
 
 /// Verifies that the client span retains the HTTP status without the upstream body.
@@ -2582,6 +2641,142 @@ async fn target_aliases_preserve_provider_model_metric_labels() -> switchyard_li
             ),
             Some(2)
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pool_logs_setup_and_score_without_request_text() -> switchyard_libsy::Result<()> {
+    let _guard = serialize_test().lock().await;
+    let (store, _, _, _, _) = telemetry();
+    let start_idx = store.events().len();
+
+    const SMALL: &str = "obs-pool-small";
+    const MIDDLE: &str = "obs-pool-middle";
+    const LARGE: &str = "obs-pool-large";
+    const SECRET_MSG: &str = "PRIVATE_POOL_USER_MARKER_98765";
+    const SECRET_TOOL: &str = "PRIVATE_POOL_TOOL_MARKER_54321";
+
+    let pool = switchyard_libsy::TargetPool::new(
+        vec![
+            ModelId::from(SMALL),
+            ModelId::from(MIDDLE),
+            ModelId::from(LARGE),
+        ],
+        vec![],
+    )?;
+    let models = Arc::new(RuntimeModels::new(
+        [
+            (Category::Efficient, vec![ModelId::from(SMALL)]),
+            (Category::Capable, vec![ModelId::from(LARGE)]),
+            (
+                Category::Any,
+                vec![
+                    ModelId::from(SMALL),
+                    ModelId::from(MIDDLE),
+                    ModelId::from(LARGE),
+                ],
+            ),
+        ]
+        .into(),
+    ));
+    let client = Arc::new(UsageClient {
+        usage: Usage::default(),
+    }) as Arc<dyn RoutedLlmClient>;
+
+    let make_request = |session: &str| Request {
+        llm_request: LlmRequest {
+            model: Some("agent".to_string()),
+            messages: vec![
+                Message::text(Role::User, SECRET_MSG),
+                Message::new(
+                    Role::Assistant,
+                    vec![ContentBlock::ToolCall(ToolCall {
+                        id: "call_1".to_string(),
+                        name: "Read".to_string(),
+                        arguments: json!({"path": "README.md"}),
+                    })],
+                ),
+                Message::new(
+                    Role::Tool,
+                    vec![ContentBlock::ToolResult(ToolResult {
+                        tool_call_id: "call_1".to_string(),
+                        content: vec![ContentBlock::Text {
+                            text: SECRET_TOOL.to_string(),
+                        }],
+                        is_error: Some(false),
+                    })],
+                ),
+            ],
+            ..LlmRequest::default()
+        },
+        raw_request: None,
+        metadata: Some(Metadata {
+            wire_format: Some(WireFormat::OpenAiChat),
+            session_id: Some(session.to_string()),
+            ..Metadata::default()
+        }),
+    };
+
+    // Clear score at threshold 0.5 -> middle target, ambiguous = false.
+    let mut clear_cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+    clear_cfg.pool = Some(pool.clone());
+    let clear_algo = Arc::new(StageRouter::new(clear_cfg)?) as Arc<dyn Algorithm>;
+    let (clear_selected, _) = switchyard_llm_client::run(
+        clear_algo,
+        ClientRouter::single(Arc::clone(&client)),
+        make_request("obs-pool-clear"),
+        Arc::clone(&models),
+        None,
+    )
+    .await?;
+    assert_eq!(clear_selected, MIDDLE);
+
+    // Ambiguous score at threshold 1.0 -> exact middle anchor resolves to middle, ambiguous = true.
+    let mut ambig_cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 1.0);
+    ambig_cfg.pool = Some(pool);
+    let ambig_algo = Arc::new(StageRouter::new(ambig_cfg)?) as Arc<dyn Algorithm>;
+    let (ambig_selected, _) = switchyard_llm_client::run(
+        ambig_algo,
+        ClientRouter::single(client),
+        make_request("obs-pool-ambig"),
+        models,
+        None,
+    )
+    .await?;
+    assert_eq!(ambig_selected, MIDDLE);
+
+    let events = &store.events()[start_idx..];
+    assert!(
+        events
+            .iter()
+            .any(|e| e.fields.get("message").map(String::as_str)
+                == Some("Stage target pool configured")),
+        "expected pool configuration log event"
+    );
+    let score_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.fields.get("message").map(String::as_str) == Some("Stage pool score classified")
+        })
+        .collect();
+    assert_eq!(score_events.len(), 2);
+    assert_eq!(
+        score_events[0].fields.get("ambiguous").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        score_events[1].fields.get("ambiguous").map(String::as_str),
+        Some("true")
+    );
+
+    for event in events {
+        for value in event.fields.values() {
+            assert!(
+                !value.contains(SECRET_MSG) && !value.contains(SECRET_TOOL),
+                "log leaked private request text: {event:?}"
+            );
+        }
     }
     Ok(())
 }

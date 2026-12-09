@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "nemo-switchyard"
-version = "0.4.0a1"
+version = "0.4.0"
 description = "Typed, composable LLM routing with request/response translation and multi-backend orchestration"
 readme = "crates/switchyard-py/pypi.md"
 license = "Apache-2.0"
@@ -37,6 +37,7 @@ dependencies = []
 # is installed automatically) or `uv sync --group dev` to be explicit.
 # With pip >= 25.1, use `pip install --group dev .` from a checkout.
 [dependency-groups]
+ssim-prompt = ["gepa==0.1.4", "litellm>=1.83,<1.92", "tomlkit>=0.13,<1"]
 dev = [
     "maturin>=1.9,<2.0",
     "pytest>=9.0.3,<10.0",
