@@ -2034,6 +2034,7 @@ fn model_entry_json(
                 "openai-chat-completions",
                 "openai-responses",
                 "anthropic-messages",
+                "amazon-converse",
             ],
         },
     })

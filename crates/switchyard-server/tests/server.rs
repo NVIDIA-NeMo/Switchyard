@@ -986,6 +986,7 @@ max_retries = 0
 [targets.provider]
 id = "provider:1"
 llm_client = "bedrock"
+reasoning_effort_map = {{ xhigh = "max" }}
 [routes.test]
 id = "team/route"
 type = "passthrough"
@@ -1001,7 +1002,13 @@ target = "provider"
             .unwrap();
     });
     let client = reqwest::Client::new();
-    let body = json!({"messages":[{"role":"user","content":[{"text":"hi"}]}]});
+    let body = json!({
+        "messages": [{"role":"user","content":[{"text":"hi"}]}],
+        "guardrailConfig": {"guardrailIdentifier":"test123","guardrailVersion":"1"},
+        "outputConfig": {"effort":"xhigh"}
+    });
+    let mut expected_body = body.clone();
+    expected_body["outputConfig"]["effort"] = json!("max");
     for operation in ["converse", "converse-stream"] {
         let response = client
             .post(format!("{url}/team%2Froute/{operation}"))
@@ -1044,7 +1051,7 @@ target = "provider"
         assert_eq!(
             upstream.calls.lock().await.last(),
             Some(&json!({
-                "path":format!("/model/provider:1/{operation}"), "body":body, "authorization":"Bearer caller"
+                "path":format!("/model/provider:1/{operation}"), "body":expected_body, "authorization":"Bearer caller"
             }))
         );
     }
@@ -4917,6 +4924,11 @@ target = "shared"
         .collect::<BTreeMap<_, _>>();
     let capabilities = |id: &str| &entries[id]["capabilities"];
 
+    assert!(
+        capabilities("declared")["supported_inbound_formats"]
+            .as_array()
+            .is_some_and(|formats| formats.contains(&json!("amazon-converse")))
+    );
     assert_eq!(entries["declared"]["context_length"], json!(1_000_000));
     assert_eq!(capabilities("declared")["tool_calling"], json!(true));
     assert_eq!(entries["restricted"]["context_length"], json!(262_000));
