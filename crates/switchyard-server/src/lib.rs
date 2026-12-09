@@ -1256,6 +1256,7 @@ fn resolve_route(
         let (provider, expected_endpoint) = match caller_auth {
             CallerAuthKind::Anthropic => ("Anthropic", "/v1/messages"),
             CallerAuthKind::OpenAi => ("OpenAI", "/v1/chat/completions or /v1/responses"),
+            CallerAuthKind::AmazonBedrock => ("Amazon Bedrock", "the Converse API"),
         };
         return Err(error_response(
             StatusCode::BAD_REQUEST,

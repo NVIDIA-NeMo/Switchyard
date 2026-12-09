@@ -55,6 +55,7 @@ impl Default for ModelCapabilities {
 pub enum CallerAuthKind {
     Anthropic,
     OpenAi,
+    AmazonBedrock,
 }
 
 impl CallerAuthKind {
@@ -63,6 +64,7 @@ impl CallerAuthKind {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
+            Self::AmazonBedrock => "amazon_bedrock",
         }
     }
 
@@ -70,6 +72,7 @@ impl CallerAuthKind {
         matches!(
             (self, wire_format),
             (Self::Anthropic, WireFormat::AnthropicMessages)
+                | (Self::AmazonBedrock, WireFormat::AmazonConverse)
                 | (
                     Self::OpenAi,
                     WireFormat::OpenAiChat | WireFormat::OpenAiResponses
