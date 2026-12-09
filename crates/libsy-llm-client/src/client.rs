@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::MediaConfig;
-use crate::backend::{Backend, openai_url};
+use crate::backend::{Backend, converse_url, openai_url};
 use crate::error::{LlmClientError, Result};
 #[cfg(feature = "media")]
 use crate::media::{MediaError, MediaProcessor};
@@ -399,7 +399,10 @@ impl TranslatingLlmClient {
         // `encode_request` round-trips a preserved same-format body verbatim,
         // which keeps the caller's original `model`. Set the provider model explicitly.
         let provider_model_id = self.provider_model(target_name);
-        set_json_model(&mut body, provider_model_id);
+        let is_converse = wire_format == WireFormat::AmazonConverse;
+        if !is_converse {
+            set_json_model(&mut body, provider_model_id);
+        }
         if matches!(backend, Backend::OpenAiResponses(_)) {
             switchyard_translation::flatten_codex_namespaces_for_provider(&mut body);
         }
@@ -471,9 +474,18 @@ impl TranslatingLlmClient {
                     },
                 })?;
         }
-        let streaming = endpoint.allows_streaming()
-            && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        let url = endpoint.url(backend);
+        let streaming = if is_converse {
+            // Preserved bodies and configured defaults can contain stale transport fields.
+            if let Some(body) = body.as_object_mut() {
+                body.remove("model");
+                body.remove("stream");
+            }
+            llm_request.stream
+        } else {
+            endpoint.allows_streaming()
+                && body.get("stream").and_then(Value::as_bool).unwrap_or(false)
+        };
+        let url = endpoint.url(backend, provider_model_id, streaming)?;
         record_gen_ai_request(&url, provider_model_id, streaming);
 
         let result = self
@@ -862,10 +874,20 @@ enum UpstreamEndpoint {
 }
 
 impl UpstreamEndpoint {
-    fn url(self, backend: &Backend) -> String {
+    fn url(self, backend: &Backend, model: &str, streaming: bool) -> Result<String> {
         match self {
-            UpstreamEndpoint::Completion => backend.url(),
-            UpstreamEndpoint::Auxiliary(operation) => operation.url(backend),
+            Self::Completion if matches!(backend, Backend::AmazonConverse(_)) => {
+                let mut url = converse_url(backend.base_url())?;
+                let operation = if streaming {
+                    "converse-stream"
+                } else {
+                    "converse"
+                };
+                url.set_path(&format!("{}/{model}/{operation}", url.path()));
+                Ok(url.into())
+            }
+            Self::Completion => Ok(backend.url()),
+            Self::Auxiliary(operation) => Ok(operation.url(backend)),
         }
     }
 
@@ -1279,6 +1301,7 @@ fn apply_reasoning_effort(body: &mut Value, backend: &Backend) {
         // Responses nests effort under `reasoning`, Anthropic under `output_config`.
         Backend::OpenAiResponses(_) => set_nested_effort(object, "reasoning", effort),
         Backend::Anthropic(_) => set_nested_effort(object, "output_config", effort),
+        Backend::AmazonConverse(_) => set_nested_effort(object, "outputConfig", effort),
         Backend::OpenAiChat(_) => {
             // Chat Completions takes effort as a top-level field.
             object.insert(
@@ -1597,6 +1620,119 @@ mod tests {
             failure_cooldown: Duration::ZERO,
             timeout: None,
         }
+    }
+
+    #[tokio::test]
+    async fn converse_uses_routed_model_and_stream_mode_in_the_url()
+    -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+        use aws_smithy_eventstream::frame::write_message_to;
+        use aws_smithy_types::event_stream::{Header, HeaderValue, Message};
+        use wiremock::matchers::{body_json, header};
+
+        let server = MockServer::start().await;
+        let model = "example/model-v1:0";
+        let messages = json!([{"role":"user","content":[{"text":"Hello"}]}]);
+        let body = json!({"messages":messages});
+        let response = json!({
+            "output":{"message":{"role":"assistant","content":[{"text":"Hi"}]}},
+            "stopReason":"end_turn",
+            "usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}
+        });
+
+        let mut frames = Vec::new();
+        for (kind, payload) in [
+            ("messageStart", json!({"role":"assistant"})),
+            (
+                "contentBlockDelta",
+                json!({"contentBlockIndex":0,"delta":{"text":"Hi"}}),
+            ),
+            ("contentBlockStop", json!({"contentBlockIndex":0})),
+            ("messageStop", json!({"stopReason":"end_turn"})),
+            ("metadata", json!({"usage":response["usage"]})),
+        ] {
+            let headers = [
+                (":message-type", "event"),
+                (":event-type", kind),
+                (":content-type", "application/json"),
+            ]
+            .map(|(name, value)| Header::new(name, HeaderValue::String(value.into())));
+            let message = Message::new_from_parts(headers.into(), serde_json::to_vec(&payload)?);
+            write_message_to(&message, &mut frames)?;
+        }
+
+        let base_url = format!("{}/bedrock/v1", server.uri());
+        let mut caller_headers = http::HeaderMap::new();
+        caller_headers.insert("authorization", "Bearer caller".parse()?);
+        caller_headers.insert("chatgpt-account-id", "account".parse()?);
+        caller_headers.insert("x-openai-fedramp", "true".parse()?);
+        for (streaming, operation, backend_config, authorization, template, mut request) in [
+            (
+                false,
+                "converse",
+                config(&base_url),
+                "Bearer secret",
+                ResponseTemplate::new(200).set_body_json(&response),
+                wire_request(
+                    json!({"messages":messages,"model":"stale","stream":true}),
+                    None,
+                    WireFormat::AmazonConverse,
+                )?,
+            ),
+            (
+                true,
+                "converse-stream",
+                forwarding_config(&base_url),
+                "Bearer caller",
+                ResponseTemplate::new(200)
+                    .set_body_bytes(frames)
+                    .insert_header("content-type", "application/vnd.amazon.eventstream"),
+                wire_request(
+                    json!({"model":"route","input":"Hello","stream":true}),
+                    Some(caller_headers),
+                    WireFormat::OpenAiResponses,
+                )?,
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("/bedrock/model/{model}/{operation}")))
+                .and(header("authorization", authorization))
+                .and(|request: &wiremock::Request| {
+                    !request.headers.contains_key("chatgpt-account-id")
+                        && !request.headers.contains_key("x-openai-fedramp")
+                })
+                .and(body_json(&body))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+            request.llm_request.stream = streaming;
+            let client = TranslatingLlmClient::new(&[ModelConfig::new(
+                "route",
+                Backend::AmazonConverse(backend_config),
+                None,
+            )
+            .with_provider_model(model)])?;
+            let result = client
+                .call_rewrite_model(request, Some(&ModelId::from("route")))
+                .await?;
+            assert_eq!(
+                matches!(result.llm_response, LlmResponse::Stream(_)),
+                streaming
+            );
+            let agg = result.llm_response.into_agg().await?;
+            assert_eq!(completion_text(&agg), "Hi");
+            assert_eq!(agg.usage.total_tokens, Some(3));
+            if !streaming {
+                let encoded = observed_translation::encode_response(
+                    &agg,
+                    WireFormat::AmazonConverse,
+                    Some(model),
+                    &Default::default(),
+                )?;
+                assert_eq!(encoded, response);
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "media")]

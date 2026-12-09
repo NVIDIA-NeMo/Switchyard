@@ -119,6 +119,8 @@ pub enum Backend {
     OpenAiResponses(HttpBackendConfig),
     /// Anthropic Messages API.
     Anthropic(HttpBackendConfig),
+    /// Amazon Bedrock Converse API.
+    AmazonConverse(HttpBackendConfig),
 }
 
 impl Backend {
@@ -155,6 +157,7 @@ impl Backend {
                         && (name.eq_ignore_ascii_case("authorization")
                             || name.eq_ignore_ascii_case("anthropic-beta")))
             }
+            Backend::AmazonConverse(_) => name.eq_ignore_ascii_case("authorization"),
         });
         if let Some(name) = invalid_name {
             return Err(LlmClientError::Configuration {
@@ -168,7 +171,7 @@ impl Backend {
             return Ok(());
         };
         let valid_api_key = match self {
-            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) => {
+            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) | Backend::AmazonConverse(_) => {
                 HeaderValue::try_from(format!("Bearer {api_key}")).is_ok()
             }
             Backend::Anthropic(_) => HeaderValue::from_str(api_key).is_ok(),
@@ -189,6 +192,7 @@ impl Backend {
             Backend::OpenAiChat(_) => WireFormat::OpenAiChat,
             Backend::OpenAiResponses(_) => WireFormat::OpenAiResponses,
             Backend::Anthropic(_) => WireFormat::AnthropicMessages,
+            Backend::AmazonConverse(_) => WireFormat::AmazonConverse,
         }
     }
 
@@ -197,7 +201,8 @@ impl Backend {
         match self {
             Backend::OpenAiChat(config)
             | Backend::OpenAiResponses(config)
-            | Backend::Anthropic(config) => config,
+            | Backend::Anthropic(config)
+            | Backend::AmazonConverse(config) => config,
         }
     }
 
@@ -214,7 +219,7 @@ impl Backend {
         &self.config().base_url
     }
 
-    /// The fully resolved upstream URL for this backend's endpoint.
+    /// The upstream endpoint URL. For Converse, this is the prefix ending in `/model`.
     ///
     /// Tolerates base URLs that already include the provider path (or a bare
     /// `/v1`), matching the join rules of the existing native backends.
@@ -224,6 +229,7 @@ impl Backend {
             Backend::OpenAiChat(_) => openai_url(base_url, "/chat/completions"),
             Backend::OpenAiResponses(_) => openai_url(base_url, "/responses"),
             Backend::Anthropic(_) => anthropic_url(base_url, ""),
+            Backend::AmazonConverse(_) => converse_url(base_url).map(Into::into),
         };
         result.unwrap_or_else(|error| {
             tracing::error!(%error, "Unable to build provider endpoint URL");
@@ -233,13 +239,13 @@ impl Backend {
 
     /// Applies this backend's configured auth and version headers to a request builder.
     ///
-    /// OpenAI variants use `Authorization: Bearer <key>`; Anthropic uses
+    /// OpenAI and Converse use `Authorization: Bearer <key>`. Anthropic uses
     /// `x-api-key: <key>` plus the required `anthropic-version` header. A backend
     /// with `forward_auth` uses the caller's provider credential instead.
     pub fn apply_auth(&self, mut builder: RequestBuilder) -> RequestBuilder {
         let api_key = self.configured_api_key();
         match self {
-            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) => {
+            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) | Backend::AmazonConverse(_) => {
                 if let Some(api_key) = api_key {
                     builder = builder.bearer_auth(api_key);
                 }
@@ -260,7 +266,7 @@ impl Backend {
 
     pub(crate) fn is_provider_owned_header(&self, name: &str) -> bool {
         match self {
-            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) => {
+            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) | Backend::AmazonConverse(_) => {
                 ["authorization", "chatgpt-account-id", "x-openai-fedramp"]
                     .iter()
                     .any(|owned| name.eq_ignore_ascii_case(owned))
@@ -306,6 +312,11 @@ impl Backend {
                     && let Some(value) = oauth_beta_header(value)
                 {
                     builder = builder.header("anthropic-beta", value);
+                }
+            }
+            Backend::AmazonConverse(_) => {
+                if let Some(value) = headers.get("authorization") {
+                    builder = builder.header("authorization", sensitive_header(value));
                 }
             }
         }
@@ -381,6 +392,7 @@ impl Backend {
                 OPENAI_OVERFLOW_PHRASES,
             ),
             Backend::Anthropic(_) => is_overflow_body(body, |_| false, ANTHROPIC_OVERFLOW_PHRASES),
+            Backend::AmazonConverse(_) => false,
         }
     }
 }
@@ -442,6 +454,21 @@ fn anthropic_url(base_url: &str, suffix: &str) -> Result<String> {
     Ok(url.into())
 }
 
+pub(crate) fn converse_url(base_url: &str) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base_url).map_err(|error| LlmClientError::Configuration {
+        message: format!("Invalid Converse base URL: {error}"),
+    })?;
+    let base_path = url.path().trim_end_matches('/');
+    let root = base_path.strip_suffix("/v1").unwrap_or(base_path);
+    let path = if root.ends_with("/model") {
+        root.to_owned()
+    } else {
+        format!("{root}/model")
+    };
+    url.set_path(&path);
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +492,18 @@ mod tests {
     fn openai_chat_url_joins_bare_v1() {
         let backend = Backend::OpenAiChat(config("https://api.openai.com/v1"));
         assert_eq!(backend.url(), "https://api.openai.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn converse_url_normalizes_to_the_model_prefix() {
+        for base in [
+            "https://example.test/bedrock",
+            "https://example.test/bedrock/v1",
+            "https://example.test/bedrock/model",
+        ] {
+            let backend = Backend::AmazonConverse(config(base));
+            assert_eq!(backend.url(), "https://example.test/bedrock/model");
+        }
     }
 
     #[test]

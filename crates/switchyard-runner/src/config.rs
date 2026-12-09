@@ -1138,7 +1138,8 @@ impl DeploymentConfig {
             )?;
             let (Backend::OpenAiChat(config)
             | Backend::OpenAiResponses(config)
-            | Backend::Anthropic(config)) = backend;
+            | Backend::Anthropic(config)
+            | Backend::AmazonConverse(config)) = backend;
             if let Some(key) = config.api_key {
                 provider_api_keys.push(key);
             }
