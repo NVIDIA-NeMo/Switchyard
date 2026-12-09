@@ -855,9 +855,10 @@ pub(crate) fn decode_openai_tools(
                 .get("description")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
-            parameters: function.get("parameters").cloned().unwrap_or_else(
-                || json!({"type": "object", "properties": {}, "additionalProperties": false}),
-            ),
+            parameters: function
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
             strict: function.get("strict").and_then(Value::as_bool),
         });
     }
