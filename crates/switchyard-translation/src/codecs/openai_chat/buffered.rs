@@ -1228,7 +1228,7 @@ fn openai_text_part(text: &str) -> Value {
 
 fn openai_image_part(source: &ImageSource) -> Option<Value> {
     let ImagePayload { url, detail } = image_payload(source)?;
-    Some(image_part(WireFormat::OpenAiChat, &url, detail.as_deref()))
+    image_part(WireFormat::OpenAiChat, &url, detail.as_deref()).ok()
 }
 
 fn openai_file_part(source: &FileSource) -> Option<Value> {
@@ -1335,10 +1335,7 @@ pub(crate) fn encode_openai_usage(usage: &Usage) -> Value {
     let mut value = json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": usage.output_tokens.unwrap_or(0),
-        "total_tokens": usage
-            .total_tokens
-            .or_else(|| Some(prompt_tokens + usage.output_tokens.unwrap_or(0)))
-            .unwrap_or(0),
+        "total_tokens": crate::codecs::common::total_tokens(usage).unwrap_or(0),
     });
     if usage.cached_input_tokens().is_some() || usage.cache_creation_input_tokens().is_some() {
         value["prompt_tokens_details"] = json!({

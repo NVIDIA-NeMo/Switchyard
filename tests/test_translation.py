@@ -10,23 +10,34 @@ import pytest
 from switchyard.translation import TranslationEngine, TranslationError, WireFormat
 
 
-def test_translate_request() -> None:
+@pytest.mark.parametrize(
+    "target,expected",
+    [
+        (
+            "anthropic_messages",
+            {
+                "model": "example",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 64,
+            },
+        ),
+        (
+            WireFormat.AMAZON_CONVERSE,
+            {
+                "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+                "inferenceConfig": {"maxTokens": 64},
+            },
+        ),
+    ],
+)
+def test_translate_request(target, expected) -> None:
     body = {
         "model": "example",
         "messages": [{"role": "user", "content": "Hello"}],
         "max_completion_tokens": 64,
     }
-    result = TranslationEngine().translate_request(
-        WireFormat.OPENAI_CHAT, "anthropic_messages", body
-    )
-    assert result == {
-        "body": {
-            "model": "example",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "max_tokens": 64,
-        },
-        "diagnostics": [],
-    }
+    result = TranslationEngine().translate_request(WireFormat.OPENAI_CHAT, target, body)
+    assert result == {"body": expected, "diagnostics": []}
 
 
 @pytest.mark.parametrize(
@@ -124,6 +135,23 @@ def test_translate_response(kwargs) -> None:
             id="response",
         ),
         pytest.param(
+            "translate_request",
+            (
+                WireFormat.AMAZON_CONVERSE,
+                WireFormat.OPENAI_CHAT,
+                {
+                    "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+                    "additionalModelRequestFields": {"top_k": 40},
+                },
+            ),
+            {},
+            "Parameters in $.additionalModelRequestFields are not portable across models. "
+            "Other wire formats have no equivalent field for passing model-specific parameters.",
+            "amazon_converse",
+            "openai_chat",
+            id="converse-model-fields",
+        ),
+        pytest.param(
             "decode_request",
             ("openai_chat", {"messages": [42]}),
             {},
@@ -183,14 +211,25 @@ def test_unknown_format_raises_translation_error(method, args) -> None:
     assert caught.value.details == {"message": "no codec registered for custom"}
 
 
-def test_translation_error_has_readable_message_and_structured_details() -> None:
+@pytest.mark.parametrize(
+    "source,body,path",
+    [
+        (WireFormat.OPENAI_CHAT, {"messages": {}}, "$.messages"),
+        (
+            WireFormat.AMAZON_CONVERSE,
+            {"messages": [{"role": "user", "content": {}}]},
+            "$.messages[0].content",
+        ),
+    ],
+)
+def test_translation_error_has_readable_message_and_structured_details(source, body, path) -> None:
     with pytest.raises(TranslationError) as caught:
-        TranslationEngine().translate_request("openai_chat", "openai_responses", {"messages": {}})
+        TranslationEngine().translate_request(source, WireFormat.OPENAI_RESPONSES, body)
 
     error = caught.value
     assert error.kind == "InvalidType"
-    assert error.details == {"path": "$.messages", "expected": "array"}
-    assert error.args == ("expected array at $.messages",)
+    assert error.details == {"path": path, "expected": "array"}
+    assert error.args == (f"expected array at {path}",)
     assert str(error) == error.args[0]
 
 

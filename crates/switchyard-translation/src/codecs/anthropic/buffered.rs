@@ -1205,7 +1205,7 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
             vec![item]
         }
         ContentBlock::Image { source } => vec![match source {
-            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None),
+            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None)?,
             ImageSource::Base64 { media_type, data } => json!({
                 "type": "image",
                 "source": {
