@@ -92,7 +92,7 @@ if TYPE_CHECKING:
         def decode_stream(
             self, source: WireFormat | str, byte_stream: AsyncIterable[bytes]
         ) -> _TranslationStream:
-            """Decode SSE bytes into IR events; prefer consumption inside async with."""
+            """Decode SSE or Amazon EventStream bytes into IR events; prefer consumption inside async with."""
             ...
 
         def encode_stream(
@@ -115,7 +115,7 @@ if TYPE_CHECKING:
             served_model: str | None = None,
             request_extensions: dict[str, Any] | None = None,
         ) -> _TranslationStream:
-            """Translate SSE byte chunks into target-format event dictionaries."""
+            """Translate SSE or Amazon EventStream byte chunks into target-format event dictionaries."""
             ...
 
 

@@ -7,7 +7,7 @@ For field mappings, use **[LLM Requests](llm_requests.md)** and
 <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html"><code>TranslationEngine</code></a> converts between provider JSON and Switchyard protocol
 types. It makes no network calls. <a href="../../../rust/switchyard_protocol/format/enum.WireFormat.html"><code>WireFormat</code></a> identifies the built-in Chat
 Completions, Responses, Anthropic Messages, and Amazon Bedrock Converse formats.
-Converse (`amazon_converse`) supports requests and buffered responses. <a href="../../../rust/switchyard_protocol/format/struct.FormatId.html"><code>FormatId</code></a> can also
+<a href="../../../rust/switchyard_protocol/format/struct.FormatId.html"><code>FormatId</code></a> can also
 identify custom formats registered through the codec interfaces.
 
 ## Engine operations
@@ -76,6 +76,17 @@ Use a separate <a href="../../../rust/switchyard_translation/codecs/stream/struc
 provider events to <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html#method.decode_stream_event"><code>decode_stream_event</code></a>, pass the resulting event to
 <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html#method.encode_stream_event"><code>encode_stream_event</code></a>, and call <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html#method.finish_stream"><code>finish_stream</code></a> when the source closes.
 The encoder may emit several target events for one input event.
+
+For byte streams, `decode_stream` reads Amazon EventStream frames for
+`amazon_converse` and SSE for the other built-in formats. `encode_stream` returns
+parsed events. Each Converse event has one key, such as
+`{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"hello"}}}`.
+The caller supplies the HTTP response framing.
+
+Converse can send token usage in a `metadata` event after `messageStop`. Read
+through the end of the stream to receive it. When encoding usage from another
+format, Switchyard omits unavailable latency metrics. Citation, image, and
+server-side tool events are retained for same-format replay.
 
 When the source and target formats match, a preserved event replays its retained
 JSON. Cross-format encoding uses normalized chunks. After changing a stream

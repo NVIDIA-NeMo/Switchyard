@@ -8,7 +8,7 @@ use std::fmt::Display;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
-use super::{CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE};
+use super::{CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, usage_fields};
 use crate::codecs::common::{
     allowed_function_tools, is_anthropic_request, provider_extensions, scale_temperature,
 };
@@ -349,7 +349,16 @@ impl FormatCodec for AmazonConverseCodec {
                     )?;
                 }
                 let source = &format["json_schema"];
-                let mut definition = json!({"schema": source["schema"].to_string()});
+                let mut schema = Cow::Borrowed(&source["schema"]);
+                if has_open_structured_output_object(&schema) {
+                    push_lossy(
+                        &mut diagnostics,
+                        policy,
+                        "Converse structured output changed object schemas to use additionalProperties: false",
+                    )?;
+                    close_structured_output_objects(schema.to_mut());
+                }
+                let mut definition = json!({"schema": schema.to_string()});
                 for key in ["name", "description"] {
                     if let Some(value) = source.get(key) {
                         definition[key] = value.clone();
@@ -518,6 +527,79 @@ pub fn decode_response(body: &Value, policy: &TranslationPolicy) -> Result<Decod
     AmazonConverseCodec.decode_response(body, policy)
 }
 
+// Visit schema positions only. Defaults, examples, and enum values are data.
+const SCHEMA_MAPS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+const SCHEMA_ARRAYS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
+const SCHEMA_CHILDREN: &[&str] = &["items", "contains", "not", "if", "then", "else"];
+
+fn is_open_schema_object(schema: &Map<String, Value>) -> bool {
+    if let Some(value) = schema.get("additionalProperties") {
+        return value == true;
+    }
+    schema.get("type").is_some_and(|kind| {
+        kind == "object"
+            || kind
+                .as_array()
+                .is_some_and(|types| types.iter().any(|kind| kind == "object"))
+    }) || schema.contains_key("properties")
+        || schema.contains_key("patternProperties")
+}
+
+fn has_open_structured_output_object(schema: &Value) -> bool {
+    let Some(schema) = schema.as_object() else {
+        return false;
+    };
+    is_open_schema_object(schema)
+        || SCHEMA_MAPS
+            .iter()
+            .filter_map(|key| schema.get(*key).and_then(Value::as_object))
+            .flat_map(Map::values)
+            .any(has_open_structured_output_object)
+        || SCHEMA_ARRAYS
+            .iter()
+            .filter_map(|key| schema.get(*key).and_then(Value::as_array))
+            .flatten()
+            .any(has_open_structured_output_object)
+        || SCHEMA_CHILDREN
+            .iter()
+            .filter_map(|key| schema.get(*key))
+            .any(has_open_structured_output_object)
+}
+
+fn close_structured_output_objects(schema: &mut Value) {
+    let Some(schema) = schema.as_object_mut() else {
+        return;
+    };
+    if is_open_schema_object(schema) {
+        schema.insert("additionalProperties".into(), Value::Bool(false));
+    }
+    for &key in SCHEMA_MAPS {
+        if let Some(children) = schema.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                close_structured_output_objects(child);
+            }
+        }
+    }
+    for &key in SCHEMA_ARRAYS {
+        if let Some(children) = schema.get_mut(key).and_then(Value::as_array_mut) {
+            for child in children {
+                close_structured_output_objects(child);
+            }
+        }
+    }
+    for &key in SCHEMA_CHILDREN {
+        if let Some(child) = schema.get_mut(key) {
+            close_structured_output_objects(child);
+        }
+    }
+}
+
 fn decode_stop_reason(reason: &str) -> StopReason {
     match reason {
         "end_turn" | "stop_sequence" => StopReason::EndTurn,
@@ -552,9 +634,6 @@ fn encode_usage(
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<Value> {
-    let read = usage.cached_input_tokens();
-    let written = usage.cache_creation_input_tokens();
-    let mut wire = json!({});
     for (field, count) in [
         ("inputTokens", usage.input_tokens),
         ("outputTokens", usage.output_tokens),
@@ -567,52 +646,8 @@ fn encode_usage(
                 format!("Using zero for missing Converse usage.{field}"),
             )?;
         }
-        wire[field] = count.unwrap_or(0).into();
     }
-    if let Some(read) = read {
-        wire["cacheReadInputTokens"] = read.into();
-    }
-    if let Some(written) = written {
-        wire["cacheWriteInputTokens"] = written.into();
-    }
-    if let Some(hour) = usage
-        .cache
-        .as_ref()
-        .and_then(|cache| cache.cache_creation_1h_input_tokens)
-    {
-        let mut details = vec![json!({"ttl":"1h", "inputTokens":hour})];
-        if let Some(short) = written
-            .and_then(|total| total.checked_sub(hour))
-            .filter(|short| *short > 0)
-        {
-            details.push(json!({"ttl":"5m", "inputTokens":short}));
-        }
-        wire["cacheDetails"] = details.into();
-    }
-    Ok(wire)
-}
-
-fn decode_usage(value: &Value) -> Usage {
-    let mut cache = Usage::cache_details(
-        value["cacheReadInputTokens"].as_u64(),
-        value["cacheWriteInputTokens"].as_u64(),
-    );
-    if let Some(tokens) = value["cacheDetails"]
-        .as_array()
-        .and_then(|details| details.iter().find(|entry| entry["ttl"] == "1h"))
-        .and_then(|entry| entry["inputTokens"].as_u64())
-    {
-        cache
-            .get_or_insert_with(Default::default)
-            .cache_creation_1h_input_tokens = Some(tokens);
-    }
-    Usage {
-        input_tokens: value["inputTokens"].as_u64(),
-        output_tokens: value["outputTokens"].as_u64(),
-        total_tokens: value["totalTokens"].as_u64(),
-        cache,
-        ..Default::default()
-    }
+    Ok(usage_fields(usage))
 }
 
 fn decode_url_citations(

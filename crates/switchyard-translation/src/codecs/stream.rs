@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::LlmResponseChunk;
 use crate::codecs::anthropic::AnthropicMessagesStreamCodec;
+use crate::codecs::converse::{AmazonConverseStreamCodec, stream::ConverseStreamState};
 use crate::codecs::openai_chat::OpenAiChatStreamCodec;
 use crate::codecs::responses::OpenAiResponsesStreamCodec;
 use crate::error::{Result, TranslationError};
@@ -38,6 +39,8 @@ pub struct StreamTranslationState {
     pub errored: bool,
     pub usage: Usage,
 
+    #[serde(default)]
+    pub(crate) converse: ConverseStreamState,
     pub(crate) output_tokens_seen: u64,
     pub(crate) saw_backend_usage: bool,
     pub(crate) stop_reason: Option<String>,
@@ -248,6 +251,7 @@ impl StreamCodecRegistry {
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register(OpenAiChatStreamCodec);
+        registry.register(AmazonConverseStreamCodec);
         registry.register(AnthropicMessagesStreamCodec);
         registry.register(OpenAiResponsesStreamCodec);
         registry
@@ -318,6 +322,7 @@ pub(crate) fn encode_response_stream_event(
             target_codec.observe_replayed_event(state, &raw, normalized);
             return vec![raw];
         }
+        state.source = Some(source);
     }
 
     normalized
