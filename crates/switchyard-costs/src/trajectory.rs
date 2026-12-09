@@ -16,7 +16,7 @@ use switchyard_protocol::{ContentBlock, LlmRequest, StopReason, ToolCall, ToolRe
 
 pub use result::{
     ArtifactChange, ArtifactContent, ArtifactState, ChangeKind, ExecutionState, GitDiffObservation,
-    Replacement, ToolResultUpdate, ToolStatus,
+    Replacement, ToolStatus,
 };
 pub use shell::{Operation, shell_operations};
 
@@ -93,15 +93,18 @@ pub struct Event {
     pub source: Option<ContentSource>,
     /// For a result, the session call that issued its tool invocation.
     pub origin_call_index: Option<usize>,
-    /// Index in the session's result history, including results observed before routing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_update_index: Option<usize>,
     /// Classified operations, populated for tool events.
     pub operations: Vec<Operation>,
     pub status: Option<String>,
     pub session_id: Option<String>,
     pub tokens: Option<u64>,
     pub stop_reason: Option<StopReason>,
+    /// Execution evidence reported by a tool result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<Box<ExecutionState>>,
+    /// File evidence available from a tool result and its original invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<Box<ArtifactState>>,
 }
 
 impl Event {
@@ -110,12 +113,13 @@ impl Event {
             kind,
             source: None,
             origin_call_index: None,
-            result_update_index: None,
             operations: Vec::new(),
             status: None,
             session_id: None,
             tokens: None,
             stop_reason: None,
+            execution: None,
+            artifact: None,
         }
     }
 }

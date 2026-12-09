@@ -11,9 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use switchyard_protocol::{ContentBlock, LlmRequest, Message, Role, ToolCall, ToolResult};
 
-use crate::trajectory::{
-    self, Category, ContentSource, Event, EventKind, Operation, ToolResultUpdate, ToolStatus,
-};
+use crate::trajectory::{self, Category, ContentSource, Event, EventKind, Operation, ToolStatus};
 
 use super::SessionCall;
 
@@ -31,7 +29,6 @@ pub struct CallAnnotations {
 #[derive(Clone, Default)]
 pub(super) struct TrajectoryHistory {
     agents: HashMap<Option<String>, AgentHistory>,
-    pub(super) result_updates: Vec<ToolResultUpdate>,
 }
 
 impl TrajectoryHistory {
@@ -40,18 +37,21 @@ impl TrajectoryHistory {
         self.agents
             .entry(agent_id.map(str::to_owned))
             .or_default()
-            .annotate(call, call_index, &mut self.result_updates)
+            .annotate(call, call_index)
     }
 
     pub(super) fn observe_result(
         &mut self,
         agent_id: Option<&str>,
-        turn_id: Option<&str>,
         result: &ToolResult,
-    ) -> Option<&ToolResultUpdate> {
+    ) -> Option<&Event> {
         let agent = self.agents.get_mut(&agent_id.map(str::to_owned))?;
-        let index = agent.record_result(agent_id, turn_id, result, &mut self.result_updates)?;
-        self.result_updates.get(index)
+        let id = &result.tool_call_id;
+        if !agent.pending_results.contains_key(id) {
+            let event = agent.result_event(result)?;
+            agent.pending_results.insert(id.clone(), event);
+        }
+        agent.pending_results.get(id)
     }
 }
 
@@ -62,16 +62,12 @@ struct PendingTool {
     operations: Vec<Operation>,
 }
 
-#[derive(Clone)]
-enum ToolRecord {
-    Pending(PendingTool),
-    Observed { index: usize, attached: bool },
-}
-
 #[derive(Clone, Default)]
 struct AgentHistory {
     seen_turns: HashSet<String>,
-    tools: HashMap<String, ToolRecord>,
+    pending_tools: HashMap<String, PendingTool>,
+    // Hold early result events until a model call supplies their content source.
+    pending_results: HashMap<String, Event>,
     running_processes: HashMap<String, PendingTool>,
     previous_request: Option<Arc<LlmRequest>>,
 }
@@ -98,20 +94,8 @@ fn blocks(messages: &[Message]) -> impl Iterator<Item = (Role, &ContentBlock)> {
 }
 
 impl AgentHistory {
-    fn record_result(
-        &mut self,
-        agent_id: Option<&str>,
-        turn_id: Option<&str>,
-        result: &ToolResult,
-        updates: &mut Vec<ToolResultUpdate>,
-    ) -> Option<usize> {
-        let id = &result.tool_call_id;
-        if let Some(ToolRecord::Observed { index, .. }) = self.tools.get(id) {
-            return Some(*index);
-        }
-        let (id, ToolRecord::Pending(tool)) = self.tools.remove_entry(id)? else {
-            return None;
-        };
+    fn result_event(&mut self, result: &ToolResult) -> Option<Event> {
+        let tool = self.pending_tools.remove(&result.tool_call_id)?;
         let poll_session = (tool.tool.name == "write_stdin")
             .then(|| tool.tool.arguments.get("session_id"))
             .flatten()
@@ -124,75 +108,37 @@ impl AgentHistory {
             .as_ref()
             .and_then(|id| self.running_processes.remove(id));
         let origin = process.as_ref().unwrap_or(&tool);
-        let (mut execution, artifact) =
-            trajectory::result::evidence(&origin.tool, &origin.operations, result);
-        execution.process_session_id = execution.process_session_id.or(poll_session);
-        let index = updates.len();
-        let update = ToolResultUpdate {
-            index,
-            agent_id: agent_id.map(str::to_owned),
-            turn_id: turn_id.map(str::to_owned),
-            tool_call_id: id.clone(),
-            origin_call_index: tool.call_index,
-            process_origin_tool_call_id: process.as_ref().map(|origin| origin.tool.id.clone()),
-            execution,
-            artifact,
-        };
-        let active = match update.execution.status {
-            ToolStatus::Running => Some(process.unwrap_or(tool)),
-            ToolStatus::Unknown => process,
+        let mut event = trajectory::result::event(
+            &origin.tool,
+            &origin.operations,
+            result,
+            process.as_ref().map(|origin| origin.tool.id.clone()),
+        );
+        event.origin_call_index = Some(tool.call_index);
+        event.session_id = event.session_id.or(poll_session);
+        let active = match event.execution.as_ref().map(|execution| execution.status) {
+            Some(ToolStatus::Running) => Some(process.unwrap_or(tool)),
+            Some(ToolStatus::Unknown) => process,
             _ => None,
         };
-        if let Some((session_id, active)) = update.execution.process_session_id.as_ref().zip(active)
-        {
+        if let Some((session_id, active)) = event.session_id.as_ref().zip(active) {
             self.running_processes.insert(session_id.clone(), active);
         }
-        updates.push(update);
-        self.tools.insert(
-            id,
-            ToolRecord::Observed {
-                index,
-                attached: false,
-            },
-        );
-        Some(index)
+        Some(event)
     }
 
-    fn result(
-        &mut self,
-        result: &ToolResult,
-        source: ContentSource,
-        call: &SessionCall,
-        updates: &mut Vec<ToolResultUpdate>,
-        events: &mut Vec<Event>,
-    ) {
-        self.record_result(call.agent_id(), call.turn_id(), result, updates);
-        let Some(ToolRecord::Observed { index, attached }) =
-            self.tools.get_mut(&result.tool_call_id)
-        else {
-            return;
-        };
-        if !*attached {
-            *attached = true;
-            let (status, session_id, _) =
-                trajectory::result_status(result, &trajectory::result_text(result));
-            events.push(Event {
-                source: Some(source),
-                origin_call_index: Some(updates[*index].origin_call_index),
-                result_update_index: Some(*index),
-                status: Some(status),
-                session_id,
-                ..Event::new(EventKind::Result)
-            });
+    fn result(&mut self, result: &ToolResult, source: ContentSource, events: &mut Vec<Event>) {
+        if let Some(mut event) = self
+            .pending_results
+            .remove(&result.tool_call_id)
+            .or_else(|| self.result_event(result))
+        {
+            event.source = Some(source);
+            events.push(event);
         }
     }
 
-    fn annotate(
-        &mut self,
-        call: &SessionCall,
-        call_index: usize,
-        updates: &mut Vec<ToolResultUpdate>,
-    ) -> CallAnnotations {
+    fn annotate(&mut self, call: &SessionCall, call_index: usize) -> CallAnnotations {
         let mut annotations = CallAnnotations::default();
         let is_new_turn = call
             .turn_id()
@@ -272,8 +218,6 @@ impl AgentHistory {
                             blocks: message_offset + segment.len() - 1
                                 ..message_offset + segment.len(),
                         },
-                        call,
-                        updates,
                         &mut annotations.events,
                     );
                 }
@@ -310,13 +254,13 @@ impl AgentHistory {
                                 }
                             }
                             if !tool.id.is_empty() {
-                                self.tools.insert(
+                                self.pending_tools.insert(
                                     tool.id.clone(),
-                                    ToolRecord::Pending(PendingTool {
+                                    PendingTool {
                                         call_index,
                                         tool,
                                         operations: operations.clone(),
-                                    }),
+                                    },
                                 );
                             }
                             annotations.events.push(Event {
@@ -327,7 +271,7 @@ impl AgentHistory {
                             continue;
                         }
                         (Role::Assistant | Role::Tool, ContentBlock::ToolResult(result)) => {
-                            self.result(result, source, call, updates, &mut annotations.events);
+                            self.result(result, source, &mut annotations.events);
                             continue;
                         }
                         _ => continue,

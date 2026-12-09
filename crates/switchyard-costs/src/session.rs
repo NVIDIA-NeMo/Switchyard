@@ -20,7 +20,7 @@ pub use switchyard_protocol::{
 };
 pub use trajectory::CallAnnotations;
 
-use crate::trajectory::ToolResultUpdate;
+use crate::trajectory::Event;
 use trajectory::TrajectoryHistory;
 
 /// A completed harness call and the evidence retained for it.
@@ -157,27 +157,19 @@ impl SessionState {
     }
 
     /// Observe a tool result before routing the next model call. Use the same
-    /// agent identity as the call that issued the tool. A replay of a recorded
-    /// result returns its existing update. An unknown tool ID returns `None`.
+    /// agent identity as the call that issued the tool. The returned event is
+    /// held until a completed call supplies its content source. An unknown or
+    /// already attached tool ID returns `None`.
     pub fn observe_tool_result(
         &mut self,
         metadata: Option<&Metadata>,
         result: &ToolResult,
-    ) -> Result<Option<&ToolResultUpdate>, SessionMismatch> {
+    ) -> Result<Option<&Event>, SessionMismatch> {
         self.validate_metadata(metadata)?;
         let agent_id = metadata
             .and_then(|metadata| metadata.agent_id.as_deref())
             .filter(|id| !id.is_empty());
-        let turn_id = metadata
-            .and_then(|metadata| metadata.turn_id.as_deref())
-            .filter(|id| !id.is_empty());
-        Ok(self.trajectory.observe_result(agent_id, turn_id, result))
-    }
-
-    /// Borrow the session's append-only tool evidence in result-arrival order.
-    /// A prefix ending at an update gives the evidence available at that point.
-    pub fn tool_result_updates(&self) -> &[ToolResultUpdate] {
-        &self.trajectory.result_updates
+        Ok(self.trajectory.observe_result(agent_id, result))
     }
 
     fn validate_metadata(&self, metadata: Option<&Metadata>) -> Result<(), SessionMismatch> {

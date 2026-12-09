@@ -901,7 +901,7 @@ fn overwritten_script_drops_remembered_content() {
 }
 
 #[test]
-fn tool_result_updates_before_routing_and_append_reuses_it() {
+fn tool_result_event_is_available_before_routing_and_attached_once() {
     let mut state = SessionState::new("session", Vec::new());
     let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch";
     let edit = tool("edit", "apply_patch", json!({"input": patch}));
@@ -923,15 +923,18 @@ fn tool_result_updates_before_routing_and_append_reuses_it() {
         turn_id: Some("turn".into()),
         ..Metadata::default()
     };
-    let update = state
+    let early = state
         .observe_tool_result(Some(&metadata), &result)
         .unwrap()
-        .unwrap();
-    assert_eq!(update.index, 0);
-    assert_eq!(update.turn_id.as_deref(), Some("turn"));
-    assert_eq!(update.execution.status, ToolStatus::Succeeded);
-    assert_eq!(update.execution.confirmed_operation_indices, vec![0]);
-    let change = &update.artifact.changes[0];
+        .unwrap()
+        .clone();
+    assert_eq!(early.kind, EventKind::Result);
+    assert_eq!(early.origin_call_index, Some(0));
+    assert!(early.source.is_none());
+    let execution = early.execution.as_ref().unwrap();
+    assert_eq!(execution.status, ToolStatus::Succeeded);
+    assert_eq!(execution.confirmed_operation_indices, vec![0]);
+    let change = &early.artifact.as_ref().unwrap().changes[0];
     assert_eq!(
         (change.path.as_str(), change.action),
         ("src/lib.rs", ChangeKind::Modify)
@@ -945,19 +948,15 @@ fn tool_result_updates_before_routing_and_append_reuses_it() {
     );
     assert_eq!(state.calls().len(), 1);
     assert_eq!(
-        state
-            .observe_tool_result(Some(&metadata), &result)
-            .unwrap()
-            .unwrap()
-            .index,
-        0
+        state.observe_tool_result(Some(&metadata), &result).unwrap(),
+        Some(&early)
     );
 
     let next = call(
         LlmRequest {
             messages: vec![Message::new(
                 Role::Tool,
-                vec![ContentBlock::ToolResult(result)],
+                vec![ContentBlock::ToolResult(result.clone())],
             )],
             ..Default::default()
         },
@@ -965,11 +964,24 @@ fn tool_result_updates_before_routing_and_append_reuses_it() {
         Some("turn"),
     );
     let appended = state.append_call(next).unwrap();
-    assert_eq!(
-        event(appended, EventKind::Result).result_update_index,
-        Some(0)
+    let attached = event(appended, EventKind::Result);
+    assert_eq!(raw_result(appended, attached), &result);
+    assert_eq!(attached.execution, early.execution);
+    assert_eq!(attached.artifact, early.artifact);
+    let mut serialized = serde_json::to_value(attached).unwrap();
+    assert_eq!(serialized["execution"]["status"], "succeeded");
+    assert_eq!(serialized["artifact"]["changes"][0]["path"], "src/lib.rs");
+    let fields = serialized.as_object_mut().unwrap();
+    fields.remove("execution");
+    fields.remove("artifact");
+    let original: Event = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(serde_json::to_value(original).unwrap(), serialized);
+    assert!(
+        state
+            .observe_tool_result(Some(&metadata), &result)
+            .unwrap()
+            .is_none()
     );
-    assert_eq!(state.tool_result_updates().len(), 1);
 }
 
 fn issuing_tool(request: LlmRequest, tool: ContentBlock) -> SessionCall {
@@ -1012,17 +1024,19 @@ fn shell_failures_keep_inferred_writes_separate_from_execution() {
         "Process exited with code 1\nOutput:\nerror: test 42 failed",
         Some(false),
     );
-    let update = state.observe_tool_result(None, &result).unwrap().unwrap();
-    assert_eq!(update.execution.status, ToolStatus::Failed);
-    assert_eq!(update.execution.exit_code, Some(1));
-    assert!(update.execution.error_signature.is_some());
-    assert!(update.execution.confirmed_operation_indices.is_empty());
-    assert_eq!(update.artifact.changes[0].path, "/repo/tests.log");
-    assert!(!update.artifact.changes[0].write_confirmed);
+    let event = state.observe_tool_result(None, &result).unwrap().unwrap();
+    let execution = event.execution.as_ref().unwrap();
+    assert_eq!(execution.status, ToolStatus::Failed);
+    assert_eq!(execution.exit_code, Some(1));
+    assert!(execution.error_signature.is_some());
+    assert!(execution.confirmed_operation_indices.is_empty());
+    let change = &event.artifact.as_ref().unwrap().changes[0];
+    assert_eq!(change.path, "/repo/tests.log");
+    assert!(!change.write_confirmed);
 }
 
 #[test]
-fn poll_adds_evidence_to_the_process_without_mutating_earlier_updates() {
+fn poll_adds_evidence_to_the_process_without_mutating_earlier_events() {
     let mut state = SessionState::new("session", Vec::new());
     let origin = tool(
         "origin",
@@ -1053,23 +1067,26 @@ fn poll_adds_evidence_to_the_process_without_mutating_earlier_updates() {
         &format!("Process exited with code 0\nOutput:\n{diff}"),
         Some(false),
     );
-    let update = state.observe_tool_result(None, &result).unwrap().unwrap();
-    assert_eq!(update.index, 1);
+    let current = state.observe_tool_result(None, &result).unwrap().unwrap();
+    assert_eq!(current.origin_call_index, Some(1));
+    assert_eq!(current.session_id.as_deref(), Some("42"));
+    let execution = current.execution.as_ref().unwrap();
     assert_eq!(
-        update.process_origin_tool_call_id.as_deref(),
+        execution.process_origin_tool_call_id.as_deref(),
         Some("origin")
     );
-    assert_eq!(update.execution.process_session_id.as_deref(), Some("42"));
-    assert_eq!(update.execution.confirmed_operation_indices, vec![0]);
-    assert!(update.artifact.changes.is_empty());
-    let observed = update.artifact.git_diff.as_ref().unwrap();
+    assert_eq!(execution.confirmed_operation_indices, vec![0]);
+    let artifact = current.artifact.as_ref().unwrap();
+    assert!(artifact.changes.is_empty());
+    let observed = artifact.git_diff.as_ref().unwrap();
     assert_eq!(
         (&*observed.command, &*observed.text),
         ("git diff --cached", diff)
     );
+    let original = event(&state.calls()[1], EventKind::Result);
     assert_eq!(
-        state.tool_result_updates()[0].execution.status,
+        original.execution.as_ref().unwrap().status,
         ToolStatus::Running
     );
-    assert!(state.tool_result_updates()[0].artifact.git_diff.is_none());
+    assert!(original.artifact.is_none());
 }

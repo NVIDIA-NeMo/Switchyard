@@ -7,27 +7,11 @@ use serde::{Deserialize, Serialize};
 use switchyard_protocol::{ToolCall, ToolResult};
 
 use super::{
-    Category, FileAccessKind, Operation, ParsedInstruction, patch_header, patch_input,
-    result_status, result_text,
+    Category, Event, EventKind, FileAccessKind, Operation, ParsedInstruction, patch_header,
+    patch_input, result_status, result_text,
     shell::{applies_patch, is_git_diff, regex, resolve},
     shell_command, tool_cwd,
 };
-
-/// One immutable update in the session's tool-result history.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolResultUpdate {
-    /// Zero-based position in result-arrival order, independent of model call order.
-    pub index: usize,
-    pub agent_id: Option<String>,
-    /// Turn that carried the result, when the host supplies one.
-    pub turn_id: Option<String>,
-    pub tool_call_id: String,
-    /// Model call that issued this tool. A poll also carries its original tool ID.
-    pub origin_call_index: usize,
-    pub process_origin_tool_call_id: Option<String>,
-    pub execution: ExecutionState,
-    pub artifact: ArtifactState,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,7 +27,9 @@ pub enum ToolStatus {
 pub struct ExecutionState {
     pub status: ToolStatus,
     pub exit_code: Option<i64>,
-    pub process_session_id: Option<String>,
+    /// For a process poll, the tool call that started the process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_origin_tool_call_id: Option<String>,
     /// Hash of the normalized diagnostic lines, when available.
     pub error_signature: Option<String>,
     /// Indices into the originating tool's operations. An empty list leaves
@@ -112,11 +98,12 @@ fn standalone_instruction<'a>(
         .then_some(instruction)
 }
 
-pub(crate) fn evidence(
+pub(crate) fn event(
     tool: &ToolCall,
     operations: &[Operation],
     result: &ToolResult,
-) -> (ExecutionState, ArtifactState) {
+    process_origin_tool_call_id: Option<String>,
+) -> Event {
     let output = result_text(result);
     let (reported, process_session_id, exit_code) = result_status(result, &output);
     let body = output
@@ -168,20 +155,21 @@ pub(crate) fn evidence(
             command: inst.text.clone(),
             text: body.into(),
         });
-    let artifact = ArtifactState {
-        changes: artifact_changes(tool, operations, native_succeeded),
-        git_diff,
-    };
-    (
-        ExecutionState {
+    let changes = artifact_changes(tool, operations, native_succeeded);
+    Event {
+        status: Some(reported),
+        session_id: process_session_id,
+        execution: Some(Box::new(ExecutionState {
             status,
             exit_code,
-            process_session_id,
+            process_origin_tool_call_id,
             error_signature,
             confirmed_operation_indices,
-        },
-        artifact,
-    )
+        })),
+        artifact: (!changes.is_empty() || git_diff.is_some())
+            .then(|| Box::new(ArtifactState { changes, git_diff })),
+        ..Event::new(EventKind::Result)
+    }
 }
 
 fn artifact_changes(
