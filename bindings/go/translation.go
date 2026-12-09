@@ -8,6 +8,17 @@ import (
 	"errors"
 )
 
+const (
+	// FormatOpenAIChat identifies OpenAI Chat Completions.
+	FormatOpenAIChat = "openai_chat"
+	// FormatOpenAIResponses identifies OpenAI Responses.
+	FormatOpenAIResponses = "openai_responses"
+	// FormatAnthropicMessages identifies Anthropic Messages.
+	FormatAnthropicMessages = "anthropic_messages"
+	// FormatAmazonConverse identifies Amazon Bedrock Converse.
+	FormatAmazonConverse = "amazon_converse"
+)
+
 // DecodeRequest converts a provider wire body to Switchyard's normalized request.
 func DecodeRequest(format string, body json.RawMessage) (json.RawMessage, error) {
 	return translated("sy_decode_request", struct {

@@ -121,7 +121,7 @@ func TestSelectionAndTranslation(t *testing.T) {
 			if err != nil || len(outcome.SelectedModelIDs) == 0 || outcome.SelectedModelIDs[0] != tc.expected {
 				t.Fatalf("outcome=%+v err=%v", outcome, err)
 			}
-			wire, err := EncodeRequest("openai_chat", outcome.Request, tc.expected)
+			wire, err := EncodeRequest(FormatOpenAIChat, outcome.Request, tc.expected)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,11 +140,11 @@ func TestSelectionAndTranslation(t *testing.T) {
 			}
 		})
 	}
-	request, err := DecodeRequest("openai_chat", json.RawMessage(`{"model":"route","messages":[{"role":"user","content":"hello"}],"store":false}`))
+	request, err := DecodeRequest(FormatOpenAIChat, json.RawMessage(`{"model":"route","messages":[{"role":"user","content":"hello"}],"store":false}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := EncodeRequest("openai_chat", request, "actual-target")
+	wire, err := EncodeRequest(FormatOpenAIChat, request, "actual-target")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,8 +153,8 @@ func TestSelectionAndTranslation(t *testing.T) {
 		t.Fatalf("wire=%s err=%v", wire, err)
 	}
 	for _, tc := range []struct{ format, body string }{
-		{"openai_chat", `{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`},
-		{"amazon_converse", `{"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3},"metrics":{"latencyMs":1}}`},
+		{FormatOpenAIChat, `{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`},
+		{FormatAmazonConverse, `{"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3},"metrics":{"latencyMs":1}}`},
 	} {
 		t.Run(tc.format, func(t *testing.T) {
 			response, err := DecodeResponse(tc.format, json.RawMessage(tc.body))
@@ -169,7 +169,7 @@ func TestSelectionAndTranslation(t *testing.T) {
 			if err := json.Unmarshal(response, &decoded); err != nil || len(decoded.Outputs) != 1 || len(decoded.Outputs[0].Content) != 1 || decoded.Outputs[0].Content[0].Text != "hello" {
 				t.Fatalf("response=%s err=%v", response, err)
 			}
-			reply, err := EncodeResponse("anthropic_messages", response, nil)
+			reply, err := EncodeResponse(FormatAnthropicMessages, response, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -290,7 +290,7 @@ func TestStreamTranslatorDoneMarker(t *testing.T) {
 // namespaced function workspace.apply_patch, and returns its extensions.
 func toolExtensions(t *testing.T) json.RawMessage {
 	t.Helper()
-	request, err := DecodeRequest("openai_responses", json.RawMessage(`{"model":"m","input":"hi","tools":[
+	request, err := DecodeRequest(FormatOpenAIResponses, json.RawMessage(`{"model":"m","input":"hi","tools":[
 		{"type":"custom","name":"apply_patch","description":"Apply a patch"},
 		{"type":"namespace","name":"workspace","description":"Workspace tools","tools":[
 			{"type":"function","name":"apply_patch","description":"Apply a structured patch",
