@@ -534,12 +534,10 @@ pub unsafe extern "C" fn sy_stream_translate(
         let stream = unsafe { stream.as_mut() }.ok_or("missing stream")?;
         let event: serde_json::Value = unsafe { parse_json_input(event_json) }?;
         stream.ended |= STREAM_ENGINE.is_terminal_stream_event(stream.source, &event)?;
-        let mut events = STREAM_ENGINE.translate_event(
-            &mut stream.state,
-            stream.source,
-            stream.target,
-            &event,
-        )?;
+        // Keeping the source event lets a same-format stream replay it exactly.
+        let event = STREAM_ENGINE.decode_stream_event(&mut stream.state, stream.source, event)?;
+        let mut events =
+            STREAM_ENGINE.encode_stream_event(&mut stream.state, stream.target, event)?;
         events.retain_mut(|event| stream.tools.restore(event));
         *out = encode_json(&events)?.into_raw();
         Ok(())
