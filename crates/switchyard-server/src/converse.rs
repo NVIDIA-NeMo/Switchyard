@@ -23,6 +23,7 @@ use crate::{ActiveDeployment, InferenceEndpoint, RequestStart, ServerState};
 
 // Axum wildcards must end a route. Select the Converse operation before reading the
 // body so other model operations can still reach the standalone fallback proxy.
+// Only the final segment names the operation. A route ID may contain literal or encoded slashes.
 pub(crate) async fn dispatch(
     State(state): State<ServerState>,
     request: Request,
@@ -108,20 +109,32 @@ pub(crate) fn stream_response(mut events: RawEventStream, redactor: Arc<Redactor
             let event = match item {
                 Ok(event) => event,
                 Err(LlmStreamError::Upstream(event)) => {
-                    tracing::warn!("Converse stream ended with an upstream exception");
+                    let event_type = event.pointer("/error/code")
+                        .and_then(Value::as_str)
+                        .or_else(|| event.as_object()?.keys().next().map(String::as_str))
+                        .unwrap_or("error");
+                    tracing::warn!(
+                        event_type = %redactor.text(event_type.to_owned()),
+                        "Converse stream ended with an upstream exception"
+                    );
                     event
                 }
                 Err(LlmStreamError::Client(error)) => {
                     let summary = switchyard_runner::stream_error_summary(&error, None);
-                    tracing::warn!(error.kind = summary.kind.as_str(), "Converse stream failed");
+                    tracing::warn!(
+                        error.kind = summary.kind.as_str(),
+                        error.upstream_status = summary.upstream_status,
+                        "Converse stream failed"
+                    );
                     json!({"internalServerException": {"message": error.to_string()}})
                 }
             };
             match encode_frame(&redactor.value(event)) {
                 Ok(bytes) => yield Ok(bytes),
                 Err(error) => {
-                    tracing::warn!("Unable to frame Converse event");
-                    yield encode_frame(&json!({"internalServerException": {"message": redactor.text(error.to_string())}}));
+                    let message = redactor.text(error.to_string());
+                    tracing::warn!(error = %message, "Unable to frame Converse event");
+                    yield encode_frame(&json!({"internalServerException": {"message": message}}));
                     break;
                 }
             }
