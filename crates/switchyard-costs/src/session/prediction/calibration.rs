@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Predicts the next call's token usage from completed calls in the session.
+//! Predicts next-call token usage from samples in the current session.
 
 use std::collections::VecDeque;
 
-use serde::Serialize;
-
-use super::{ModelId, SessionState, Usage};
+use super::{ModelId, SessionState, UsagePrediction};
 
 /// Evidence requirements for one part of the estimator.
 struct SampleWindow {
@@ -26,44 +24,8 @@ const REUSE_WINDOW: SampleWindow = SampleWindow {
     recent: 8,
 };
 
-/// Estimates the token counts for the next call to one model.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct UsagePrediction {
-    /// Total prompt tokens, including predicted cache reads.
-    input: u64,
-    /// Prompt tokens the target would need to process again.
-    uncached: u64,
-    /// Estimated generated tokens, when the target has enough reported output.
-    pub output: Option<u64>,
-    /// Estimated cache writes, included in uncached input.
-    cache_write: u64,
-    /// Estimated cache writes billed at the one-hour rate.
-    cache_write_1h: u64,
-    /// Number of measured prompts used for the input estimate.
-    size_samples: usize,
-    /// Number of matching stays or returns used for the cache estimate.
-    reuse_samples: usize,
-}
-
-impl UsagePrediction {
-    /// Returns usage for pricing. Set `include_output` to false to price only input.
-    pub fn usage(&self, include_output: bool) -> Usage {
-        let mut cache =
-            Usage::cache_details(Some(self.input - self.uncached), Some(self.cache_write));
-        if let Some(cache) = &mut cache {
-            cache.cache_creation_1h_input_tokens = Some(self.cache_write_1h);
-        }
-        Usage {
-            input_tokens: Some(self.uncached - self.cache_write),
-            output_tokens: if include_output { self.output } else { Some(0) },
-            cache,
-            ..Usage::default()
-        }
-    }
-}
-
 impl SessionState {
-    /// Estimates token usage for a prompt of `prompt_bytes` bytes on `target`.
+    /// Estimates next-call token usage from this session's calibration samples.
     /// Prompt and reply sizes use this model's history across agents. Cache reuse
     /// uses this agent's previous stays on or returns to the target. `None` as
     /// the agent identifies the root agent.
@@ -85,9 +47,8 @@ impl SessionState {
             .iter()
             .rev()
             .filter(|call| call.served_model() == target);
-        // Native Responses continuations can report input tokens for provider-held
-        // history. Dispatch only measures the prompt it sends, so these calls can
-        // inflate the tokens-per-byte estimate.
+        // Require a recorded prompt size. Some Responses continuations use provider-held
+        // history and have no comparable byte count for the reported tokens.
         let mut ratios: Vec<_> = calls
             .clone()
             .filter_map(|call| {
@@ -118,8 +79,8 @@ impl SessionState {
             output,
             cache_write: cache.write,
             cache_write_1h: cache.write_1h,
-            size_samples,
-            reuse_samples,
+            size_samples: Some(size_samples),
+            reuse_samples: Some(reuse_samples),
         })
     }
 }
