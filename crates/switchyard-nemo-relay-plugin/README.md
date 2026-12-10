@@ -292,6 +292,36 @@ meaning requires a new schema version.
 `capable_score`, and `capable_threshold`.
 String values longer than 64 bytes are omitted and should be stable, non-sensitive labels.
 
+### Workflow spend and coverage
+
+The plugin emits `switchyard.accounting.issued` and `switchyard.accounting.settled`
+for typed decisions and physical completion attempts. Match marks by `data.record.id`.
+Use `pricing_file` to supply custom model rates for cost estimates. A retry
+gets its own record ID and shares its logical call ID with the first attempt.
+Session history still records the completed harness call once.
+
+| Metric | Unit | Attributes |
+| --- | --- | --- |
+| `switchyard.accounting.units` | terminal records | `unit`, `outcome`, `cost_status` |
+| `switchyard.accounting.cost` | USD | `unit`, `source`, `is_retry` |
+| `switchyard.accounting.retries` | retry dispatches that settled | none |
+
+The cost counter includes direct provider charges and estimates based on final usage.
+An interrupted stream can have a partial estimate. Its record retains that estimate,
+and its unit counts as partial. Provider-reported upstream inference cost remains
+a separate usage detail. Workflow IDs and invocation IDs live in the ATOF records.
+
+From the repository root, summarize a complete ATOF export with:
+
+```sh
+python3 crates/switchyard-nemo-relay-plugin/examples/workflow_spend.py events.jsonl --workflow-id WORKFLOW_UUID
+```
+
+The report deduplicates issued and settled records by ID and follows Relay scope
+parentage. It exposes missing, conflicting, unpriced, and unattributed records.
+A complete total requires a closed workflow and settled amounts for every observed
+unit. A filtered export can omit both ends of a call, which the report cannot detect.
+
 ## Failure policy
 
 ### Provider credential redaction
