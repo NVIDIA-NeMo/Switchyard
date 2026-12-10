@@ -228,9 +228,6 @@ impl FormatCodec for AmazonConverseCodec {
                 policy,
             )?);
         }
-        if !system.is_empty() {
-            body.insert("system".into(), system.into());
-        }
         let mut messages: Vec<Value> = Vec::new();
         let mut previous_tool_result = false;
         for (index, message) in request.messages.iter().enumerate() {
@@ -246,7 +243,7 @@ impl FormatCodec for AmazonConverseCodec {
                 Role::Tool => Role::User,
                 other => other,
             };
-            let content = encode_blocks(
+            let mut content = encode_blocks(
                 &message.content,
                 format_args!("$.messages[{index}].content"),
                 role,
@@ -254,6 +251,24 @@ impl FormatCodec for AmazonConverseCodec {
                 &mut diagnostics,
                 policy,
             )?;
+            if role == Role::System {
+                // Some Converse models accept instruction text only in the top-level system
+                // field. Native operations such as toolAddition must stay at their position.
+                let (text, inline): (Vec<_>, Vec<_>) = content
+                    .into_iter()
+                    .partition(|block| block["text"].is_string());
+                if !text.is_empty() && !messages.is_empty() {
+                    push_lossy(
+                        &mut diagnostics,
+                        policy,
+                        format!(
+                            "Moving instruction text from messages[{index}] to the Converse system field makes it apply before earlier turns"
+                        ),
+                    )?;
+                }
+                system.extend(text);
+                content = inline;
+            }
             if content.is_empty() {
                 continue;
             }
@@ -276,6 +291,9 @@ impl FormatCodec for AmazonConverseCodec {
                 messages.push(message);
             }
             previous_tool_result = tool_result;
+        }
+        if !system.is_empty() {
+            body.insert("system".into(), system.into());
         }
         if !messages.is_empty() {
             body.insert("messages".into(), messages.into());
