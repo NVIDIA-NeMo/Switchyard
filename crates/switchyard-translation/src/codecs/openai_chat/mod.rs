@@ -14,3 +14,4 @@ pub(crate) use buffered::{decode_file_source, decode_image_source};
 // Temperature range: 0.0..=2.0.
 // https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
 pub(crate) const MAX_TEMPERATURE: f64 = 2.0;
+pub(crate) use buffered::decode_openai_usage;

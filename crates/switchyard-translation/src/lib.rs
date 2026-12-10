@@ -17,6 +17,7 @@ pub mod stream;
 pub mod util;
 
 pub use codecs::common::is_prompt_caching_explicit;
+pub use codecs::response_usage;
 pub use codecs::responses::is_anthropic_thinking_envelope;
 pub use switchyard_protocol::stream::{
     LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, LlmStreamError,
