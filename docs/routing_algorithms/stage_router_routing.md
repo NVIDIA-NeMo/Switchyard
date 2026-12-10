@@ -241,19 +241,15 @@ running the full task set.
 
 ## Cache-aware switches
 
-Moving an agent to another model in the middle of a long conversation can cost
-more than the two models' prices suggest. With `cache_aware = true`, Stage
-checks that cost before each move. It keeps the agent on its current model
-when the move would cost too much.
+In a long conversation, the model that just answered already has most of the
+prompt in its provider's prompt cache, where cached tokens cost a fraction of
+fresh input tokens. Another model that has not served the conversation recently
+has a colder cache, so switching to it means paying full input rates to
+re-process tokens the current model could read from cache.
 
-The extra cost comes from the prompt cache. A provider saves the prompt that a
-model has just processed. This saved copy is the model's cache. The provider
-charges a lower rate for the part of the next prompt that the model reads
-from its cache.
-
-A model that has not served the conversation for some time has less of the
-conversation in its cache. After a move to that model, the provider charges
-the full input rate for more of the prompt.
+With `cache_aware = true`, Stage checks that cold-cache cost before a
+discretionary switch. If losing cache makes the switch too expensive, Stage
+blocks the switch and keeps the agent on its current model.
 
 The check is off by default. Turn it on for a `stage_router` route:
 
@@ -265,178 +261,153 @@ cache_aware = true
 max_cache_penalty = 2.5   # optional, defaults to 2.5
 ```
 
-The check is meant for long sessions with large prompts. It does nothing
-until the session has enough calls on both models to estimate their cost. See
+**Intuition for `max_cache_penalty`:** It is the maximum **cold-cache cost
+multiplier** you will pay when switching to a pricier model.
+
+- `max_cache_penalty = 2.5` means: *"Allow the switch unless losing cache makes
+  the destination call cost more than **2.5×** what it would cost at the
+  destination's rates with the current model's warm cache."*
+- It does **not** penalize a model for being more expensive than the current
+  model. If your capable model costs 100× more than your efficient model,
+  switching to it with a warm cache still has a cache penalty of `1.0` and goes
+  through.
+- Moving to a cheaper model that costs no more than staying (for example,
+  dropping from capable back to efficient) **always goes through**, no matter
+  how cold its cache is.
+
+The check is meant for long sessions with large prompts. It does nothing until
+the session has enough calls on both models to estimate their costs. See
 [How the check estimates cost](#how-the-check-estimates-cost).
 
 ### How the check decides
 
-The check runs after Stage picks a model and before the request goes to that
-model. This section uses these words:
-
-- The current model is the model that served the agent's latest call.
-- The destination is the model that Stage picked.
-- A move sends the agent's next call to the destination.
-- A stay sends the agent's next call to the current model again.
+The check runs after Stage picks a model and before Switchyard sends the
+request. It only evaluates discretionary switches:
 
 | What Stage picked | What the check does |
 |---|---|
-| The current model | Nothing. The agent stays on the current model. |
-| A model chosen by a hard override or a hold | Nothing. The agent goes to the model that Stage picked. |
-| Another model, for any other reason | Compares costs with the rule below. When the check stops the move, its log line and its metric record the decision `cache_stay`. |
+| The current model (model that served the agent's last call) | Nothing. The agent stays on the current model. |
+| A model chosen by a hard override or a hold | Nothing. Hard overrides and holds always take precedence. |
+| A different model, for any other reason | Runs the cost check below. Blocked switches log and count `decision = "cache_stay"`. |
 
-The check estimates three costs for the agent's next call:
+For a proposed switch, Switchyard estimates three dollar bills for the next
+call:
 
-1. The cost of staying. This is the call on the current model, at the current
-   model's rates.
-2. The cost of moving. This is the call on the destination, at the
-   destination's rates.
-3. The cost of moving without a change in tokens. This is the destination's
-   rates applied to the tokens that the check expects the current model to
-   use: the same prompt tokens, cache reads, cache writes and reply.
+- **`stay_cost`**: staying on the current model, at the current model's rates.
+- **`switch_cost`**: moving to the destination model, at the destination's
+  rates and predicted (colder) cache.
+- **`same_usage_cost`**: the baseline bill if the destination model had the
+  **current model's** predicted cache hits, cache writes, and reply size,
+  priced at the **destination's** rates.
 
-The check divides the second cost by the third. The result is the cache
-penalty:
+The cache penalty is the ratio of the destination's expected bill to that
+warm-cache baseline:
 
 ```text
-cache_penalty = cost of moving / cost of moving without a change in tokens
+cache_penalty = switch_cost / same_usage_cost
 ```
 
-A penalty of 2.5 means that the move is expected to cost 2.5 times what it
-would cost if the destination used the same tokens as the current model.
+Because both `switch_cost` and `same_usage_cost` use the destination's rates,
+the price difference between the two models cancels out. The penalty is `1.0`
+when the destination uses the same tokens as the current model, and rises when
+the destination reads less from cache, writes more to cache, counts more prompt
+tokens, or writes a longer reply.
 
-- The penalty is 1 when the check expects the destination to use the same
-  tokens as the current model.
-- The penalty is higher when the destination reads less of the prompt from
-  its cache.
-- The penalty is also higher when the destination counts more tokens for the
-  same prompt, writes more to its cache, or writes a longer reply.
+Stage **blocks the switch** (and keeps the current model) only when **both**
+conditions hold:
 
-The second and third costs both use the destination's rates. The current
-model's rates are not part of the penalty, so the penalty does not show which
-model is cheaper. The first test in the rule below compares the two models'
-costs.
+1. `switch_cost > stay_cost` — switching actually costs more than staying.
+2. `cache_penalty > max_cache_penalty` — the cold-cache multiplier exceeds your
+   limit.
 
-The check stops the move, and the agent stays on its current model, when both
-of these are true:
+In every other case, the switch goes through:
 
-- The move costs more than staying. That is, the second cost is above the
-  first.
-- The cache penalty is above `max_cache_penalty`. This section calls that
-  value the limit.
+- A switch with `cache_penalty == max_cache_penalty` goes through.
+- A switch with `switch_cost <= stay_cost` goes through, whatever its penalty.
+- If `same_usage_cost` is zero, the log records `cache_penalty` as `null`, and
+  Stage blocks the switch whenever `switch_cost > stay_cost`.
 
-In every other case the agent moves to the destination:
+#### Concrete example
 
-- A move with a penalty equal to the limit goes through.
-- A move that costs no more than staying goes through, whatever its penalty.
+Suppose the current model reads all 100,000 prompt tokens from its cache. The
+destination charges **$10 / 1M** for fresh input and **$1 / 1M** for cache
+reads (a 10× cache discount). Ignoring cache writes and output:
 
-The next table is an example. It assumes that:
+- If the destination also read 100% of the prompt from cache, the call would
+  cost **`$0.10`** (`same_usage_cost`).
+- As the destination's cache gets colder, `switch_cost` and `cache_penalty`
+  rise:
 
-- only input cost counts,
-- the destination's cache-read rate is a tenth of its input rate,
-- the current model reads the whole prompt from its cache,
-- neither model writes to its cache,
-- both models count the same number of prompt tokens.
+| Destination cache hit | `switch_cost` | `cache_penalty` (`switch_cost / $0.10`) | Decision at default `2.5` (if `switch_cost > stay_cost`) |
+|---|---:|---:|---|
+| 100% (warm cache) | $0.10 | `1.0` | Allow |
+| 83% | $0.25 | `2.5` | Allow (equal to limit) |
+| 50% | $0.55 | `5.5` | Block (`5.5 > 2.5`) |
+| 0% (cold cache) | $1.00 | `10.0` | Block (`10.0 > 2.5`) |
 
-With these assumptions, the penalty is 1 plus 9 times the share of the prompt
-that the destination does not read from its cache.
-
-| The destination reads from its cache | Cache penalty |
-|---|---|
-| the whole prompt | 1 |
-| five sixths of the prompt | 2.5 |
-| half of the prompt | 5.5 |
-| none of the prompt | 10 |
-
-In one case the check cannot compute a penalty. When the third cost is zero,
-there is nothing to divide by. The agent then stays when the move costs more
-than staying. The log line shows `cache_penalty` as `null`.
-
-Stage's [handoff note](#optional-handoff-notes) and its capable hold depend on
-the model that serves the request, not on the model that Stage picked. When
-the check keeps the agent on the efficient model, that model receives no
-escalation note and no capable hold starts. The escalation note is the
-handoff note for a move to the capable model.
+Stage's [handoff note](#optional-handoff-notes) and capable hold follow the
+model that actually serves the request. When the check blocks an escalation and
+keeps the efficient model, Switchyard does not attach an escalation note and
+does not start a capable hold.
 
 ### Choosing a limit
 
-`max_cache_penalty` is the limit for the cache penalty. It must be a finite
-number, 1 or greater. The default is 2.5.
+`max_cache_penalty` must be a finite number, `1` or greater. The default is
+`2.5`.
 
-With a limit of 2.5, the check stops a move that is expected to cost more than
-2.5 times what the call would cost if the destination used the same tokens as
-the current model. The move must also cost more than staying.
-
-A lower limit stops more moves, so the agent stays on its current model more
-often. A higher limit lets more moves through.
-
-The next table shows what a limit means in the example from
-[How the check decides](#how-the-check-decides). It applies to a move that
-costs more than staying. Your own rates and cache use give different numbers.
-
-| Limit | When the check stops the move |
+| Setting | Behavior on switches to a pricier model |
 |---|---|
-| `1` | The destination reads less than the whole prompt from its cache. |
-| `2.5` | The destination reads less than five sixths of the prompt from its cache. |
-| `5` | The destination reads less than 56% of the prompt from its cache. |
-| `10` or more | Never. The penalty in this example cannot go above 10. |
+| `1` (strictest) | Blocks any switch where a colder cache (or extra tokens) adds any cost above the destination's warm-cache bill. |
+| `2.5` (default) | Allows switches up to 2.5× the destination's warm-cache bill; blocks heavier cache misses. |
+| Higher (`5`, `10`, …) | Allows more switches through. Once the limit reaches the destination's `input rate / cache-read rate`, cache misses alone can no longer trigger a block. |
 
-The default is a starting value. It is not tuned for any workload. To choose a
-limit for your own workload:
+**Check your model's cache discount first.** Divide the destination's fresh
+input rate by its cache-read rate to see the range where cache misses matter:
 
-1. Pick a sample of your usual tasks. Use tasks with long sessions. The check
-   does nothing until an agent has history on both models.
-2. Run the sample twice: once with `cache_aware = false`, and once with
-   `cache_aware = true` and the default limit.
-3. Compare the two runs. Note how many tasks succeed and what each run costs.
-4. Look at what the check did in the second run:
-    - `/metrics` counts the moves that the check stopped in
+- **10× cache discount** (e.g., $10 input / $1 cache read): input cache misses
+  alone produce penalties from `1` to `10`. The default `2.5` sits near the
+  lower end of that range.
+- **2× cache discount** (e.g., $10 input / $5 cache read): input cache misses
+  alone stay between `1` and `2`, so `2.5` rarely blocks unless cache writes or
+  longer replies add cost. Try a value between `1` and `2` instead.
+
+The default `2.5` is a starting value, not tuned for every workload. To tune it
+on your own tasks:
+
+1. Run a sample of long-session tasks with `cache_aware = false`, then again
+   with `cache_aware = true` and `max_cache_penalty = 2.5`.
+2. Compare task success and total cost between the two runs.
+3. Inspect what the check did:
+    - `/metrics` counts blocked switches in
       `switchyard_cache_aware_decisions_total`.
-    - The `cache-aware check` log line shows each move with its
-      `cache_penalty`. Switchyard logs a stopped move at info level and an
-      allowed move at debug level. To see the allowed moves, start the server
-      with the environment variable `RUST_LOG=debug`.
-    - When the debug log has no `cache-aware check` line for a session, the
-      check did nothing in that session.
-5. Change the limit and run the sample again:
-    - Raise the limit when fewer tasks succeed with the check on. Set it at
-      or above the `cache_penalty` of the stopped moves that you want to
-      allow. A move goes through when the limit is at or above its penalty.
-    - Lower the limit when the tasks still succeed and you want the check to
-      stop more moves. Set it below the `cache_penalty` of the allowed moves
-      that you want to stop. The check stops such a move only when it also
-      costs more than staying. The lowest limit is 1.
-6. Compare the new run with the earlier runs in the same way. Keep the limit
-   whose task success and cost you accept. If no limit gives a better result
-   than `cache_aware = false`, leave the check off.
+    - The `cache-aware check` log line prints `cache_penalty` and the decision
+      for each priced switch (blocked switches log at `info`; allowed switches
+      log at `debug`, visible with `RUST_LOG=debug`).
+    - If debug logs show no `cache-aware check` lines for a session, the
+      session did not accumulate enough history on both models for the check to
+      act.
+4. Adjust and re-test:
+    - **Raise** `max_cache_penalty` if task success drops; set it at or above
+      the `cache_penalty` of the blocked switches you want to allow.
+    - **Lower** `max_cache_penalty` (down to `1`) if task success holds and you
+      want to block more expensive switches.
+    - If no value improves on `cache_aware = false`, leave `cache_aware` off.
 
-Watch task success when you lower the limit. When the check stops a move to
-the capable model, the efficient model serves the call. The check usually
-stops the same move again on the agent's next calls. Its estimate for the
-capable model comes from the agent's earlier returns to that model. That
-history does not change while the agent stays on the efficient model.
+Keep these points in mind when tuning:
 
-Keep these points in mind:
-
-- The limit does not control how much you spend. The penalty compares two
-  costs at the destination's rates, so a more expensive destination does not
-  get a higher penalty. For example, suppose every rate of the destination is
-  100 times the matching rate of the current model. A move with a penalty of
-  1 then costs 100 times a stay and still goes through. To keep an expensive
-  model out of a route, leave it out of the route's targets.
-- Check the destination's rates before you choose a limit. Divide the
-  destination's input rate by its cache-read rate. Reading less from the
-  cache cannot by itself raise the penalty above that number. Cache writes,
-  longer replies and different token counts can add to it. For example, when
-  cache reads cost half the input rate, the number is 2. Reading less from
-  the cache then cannot by itself raise the penalty above the default limit
-  of 2.5. For such a model, try a limit between 1 and 2.
-- The check needs a price for both models. The server uses its bundled prices
-  or the table supplied with `--pricing-file`. Without a price for one of the
-  models, the check does nothing and Stage's pick stands.
-- The provider must report how many tokens each call read from its cache.
-  Without those counts, the check has no cache history. It does nothing and
-  Stage's pick stands.
+- **Blocking can persist across turns.** When the check blocks an escalation,
+  the agent stays on the efficient model, so the capable model's return-cache
+  history does not change. Subsequent escalations will usually see a similar
+  penalty and stay blocked until a hard override fires or Stage stops
+  escalating. Watch task success when lowering the limit.
+- **The limit does not cap model price.** Because `cache_penalty` uses the
+  destination's rates in both numerator and denominator, a warm switch to a
+  100× pricier model still has a penalty of `1.0` and passes. To exclude an
+  expensive model, remove it from the route's targets.
+- **Prices and cache counts are required.** Switchyard uses its bundled price
+  table or `--pricing-file`, and relies on provider-reported cache-read token
+  counts. If either model lacks a price or cache-read counts, the check does
+  nothing and Stage's pick stands.
 
 ### How the check estimates cost
 
@@ -547,7 +518,7 @@ required columns.
 | `pool.positions` | even spacing | Optional anchor positions in `[0.0, 1.0]`, starting at `0.0`, ending at `1.0`, and strictly increasing with distinct midpoints. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
 | `cache_aware` | `false` | Checks proposed switches against the estimated cost of the agent's next call. Holds and hard overrides take precedence. See [Cache-aware switches](#cache-aware-switches). |
-| `max_cache_penalty` | `2.5` | Limit for the cache penalty. Used with `cache_aware`. The agent stays on its current model when a move costs more than staying and the move's cache penalty is above this limit. A move with a penalty equal to the limit goes through. Must be a finite number, `1` or greater. See [Choosing a limit](#choosing-a-limit). |
+| `max_cache_penalty` | `2.5` | Maximum cold-cache cost multiplier allowed on a switch to a pricier model (used with `cache_aware = true`). For example, `2.5` blocks a switch when losing cache makes the destination call cost more than 2.5× its warm-cache bill at the destination's rates. Switches that cost no more than staying, or whose penalty equals the limit, always go through. Finite number, `1` or greater. See [Choosing a limit](#choosing-a-limit). |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
