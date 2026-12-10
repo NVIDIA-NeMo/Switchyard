@@ -383,6 +383,7 @@ Runs one of four modes: `capability`, `escalation`, `custom`, or `direct`.
 | `judge_deadline_ms` | No | unset | Bounds the whole judge consultation in milliseconds, the model call and the response drain included. On expiry the judge is treated as unavailable and follows the route's `fail_open` setting. Must be at least `1`. Unset leaves the consultation unbounded. |
 | `judge_max_images` | No | unset | Capability and custom modes only. Limits images attached to the latest user instruction message: `0` omits them from the judge input; `N` rejects requests with more than `N` in that message. See [Control images shown to the judge](../routing_algorithms/llm_classifier_routing.md#control-images-shown-to-the-judge). |
 | `response_format_type` | No | `json_schema` | Structured-output mode for capability and escalation judges. Use `json_object` when the provider does not support JSON Schema; Switchyard adds the schema to the prompt and validates the verdict locally. Custom mode always uses its configured JSON Schema. |
+| `subagents` | No | unset | Nested `passthrough` or custom `llm_classifier` policy used only for delegated sub-agent work. See [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md). |
 
 Capability mode classifies before serving. See
 [LLM Classifier Routing](../routing_algorithms/llm_classifier_routing.md).
