@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use switchyard_protocol::LlmClientError;
 
-use super::{decode_usage, usage_fields};
+use super::{decode_usage, new_response_id, usage_fields};
 use crate::LlmResponseChunk;
 use crate::codecs::stream::{StreamCodec, StreamTranslationState};
 use crate::format::{FormatId, WireFormat};
@@ -65,7 +65,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
         let index = data["contentBlockIndex"].as_u64().unwrap_or_default() as usize;
         let chunk = match kind.as_str() {
             "messageStart" => LlmResponseChunk::MessageStart {
-                id: None,
+                id: Some(new_response_id()),
                 model: None,
             },
             "contentBlockStart" => {

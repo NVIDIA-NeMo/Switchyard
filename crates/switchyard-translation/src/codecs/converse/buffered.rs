@@ -8,7 +8,9 @@ use std::fmt::Display;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
-use super::{CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, usage_fields};
+use super::{
+    CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, new_response_id, usage_fields,
+};
 use crate::codecs::common::{
     allowed_function_tools, is_anthropic_request, provider_extensions, scale_temperature,
 };
@@ -418,6 +420,7 @@ impl FormatCodec for AmazonConverseCodec {
             normalized
         });
         let mut response = AggLlmResponse {
+            id: Some(new_response_id()),
             outputs: vec![ResponseOutput {
                 role: Role::Assistant,
                 content,

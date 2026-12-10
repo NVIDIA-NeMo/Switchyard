@@ -92,7 +92,15 @@ fn converse_replays_native_events_and_translates_supported_chunks() {
                     .unwrap();
                 assert_eq!(start.len(), 1);
                 assert_eq!(start[0]["choices"][0]["delta"], json!({"role":"assistant"}));
-                assert_eq!(wire.first(), start.first());
+                assert_eq!(wire[0]["choices"], start[0]["choices"]);
+                assert!(
+                    wire[0]["id"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("chatcmpl_converse_id_")
+                );
+                assert_ne!(wire[0]["id"], start[0]["id"]);
+                assert!(wire.iter().all(|chunk| chunk["id"] == wire[0]["id"]));
                 assert!(
                     wire[1..]
                         .iter()
