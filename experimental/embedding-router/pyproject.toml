@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "embedding-router"
+version = "0.1.0"
+description = "Embedding-model router served as a Switchyard decision service"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.6",
+    "transformers>=5.2,<6",
+    "sentence-transformers>=5.4.1,<6",
+    "tokenizers",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[project.scripts]
+embedding-router = "embedding_router.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["embedding_router"]

@@ -1,0 +1,48 @@
+# Switchyard config for the embedding router. Start the router service first:
+#   EMBEDDING_ROUTER_API_KEY=... embedding-router --checkpoint DIR --port 8765
+# then Switchyard with the same key in its environment:
+#   EMBEDDING_ROUTER_API_KEY=... NVIDIA_API_KEY=... switchyard-server --config switchyard.toml
+schema_version = 1
+
+[llm_clients.hub]
+format = "openai_chat"
+base_url = "https://inference-api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+
+[targets.opus]
+id = "aws/anthropic/bedrock-claude-opus-5-5"
+llm_client = "hub"
+
+[targets.haiku]
+id = "aws/anthropic/bedrock-claude-haiku-5-5"
+llm_client = "hub"
+
+[decision_clients.embedding_router]
+format = "openai_decisions"
+endpoint = "http://127.0.0.1:8765/v1/decisions"
+api_key_env = "EMBEDDING_ROUTER_API_KEY"
+timeout_ms = 30000
+
+[decision_targets.embedding_router]
+id = "embedding-router"
+decision_client = "embedding_router"
+
+[routes.embedding_router]
+id = "embedding-router"
+type = "llm_classifier"
+mode = "capability"
+classifier_target = "embedding_router"
+strong_target = "opus"
+weak_target = "haiku"
+# Score every call, not once per user turn.
+classify_trigger = "every_request"
+# Send the whole conversation. The service renders and trims it the way the router was trained.
+recent_turn_window = 1000000000
+# A failed or timed-out score sends the call to the capable model.
+fail_open = true
+
+[routes.embedding_router.decision]
+apply_cutoff_to = "capable"
+# The efficient model serves when the router score p >= T. Set cutoff = 1 - T.
+# T = 0.1909 sent about 70% of validation calls to the capable model.
+cutoff = 0.8091
