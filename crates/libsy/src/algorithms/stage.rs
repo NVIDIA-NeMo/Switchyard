@@ -209,8 +209,10 @@ pub struct StageRouterConfig {
     pub confidence_threshold: f64,
     /// Checks discretionary switches against the estimated change in call cost.
     pub cache_aware: bool,
-    /// Maximum extra cost as a share of the destination's predicted bill.
-    pub max_switch_cost_overhead: f64,
+    /// Largest allowed cache penalty: the destination's predicted bill divided
+    /// by the bill for the current model's predicted tokens at the
+    /// destination's rates. Must be finite and `1.0` or greater.
+    pub max_cache_penalty: f64,
     /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
     pub capable_first_threshold: f64,
     /// Trailing tool results the signals are computed over. `None` uses
@@ -253,7 +255,11 @@ impl StageRouterConfig {
             pool: None,
             confidence_threshold,
             cache_aware: false,
-            max_switch_cost_overhead: 0.10,
+            // A move has a penalty of 2.5 in this example, which counts input cost
+            // only. Cache reads cost a tenth of the input rate. The current model reads
+            // the whole prompt from its cache. The destination reads five sixths of the
+            // prompt from its cache and pays the full input rate for the other sixth.
+            max_cache_penalty: 2.5,
             capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
@@ -383,7 +389,6 @@ pub(crate) fn build_stage_route(
     }
     for (name, threshold) in [
         ("confidence_threshold", config.confidence_threshold),
-        ("max_switch_cost_overhead", config.max_switch_cost_overhead),
         ("capable_first_threshold", config.capable_first_threshold),
     ] {
         if !(0.0..=1.0).contains(&threshold) {
@@ -391,6 +396,14 @@ pub(crate) fn build_stage_route(
                 message: format!("{name} must be between 0 and 1, got {threshold}"),
             });
         }
+    }
+    if !config.max_cache_penalty.is_finite() || config.max_cache_penalty < 1.0 {
+        return Err(LibsyError::AlgorithmError {
+            message: format!(
+                "max_cache_penalty must be a finite number, 1 or greater, got {}",
+                config.max_cache_penalty
+            ),
+        });
     }
     config.tool_semantics.validate()?;
     if !(0..=i64::from(u32::MAX)).contains(&config.hold_turns) {
@@ -419,7 +432,7 @@ pub(crate) fn build_stage_route(
         .with_efficient_sticky(config.efficient_sticky.unwrap_or(false));
     classifier.reset_on_user_turn = reset_on_user_turn;
     if config.cache_aware {
-        classifier.cache_aware = Some(CacheAware::new(config.max_switch_cost_overhead)?);
+        classifier.cache_aware = Some(CacheAware::new(config.max_cache_penalty)?);
     }
     classifier.tier_targets = config.tier_targets;
     if let Some(pool) = config.pool.clone() {
@@ -623,7 +636,8 @@ mod tests {
     }
 
     /// The current model read 19,000 cached tokens on stays. Each return to
-    /// the destination read only 2,000, making a switch exceed the 10% limit.
+    /// the destination read only 2,000, so the cache penalty of a switch is
+    /// above the default limit.
     fn cache_history(
         current: &str,
         destination: &str,
@@ -752,6 +766,21 @@ mod tests {
             StageRouter::new(config),
             Err(LibsyError::AlgorithmError { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_an_invalid_cache_penalty_limit() {
+        for limit in [0.99, f64::NAN, f64::INFINITY] {
+            let mut config = config();
+            config.max_cache_penalty = limit;
+            assert!(
+                matches!(
+                    StageRouter::new(config),
+                    Err(LibsyError::AlgorithmError { .. })
+                ),
+                "{limit}"
+            );
+        }
     }
 
     #[test]
