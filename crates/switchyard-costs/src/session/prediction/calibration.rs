@@ -79,8 +79,8 @@ impl SessionState {
             output,
             cache_write: cache.write,
             cache_write_1h: cache.write_1h,
-            size_samples,
-            reuse_samples,
+            size_samples: Some(size_samples),
+            reuse_samples: Some(reuse_samples),
         })
     }
 }

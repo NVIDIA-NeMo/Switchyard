@@ -12,8 +12,8 @@ use std::{fmt, ops::RangeInclusive};
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use cache::prompt_bytes;
 pub use prediction::{
-    ComplexityLabel, CostPrediction, EstimatedCostComparison, HealthLabel, PredictionHorizon,
-    PredictionMethod, PredictionRequest, UsagePrediction,
+    ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon, PredictionMethod,
+    PredictionRequest, UsagePrediction,
 };
 pub use switchyard_observability::{ModelCallObservation, ObservedCall};
 pub use switchyard_protocol::{

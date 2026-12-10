@@ -8,11 +8,8 @@
 //! without knowing how it was estimated.
 
 mod calibration;
-mod quote;
 
 use serde::{Deserialize, Serialize};
-
-pub use quote::EstimatedCostComparison;
 
 use super::{ModelId, SessionState, Usage};
 
@@ -80,6 +77,9 @@ pub enum ComplexityLabel {
 }
 
 /// Predictions available for the requested horizon.
+/// Obtain this from [`SessionState::predict_cost`] and match fields with `..`
+/// so the result can gain new prediction fields over time.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CostPrediction {
     pub horizon: PredictionHorizon,
@@ -103,10 +103,12 @@ pub struct UsagePrediction {
     cache_write: u64,
     /// Estimated cache writes billed at the one-hour rate.
     cache_write_1h: u64,
-    /// Number of measured prompts used for the input estimate.
-    size_samples: usize,
-    /// Number of matching stays or returns used for the cache estimate.
-    reuse_samples: usize,
+    /// Number of measured prompts used when the method calibrates input size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_samples: Option<usize>,
+    /// Number of matching stays or returns used when calibrating cache reuse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reuse_samples: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -117,8 +119,8 @@ struct UsagePredictionFields {
     output: Option<u64>,
     cache_write: u64,
     cache_write_1h: u64,
-    size_samples: usize,
-    reuse_samples: usize,
+    size_samples: Option<usize>,
+    reuse_samples: Option<usize>,
 }
 
 impl<'de> Deserialize<'de> for UsagePrediction {

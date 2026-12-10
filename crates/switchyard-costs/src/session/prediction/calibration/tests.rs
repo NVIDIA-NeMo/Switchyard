@@ -215,7 +215,10 @@ fn sizing_window_and_optional_output_are_independent_of_reuse() {
         (predicted.input, predicted.uncached, predicted.output),
         (20_000, 2_000, None)
     );
-    assert_eq!((predicted.size_samples, predicted.reuse_samples), (32, 8));
+    assert_eq!(
+        (predicted.size_samples, predicted.reuse_samples),
+        (Some(32), Some(8))
+    );
 
     let mut serialized = serde_json::to_value(prediction).unwrap();
     assert_eq!(

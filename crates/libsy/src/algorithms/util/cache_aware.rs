@@ -89,8 +89,8 @@ impl CacheAware {
         };
         // Stage owns the cutoff. Comparing dollar amounts handles free moves and
         // lets the rounding tolerance preserve equality at the boundary.
-        let rounding = 4.0 * f64::EPSILON * cost.switch_usd.max(cost.stay_usd);
-        let stay = cost.delta_usd - self.max_overhead * cost.switch_usd > rounding;
+        let rounding = 4.0 * f64::EPSILON * cost.candidate_usd.max(cost.baseline_usd);
+        let stay = cost.delta_usd - self.max_overhead * cost.candidate_usd > rounding;
         let decision = if stay { "cache_stay" } else { "keep_pick" };
         let evidence = serde_json::json!({
             "decision": decision,
@@ -98,7 +98,13 @@ impl CacheAware {
             "destination": destination_model,
             "stay": current_usage,
             "move": destination_usage,
-            "cost": cost,
+            "cost": {
+                "stay_usd": cost.baseline_usd,
+                "switch_usd": cost.candidate_usd,
+                "delta_usd": cost.delta_usd,
+                "overhead": cost.relative_delta,
+                "includes_output": cost.includes_output,
+            },
             "max_overhead": self.max_overhead,
         });
         let session_id = session.session_id();
