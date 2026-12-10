@@ -352,20 +352,7 @@ async fn serve_decision(
     let request = call.request.clone();
     call.respond(async {
         let started = Instant::now();
-        let mut guard = crate::accounting::Guard::start(
-            crate::accounting::Unit::Decision,
-            &model,
-            request.model.as_ref().unwrap_or(&model),
-        );
         let result = async { client?.call(request).await }.await;
-        if let Some(guard) = &mut guard {
-            guard.record.outcome = Some(if result.is_ok() {
-                crate::accounting::Outcome::Success
-            } else {
-                crate::accounting::Outcome::Error
-            });
-            guard.record.usage = result.as_ref().ok().map(|response| response.usage.clone());
-        }
         tracing::Span::current().record("outcome", if result.is_ok() { "ok" } else { "error" });
         if let Some(observations) = observations {
             observations
@@ -1386,15 +1373,6 @@ mod tests {
 
     #[async_trait]
     impl RoutedLlmClient for CandidateClient {
-        fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
-            static COMPLETION_MODEL: LazyLock<ModelId> = LazyLock::new(|| "llm/model".into());
-            if target == "judge" {
-                &COMPLETION_MODEL
-            } else {
-                target
-            }
-        }
-
         async fn call(&self, request: Request) -> std::result::Result<Response, LlmClientError> {
             let model = request.model_id().unwrap_or_default();
             self.calls.lock().push(model.clone());
@@ -1705,18 +1683,8 @@ mod tests {
                     matches!(result, Err(LibsyError::InvalidDecision { message, .. }) if message == reason)
                 );
             }
-            let identities = Arc::new(Mutex::new(Vec::new()));
-            let captured = identities.clone();
-            let outcome = crate::accounting::observe(
-                Arc::new(move |record| captured.lock().push(record.provider_model.clone())),
-                decide(algorithm(true)?, clients.clone(), request(), models.clone()),
-            )
-            .await?;
-            // Both issued and terminal records identify the model sent to the decision client.
-            assert_eq!(
-                &*identities.lock(),
-                &[ModelId::from("judge"), ModelId::from("judge")]
-            );
+            let outcome =
+                decide(algorithm(true)?, clients.clone(), request(), models.clone()).await?;
             assert_eq!(outcome.selected_model_id()?, expected);
             assert!(llm.calls.lock().is_empty());
             let events = Arc::new(Mutex::new(Vec::new()));

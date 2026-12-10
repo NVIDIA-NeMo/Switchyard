@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use std::sync::{Once, mpsc};
+use std::sync::Once;
 use switchyard_protocol::text_request;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -67,29 +67,24 @@ async fn decision_cost_uses_configured_rates_and_preserves_reported_zero() {
             llm_request: text_request(Some("switchyard/default".into()), "private prompt"),
             ..Default::default()
         };
-        let (send, receive) = mpsc::channel();
-        let observer =
-            runtime.accounting_observer(&request, Arc::new(move |e| send.send(e).unwrap()));
-        let output = switchyard_llm_client::accounting::observe(
-            observer,
-            runtime.execute_buffered(WireFormat::OpenAiChat, request),
-        )
-        .await;
+        let output = runtime
+            .execute_buffered(WireFormat::OpenAiChat, request)
+            .await;
         assert!(output.result.is_ok(), "{:?}", output.result);
-        let decisions: Vec<_> = receive
-            .try_iter()
+        let decisions: Vec<_> = output
+            .events
+            .into_iter()
             .filter_map(|event| match event {
-                RoutingEvent::Mark(mark) if mark.data["record"]["unit"] == "decision" => {
+                RoutingEvent::Mark(mark) if mark.name == "switchyard.routing.decision_call" => {
                     Some(mark.data)
                 }
                 _ => None,
             })
             .collect();
-        assert_eq!(decisions.len(), 2);
-        assert_eq!(decisions[0]["record"]["id"], decisions[1]["record"]["id"]);
-        assert_eq!(decisions[1]["record"]["provider_model"], "decision/model");
-        assert_eq!(decisions[1]["cost"]["usd"], amount);
-        assert_eq!(decisions[1]["cost"]["source"], source);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["selected_model"], "decision/model");
+        assert_eq!(decisions[0]["cost"]["usd"], amount);
+        assert_eq!(decisions[0]["cost"]["source"], source);
         assert!(!format!("{decisions:?}").contains("private prompt"));
     }
 }

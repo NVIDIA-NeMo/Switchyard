@@ -622,39 +622,18 @@ fn stats_observer(
     classifier_log: Option<(SharedRoutingLog, routing_log::RoutingLogContext)>,
     route: Route,
 ) -> RunObserver {
-    Arc::new(move |observation| {
-        let typed_decision = matches!(observation, RunObservation::DecisionCall(_));
-        match observation {
-            RunObservation::Outcome(metadata) => {
+    Arc::new(move |observation| match observation {
+        RunObservation::Outcome(metadata) => {
+            if let Some((log, context)) = classifier_log.as_ref() {
+                log.append_outcome(context, metadata);
+            }
+        }
+        RunObservation::AnswerCall(call) => {
+            let latency_ms = call.duration.as_secs_f64() * 1_000.0;
+            if call.is_success {
+                stats.record_success(&call.selected_model, latency_ms);
+            } else {
                 if let Some((log, context)) = classifier_log.as_ref() {
-                    log.append_outcome(context, metadata);
-                }
-            }
-            RunObservation::AnswerCall(call) => {
-                let latency_ms = call.duration.as_secs_f64() * 1_000.0;
-                if call.is_success {
-                    stats.record_success(&call.selected_model, latency_ms);
-                } else {
-                    if let Some((log, context)) = classifier_log.as_ref() {
-                        log.append(
-                            context.clone().with_reasoning_effort(
-                                route
-                                    .target(&call.selected_model)
-                                    .and_then(|target| target.reasoning_effort.as_deref()),
-                            ),
-                            &call.selected_model,
-                            route.provider_model(&call.selected_model),
-                            None,
-                            &Usage::default(),
-                        );
-                    }
-                    stats.record_error(&call.selected_model);
-                }
-            }
-            RunObservation::LlmCall(call) | RunObservation::DecisionCall(call) => {
-                let latency_ms = call.duration.as_secs_f64() * 1_000.0;
-                if let Some((log, context)) = classifier_log.as_ref().filter(|_| !typed_decision) {
-                    let model = route.provider_model(&call.selected_model);
                     log.append(
                         context.clone().with_reasoning_effort(
                             route
@@ -662,24 +641,42 @@ fn stats_observer(
                                 .and_then(|target| target.reasoning_effort.as_deref()),
                         ),
                         &call.selected_model,
-                        model,
-                        Some(CLASSIFIER_TIER),
-                        call.usage.as_ref().unwrap_or(&Usage::default()),
+                        route.provider_model(&call.selected_model),
+                        None,
+                        &Usage::default(),
                     );
                 }
-                if call.is_success {
-                    stats.record_classifier_success(
-                        call.selected_model,
-                        call.usage.as_ref().map(usage_metrics::token_usage),
-                        latency_ms,
-                    );
-                } else {
-                    stats.record_classifier_error(call.selected_model);
-                }
+                stats.record_error(&call.selected_model);
             }
-            RunObservation::RoutingOverhead(duration) => {
-                stats.record_routing_overhead(duration.as_secs_f64() * 1_000.0);
+        }
+        RunObservation::LlmCall(call) | RunObservation::DecisionCall(call) => {
+            let latency_ms = call.duration.as_secs_f64() * 1_000.0;
+            if let Some((log, context)) = classifier_log.as_ref() {
+                let model = route.provider_model(&call.selected_model);
+                log.append(
+                    context.clone().with_reasoning_effort(
+                        route
+                            .target(&call.selected_model)
+                            .and_then(|target| target.reasoning_effort.as_deref()),
+                    ),
+                    &call.selected_model,
+                    model,
+                    Some(CLASSIFIER_TIER),
+                    call.usage.as_ref().unwrap_or(&Usage::default()),
+                );
             }
+            if call.is_success {
+                stats.record_classifier_success(
+                    call.selected_model,
+                    call.usage.as_ref().map(usage_metrics::token_usage),
+                    latency_ms,
+                );
+            } else {
+                stats.record_classifier_error(call.selected_model);
+            }
+        }
+        RunObservation::RoutingOverhead(duration) => {
+            stats.record_routing_overhead(duration.as_secs_f64() * 1_000.0);
         }
     })
 }
@@ -1347,33 +1344,7 @@ async fn handle_llm_request(
         route.clone(),
     );
 
-    let execution = route.execute(request, Some(observer));
-    let result =
-        if let Some((log, context)) = state.routing_log.clone().zip(routing_log_context.clone()) {
-            let route = route.clone();
-            let sink: switchyard_llm_client::accounting::Observer = Arc::new(move |record| {
-                if let Some(outcome) = record.outcome {
-                    let mut context = context.clone().with_reasoning_effort(
-                        route
-                            .target(&record.target)
-                            .and_then(|target| target.reasoning_effort.as_deref()),
-                    );
-                    context.accounting_id = Some(record.id.clone());
-                    context.accounting_outcome = Some(outcome);
-                    log.append(
-                        context,
-                        &record.target,
-                        &record.provider_model,
-                        Some(CLASSIFIER_TIER),
-                        record.usage.as_ref().unwrap_or(&Usage::default()),
-                    );
-                }
-            });
-            switchyard_llm_client::accounting::observe(sink, execution).await
-        } else {
-            execution.await
-        };
-    let output = match result {
+    let output = match route.execute(request, Some(observer)).await {
         Ok(output) => output,
         Err(error) => {
             if let RunnerError::Algorithm(LibsyError::ClientCall {

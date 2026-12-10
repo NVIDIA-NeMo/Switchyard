@@ -68,8 +68,6 @@ impl RoutingLog {
         let usage = token_usage(usage);
         let record = RoutingRecord {
             outcome: None,
-            accounting_id: context.accounting_id,
-            accounting_outcome: context.accounting_outcome,
             cost,
             ts: format_rfc3339_millis(SystemTime::now()).to_string().into(),
             route_id: context.route_id.into(),
@@ -197,8 +195,6 @@ pub(crate) struct RoutingLogContext {
     turn_id: Option<String>,
     agent: AgentIdentity,
     reasoning_effort: Option<String>,
-    pub(crate) accounting_id: Option<String>,
-    pub(crate) accounting_outcome: Option<switchyard_llm_client::accounting::Outcome>,
 }
 
 impl RoutingLogContext {
@@ -225,8 +221,6 @@ impl RoutingLogContext {
             }),
             agent: AgentIdentity::from_metadata(metadata),
             reasoning_effort: None,
-            accounting_id: None,
-            accounting_outcome: None,
         }
     }
 
@@ -252,10 +246,6 @@ impl RoutingLogContext {
 struct RoutingRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     outcome: Option<LoggedOutcome>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    accounting_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    accounting_outcome: Option<switchyard_llm_client::accounting::Outcome>,
     #[serde(default)]
     cost: Option<RecordedCost>,
     ts: Cow<'a, str>,

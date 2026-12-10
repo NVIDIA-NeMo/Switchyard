@@ -324,10 +324,9 @@ including response translation failures, are returned to Relay.
 
 ### Decision accounting
 
-Each typed decision invocation emits two content-free marks, `switchyard.accounting.issued`
-and `switchyard.accounting.settled`. Match them by `data.record.id`. The terminal
-record includes the outcome, normalized usage when available, and the provider model.
-`data.cost` contains USD and its source, or null when pricing is unavailable.
+The `switchyard.routing.decision_call` mark includes the provider model in
+`data.selected_model`. Its `data.cost` contains USD and its source, or null when
+usage or pricing is unavailable.
 The plugin uses Switchyard's bundled catalog. Set `pricing_file` to the catalog
 used by your Switchyard server to apply the same custom rates. A provider-reported
 zero is a known charge. Payload capture can stay disabled.

@@ -100,12 +100,8 @@ fn register_buffered(
                     return next.call(request).await;
                 }
                 let decoded = runtime.decode_request(inbound, request, false)?;
-                let observer = runtime.accounting_observer(&decoded, emit_event.clone());
                 let execution = span_capture
-                    .capture(switchyard_llm_client::accounting::observe(
-                        observer,
-                        runtime.execute_buffered(inbound, decoded),
-                    ))
+                    .capture(runtime.execute_buffered(inbound, decoded))
                     .await;
                 emit_events(&emit_event, execution.events);
                 execution.result
@@ -136,12 +132,8 @@ fn register_stream(
                     return next.call(request).await;
                 }
                 let decoded = runtime.decode_request(inbound, request, true)?;
-                let observer = runtime.accounting_observer(&decoded, emit_event.clone());
                 let execution = span_capture
-                    .capture(switchyard_llm_client::accounting::observe(
-                        observer,
-                        runtime.execute_stream(inbound, decoded, Arc::clone(&emit_event)),
-                    ))
+                    .capture(runtime.execute_stream(inbound, decoded, Arc::clone(&emit_event)))
                     .await;
                 emit_events(&emit_event, execution.events);
                 execution.result
