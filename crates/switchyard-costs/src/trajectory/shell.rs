@@ -1333,6 +1333,42 @@ fn path_argument(arg: &str) -> bool {
     regex!(r"\.(py|go|c|h|cc|cpp|hpp|rs|js|jsx|ts|tsx|java|kt|rb|sh|y|ank|json|toml|md|rst|ppm|png|log|yaml|yml|txt|mod|sum|sql|html|css|xml|proto|cfg|ini|patch|diff)(?::|$)|(^|/)(Makefile|Dockerfile)$").is_match(arg) || arg.starts_with('/') || arg.starts_with("./") || arg.starts_with("../")
 }
 
+fn copy_paths(args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut sources = Vec::new();
+    let mut destination = None;
+    let mut args = args.iter().cloned();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" => {
+                sources.extend(args);
+                break;
+            }
+            "-t" | "--target-directory" => {
+                destination = args.next();
+                if destination.is_none() {
+                    return (sources, None);
+                }
+            }
+            "-S" | "--suffix" | "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group"
+            | "--strip-program" => {
+                args.next();
+            }
+            _ => {
+                if let Some(path) = arg
+                    .strip_prefix("--target-directory=")
+                    .or_else(|| arg.strip_prefix("-t"))
+                {
+                    destination = Some(path.to_owned());
+                } else if !arg.starts_with('-') {
+                    sources.push(arg);
+                }
+            }
+        }
+    }
+    let destination = destination.or_else(|| sources.pop());
+    (sources, destination)
+}
+
 fn refine(
     record: &mut Instruction,
     cwd: &str,
@@ -1460,8 +1496,7 @@ fn refine(
             && path_argument(&candidate)
         {
             paths.push(arg.clone());
-            if matches!(category, Some(Exploration))
-                && (member(base, READERS) || base == "git" && sub == "diff")
+            if (member(base, READERS) || base == "git" && sub == "diff")
                 && !member(base, "cd echo printf test [ [[")
             {
                 reads.push(arg.clone());
@@ -1477,21 +1512,12 @@ fn refine(
         }
     }
     if category == Some(ArtifactEditing) && member(base, "cp mv ln install") {
-        let operands: Vec<_> = args
-            .iter()
-            .filter(|a| !a.starts_with('-'))
-            .cloned()
-            .collect();
-        writes.extend(operands.last().cloned());
-        reads.extend(
-            operands
-                .iter()
-                .take(operands.len().saturating_sub(1))
-                .cloned(),
-        );
-        if base == "mv" && operands.len() > 1 {
-            writes.extend_from_slice(&operands[..operands.len() - 1]);
+        let (sources, destination) = copy_paths(args);
+        writes.extend(destination);
+        if base == "mv" {
+            writes.extend_from_slice(&sources);
         }
+        reads.extend(sources);
     }
     let resolved = |items: &[String]| {
         items

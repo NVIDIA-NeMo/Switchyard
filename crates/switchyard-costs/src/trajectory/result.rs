@@ -94,7 +94,8 @@ fn standalone_instruction<'a>(
     let [instruction] = operation.instructions.as_slice() else {
         return None;
     };
-    (instruction.separator.is_empty() && shell_command(tool)?.trim() == instruction.text)
+    (matches!(instruction.separator.as_str(), "" | "\n")
+        && shell_command(tool)?.trim() == instruction.text)
         .then_some(instruction)
 }
 

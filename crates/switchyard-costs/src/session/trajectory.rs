@@ -111,26 +111,30 @@ impl AgentHistory {
             diff_started,
         );
         event.origin_call_index = Some(tool.call_index);
-        event.session_id = event.session_id.or(poll_session);
         let diff_started = diff_started
             || event
                 .artifact
                 .as_ref()
                 .is_some_and(|artifact| artifact.git_diff.is_some());
         let active = match event.execution.as_ref().map(|execution| execution.status) {
-            Some(ToolStatus::Running) => Some(process.map_or(tool, |process| process.origin)),
-            Some(ToolStatus::Unknown) => process.map(|process| process.origin),
+            Some(ToolStatus::Running) if tool.tool.name == "exec_command" => Some(tool),
+            Some(ToolStatus::Running | ToolStatus::Unknown) => {
+                process.map(|process| process.origin)
+            }
             _ => None,
         };
-        if let Some((session_id, origin)) = event.session_id.as_ref().zip(active) {
-            self.running_processes.insert(
-                session_id.clone(),
-                RunningProcess {
+        // Only exec_command can start a binding. Polls keep the requested ID,
+        // and a duplicate reported ID cannot replace a live process.
+        let tracked_session = poll_session.as_ref().or(event.session_id.as_ref());
+        if let Some((session_id, origin)) = tracked_session.zip(active) {
+            self.running_processes
+                .entry(session_id.clone())
+                .or_insert(RunningProcess {
                     origin,
                     diff_started,
-                },
-            );
+                });
         }
+        event.session_id = event.session_id.or(poll_session);
         event.source = Some(source);
         events.push(event);
     }

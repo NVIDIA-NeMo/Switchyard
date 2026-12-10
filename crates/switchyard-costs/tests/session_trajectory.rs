@@ -10,6 +10,7 @@ use switchyard_costs::{
     },
     trajectory::{
         ArtifactContent, Category, ChangeKind, Event, EventKind, FileAccessKind, ToolStatus,
+        shell_operations,
     },
 };
 use switchyard_protocol::{
@@ -1047,7 +1048,88 @@ fn shell_failures_keep_inferred_writes_separate_from_execution() {
 }
 
 #[test]
-fn poll_preserves_diff_fragments_without_mutating_earlier_events() {
+fn shell_accesses_distinguish_sources_from_destinations() {
+    for (command, source, destination) in [
+        ("cat src/lib.rs > copy.rs", "src/lib.rs", "copy.rs"),
+        (
+            "cp -t /repo/out /repo/input.rs",
+            "/repo/input.rs",
+            "/repo/out",
+        ),
+        (
+            "cp --target-directory=/repo/out /repo/input.rs",
+            "/repo/input.rs",
+            "/repo/out",
+        ),
+        (
+            "cp /repo/input.rs --target-directory /repo/out",
+            "/repo/input.rs",
+            "/repo/out",
+        ),
+        ("cp -t/repo/out -- -t.py", "-t.py", "/repo/out"),
+    ] {
+        let operations = shell_operations(command);
+        let accesses = operations[0]
+            .file_accesses
+            .iter()
+            .map(|access| (access.path.as_str(), access.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            accesses,
+            [
+                (source, FileAccessKind::Read),
+                (destination, FileAccessKind::Write)
+            ],
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn trailing_newline_keeps_standalone_diff_evidence() {
+    for (command, standalone) in [("git diff\n", true), ("git diff\ntrue", false)] {
+        let mut state = SessionState::new("session", Vec::new());
+        state
+            .append_call(issuing_tool(
+                LlmRequest::default(),
+                tool("diff", "exec_command", json!({"cmd": command})),
+            ))
+            .unwrap();
+        let request = LlmRequest {
+            messages: vec![result(
+                "diff",
+                "Process exited with code 0\nOutput:\ndiff --git a/file.rs b/file.rs",
+                None,
+            )],
+            ..Default::default()
+        };
+        let appended = state
+            .append_call(call(request, None, Some("turn")))
+            .unwrap();
+        let result = event(appended, EventKind::Result);
+        assert_eq!(
+            result
+                .execution
+                .as_ref()
+                .unwrap()
+                .confirmed_operation_indices,
+            if standalone { vec![0] } else { vec![] },
+            "{command:?}"
+        );
+        assert_eq!(
+            result
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.git_diff.as_ref())
+                .map(|diff| diff.command.as_str()),
+            standalone.then_some("git diff"),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn poll_preserves_diff_fragments_and_the_original_process_binding() {
     let mut state = SessionState::new("session", Vec::new());
     let origin = tool(
         "origin",
@@ -1072,20 +1154,45 @@ fn poll_preserves_diff_fragments_without_mutating_earlier_events() {
         "write_stdin",
         json!({"session_id": 42, "chars": ""}),
     );
-    state.append_call(issuing_tool(request, poll)).unwrap();
+    let tools = vec![
+        tool("read", "Read", json!({"file_path": "notes.txt"})),
+        tool("other", "exec_command", json!({"cmd": "cargo test"})),
+        poll,
+    ];
+    state
+        .append_call(call(
+            request,
+            Some(response(tools, StopReason::ToolUse)),
+            Some("turn"),
+        ))
+        .unwrap();
     let hunk = "@@ -1 +1 @@\n-old\n+new";
     let request = LlmRequest {
-        messages: vec![result(
-            "poll",
-            &format!("Process exited with code 0\nFinal output:\n{hunk}"),
-            Some(false),
-        )],
+        messages: vec![
+            result(
+                "read",
+                "Process running with session ID 42\nOutput:\n",
+                None,
+            ),
+            result(
+                "other",
+                "Process running with session ID 42\nOutput:\n",
+                None,
+            ),
+            result(
+                "poll",
+                &format!("Process exited with code 0\nFinal output:\n{hunk}"),
+                Some(false),
+            ),
+        ],
         ..Default::default()
     };
     let appended = state
         .append_call(call(request, None, Some("turn")))
         .unwrap();
-    let current = event(appended, EventKind::Result);
+    let current = events(appended, EventKind::Result)
+        .find(|event| raw_result(appended, event).tool_call_id == "poll")
+        .unwrap();
     assert_eq!(current.origin_call_index, Some(1));
     assert_eq!(current.session_id.as_deref(), Some("42"));
     let execution = current.execution.as_ref().unwrap();
