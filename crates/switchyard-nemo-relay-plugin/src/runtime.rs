@@ -26,6 +26,10 @@ use crate::span_capture::CapturedSpan;
 use crate::translation;
 
 #[cfg(test)]
+#[path = "decision_accounting_tests.rs"]
+mod decision_accounting_tests;
+
+#[cfg(test)]
 #[path = "redaction_tests.rs"]
 mod redaction_tests;
 
@@ -86,16 +90,23 @@ struct RoutedResponse {
 
 pub(crate) struct SwitchyardRuntime {
     runner: Runner,
+    pricing: Arc<switchyard_costs::Pricing>,
     translation: TranslationEngine,
     redactor: Arc<ProviderKeyRedactor>,
 }
 
 impl SwitchyardRuntime {
     pub(crate) fn new(config: SwitchyardConfig) -> Result<Self, String> {
-        let runner = config.load_runner()?;
+        let mut runner = config.load_runner()?;
+        let pricing = Arc::new(match config.pricing_file.as_deref() {
+            Some(path) => switchyard_costs::Pricing::load(path)?,
+            None => switchyard_costs::Pricing::bundled()?,
+        });
+        runner.set_pricing(pricing.clone());
         let redactor = Arc::new(ProviderKeyRedactor::new(runner.provider_api_keys()));
         Ok(Self {
             runner,
+            pricing,
             translation: TranslationEngine::default(),
             redactor,
         })
@@ -103,6 +114,33 @@ impl SwitchyardRuntime {
 
     pub(crate) fn redactor(&self) -> &ProviderKeyRedactor {
         &self.redactor
+    }
+
+    pub(crate) fn accounting_observer(
+        &self,
+        request: &Request,
+        emit: RoutingEventEmitter,
+    ) -> switchyard_llm_client::accounting::Observer {
+        let metadata = identity_metadata(request.metadata.as_ref());
+        let pricing = self.pricing.clone();
+        let emit = self.sanitized_emitter(emit);
+        Arc::new(move |record| {
+            let cost = record
+                .usage
+                .as_ref()
+                .and_then(|usage| pricing.cost(record.provider_model.as_str(), usage));
+            emit(RoutingEvent::Mark(RoutingMark {
+                name: if record.outcome.is_some() {
+                    "switchyard.accounting.settled"
+                } else {
+                    "switchyard.accounting.issued"
+                }
+                .into(),
+                data: json!({"record": record, "cost": cost}),
+                metadata: metadata.clone(),
+                severity: Some(LogSeverity::Info),
+            }));
+        })
     }
 
     pub(crate) fn manages_model(&self, model: &str) -> bool {
@@ -947,6 +985,7 @@ mod tests {
         SwitchyardRuntime {
             runner: Runner::new(vec![(ModelId::from(model), route)]),
             translation: TranslationEngine::default(),
+            pricing: Arc::new(switchyard_costs::Pricing::bundled().unwrap()),
             redactor: Arc::default(),
         }
     }
@@ -978,6 +1017,7 @@ mod tests {
         SwitchyardRuntime::new(crate::config::SwitchyardConfig {
             capture_routing_payloads: false,
             max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
+            pricing_file: None,
             priority: 0,
             switchyard_config_path: None,
             switchyard_config: Some(deployment.as_object().unwrap().clone()),
@@ -1144,6 +1184,7 @@ seed = 17
         let runtime = SwitchyardRuntime {
             runner,
             translation: TranslationEngine::default(),
+            pricing: Arc::new(switchyard_costs::Pricing::bundled().unwrap()),
             redactor: Arc::default(),
         };
         let request = runtime.decode_request(WireFormat::OpenAiChat, RelayRequest {
@@ -1246,6 +1287,7 @@ seed = 17
         let runtime = SwitchyardRuntime::new(crate::config::SwitchyardConfig {
             capture_routing_payloads: false,
             max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
+            pricing_file: None,
             priority: 0,
             switchyard_config_path: None,
             switchyard_config: Some(

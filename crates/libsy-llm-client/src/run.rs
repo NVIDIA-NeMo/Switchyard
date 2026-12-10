@@ -352,7 +352,20 @@ async fn serve_decision(
     let request = call.request.clone();
     call.respond(async {
         let started = Instant::now();
+        let mut guard = crate::accounting::Guard::start(
+            crate::accounting::Unit::Decision,
+            &model,
+            clients.provider_model(&model),
+        );
         let result = async { client?.call(request).await }.await;
+        if let Some(guard) = &mut guard {
+            guard.record.outcome = Some(if result.is_ok() {
+                crate::accounting::Outcome::Success
+            } else {
+                crate::accounting::Outcome::Error
+            });
+            guard.record.usage = result.as_ref().ok().map(|response| response.usage.clone());
+        }
         tracing::Span::current().record("outcome", if result.is_ok() { "ok" } else { "error" });
         if let Some(observations) = observations {
             observations
