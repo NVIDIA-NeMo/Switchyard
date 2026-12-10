@@ -1200,13 +1200,14 @@ impl DeploymentConfig {
                         "target {target_name} reasoning_effort must not be empty"
                     )));
                 }
-                // Anthropic rejects any other value with a 400 on every request.
-                if matches!(client_config.format, ClientFormat::AnthropicMessages)
-                    && !ANTHROPIC_EFFORTS.contains(&effort.as_str())
+                // Anthropic and Converse reject any other value with a 400 on every request.
+                if let Some(allowed) = client_config.format.reasoning_efforts()
+                    && !allowed.contains(&effort.as_str())
                 {
                     return Err(RunnerError::configuration(format!(
-                        "target {target_name} reasoning_effort {effort:?} is not an anthropic_messages effort; use one of {}",
-                        ANTHROPIC_EFFORTS.join(", ")
+                        "target {target_name} reasoning_effort {effort:?} is not an {} effort; use one of {}",
+                        client_config.format.wire_format(),
+                        allowed.join(", ")
                     )));
                 }
             }
@@ -1216,12 +1217,13 @@ impl DeploymentConfig {
                         "target {target_name} reasoning_effort_map keys and values must not be empty"
                     )));
                 }
-                if matches!(client_config.format, ClientFormat::AnthropicMessages)
-                    && !ANTHROPIC_EFFORTS.contains(&mapped.as_str())
+                if let Some(allowed) = client_config.format.reasoning_efforts()
+                    && !allowed.contains(&mapped.as_str())
                 {
                     return Err(RunnerError::configuration(format!(
-                        "target {target_name} reasoning_effort_map value {mapped:?} is not an anthropic_messages effort. Use one of {}",
-                        ANTHROPIC_EFFORTS.join(", ")
+                        "target {target_name} reasoning_effort_map value {mapped:?} is not an {} effort. Use one of {}",
+                        client_config.format.wire_format(),
+                        allowed.join(", ")
                     )));
                 }
             }
@@ -1546,9 +1548,6 @@ impl DeploymentConfig {
     }
 }
 
-/// Values Anthropic accepts for `output_config.effort`.
-const ANTHROPIC_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
 fn count_tokens_priority(target_name: &str, model_id: &ModelId) -> usize {
     let target_name = target_name.to_ascii_lowercase();
     let model_id = model_id.to_ascii_lowercase();
@@ -1679,6 +1678,15 @@ enum ClientFormat {
 }
 
 impl ClientFormat {
+    const fn reasoning_efforts(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::AnthropicMessages | Self::AmazonConverse => {
+                Some(&["low", "medium", "high", "xhigh", "max"])
+            }
+            Self::OpenAiChat | Self::OpenAiResponses => None,
+        }
+    }
+
     const fn wire_format(self) -> WireFormat {
         match self {
             Self::OpenAiChat => WireFormat::OpenAiChat,
@@ -3210,16 +3218,14 @@ classify_trigger"#,
         let blank = VALID_CONFIG.replace(strong, &format!("{strong}\nreasoning_effort = \" \""));
         assert!(error_message(&blank).contains("reasoning_effort must not be empty"));
 
-        let anthropic = VALID_CONFIG.replace(weak, &format!("{weak}\nreasoning_effort = \"high\""));
-        runner_from_toml(&anthropic)?;
-
-        let minimal =
-            VALID_CONFIG.replace(weak, &format!("{weak}\nreasoning_effort = \"minimal\""));
-        assert!(
-            error_message(&minimal).contains("is not an anthropic_messages effort"),
-            "{}",
-            error_message(&minimal)
-        );
+        for format in ["anthropic_messages", "amazon_converse"] {
+            let config = VALID_CONFIG.replace("anthropic_messages", format);
+            runner_from_toml(
+                &config.replace(weak, &format!("{weak}\nreasoning_effort = \"high\"")),
+            )?;
+            let minimal = config.replace(weak, &format!("{weak}\nreasoning_effort = \"minimal\""));
+            assert!(error_message(&minimal).contains(&format!("is not an {format} effort")));
+        }
         Ok(())
     }
 
@@ -3256,7 +3262,19 @@ classify_trigger"#,
     fn target_reasoning_effort_map_checks_the_mapped_value() -> RunnerResult<()> {
         let weak = "[targets.weak]\nid = \"weak/model\"\nllm_client = \"anthropic\"";
         let config = |setting| VALID_CONFIG.replace(weak, &format!("{weak}\n{setting}"));
-        runner_from_toml(&config(r#"reasoning_effort_map = { minimal = "low" }"#))?;
+        for format in ["anthropic_messages", "amazon_converse"] {
+            let valid = config(r#"reasoning_effort_map = { minimal = "low" }"#)
+                .replace("anthropic_messages", format);
+            runner_from_toml(&valid)?;
+            let invalid = valid.replace(r#"minimal = "low""#, r#"low = "minimal""#);
+            let message = error_message(&invalid);
+            assert!(
+                message.contains(&format!(
+                    "reasoning_effort_map value \"minimal\" is not an {format} effort"
+                )),
+                "{message}"
+            );
+        }
 
         for (setting, expected) in [
             (
@@ -3266,10 +3284,6 @@ classify_trigger"#,
             (
                 r#"reasoning_effort_map = { minimal = "" }"#,
                 "reasoning_effort_map keys and values must not be empty",
-            ),
-            (
-                r#"reasoning_effort_map = { low = "minimal" }"#,
-                "reasoning_effort_map value \"minimal\" is not an anthropic_messages effort",
             ),
         ] {
             let message = error_message(&config(setting));

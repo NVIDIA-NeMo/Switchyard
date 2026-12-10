@@ -39,7 +39,7 @@ resize images, and decode video frames. The client formats the result for each p
   `anthropic-version`).
 - **Model rewrite.** OpenAI and Anthropic backends put the selected provider model ID
   in the JSON `model` field. If no provider model is configured, the client uses the
-  target name. Converse puts that same ID in the request URL.
+  target name. Converse URL-encodes that same ID as a single URL path segment.
 - **Streaming.** OpenAI and Anthropic backends read the JSON `stream` field after
   applying `extra_body`. Streaming calls return `LlmResponse::Stream` and buffered
   calls return `LlmResponse::Agg`. OpenAI Chat defaults `stream_options.include_usage`

@@ -346,8 +346,8 @@ Requests name a route by its `id`, so `POST /v1/chat/completions` with `"model":
 routes through the `[routes.general]` entry above. The server translates between request formats
 supported by the selected route and its forwarding clients.
 
-Converse takes the route ID from the URL. For example, use
-`/model/switchyard%2Fgeneral/converse` for the route `switchyard/general`.
+Converse takes the route ID from the URL. Both `/model/switchyard/general/converse`
+and `/model/switchyard%2Fgeneral/converse` select the route `switchyard/general`.
 The server accepts bearer tokens and returns HTTP 400 for ARN model IDs.
 
 Set the top-level `fallback_client` to an entry under `[llm_clients]` to proxy any otherwise

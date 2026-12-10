@@ -902,7 +902,12 @@ impl UpstreamEndpoint {
                 } else {
                     "converse"
                 };
-                url.set_path(&format!("{}/{model}/{operation}", url.path()));
+                url.path_segments_mut()
+                    .map_err(|()| LlmClientError::Configuration {
+                        message: "Converse base URL must support path segments".to_string(),
+                    })?
+                    .push(model)
+                    .push(operation);
                 Ok(url.into())
             }
             Self::Completion => Ok(backend.url()),
@@ -1651,7 +1656,7 @@ mod tests {
         let server = MockServer::start().await;
         let model = "example/model-v1:0";
         let messages = json!([{"role":"user","content":[{"text":"Hello"}]}]);
-        let body = json!({"messages":messages});
+        let body = json!({"messages":messages,"outputConfig":{"effort":"low"}});
         let response = json!({
             "output":{"message":{"role":"assistant","content":[{"text":"Hi"}]}},
             "stopReason":"end_turn",
@@ -1692,7 +1697,7 @@ mod tests {
                 "Bearer secret",
                 ResponseTemplate::new(200).set_body_json(&response),
                 wire_request(
-                    json!({"messages":messages,"model":"stale","stream":true}),
+                    json!({"messages":messages,"model":"stale","stream":true,"outputConfig":{"effort":"low"}}),
                     None,
                     WireFormat::AmazonConverse,
                 )?,
@@ -1706,14 +1711,16 @@ mod tests {
                     .set_body_bytes(frames)
                     .insert_header("content-type", "application/vnd.amazon.eventstream"),
                 wire_request(
-                    json!({"model":"route","input":"Hello","stream":true}),
+                    json!({"model":"route","input":"Hello","stream":true,"reasoning":{"effort":"minimal"}}),
                     Some(caller_headers),
                     WireFormat::OpenAiResponses,
                 )?,
             ),
         ] {
             Mock::given(method("POST"))
-                .and(path(format!("/bedrock/model/{model}/{operation}")))
+                .and(path(format!(
+                    "/bedrock/model/example%2Fmodel-v1:0/{operation}"
+                )))
                 .and(header("authorization", authorization))
                 .and(|request: &wiremock::Request| {
                     !request.headers.contains_key("chatgpt-account-id")
@@ -1730,7 +1737,8 @@ mod tests {
                 Backend::AmazonConverse(backend_config),
                 None,
             )
-            .with_provider_model(model)])?;
+            .with_provider_model(model)
+            .with_reasoning_effort_map(BTreeMap::from([("minimal".into(), "low".into())]))])?;
             let result = client
                 .call_rewrite_model(request, Some(&ModelId::from("route")))
                 .await?;

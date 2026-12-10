@@ -381,16 +381,8 @@ impl FormatCodec for AmazonConverseCodec {
             }
         }
         if let Some(effort) = &request.reasoning.effort {
-            if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-                body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
-                    effort.clone().into();
-            } else {
-                push_lossy(
-                    &mut diagnostics,
-                    policy,
-                    format!("Unsupported Converse reasoning effort: {effort}"),
-                )?;
-            }
+            body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
+                effort.clone().into();
         }
         if policy.preservation == crate::PreservationPolicy::Embed {
             return Err(TranslationError::LossyConversion(
@@ -1031,6 +1023,12 @@ fn encode_blocks(
             ContentBlock::Unknown { provider, raw } => {
                 if provider.as_str() == FORMAT.as_str() {
                     raw.clone()
+                } else if role == Role::Assistant
+                    && provider.as_str() == WireFormat::AnthropicMessages.as_str()
+                    && raw["type"] == "redacted_thinking"
+                    && let Some(data) = raw["data"].as_str()
+                {
+                    json!({"reasoningContent":{"redactedContent":data}})
                 } else {
                     reject_responses_native_input_item(provider, raw, FORMAT)?;
                     if role == Role::System {

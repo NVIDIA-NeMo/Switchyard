@@ -14,7 +14,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use switchyard_protocol::{Metadata, WireFormat};
 
-use crate::error::{LlmClientError, Result, is_overflow_body};
+use crate::error::{LlmClientError, Result, contains_any, is_overflow_body};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -48,6 +48,8 @@ const ANTHROPIC_OVERFLOW_PHRASES: &[&str] = &[
     "context window",
     "context length",
 ];
+
+const BEDROCK_OVERFLOW_PHRASES: &[&str] = &["input is too long for requested model"];
 
 /// Shared HTTP configuration for one upstream backend.
 #[derive(Clone)]
@@ -239,7 +241,7 @@ impl Backend {
 
     /// Applies this backend's configured auth and version headers to a request builder.
     ///
-    /// OpenAI and Converse use `Authorization: Bearer <key>`. Anthropic uses
+    /// OpenAI and Converse use `Authorization: Bearer <key>`; Anthropic uses
     /// `x-api-key: <key>` plus the required `anthropic-version` header. A backend
     /// with `forward_auth` uses the caller's provider credential instead.
     pub fn apply_auth(&self, mut builder: RequestBuilder) -> RequestBuilder {
@@ -392,7 +394,16 @@ impl Backend {
                 OPENAI_OVERFLOW_PHRASES,
             ),
             Backend::Anthropic(_) => is_overflow_body(body, |_| false, ANTHROPIC_OVERFLOW_PHRASES),
-            Backend::AmazonConverse(_) => false,
+            Backend::AmazonConverse(_) => is_overflow_body(
+                body,
+                |value| {
+                    value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| contains_any(message, BEDROCK_OVERFLOW_PHRASES))
+                },
+                BEDROCK_OVERFLOW_PHRASES,
+            ),
         }
     }
 }
@@ -689,5 +700,19 @@ mod tests {
             )
         );
         assert!(!backend.is_context_overflow(r#"{"error":{"message":"overloaded"}}"#));
+    }
+
+    #[test]
+    fn converse_detects_context_overflow_in_native_and_wrapped_errors() {
+        let backend = Backend::AmazonConverse(config("x"));
+        assert!(
+            backend.is_context_overflow(r#"{"message":"Input is too long for requested model."}"#)
+        );
+        assert!(backend.is_context_overflow(
+            r#"{"error":{"message":"Bedrock: Input is too long for requested model."}}"#
+        ));
+        assert!(!backend.is_context_overflow(
+            r#"{"message":"Guardrail was enabled but input is in incorrect format."}"#
+        ));
     }
 }

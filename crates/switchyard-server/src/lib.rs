@@ -35,7 +35,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, any, get, post};
 use axum::{Extension, Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use libsy::{LibsyError, RoutingOutcome};
@@ -686,21 +686,6 @@ fn stats_observer(
 /// so it executes before the handlers' `Json` extractor buffers the body —
 /// request-latency measurements therefore include body read and decode.
 async fn stamp_request_start(mut request: HttpRequest, next: Next) -> Response {
-    // A literal slash in a Bedrock ARN prevents Axum from matching {model_id}.
-    // Reject that shape before the standalone server can proxy it to the fallback client.
-    if request.method() == http::Method::POST
-        && let Some(path) = request.uri().path().strip_prefix("/model/")
-        && matches!(
-            path.rsplit('/').next(),
-            Some("converse" | "converse-stream")
-        )
-        && request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .is_none()
-    {
-        return converse::invalid_model();
-    }
     request
         .extensions_mut()
         .insert(RequestStart(Instant::now()));
@@ -713,12 +698,12 @@ async fn stamp_request_start(mut request: HttpRequest, next: Next) -> Response {
 /// The router excludes operational, discovery, auxiliary, and fallback proxy routes so an
 /// embedding application can mount those capabilities under its own policies.
 pub fn build_llm_router(state: ServerState) -> Router {
-    finish_router(primary_llm_routes(), state)
+    finish_router(primary_llm_routes(&state, any(not_found)), state)
 }
 
 /// Builds the full Axum router used by the standalone Switchyard server.
 pub fn build_switchyard_router(state: ServerState) -> Router {
-    let mut router = primary_llm_routes()
+    let mut router = primary_llm_routes(&state, any(proxy_unmatched))
         .route("/v1/decision", post(decision))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route(
@@ -738,13 +723,21 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
 }
 
 // Keeps the embedded and standalone servers on the same primary route definitions.
-fn primary_llm_routes() -> Router<ServerState> {
+fn primary_llm_routes(
+    state: &ServerState,
+    model_fallback: MethodRouter<ServerState>,
+) -> Router<ServerState> {
     Router::new()
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/responses", post(openai_responses))
-        .route("/model/{model_id}/converse", post(converse::handler))
-        .route("/model/{model_id}/converse-stream", post(converse::handler))
+        .route(
+            "/model/{*path}",
+            model_fallback.layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                converse::dispatch,
+            )),
+        )
 }
 
 // Applies the serving limits and request timing shared by both public router constructors.
@@ -1330,7 +1323,7 @@ fn resolve_route(
         ));
     }
     if let Some(capability) =
-        capabilities::unsupported_capability(route.capabilities(), &llm_request, &body)
+        capabilities::unsupported_capability(route.capabilities(), wire_format, &llm_request, &body)
     {
         let declaration = match capability {
             "reasoning" => "reasoning_levels = []".to_string(),

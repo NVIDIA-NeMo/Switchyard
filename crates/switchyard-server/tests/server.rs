@@ -70,7 +70,7 @@ impl MockUpstream {
                 post(upstream_responses_auxiliary),
             )
             .route("/v1/responses/compact", post(upstream_responses_auxiliary))
-            .route("/future/provider/endpoint", post(upstream_fallback))
+            .route("/model/team/route/invoke", post(upstream_fallback))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::clone(&calls));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -957,7 +957,7 @@ async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
         "/v1/routing/session-stats",
         "/metrics",
         "/health",
-        "/future/provider/endpoint",
+        "/model/team/route/invoke",
     ] {
         assert_eq!(
             send(&app, "POST", path, None).await?.status,
@@ -1009,9 +1009,12 @@ target = "provider"
     });
     let mut expected_body = body.clone();
     expected_body["outputConfig"]["effort"] = json!("max");
-    for operation in ["converse", "converse-stream"] {
+    for (route, operation) in [
+        ("team/route", "converse"),
+        ("team%2Froute", "converse-stream"),
+    ] {
         let response = client
-            .post(format!("{url}/team%2Froute/{operation}"))
+            .post(format!("{url}/{route}/{operation}"))
             .bearer_auth("caller")
             .json(&body)
             .send()
@@ -1058,7 +1061,7 @@ target = "provider"
     for model in [
         "arn:aws:bedrock:region:account:prompt/prompt:1",
         "arn%3Aaws%3Abedrock%3Aregion%3Aaccount%3Aprompt%2Fprompt%3A1",
-        "team/route",
+        "",
     ] {
         let response = client
             .post(format!("{url}/{model}/converse"))
@@ -4425,7 +4428,7 @@ target = "weak"
     let response = send_with_headers(
         &app,
         "POST",
-        "/future/provider/endpoint?mode=raw",
+        "/model/team/route/invoke?mode=raw",
         Some(json!({
             "model": "provider/model",
             "provider_field": {"nested": true}
@@ -4469,7 +4472,7 @@ target = "weak"
 
     let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/weak"])])?;
     let app = build_switchyard_router(state);
-    let response = send(&app, "POST", "/future/provider/endpoint", None).await?;
+    let response = send(&app, "POST", "/model/team/route/invoke", None).await?;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
     Ok(())
 }

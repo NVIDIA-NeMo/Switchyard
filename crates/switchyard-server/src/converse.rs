@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header::CONTENT_TYPE};
+use axum::extract::{Path, Request, State};
+use axum::handler::Handler;
+use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use futures_util::StreamExt;
@@ -19,17 +21,42 @@ use switchyard_translation::{LlmStreamError, RawEventStream, WireFormat};
 use crate::redaction::Redactor;
 use crate::{ActiveDeployment, InferenceEndpoint, RequestStart, ServerState};
 
-pub(crate) async fn handler(
+// Axum wildcards must end a route. Select the Converse operation before reading the
+// body so other model operations can still reach the standalone fallback proxy.
+pub(crate) async fn dispatch(
+    State(state): State<ServerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !matches!(
+        request.uri().path().rsplit('/').next(),
+        Some("converse" | "converse-stream")
+    ) {
+        return next.run(request).await;
+    }
+    if request.method() != http::Method::POST {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(http::header::ALLOW, "POST")],
+        )
+            .into_response();
+    }
+    handler.call(request, state).await
+}
+
+async fn handler(
     State(state): State<ServerState>,
     Extension(deployment): Extension<ActiveDeployment>,
     Extension(started): Extension<RequestStart>,
-    uri: Uri,
-    // Boto3 URL-encodes the model ID. Axum's Path decodes it after matching the segment.
-    model: Result<Path<String>, PathRejection>,
+    // Boto3 URL-encodes the model ID. Axum decodes the wildcard capture once.
+    path: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let Ok(Path(model)) = model else {
+    let Ok(Path(path)) = path else {
+        return invalid_model();
+    };
+    let Some((model, operation)) = path.rsplit_once('/') else {
         return invalid_model();
     };
     if model.starts_with("arn:") || model.trim().is_empty() {
@@ -42,17 +69,17 @@ pub(crate) async fn handler(
         headers,
         body,
         InferenceEndpoint::Converse {
-            model,
-            streaming: uri.path().ends_with("/converse-stream"),
+            model: model.to_owned(),
+            streaming: operation == "converse-stream",
         },
     )
     .await
 }
 
-pub(crate) fn invalid_model() -> Response {
+fn invalid_model() -> Response {
     crate::render_error_response(
         crate::invalid_request_error(
-            "Converse requires a route ID in one URL segment. ARN model IDs are unsupported.",
+            "Converse requires a nonempty route ID. ARN model IDs are unsupported.",
         ),
         WireFormat::AmazonConverse,
     )
