@@ -22,7 +22,7 @@ Adopt Switchyard by embedding its Rust core, **libsy**, in your gateway or agent
   <a href="https://nvidia-nemo.github.io/Switchyard/">Documentation</a> &emsp;·&emsp;
   <a href="docs/benchmarks.md">Benchmarks</a> &emsp;·&emsp;
   <a href="#whats-new">What’s new</a> &emsp;·&emsp;
-  <a href="https://github.com/NVIDIA-NeMo/Switchyard/issues/1026">Roadmap</a> &emsp;·&emsp;
+  <a href="https://github.com/NVIDIA-NeMo/Switchyard/issues/1457">Roadmap</a> &emsp;·&emsp;
   <a href="https://github.com/NVIDIA-NeMo/Switchyard/releases">Releases</a> &emsp;·&emsp;
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
