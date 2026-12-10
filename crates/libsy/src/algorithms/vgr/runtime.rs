@@ -426,7 +426,7 @@ impl VgrClassifier {
         let judge = self.config.judge();
         let probability = match self.call(context, call, judge).await {
             None => return false,
-            Some(Ok(agg)) => readout::p_yes(&agg),
+            Some(Ok(agg)) => readout::p_yes(&agg, self.config.verifier_reasoning_tokens > 0),
             // Verification fails open, unless the efficient endpoint itself is down.
             Some(Err(error)) => {
                 if *judge == self.config.targets.efficient && endpoint_failure(&error) {
@@ -540,7 +540,9 @@ impl VgrClassifier {
                     .call(context, call, efficient)
                     .await
                     .and_then(Result::ok);
-                signals.deliberation = verdict.and_then(|agg| readout::p_yes(&agg));
+                signals.deliberation = verdict.and_then(|agg| {
+                    readout::p_yes(&agg, self.config.verifier_reasoning_tokens > 0)
+                });
             }
             if settled(&signals) {
                 return signals;
@@ -589,7 +591,7 @@ impl VgrClassifier {
         );
         readout::request_logprobs(&mut call);
         let agg = self.call(context, call, self.config.judge()).await?.ok()?;
-        readout::p_yes(&agg)
+        readout::p_yes(&agg, self.config.verifier_reasoning_tokens > 0)
     }
 
     async fn ask(
@@ -619,6 +621,14 @@ impl VgrClassifier {
         mut call: Request,
         target: &ModelId,
     ) -> Option<Result<AggLlmResponse>> {
+        // Reasoning comes before the answer, so it gets its own room; the answer keeps its budget.
+        let reasoning = self.config.verifier_reasoning_tokens;
+        if reasoning > 0
+            && (target == self.config.judge() || *target == self.config.targets.efficient)
+            && let Some(tokens) = call.llm_request.output.max_output_tokens.as_mut()
+        {
+            *tokens += reasoning;
+        }
         if self.config.efficient_supports_attachments
             && let Some(message) = call.llm_request.messages.last_mut()
         {
