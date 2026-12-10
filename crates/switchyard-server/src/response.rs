@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::response::{IntoResponse, Response as HttpResponse};
@@ -18,13 +19,16 @@ type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Encodes a libsy response into the endpoint's wire format, reporting
 /// `served_model` as the response model so the body names the model that
-/// answered rather than the route the caller addressed.
+/// answered rather than the route the caller addressed. `metric_model` remains
+/// the configured target ID so latency metrics match the upstream client.
 pub(crate) fn into_http_response(
     response: AlgorithmResponse,
     target_format: WireFormat,
     served_model: Option<String>,
+    metric_model: String,
     request_extensions: ProviderExtensions,
     redactor: Arc<crate::redaction::Redactor>,
+    started: Instant,
 ) -> Result<HttpResponse, BoxError> {
     match response.llm_response {
         LlmResponse::Agg(response) => {
@@ -43,7 +47,13 @@ pub(crate) fn into_http_response(
                 served_model,
                 &request_extensions,
             )?;
-            Ok(frame_stream(events, target_format, redactor).into_response())
+            Ok(frame_stream(
+                events,
+                target_format,
+                redactor,
+                Some((started, metric_model)),
+            )
+            .into_response())
         }
     }
 }
