@@ -6,7 +6,6 @@
 //! The judge runs as a [`Processor`]: it sets configuration the stage router reads,
 //! and picks no target itself.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +14,8 @@ use parking_lot::Mutex;
 use super::fall_through::FallThrough;
 use super::llm_class::{CustomClassifierConfig, LlmTaskClassifier, TaskClassifierConfig};
 use super::stage::{StageRouterConfig, build_stage_route};
-use super::util::affinity::{ClassifyTrigger, evict_if_full, has_new_user_turn, retention_key};
+use super::util::affinity::{ClassifyTrigger, has_new_user_turn, retention_key};
+use super::util::retained_map::RetainedMap;
 use super::util::stage::{PickerMode, Tier, fall_open_tier, set_fall_open};
 use crate::core::algorithm::{Algorithm, Driver, RoutingIdentity};
 use crate::core::classifier::{Classification, Classifier};
@@ -36,7 +36,7 @@ struct TierSetter {
     trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     default_tier: Tier,
-    tiers: Mutex<HashMap<RoutingIdentity, Tier>>,
+    tiers: Mutex<RetainedMap<Tier>>,
 }
 
 impl TierSetter {
@@ -48,22 +48,33 @@ impl TierSetter {
         }
     }
 
-    /// Two requests for one identity can both pass this and both judge, since a
-    /// judge call sits between here and [`retain`](Self::retain). The later wins.
-    fn is_due(&self, identity: Option<&RoutingIdentity>, state: &State, request: &Request) -> bool {
+    /// Resolves whether the judge must run and, for `NewSession`, atomically
+    /// fetches and refreshes any retained tier under one lock.
+    ///
+    /// Two requests for one identity can still both judge when concurrent,
+    /// since the judge call runs outside the map lock. Under `UserTurn` the
+    /// later write overwrites; under `NewSession` the first write wins.
+    fn resolve_turn(
+        &self,
+        identity: Option<&RoutingIdentity>,
+        state: &State,
+        request: &Request,
+    ) -> (bool, Option<Tier>) {
         match self.trigger {
-            ClassifyTrigger::UserTurn => {
+            ClassifyTrigger::UserTurn => (
                 !request.llm_request.is_compaction
-                    && has_new_user_turn(&request.llm_request.messages)
-            }
+                    && has_new_user_turn(&request.llm_request.messages),
+                None,
+            ),
             // Unkeyed requests with no carried tier cannot be told apart, so every one
             // is a new session.
             ClassifyTrigger::NewSession => {
-                identity.is_none_or(|identity| !self.tiers.lock().contains_key(identity))
-                    && fall_open_tier(state).is_none()
+                let retained = identity.and_then(|id| self.tiers.lock().get(id).copied());
+                let due = retained.is_none() && fall_open_tier(state).is_none();
+                (due, retained)
             }
             // Rejected by the constructor, and only in the enum for the standalone route.
-            ClassifyTrigger::EveryRequest => true,
+            ClassifyTrigger::EveryRequest => (true, None),
         }
     }
 
@@ -71,10 +82,10 @@ impl TierSetter {
         let mut tiers = self.tiers.lock();
         // A user turn re-decides, so it overwrites. A session keeps its first verdict,
         // matching how affinity retains an assignment.
-        let writable = self.trigger == ClassifyTrigger::UserTurn || !tiers.contains_key(&identity);
-        if writable {
-            evict_if_full(&mut tiers, &identity);
+        if self.trigger == ClassifyTrigger::UserTurn {
             tiers.insert(identity, tier);
+        } else {
+            tiers.insert_if_absent(identity, || tier);
         }
     }
 }
@@ -86,7 +97,8 @@ impl Processor for TierSetter {
             return Ok(());
         };
         let identity = retention_key(request, self.message_hash_fallback);
-        if self.is_due(identity.as_ref(), state, request) {
+        let (due, retained) = self.resolve_turn(identity.as_ref(), state, request);
+        if due {
             let (classification, _) = self.judge.score(state, request, driver).await?;
             if let Some(winner) = classification.argmax(false)?
                 && let Some(tier) = Self::tier_for(winner.category)
@@ -106,10 +118,14 @@ impl Processor for TierSetter {
         }
         // Either not this request's turn or the judge had no verdict, so the last
         // tier stands rather than dropping back to the picker default.
-        if let Some(tier) = identity
-            .and_then(|identity| self.tiers.lock().get(&identity).copied())
-            .or_else(|| fall_open_tier(state))
-        {
+        let tier = retained
+            .or_else(|| {
+                identity
+                    .as_ref()
+                    .and_then(|id| self.tiers.lock().get(id).copied())
+            })
+            .or_else(|| fall_open_tier(state));
+        if let Some(tier) = tier {
             set_fall_open(state, tier);
             driver.set_evidence_if_empty(serde_json::json!({"source": "retained"}));
         }
@@ -195,7 +211,7 @@ impl CompositeRouter {
             trigger,
             message_hash_fallback,
             default_tier: Tier::Efficient,
-            tiers: Mutex::new(HashMap::new()),
+            tiers: Mutex::new(RetainedMap::default()),
         })
     }
 }
@@ -335,12 +351,93 @@ mod tests {
                 Tier::Efficient,
             );
         }
-        let identities: Vec<_> = setter.tiers.lock().keys().cloned().collect();
-        setter.retain(identities[1].clone(), Tier::Capable);
+        let identities = setter.tiers.lock().keys();
+        let lru_victim = identities.last().expect("filled map has tail").clone();
+        let updated = identities.first().expect("filled map has head").clone();
+        setter.retain(updated.clone(), Tier::Capable);
         let tiers = setter.tiers.lock();
         assert_eq!(tiers.len(), MAX_ASSIGNMENTS);
-        assert_eq!(tiers.get(&identities[0]), Some(&Tier::Efficient));
-        assert_eq!(tiers.get(&identities[1]), Some(&Tier::Capable));
+        assert_eq!(tiers.peek(&lru_victim), Some(&Tier::Efficient));
+        assert_eq!(tiers.peek(&updated), Some(&Tier::Capable));
+        Ok(())
+    }
+
+    #[test]
+    fn new_session_updates_at_capacity_keep_first_verdict_and_other_sessions() -> Result<()> {
+        let setter =
+            CompositeRouter::tier_setter(CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::NewSession,
+                ..TaskClassifierConfig::default()
+            }))?;
+        for index in 0..MAX_ASSIGNMENTS {
+            setter.retain(
+                RoutingIdentity::Session(format!("session-{index}")),
+                Tier::Efficient,
+            );
+        }
+        let first = RoutingIdentity::Session("session-0".to_string());
+        let second = RoutingIdentity::Session("session-1".to_string());
+        // Existing NewSession entry must neither overwrite nor refresh recency.
+        setter.retain(first.clone(), Tier::Capable);
+        assert_eq!(setter.tiers.lock().len(), MAX_ASSIGNMENTS);
+        assert_eq!(setter.tiers.lock().peek(&first), Some(&Tier::Efficient));
+        assert_eq!(setter.tiers.lock().peek(&second), Some(&Tier::Efficient));
+
+        // Admitting a new session evicts untouched session-0 (LRU), preserving session-1.
+        setter.retain(
+            RoutingIdentity::Session("session-new".to_string()),
+            Tier::Capable,
+        );
+        let tiers = setter.tiers.lock();
+        assert_eq!(tiers.len(), MAX_ASSIGNMENTS);
+        assert_eq!(tiers.peek(&first), None);
+        assert_eq!(tiers.peek(&second), Some(&Tier::Efficient));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capacity_eviction_preserves_recently_replayed_tiers() -> Result<()> {
+        let setter =
+            CompositeRouter::tier_setter(CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::NewSession,
+                ..TaskClassifierConfig::default()
+            }))?;
+        for index in 0..MAX_ASSIGNMENTS {
+            setter.retain(
+                RoutingIdentity::Session(format!("session-{index}")),
+                Tier::Efficient,
+            );
+        }
+        let active = RoutingIdentity::Session("session-0".to_string());
+        let inactive = RoutingIdentity::Session("session-1".to_string());
+        let mut req = turn_request(false);
+        req.metadata.as_mut().unwrap().session_id = Some("session-0".to_string());
+
+        // Start with a conflicting state tier to verify `process` replays the
+        // retained tier into `State` and refreshes session-0 under one lock.
+        let mut state = State::default();
+        set_fall_open(&mut state, Tier::Capable);
+        let (driver, _calls) = Driver::new("composite-test", Arc::new(runtime_models().into()));
+        setter
+            .process(
+                &mut state,
+                Event::Request {
+                    request: &mut req,
+                    driver: &driver,
+                },
+            )
+            .await?;
+        assert_eq!(fall_open_tier(&state), Some(Tier::Efficient));
+
+        // Admitting one new session past capacity must evict inactive session-1, not active session-0.
+        setter.retain(
+            RoutingIdentity::Session("session-new".to_string()),
+            Tier::Capable,
+        );
+        let tiers = setter.tiers.lock();
+        assert_eq!(tiers.len(), MAX_ASSIGNMENTS);
+        assert_eq!(tiers.peek(&active), Some(&Tier::Efficient));
+        assert_eq!(tiers.peek(&inactive), None);
         Ok(())
     }
 
