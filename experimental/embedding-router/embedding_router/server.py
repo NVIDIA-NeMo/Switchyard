@@ -13,56 +13,9 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from switchyard.translation import TranslationEngine
+
 CHOICES = {"capable", "efficient"}
-
-
-def _text(blocks: list[dict]) -> str:
-    return "\n".join(block["text"] for block in blocks if block.get("type") == "text")
-
-
-def to_chat(messages: list[dict]) -> list[dict]:
-    """Switchyard's messages as chat-completions messages, the format the router reads.
-
-    Text blocks become text parts, `tool_call` blocks become assistant `tool_calls`, and
-    `tool_result` blocks become `tool` messages. Other blocks are dropped.
-    """
-    chat: list[dict] = []
-    for message in messages:
-        role = message["role"]
-        texts, calls, results = [], [], []
-        for block in message["content"]:
-            kind = block.get("type")
-            if kind == "text":
-                texts.append({"type": "text", "text": block["text"]})
-            elif kind == "tool_call":
-                arguments = block.get("arguments")
-                if not isinstance(arguments, str):
-                    arguments = json.dumps(arguments)
-                calls.append(
-                    {
-                        "id": block.get("id"),
-                        "type": "function",
-                        "function": {"name": block.get("name", ""), "arguments": arguments},
-                    }
-                )
-            elif kind == "tool_result":
-                results.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": block.get("tool_call_id"),
-                        "content": _text(block.get("content") or []),
-                    }
-                )
-        if role == "tool":
-            chat.extend(results or [{"role": "tool", "content": _text(message["content"])}])
-            continue
-        if texts or calls or role != "assistant":
-            chat_message = {"role": role, "content": texts}
-            if calls:
-                chat_message["tool_calls"] = calls
-            chat.append(chat_message)
-        chat.extend(results)
-    return chat
 
 
 class Service:
@@ -71,6 +24,7 @@ class Service:
         self.api_key = api_key
         self.lock = threading.Lock()
         self.counts = {"scored": 0, "errors": 0}
+        self.engine = TranslationEngine()
 
     def decide(self, request: dict) -> dict:
         questions = request["questions"]
@@ -80,8 +34,10 @@ class Service:
                 raise ValueError(
                     f"question {question['name']!r} must offer capable and efficient, got {options}"
                 )
-        # Switchyard sends the conversation as a JSON string.
-        score = self.router.score(to_chat(json.loads(request["input"])))
+        # Switchyard sends its messages as a JSON string; the router reads chat-completions messages.
+        messages = json.loads(request["input"])
+        chat = self.engine.encode_request("openai_chat", {"messages": messages})
+        score = self.router.score(chat["body"]["messages"])
         with self.lock:
             self.counts["scored"] += 1
         probabilities = {"efficient": score, "capable": 1.0 - score}

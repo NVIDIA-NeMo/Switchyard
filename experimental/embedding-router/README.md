@@ -10,7 +10,8 @@ Before each model call, Switchyard's `llm_classifier` route in `capability` mode
 sends the conversation to the service. It asks one question, `route`, with the
 choices `capable` and `efficient`.
 
-The service passes the conversation to the router model. The router returns one
+The service converts the conversation to chat-completions messages with
+Switchyard's translation engine and passes them to the router model. The router returns one
 score, p: the probability that the efficient model can take the next call. The
 service answers P(efficient) = p and P(capable) = 1 - p.
 

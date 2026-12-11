@@ -8,7 +8,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 
 import pytest
-from embedding_router.server import Service, make_handler, to_chat
+from embedding_router.server import Service, make_handler
 
 # A short agent conversation in Switchyard's message format.
 SWITCHYARD_MESSAGES = [
@@ -38,27 +38,23 @@ SWITCHYARD_MESSAGES = [
     },
 ]
 
+# What the router receives: the same conversation as chat-completions messages.
 CHAT_MESSAGES = [
-    {"role": "system", "content": [{"type": "text", "text": "You are an agent."}]},
-    {"role": "user", "content": [{"type": "text", "text": "Fix the failing test in parser.py"}]},
+    {"role": "system", "content": "You are an agent."},
+    {"role": "user", "content": "Fix the failing test in parser.py"},
     {
         "role": "assistant",
-        "content": [{"type": "text", "text": "Let me look."}],
+        "content": "Let me look.",
         "tool_calls": [
             {
                 "id": "c1",
                 "type": "function",
-                "function": {"name": "bash", "arguments": '{"command": "pytest -q"}'},
+                "function": {"name": "bash", "arguments": '{"command":"pytest -q"}'},
             }
         ],
     },
-    {"role": "user", "content": []},
     {"role": "tool", "tool_call_id": "c1", "content": "1 failed, 3 passed"},
 ]
-
-
-def test_switchyard_messages_become_chat_messages():
-    assert to_chat(SWITCHYARD_MESSAGES) == CHAT_MESSAGES
 
 
 class FakeRouter:

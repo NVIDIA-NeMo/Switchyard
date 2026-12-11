@@ -10,6 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
+    "nemo-switchyard>=0.4.0",
     "torch>=2.6",
     "transformers>=5.2,<6",
     "sentence-transformers>=5.7,<6",
@@ -17,6 +18,9 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest>=8"]
+
+[tool.uv.sources]
+nemo-switchyard = { path = "../..", editable = true }
 
 [project.scripts]
 embedding-router = "embedding_router.server:main"
