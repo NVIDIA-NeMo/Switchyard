@@ -61,6 +61,15 @@ finalized request and response IR before routing the next request. These labels
 describe the latest completed call; they do not predict the next activity. Each
 router instance serves one session and agent.
 
+For phase spend, pass a session call observer to
+`Route::execute_with_session_observer` in `switchyard-runner`, or to
+`run_with_session_observer` in `switchyard-llm-client`. Append each callback's
+completed call to the host's `SessionState`. For a streamed answer, the callback
+runs as the host drains it. Read `SessionState::spend_by_phase` with the host's
+pricing catalog to see provider charges, estimates from recorded token usage,
+and counts of unpriced calls. Each call uses the highest-priority category in
+its trajectory annotation. Calls without activity labels have no phase.
+
 ## Concurrent calls and cancellation
 
 An algorithm can poll several `Driver::call_model` or `Driver::call_decision` futures

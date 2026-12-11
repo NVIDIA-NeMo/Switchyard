@@ -9,7 +9,9 @@ use std::sync::Arc;
 use libsy::{Algorithm, RoutingOutcome, RuntimeModels};
 use serde_json::Value;
 use switchyard_costs::Pricing;
-use switchyard_llm_client::{AuxiliaryOperation, ClientRouter, RunObserver, TranslatingLlmClient};
+use switchyard_llm_client::{
+    AuxiliaryOperation, ClientRouter, RunObserver, SessionCallObserver, TranslatingLlmClient,
+};
 use switchyard_protocol::{
     LlmClientError, ModelId, Request, Response, RoutedLlmClient, WireFormat,
 };
@@ -292,14 +294,27 @@ impl Route {
         request: Request,
         observer: Option<RunObserver>,
     ) -> Result<RunOutput, RunnerError> {
+        self.execute_with_session_observer(request, observer, None)
+            .await
+    }
+
+    /// Executes a route and gives the host the finalized answer call to append to
+    /// its session. For a streamed answer, drain the response to receive the call.
+    pub async fn execute_with_session_observer(
+        &self,
+        request: Request,
+        observer: Option<RunObserver>,
+        session_observer: Option<SessionCallObserver>,
+    ) -> Result<RunOutput, RunnerError> {
         let lane = self.select_lane(&request)?;
         let models = self.routing_models(&lane, &request);
-        let (selected_model, response) = switchyard_llm_client::run(
+        let (selected_model, response) = switchyard_llm_client::run_with_session_observer(
             Arc::clone(&lane.algorithm),
             lane.clients.clone(),
             request,
             models,
             observer,
+            session_observer,
         )
         .await?;
         Ok(RunOutput {

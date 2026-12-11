@@ -41,6 +41,11 @@ use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
 
 use crate::{metrics, observability};
 
+/// Request-scoped callback for the finalized answer and its normalized request.
+/// The host can append the call to its own session. Keep this callback fast because
+/// it runs inline, including while the host drains a streaming response.
+pub type SessionCallObserver = Arc<dyn Fn(SessionCall) + Send + Sync>;
+
 /// Run one request to completion, serving every offloaded model call with `client`.
 ///
 /// Returns the model selected by the algorithm and the final [`Response`]. `observer`, when
@@ -60,6 +65,20 @@ pub async fn run(
     request: Request,
     models: Arc<RuntimeModels>,
     observer: Option<RunObserver>,
+) -> Result<(ModelId, Response)> {
+    run_with_session_observer(algorithm, clients, request, models, observer, None).await
+}
+
+/// Like [`run`], with opt-in observation of the completed answer call for a host-owned
+/// session. The observer sees the served fallback if one answered, and receives a
+/// streamed answer after it has completed. An algorithm can track its own copy independently.
+pub async fn run_with_session_observer(
+    algorithm: Arc<dyn Algorithm>,
+    clients: ClientRouter,
+    request: Request,
+    models: Arc<RuntimeModels>,
+    observer: Option<RunObserver>,
+    session_observer: Option<SessionCallObserver>,
 ) -> Result<(ModelId, Response)> {
     let algorithm_name = algorithm.name().to_string();
     let run_started = Instant::now();
@@ -94,6 +113,11 @@ pub async fn run(
         observer(RunObservation::Outcome(metadata));
     }
     let tracks_calls = algorithm.tracks_calls(&outcome.request);
+    let metadata = outcome.request.metadata.as_ref();
+    let session = metadata
+        .and_then(|metadata| metadata.session_id.as_deref())
+        .filter(|id| !id.is_empty());
+    let collect_call = (tracks_calls && session.is_some()) || session_observer.is_some();
     // Prepared request of the target that answered, including a successful fallback.
     let mut sent_request = None;
     let result = if let Some(response) = outcome.response {
@@ -119,7 +143,7 @@ pub async fn run(
             &outcome.candidate_requests,
             &outcome.selected_model_ids,
             &observe,
-            tracks_calls,
+            collect_call,
         )
         .await
         .and_then(|(request, response, prepared)| {
@@ -131,66 +155,52 @@ pub async fn run(
         observer(RunObservation::RoutingOverhead(overhead));
     }
     let mut response = result?;
-    if let Some(session) = outcome
-        .request
-        .metadata
-        .as_ref()
-        .and_then(|m| m.session_id.as_deref())
-        .filter(|s| !s.is_empty())
+    if collect_call {
+        let target = response.served_model().unwrap_or(&selected_model_id);
+        let sent_bytes = sent_request.as_deref().map(prompt_bytes);
+        let mut call = SessionCall::new(ObservedCall {
+            outcome: ModelCallObservation {
+                selected_model: clients.provider_model(target).clone(),
+                is_success: true,
+                duration: std::time::Duration::ZERO,
+                usage: None,
+            },
+            request: sent_request.unwrap_or_else(|| Arc::new(outcome.request.llm_request.clone())),
+            response: None,
+        });
+        // Keep the IDs used to group calls. Request headers may contain credentials.
+        call.request_metadata = metadata.map(|metadata| Metadata {
+            session_id: session.map(str::to_owned),
+            agent_id: metadata.agent_id.clone(),
+            turn_id: metadata.turn_id.clone(),
+            ..Default::default()
+        });
+        call.response_metadata = Some(Metadata {
+            served_model: Some(target.clone()),
+            ..Default::default()
+        });
+        // A response that the algorithm produced while routing has no recorded request.
+        if let Some(bytes) = sent_bytes {
+            call.record_sent_request(bytes);
+        }
+        let feedback = session
+            .filter(|_| tracks_calls)
+            .map(|session| (Arc::clone(&algorithm), session.to_owned()));
+        response = report_call(feedback, session_observer, call, run_started, response).await;
+    }
+    if let Some(session) = session
+        && algorithm.tracks_answers()
     {
-        if tracks_calls {
-            let target = response.served_model().unwrap_or(&selected_model_id);
-            let sent_bytes = sent_request.as_deref().map(prompt_bytes);
-            let mut call = SessionCall::new(ObservedCall {
-                outcome: ModelCallObservation {
-                    selected_model: clients.provider_model(target).clone(),
-                    is_success: true,
-                    duration: std::time::Duration::ZERO,
-                    usage: None,
-                },
-                request: sent_request
-                    .unwrap_or_else(|| Arc::new(outcome.request.llm_request.clone())),
-                response: None,
-            });
-            // The stored call keeps the IDs that the cost API reads: with the served
-            // target, they record which model served each turn of each agent. It
-            // keeps none of the caller's headers.
-            let metadata = outcome.request.metadata.as_ref();
-            call.request_metadata = metadata.map(|metadata| Metadata {
-                session_id: metadata.session_id.clone(),
-                agent_id: metadata.agent_id.clone(),
-                turn_id: metadata.turn_id.clone(),
-                ..Default::default()
-            });
-            call.response_metadata = Some(Metadata {
-                served_model: Some(target.clone()),
-                ..Default::default()
-            });
-            // A response that the algorithm produced while routing has no recorded request.
-            if let Some(bytes) = sent_bytes {
-                call.record_sent_request(bytes);
-            }
-            response = report_call(
-                Arc::clone(&algorithm),
-                session.to_owned(),
-                call,
-                run_started,
-                response,
-            )
-            .await;
-        }
-        if algorithm.tracks_answers() {
-            response = report_answer(algorithm, session.to_owned(), response).await;
-        }
+        response = report_answer(algorithm, session.to_owned(), response).await;
     }
     Ok((selected_model_id, response))
 }
 
-/// Reports a completed answer call to the algorithm once. A stream can report
+/// Reports a completed answer call once. A stream can report
 /// its usage after its finish reason.
 async fn report_call(
-    algorithm: Arc<dyn Algorithm>,
-    session: String,
+    feedback: Option<(Arc<dyn Algorithm>, String)>,
+    observer: Option<SessionCallObserver>,
     call: SessionCall,
     started: Instant,
     mut response: Response,
@@ -199,7 +209,14 @@ async fn report_call(
         call.observed.outcome.usage = usage;
         call.observed.response = Some(Arc::new(answer));
         call.observed.outcome.duration = started.elapsed();
-        algorithm.observe_call(&session, call).await;
+        if let Some((algorithm, session)) = &feedback {
+            if let Some(observer) = &observer {
+                observer(call.clone());
+            }
+            algorithm.observe_call(session, call).await;
+        } else if let Some(observer) = &observer {
+            observer(call);
+        }
     };
     match response.llm_response {
         LlmResponse::Agg(ref answer) => {
@@ -1921,6 +1938,11 @@ mod tests {
 
         let mut usage = Usage::default();
         usage.set_cached_input_tokens(73);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer: SessionCallObserver = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |call| observed.lock().push(call))
+        };
         for failed in [false, true] {
             let mut chunks = vec![
                 LlmResponseChunk::MessageStop {
@@ -1934,8 +1956,8 @@ mod tests {
                 });
             }
             let response = report_call(
-                recorder.clone(),
-                "chat".into(),
+                Some((recorder.clone(), "chat".into())),
+                Some(Arc::clone(&observer)),
                 feedback_call("weak"),
                 Instant::now(),
                 stream_response(chunks),
@@ -1950,6 +1972,49 @@ mod tests {
             &*recorder.calls.lock(),
             &[("strong".into(), None), ("weak".into(), Some(73))]
         );
+        let observed = observed.lock();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(
+            observed[0]
+                .observed
+                .outcome
+                .usage
+                .as_ref()
+                .and_then(Usage::cached_input_tokens),
+            Some(73)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_observer_sees_the_served_answer_on_a_stateless_route() -> Result<()> {
+        let client = Arc::new(CandidateClient {
+            calls: Mutex::default(),
+            requests: Mutex::default(),
+            first: FirstOutcome::ContextWindow,
+        });
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer: SessionCallObserver = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |call| observed.lock().push(call))
+        };
+        let models =
+            RuntimeModels::new([(Category::Any, vec!["weak".into(), "strong".into()])].into());
+        run_with_session_observer(
+            Arc::new(CandidateAlgorithm {}),
+            ClientRouter::single(client),
+            request(),
+            Arc::new(models),
+            None,
+            Some(observer),
+        )
+        .await?;
+
+        let observed = observed.lock();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].served_model().as_str(), "strong");
+        assert!(observed[0].sent_prompt_bytes().is_some());
+        assert!(observed[0].observed.response.is_some());
         Ok(())
     }
 
@@ -2005,8 +2070,8 @@ mod tests {
             };
             let recorder = Arc::new(UsageRecorder::default());
             let response = report_call(
-                recorder.clone(),
-                "chat".into(),
+                Some((recorder.clone(), "chat".into())),
+                None,
                 feedback_call("weak"),
                 Instant::now(),
                 Response {
