@@ -30,8 +30,12 @@ fn failure_usage_reuses_provider_normalization_and_preserves_unknowns() {
 #[test]
 fn responses_terminal_failures_preserve_usage_and_original_event() {
     futures::executor::block_on(async {
-        for kind in ["response.failed", "response.incomplete"] {
-            let raw = json!({"type":kind,"response":{"id":"r1","status":kind.strip_prefix("response.").unwrap(),"error":{"message":"failed"},"usage":{"input_tokens":11,"output_tokens":3}}});
+        for (kind, input, total) in [
+            ("response.failed", 11, Some(14)),
+            ("response.incomplete", 11, Some(14)),
+            ("response.failed", u64::MAX, None),
+        ] {
+            let raw = json!({"type":kind,"response":{"id":"r1","status":kind.strip_prefix("response.").unwrap(),"error":{"message":"failed"},"usage":{"input_tokens":input,"output_tokens":3}}});
             let bytes = format!("data: {raw}\n\n").into_bytes();
             let mut events = decode_stream(
                 stream::iter(vec![Ok(bytes)]).boxed(),
@@ -43,7 +47,8 @@ fn responses_terminal_failures_preserve_usage_and_original_event() {
             let [LlmResponseChunk::Usage(usage), terminal] = event.normalized() else {
                 panic!("usage must precede terminal bookkeeping: {event:?}")
             };
-            assert_eq!(usage.input_tokens, Some(11));
+            assert_eq!(usage.input_tokens, Some(input));
+            assert_eq!(usage.total_tokens, total);
             assert_eq!(usage.output_tokens, Some(3));
             assert!(matches!(
                 (kind, terminal),

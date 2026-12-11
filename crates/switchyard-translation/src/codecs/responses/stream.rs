@@ -1315,7 +1315,7 @@ fn responses_usage(usage: &serde_json::Map<String, Value>) -> Usage {
             .or_else(|| {
                 aggregate_input_tokens
                     .zip(output_tokens)
-                    .map(|(input, output)| input + output)
+                    .and_then(|(input, output)| input.checked_add(output))
             }),
         reasoning_tokens: usage
             .get("output_tokens_details")
