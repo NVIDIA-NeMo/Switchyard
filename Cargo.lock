@@ -3422,6 +3422,7 @@ dependencies = [
  "serde_json",
  "strum_macros",
  "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]
