@@ -120,8 +120,8 @@ for equal weighting. The optional `seed` reproduces the selection sequence for t
 
 ## Session routing log
 
-Pass `--routing-log-file PATH` to append one JSON record after each completed routed response.
-Streaming responses are recorded after the stream drains. Each record names the client-facing
+Pass `--routing-log-file PATH` to append logical-call and provider-attempt JSON records.
+Completed response records name the client-facing
 `route_id`, routing `algorithm`, served `model`, tier, and token usage so routes sharing a backend
 remain distinguishable. When enabled,
 `GET /v1/routing/session-stats?session_id=ID` rescans the durable log and returns call and token
@@ -129,6 +129,22 @@ totals for that normalized session ID, normally supplied as `x-switchyard-sessio
 served model. The legacy `proxy_x_session_id` remains a fallback when no normalized session ID is
 present. The endpoint returns `404` when the session has no records and is not registered when
 routing logging is disabled.
+
+Rows with `record_type: "provider_attempt"` record each native provider dispatch, including retries,
+errors, and cancelled calls or streams. They include internal request, logical-call, and attempt
+IDs; provider model; configured target when known; call purpose; outcome; available usage; and
+whether that usage is final. These records can arrive after the route returns a stream.
+Decision-only requests and provider-side Responses compaction also report attempts. Token-count
+endpoints do not contribute generation spend. When several configured decision target names
+share one provider key, the attempt's target is null rather than inferred.
+
+Spend totals count each attempt ID once for observed request and target pairs. Other targets retain
+their legacy charges, including mixed native/custom requests. Older logs remain readable. Partial
+usage contributes a provider-reported charge, including zero; otherwise its spend stays unknown.
+The `attempts` section groups counts and spend by model, purpose, and outcome. Logical call and
+token totals stay separate. Top-level `answer_cost`, `routing_cost`, and `auxiliary_cost` partition
+session spend. Each attempt retains the pricing selected when its request began.
+
 
 The routing log saves each call's reported charge in USD. When the upstream reports no
 charge, the server estimates it using [bundled rates](../switchyard-costs/prices.toml).
