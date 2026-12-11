@@ -74,10 +74,13 @@ pub struct VgrConfig {
     /// Holds an escalated session on the capable tier past later user turns.
     /// Shadow mode retains only the current turn's hold.
     pub latch_escalation: bool,
-    /// Extra output tokens for efficient-tier verifier calls, for models that always
-    /// reason before answering. The verdict is then read from the answer, after the
-    /// reasoning. Zero keeps the direct first-token readout.
+    /// Extra output tokens for the typing call and the scored checks, for a verifier
+    /// that always reasons before answering. The verdict is then read from the token
+    /// of the visible answer. Zero keeps the direct first-token readout.
     pub verifier_reasoning_tokens: u64,
+    /// Shows the turn judge its condensed session as one user message, for a verifier
+    /// that continues an alternating transcript instead of answering.
+    pub turn_judge_single_message: bool,
 }
 
 impl VgrConfig {
@@ -103,6 +106,7 @@ impl VgrConfig {
             efficient_turn_budget: None,
             latch_escalation: false,
             verifier_reasoning_tokens: 0,
+            turn_judge_single_message: false,
         }
     }
 

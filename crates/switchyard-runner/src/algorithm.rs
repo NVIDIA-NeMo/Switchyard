@@ -579,9 +579,12 @@ pub struct VgrRouteConfig {
     /// Lets the efficient tier attempt requests that contain attachments.
     #[serde(default)]
     pub efficient_supports_attachments: bool,
-    /// Extra output tokens for efficient-tier verifier calls whose model always reasons first.
+    /// Extra output tokens for the typing call and scored checks of a verifier that reasons first.
     #[serde(default)]
     pub verifier_reasoning_tokens: u64,
+    /// Shows the turn judge its condensed session as one user message.
+    #[serde(default)]
+    pub turn_judge_single_message: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2384,6 +2387,7 @@ fn build_vgr(
     runtime.latch_escalation = config.latch_escalation;
     runtime.efficient_supports_attachments = config.efficient_supports_attachments;
     runtime.verifier_reasoning_tokens = config.verifier_reasoning_tokens;
+    runtime.turn_judge_single_message = config.turn_judge_single_message;
     runtime.efficient_turn_budget = config
         .efficient_turn_budget_seconds
         .map(|seconds| vgr_duration(route_name, "efficient_turn_budget_seconds", seconds))

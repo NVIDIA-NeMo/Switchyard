@@ -417,16 +417,21 @@ impl VgrClassifier {
         proposed: &AggLlmResponse,
         state: &mut State,
     ) -> bool {
+        let mut view = rungs::turn_view(context.request, proposed);
+        if self.config.turn_judge_single_message {
+            view = rungs::single_message(&view);
+        }
         let mut call = rungs::build_turn_request(
-            rungs::turn_view(context.request, proposed),
+            view,
             readout::MAX_OUTPUT_TOKENS,
             context.request.metadata.clone(),
         );
         readout::request_logprobs(&mut call);
+        self.allow_reasoning(&mut call);
         let judge = self.config.judge();
         let probability = match self.call(context, call, judge).await {
             None => return false,
-            Some(Ok(agg)) => readout::p_yes(&agg, self.config.verifier_reasoning_tokens > 0),
+            Some(Ok(agg)) => self.verifier_score(&agg),
             // Verification fails open, unless the efficient endpoint itself is down.
             Some(Err(error)) => {
                 if *judge == self.config.targets.efficient && endpoint_failure(&error) {
@@ -480,7 +485,8 @@ impl VgrClassifier {
         if task.trim().is_empty() {
             return None;
         }
-        let call = rungs::build_typing_request(task, context.request.metadata.clone());
+        let mut call = rungs::build_typing_request(task, context.request.metadata.clone());
+        self.allow_reasoning(&mut call);
         let agg = self.call(context, call, self.config.judge()).await?.ok()?;
         rungs::parse_task_type(&agg)
     }
@@ -535,14 +541,13 @@ impl VgrClassifier {
             let metadata = || context.request.metadata.clone();
             let call = rungs::build_deliberation_request(judged, metadata());
             if let Some(Ok(deliberation)) = self.call(context, call, efficient).await {
-                let call = rungs::build_verdict_request(judged, &deliberation, metadata());
+                let mut call = rungs::build_verdict_request(judged, &deliberation, metadata());
+                self.allow_reasoning(&mut call);
                 let verdict = self
                     .call(context, call, efficient)
                     .await
                     .and_then(Result::ok);
-                signals.deliberation = verdict.and_then(|agg| {
-                    readout::p_yes(&agg, self.config.verifier_reasoning_tokens > 0)
-                });
+                signals.deliberation = verdict.and_then(|agg| self.verifier_score(&agg));
             }
             if settled(&signals) {
                 return signals;
@@ -590,8 +595,23 @@ impl VgrClassifier {
             context.request.metadata.clone(),
         );
         readout::request_logprobs(&mut call);
+        self.allow_reasoning(&mut call);
         let agg = self.call(context, call, self.config.judge()).await?.ok()?;
-        readout::p_yes(&agg, self.config.verifier_reasoning_tokens > 0)
+        self.verifier_score(&agg)
+    }
+
+    /// Raises the output limit for a verifier that reasons before a short answer.
+    ///
+    /// Reasoning and answer share the raised limit. Only the typing call and the scored
+    /// checks get it. The deliberation has its own budget.
+    fn allow_reasoning(&self, call: &mut Request) {
+        if let Some(tokens) = call.llm_request.output.max_output_tokens.as_mut() {
+            *tokens = tokens.saturating_add(self.config.verifier_reasoning_tokens);
+        }
+    }
+
+    fn verifier_score(&self, reply: &AggLlmResponse) -> Option<f64> {
+        readout::p_yes(reply, self.config.verifier_reasoning_tokens > 0)
     }
 
     async fn ask(
@@ -621,14 +641,6 @@ impl VgrClassifier {
         mut call: Request,
         target: &ModelId,
     ) -> Option<Result<AggLlmResponse>> {
-        // Reasoning comes before the answer, so it gets its own room; the answer keeps its budget.
-        let reasoning = self.config.verifier_reasoning_tokens;
-        if reasoning > 0
-            && (target == self.config.judge() || *target == self.config.targets.efficient)
-            && let Some(tokens) = call.llm_request.output.max_output_tokens.as_mut()
-        {
-            *tokens += reasoning;
-        }
         if self.config.efficient_supports_attachments
             && let Some(message) = call.llm_request.messages.last_mut()
         {
