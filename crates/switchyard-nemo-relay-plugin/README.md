@@ -321,3 +321,20 @@ that guarantee.
 behavior. The plugin does not maintain a separate trusted-default target or
 rerun routing after an execution failure. Failures outside the shared runner,
 including response translation failures, are returned to Relay.
+
+### Decision telemetry
+
+Each completed classifier call emits one `switchyard.routing.decision_call` mark.
+Its data includes the provider model in `selected_model`, the `outcome`,
+`latency_ms`, `call_index`, and `call_role: "routing"`.
+
+The mark's `usage` contains the available normalized token counts and any
+provider-reported charge in `usage.provider_cost`, including an explicit zero.
+A null `usage` means that no usage was available. Payload capture can stay
+disabled.
+
+Successful calls have `outcome: "ok"` and `usage_final: true`. HTTP failures and
+rejected decision responses have `outcome: "error"` and `usage_final: false`,
+because the failure can interrupt usage reporting. The mark retains any usage
+recovered by the decision client. The plugin forwards that evidence without
+estimating a monetary cost or loading a pricing catalog.

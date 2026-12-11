@@ -26,6 +26,10 @@ use crate::span_capture::CapturedSpan;
 use crate::translation;
 
 #[cfg(test)]
+#[path = "decision_telemetry_tests.rs"]
+mod decision_telemetry_tests;
+
+#[cfg(test)]
 #[path = "redaction_tests.rs"]
 mod redaction_tests;
 
@@ -419,15 +423,20 @@ impl SwitchyardRuntime {
         let outcome = if call.is_success { "ok" } else { "error" };
         let latency_ms = call.duration.as_secs_f64() * 1_000.0;
         let token_metrics = token_usage_metrics("routing", &call, metadata);
+        let mut data = json!({
+            "call_index": call_index,
+            "selected_model": call.selected_model.as_str(),
+            "call_role": "routing",
+            "outcome": outcome,
+            "latency_ms": latency_ms,
+        });
+        if mark_name == "switchyard.routing.decision_call" {
+            data["usage"] = json!(call.usage);
+            data["usage_final"] = json!(call.is_success);
+        }
         events.push(RoutingEvent::Mark(RoutingMark {
             name: mark_name.into(),
-            data: json!({
-                "call_index": call_index,
-                "selected_model": call.selected_model.as_str(),
-                "call_role": "routing",
-                "outcome": outcome,
-                "latency_ms": latency_ms,
-            }),
+            data,
             metadata: metadata.clone(),
             severity: Some(LogSeverity::Debug),
         }));
