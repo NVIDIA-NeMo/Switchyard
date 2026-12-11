@@ -2705,6 +2705,22 @@ task_typing = false
     }
 
     #[test]
+    fn vgr_verifier_reply_settings_are_opt_in_from_toml() -> RunnerResult<()> {
+        let explicit = "verifier_reasoning_tokens = 512\nturn_judge_single_message = true";
+        for (settings, tokens, single) in [("", 0, false), (explicit, 512, true)] {
+            let source = format!("{}\n{settings}\n", vgr_config());
+            let parsed: DeploymentConfig = toml::from_str(&source).expect("valid VGR config");
+            let AlgorithmSpec::Vgr { config } = &parsed.routes["vgr"].algorithm else {
+                panic!("expected VGR route");
+            };
+            assert_eq!(config.verifier_reasoning_tokens, tokens);
+            assert_eq!(config.turn_judge_single_message, single);
+            assert!(runner_from_toml(&source)?.route("switchyard/vgr").is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn vgr_route_builds_and_rejects_unsafe_configuration() -> RunnerResult<()> {
         let runner = runner_from_toml(&vgr_config())?;
         assert!(runner.route("switchyard/vgr").is_some());
