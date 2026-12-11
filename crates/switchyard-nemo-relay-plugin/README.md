@@ -337,3 +337,16 @@ takes precedence over the proxy cost header and catalog estimates.
 `data.usage_final` is false on these marks because the failure can interrupt
 usage reporting. A null cost means that the available evidence could not price
 the call.
+
+### Completion attempts
+
+Relay emits one `switchyard.accounting.settled` mark when a physical completion
+attempt succeeds, fails, or is cancelled. Each `data.record` identifies the
+attempt (`id`), its logical call (`logical_call_id`), its one-based ordinal
+(`attempt`), the target, and the provider model. Retries share a logical call
+ID and have distinct attempt IDs. The record includes the outcome, available
+usage, and whether that usage is final (`usage_final`). An estimate based on
+partial usage can understate the charge. A null `data.cost` means unknown.
+
+Use the existing `switchyard.routing.decision_call` mark for the classifier
+charge. A consumer can use Relay scope ancestry to group the observed charges.

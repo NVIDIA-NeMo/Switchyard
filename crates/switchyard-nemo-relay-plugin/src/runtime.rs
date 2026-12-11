@@ -116,6 +116,28 @@ impl SwitchyardRuntime {
         &self.redactor
     }
 
+    pub(crate) fn completion_attempt_observer(
+        &self,
+        request: &Request,
+        emit: RoutingEventEmitter,
+    ) -> switchyard_llm_client::accounting::Observer {
+        let metadata = identity_metadata(request.metadata.as_ref());
+        let pricing = self.pricing.clone();
+        let emit = self.sanitized_emitter(emit);
+        Arc::new(move |record| {
+            let cost = record
+                .usage
+                .as_ref()
+                .and_then(|usage| pricing.cost(record.provider_model.as_str(), usage));
+            emit(RoutingEvent::Mark(RoutingMark {
+                name: "switchyard.accounting.settled".into(),
+                data: json!({"record": record, "cost": cost}),
+                metadata: metadata.clone(),
+                severity: Some(LogSeverity::Info),
+            }));
+        })
+    }
+
     pub(crate) fn manages_model(&self, model: &str) -> bool {
         self.runner.route(model).is_some()
     }
