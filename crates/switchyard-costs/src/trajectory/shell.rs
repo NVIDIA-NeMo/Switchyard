@@ -4,13 +4,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use super::Category::{self, *};
+use super::{
+    Category::{self, *},
+    FileAccess, FileAccessKind, ParsedInstruction,
+};
 
 /// One shell operation and the activity determined from its instructions.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Operation {
     pub command: String,
     pub category: Option<Category>,
+    /// Shell instructions in the operation's pipeline, in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<ParsedInstruction>,
+    /// Explicit paths inferred from this operation's arguments and redirects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_accesses: Vec<FileAccess>,
 }
 
 macro_rules! regex {
@@ -959,6 +968,21 @@ pub fn shell_operations(text: &str) -> Vec<Operation> {
     operations_in(text, "", "")
 }
 
+pub(super) fn is_git_diff(instruction: &ParsedInstruction) -> bool {
+    let words = executable_words(&instruction.words);
+    words.first().is_some_and(|word| word == "git")
+        && skip_options(&words[1..], "-C -c --git-dir --work-tree --namespace")
+            .first()
+            .is_some_and(|word| word == "diff")
+        && !contains(&words, "--check --quiet --name-only --name-status")
+}
+
+pub(super) fn applies_patch(instruction: &ParsedInstruction) -> bool {
+    executable_words(&instruction.words)
+        .first()
+        .is_some_and(|word| word == "apply_patch")
+}
+
 #[derive(Default)]
 struct Instruction {
     command: String,
@@ -969,6 +993,8 @@ struct Instruction {
     function: Option<String>,
     separator: String,
     compound_input: bool,
+    cwd: String,
+    file_accesses: Vec<FileAccess>,
 }
 
 struct Shell<'a> {
@@ -1225,6 +1251,12 @@ pub(super) fn operations_in(text: &str, cwd: &str, root: &str) -> Vec<Operation>
                     .iter()
                     .any(|r| r.words.first().is_some_and(|w| w == name))
             });
+            let mut file_accesses = Vec::new();
+            for access in pipeline.iter().flat_map(|record| &record.file_accesses) {
+                if !file_accesses.contains(access) {
+                    file_accesses.push(access.clone());
+                }
+            }
             result.push(Operation {
                 command: pipeline
                     .iter()
@@ -1244,6 +1276,16 @@ pub(super) fn operations_in(text: &str, cwd: &str, root: &str) -> Vec<Operation>
                 } else {
                     category
                 }),
+                instructions: pipeline
+                    .iter()
+                    .map(|record| ParsedInstruction {
+                        text: record.command.clone(),
+                        words: record.words.clone(),
+                        cwd: record.cwd.clone(),
+                        separator: record.separator.clone(),
+                    })
+                    .collect(),
+                file_accesses,
             });
         }
     }
@@ -1291,6 +1333,42 @@ fn path_argument(arg: &str) -> bool {
     regex!(r"\.(py|go|c|h|cc|cpp|hpp|rs|js|jsx|ts|tsx|java|kt|rb|sh|y|ank|json|toml|md|rst|ppm|png|log|yaml|yml|txt|mod|sum|sql|html|css|xml|proto|cfg|ini|patch|diff)(?::|$)|(^|/)(Makefile|Dockerfile)$").is_match(arg) || arg.starts_with('/') || arg.starts_with("./") || arg.starts_with("../")
 }
 
+fn copy_paths(args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut sources = Vec::new();
+    let mut destination = None;
+    let mut args = args.iter().cloned();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" => {
+                sources.extend(args);
+                break;
+            }
+            "-t" | "--target-directory" => {
+                destination = args.next();
+                if destination.is_none() {
+                    return (sources, None);
+                }
+            }
+            "-S" | "--suffix" | "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group"
+            | "--strip-program" => {
+                args.next();
+            }
+            _ => {
+                if let Some(path) = arg
+                    .strip_prefix("--target-directory=")
+                    .or_else(|| arg.strip_prefix("-t"))
+                {
+                    destination = Some(path.to_owned());
+                } else if !arg.starts_with('-') {
+                    sources.push(arg);
+                }
+            }
+        }
+    }
+    let destination = destination.or_else(|| sources.pop());
+    (sources, destination)
+}
+
 fn refine(
     record: &mut Instruction,
     cwd: &str,
@@ -1318,6 +1396,7 @@ fn refine(
     if category == Some(Verification) && (record.words.iter().any(|w| regex!(r"(?i)^(?:(REFRESH|UPDATE|REGENERATE)_?(GOLDEN|SNAPSHOTS?|EXPECT\w*|FIXTURES?)=|(GOLDEN|SNAPSHOTS?)_?(UPDATE|REFRESH)=)").is_match(w)) || contains(args, "-update -update-golden --update-snapshots --snapshot-update") || member(base, "jest vitest") && contains(args, "-u --update")) { category = Some(ArtifactEditing); }
     let mut paths = record.outputs.clone();
     let mut writes = record.outputs.clone();
+    let mut reads = record.inputs.clone();
     if regex!(r"^python[\d.]*$").is_match(base) {
         let source = if let Some(source) = args
             .iter()
@@ -1348,7 +1427,8 @@ fn refine(
         } else if !facts.reads.is_empty() || category == Some(UnclassifiedTool) {
             category = Some(ExperimentMeasurement);
         }
-        paths.extend(facts.reads);
+        paths.extend(facts.reads.iter().cloned());
+        reads.extend(facts.reads);
         paths.extend(facts.writes.iter().cloned());
         writes.extend(facts.writes);
     } else if category == Some(UnclassifiedTool) && member(base, "node tsx go perl ruby deno") {
@@ -1416,6 +1496,11 @@ fn refine(
             && path_argument(&candidate)
         {
             paths.push(arg.clone());
+            if (member(base, READERS) || base == "git" && sub == "diff")
+                && !member(base, "cd echo printf test [ [[")
+            {
+                reads.push(arg.clone());
+            }
             if category == Some(ArtifactEditing)
                 && !patching
                 && !redirect_only
@@ -1427,15 +1512,12 @@ fn refine(
         }
     }
     if category == Some(ArtifactEditing) && member(base, "cp mv ln install") {
-        let operands: Vec<_> = args
-            .iter()
-            .filter(|a| !a.starts_with('-'))
-            .cloned()
-            .collect();
-        writes.extend(operands.last().cloned());
-        if base == "mv" && operands.len() > 1 {
-            writes.extend_from_slice(&operands[..operands.len() - 1]);
+        let (sources, destination) = copy_paths(args);
+        writes.extend(destination);
+        if base == "mv" {
+            writes.extend_from_slice(&sources);
         }
+        reads.extend(sources);
     }
     let resolved = |items: &[String]| {
         items
@@ -1446,6 +1528,20 @@ fn refine(
     };
     let paths = resolved(&paths);
     let writes = resolved(&writes);
+    record.cwd = cwd.clone();
+    for (kind, paths) in [
+        (FileAccessKind::Read, resolved(&reads)),
+        (FileAccessKind::Write, writes.clone()),
+    ] {
+        for path in paths {
+            if !path.is_empty() && !path.contains(['$', '*', '?', '\n']) {
+                let access = FileAccess { path, kind };
+                if !record.file_accesses.contains(&access) {
+                    record.file_accesses.push(access);
+                }
+            }
+        }
+    }
     if category == Some(ArtifactEditing)
         && !paths.is_empty()
         && paths.iter().all(|p| environment(p))

@@ -8,7 +8,10 @@ use switchyard_costs::{
     session::{
         CallAnnotations, Metadata, ModelCallObservation, ObservedCall, SessionCall, SessionState,
     },
-    trajectory::{Category, Event, EventKind},
+    trajectory::{
+        ArtifactContent, Category, ChangeKind, Event, EventKind, FileAccessKind, ToolStatus,
+        shell_operations,
+    },
 };
 use switchyard_protocol::{
     AggLlmResponse, ContentBlock, LlmRequest, LlmResponseChunk, Message, ResponseAccumulator,
@@ -892,4 +895,330 @@ fn overwritten_script_drops_remembered_content() {
         operations(&annotations).last().unwrap().category,
         Some(Category::ExperimentMeasurement)
     );
+}
+
+#[test]
+fn append_records_execution_and_artifact_on_the_result_event() {
+    let mut state = SessionState::new("session", Vec::new());
+    let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch";
+    let edit = tool("edit", "apply_patch", json!({"input": patch}));
+    state
+        .append_call(issuing_tool(LlmRequest::default(), edit))
+        .unwrap();
+    let request = LlmRequest {
+        messages: vec![result(
+            "edit",
+            "Success. Updated the following files:\nM src/lib.rs",
+            None,
+        )],
+        ..Default::default()
+    };
+    let appended = state
+        .append_call(call(request, None, Some("turn")))
+        .unwrap();
+    let attached = event(appended, EventKind::Result);
+    assert_eq!(attached.origin_call_index, Some(0));
+    assert_eq!(attached.status.as_deref(), Some("Unknown"));
+    assert_eq!(raw_result(appended, attached).tool_call_id, "edit");
+    let execution = attached.execution.as_ref().unwrap();
+    assert_eq!(execution.status, ToolStatus::Succeeded);
+    assert_eq!(execution.confirmed_operation_indices, vec![0]);
+    let change = &attached.artifact.as_ref().unwrap().changes[0];
+    assert_eq!(
+        (change.path.as_str(), change.action),
+        ("src/lib.rs", ChangeKind::Modify)
+    );
+    assert!(change.write_confirmed);
+    assert_eq!(
+        change.content,
+        Some(ArtifactContent::Patch {
+            text: "*** Update File: src/lib.rs\n@@\n-old\n+new\n".into()
+        })
+    );
+    let mut serialized = serde_json::to_value(attached).unwrap();
+    assert_eq!(serialized["execution"]["status"], "succeeded");
+    assert_eq!(serialized["artifact"]["changes"][0]["path"], "src/lib.rs");
+    let fields = serialized.as_object_mut().unwrap();
+    fields.remove("execution");
+    fields.remove("artifact");
+    let original: Event = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(serde_json::to_value(original).unwrap(), serialized);
+}
+
+#[test]
+fn patch_move_records_both_artifact_paths() {
+    let mut state = SessionState::new("session", Vec::new());
+    let patch = "*** Begin Patch\n*** Update File: src/old.rs\n*** Move to: src/new.rs\n@@\n-old\n+new\n*** End Patch";
+    let edit = tool("edit", "apply_patch", json!({"input": patch}));
+    let issued = state
+        .append_call(issuing_tool(LlmRequest::default(), edit))
+        .unwrap();
+    let accesses = &event(issued, EventKind::Tool).operations[0].file_accesses;
+    assert_eq!(accesses.len(), 2);
+    assert_eq!(accesses[0].path, "src/old.rs");
+    assert_eq!(accesses[1].path, "src/new.rs");
+    let request = LlmRequest {
+        messages: vec![result(
+            "edit",
+            "Success. Updated the following files:\nM src/new.rs",
+            Some(false),
+        )],
+        ..Default::default()
+    };
+    let appended = state
+        .append_call(call(request, None, Some("turn")))
+        .unwrap();
+    let changes = &event(appended, EventKind::Result)
+        .artifact
+        .as_ref()
+        .unwrap()
+        .changes;
+    let [removed, added] = changes.as_slice() else {
+        panic!("expected both paths of the move")
+    };
+    assert_eq!(
+        (removed.path.as_str(), removed.action),
+        ("src/old.rs", ChangeKind::Delete)
+    );
+    assert_eq!(
+        (added.path.as_str(), added.action),
+        ("src/new.rs", ChangeKind::Add)
+    );
+    assert!(removed.write_confirmed && added.write_confirmed);
+    assert!(
+        matches!(&added.content, Some(ArtifactContent::Patch { text }) if text.contains("*** Move to: src/new.rs"))
+    );
+}
+
+fn issuing_tool(request: LlmRequest, tool: ContentBlock) -> SessionCall {
+    call(
+        request,
+        Some(response(vec![tool], StopReason::ToolUse)),
+        Some("turn"),
+    )
+}
+
+#[test]
+fn shell_failures_keep_inferred_writes_separate_from_execution() {
+    let mut state = SessionState::new("session", Vec::new());
+    let compound = tool(
+        "compound",
+        "exec_command",
+        json!({"cmd": "cat src/lib.rs && cargo test > tests.log", "workdir": "/repo"}),
+    );
+    let issued = state
+        .append_call(issuing_tool(LlmRequest::default(), compound))
+        .unwrap();
+    let operations = operations(issued.annotations());
+    assert_eq!(operations[0].instructions[0].words, ["cat", "src/lib.rs"]);
+    assert_eq!(operations[0].instructions[0].cwd, "/repo");
+    assert!(
+        operations[0]
+            .file_accesses
+            .iter()
+            .any(|access| access.path == "/repo/src/lib.rs" && access.kind == FileAccessKind::Read)
+    );
+    assert!(
+        operations[1]
+            .file_accesses
+            .iter()
+            .any(|access| access.path == "/repo/tests.log" && access.kind == FileAccessKind::Write)
+    );
+
+    let request = LlmRequest {
+        messages: vec![result(
+            "compound",
+            "Process exited with code 1\nOutput:\nerror: test 42 failed",
+            Some(false),
+        )],
+        ..Default::default()
+    };
+    let appended = state
+        .append_call(call(request, None, Some("turn")))
+        .unwrap();
+    let event = event(appended, EventKind::Result);
+    let execution = event.execution.as_ref().unwrap();
+    assert_eq!(execution.status, ToolStatus::Failed);
+    assert_eq!(execution.exit_code, Some(1));
+    assert!(execution.error_signature.is_some());
+    assert!(execution.confirmed_operation_indices.is_empty());
+    let change = &event.artifact.as_ref().unwrap().changes[0];
+    assert_eq!(change.path, "/repo/tests.log");
+    assert!(!change.write_confirmed);
+}
+
+#[test]
+fn shell_accesses_distinguish_sources_from_destinations() {
+    for (command, source, destination) in [
+        ("cat src/lib.rs > copy.rs", "src/lib.rs", "copy.rs"),
+        (
+            "cp -t /repo/out /repo/input.rs",
+            "/repo/input.rs",
+            "/repo/out",
+        ),
+        (
+            "cp --target-directory=/repo/out /repo/input.rs",
+            "/repo/input.rs",
+            "/repo/out",
+        ),
+        (
+            "cp /repo/input.rs --target-directory /repo/out",
+            "/repo/input.rs",
+            "/repo/out",
+        ),
+        ("cp -t/repo/out -- -t.py", "-t.py", "/repo/out"),
+    ] {
+        let operations = shell_operations(command);
+        let accesses = operations[0]
+            .file_accesses
+            .iter()
+            .map(|access| (access.path.as_str(), access.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            accesses,
+            [
+                (source, FileAccessKind::Read),
+                (destination, FileAccessKind::Write)
+            ],
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn trailing_newline_keeps_standalone_diff_evidence() {
+    for (command, standalone) in [("git diff\n", true), ("git diff\ntrue", false)] {
+        let mut state = SessionState::new("session", Vec::new());
+        state
+            .append_call(issuing_tool(
+                LlmRequest::default(),
+                tool("diff", "exec_command", json!({"cmd": command})),
+            ))
+            .unwrap();
+        let request = LlmRequest {
+            messages: vec![result(
+                "diff",
+                "Process exited with code 0\nOutput:\ndiff --git a/file.rs b/file.rs",
+                None,
+            )],
+            ..Default::default()
+        };
+        let appended = state
+            .append_call(call(request, None, Some("turn")))
+            .unwrap();
+        let result = event(appended, EventKind::Result);
+        assert_eq!(
+            result
+                .execution
+                .as_ref()
+                .unwrap()
+                .confirmed_operation_indices,
+            if standalone { vec![0] } else { vec![] },
+            "{command:?}"
+        );
+        assert_eq!(
+            result
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.git_diff.as_ref())
+                .map(|diff| diff.command.as_str()),
+            standalone.then_some("git diff"),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn poll_preserves_diff_fragments_and_the_original_process_binding() {
+    let mut state = SessionState::new("session", Vec::new());
+    let origin = tool(
+        "origin",
+        "exec_command",
+        json!({"cmd": "git diff --cached"}),
+    );
+    state
+        .append_call(issuing_tool(LlmRequest::default(), origin))
+        .unwrap();
+    let header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+    let running = result(
+        "origin",
+        &format!("Process running with session ID 42\nOutput:\n{header}"),
+        Some(false),
+    );
+    let request = LlmRequest {
+        messages: vec![running],
+        ..Default::default()
+    };
+    let poll = tool(
+        "poll",
+        "write_stdin",
+        json!({"session_id": 42, "chars": ""}),
+    );
+    let tools = vec![
+        tool("read", "Read", json!({"file_path": "notes.txt"})),
+        tool("other", "exec_command", json!({"cmd": "cargo test"})),
+        poll,
+    ];
+    state
+        .append_call(call(
+            request,
+            Some(response(tools, StopReason::ToolUse)),
+            Some("turn"),
+        ))
+        .unwrap();
+    let hunk = "@@ -1 +1 @@\n-old\n+new";
+    let request = LlmRequest {
+        messages: vec![
+            result(
+                "read",
+                "Process running with session ID 42\nOutput:\n",
+                None,
+            ),
+            result(
+                "other",
+                "Process running with session ID 42\nOutput:\n",
+                None,
+            ),
+            result(
+                "poll",
+                &format!("Process exited with code 0\nFinal output:\n{hunk}"),
+                Some(false),
+            ),
+        ],
+        ..Default::default()
+    };
+    let appended = state
+        .append_call(call(request, None, Some("turn")))
+        .unwrap();
+    let current = events(appended, EventKind::Result)
+        .find(|event| raw_result(appended, event).tool_call_id == "poll")
+        .unwrap();
+    assert_eq!(current.origin_call_index, Some(1));
+    assert_eq!(current.session_id.as_deref(), Some("42"));
+    let execution = current.execution.as_ref().unwrap();
+    assert_eq!(
+        execution.process_origin_tool_call_id.as_deref(),
+        Some("origin")
+    );
+    assert_eq!(execution.confirmed_operation_indices, vec![0]);
+    let artifact = current.artifact.as_ref().unwrap();
+    assert!(artifact.changes.is_empty());
+    let observed = artifact.git_diff.as_ref().unwrap();
+    assert_eq!(
+        (&*observed.command, &*observed.text),
+        ("git diff --cached", hunk)
+    );
+    let original = event(&state.calls()[1], EventKind::Result);
+    assert_eq!(
+        original.execution.as_ref().unwrap().status,
+        ToolStatus::Running
+    );
+    let original_diff = original
+        .artifact
+        .as_ref()
+        .unwrap()
+        .git_diff
+        .as_ref()
+        .unwrap();
+    assert_eq!(original_diff.text, header);
 }

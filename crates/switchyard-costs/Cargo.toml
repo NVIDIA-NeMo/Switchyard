@@ -12,6 +12,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+blake3 = "1.8"
 regex.workspace = true
 ruff_python_parser = "0.0.12"
 ruff_python_ast = "0.0.12"
