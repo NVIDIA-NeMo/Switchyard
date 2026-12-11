@@ -7,7 +7,6 @@ version = "0.3.0"
 description = "Installer, desktop app, terminal app, and usage summary for a local Switchyard server"
 authors = ["NVIDIA Corporation"]
 edition = "2024"
-homepage = "https://github.com/NVIDIA-NeMo/Switchyard"
 license = "Apache-2.0"
 repository = "https://github.com/NVIDIA-NeMo/Switchyard"
 rust-version = "1.96.1"
