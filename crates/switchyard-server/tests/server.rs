@@ -888,6 +888,21 @@ async fn upstream_fallback(
     response
 }
 
+fn backend_config(base_url: &str) -> HttpBackendConfig {
+    HttpBackendConfig {
+        base_url: base_url.to_string(),
+        api_key: None,
+        forward_auth: false,
+        extra_headers: BTreeMap::new(),
+        extra_body: BTreeMap::new(),
+        omit_body_fields: BTreeSet::new(),
+        reasoning_effort: None,
+        max_retries: 0,
+        failure_cooldown: std::time::Duration::ZERO,
+        timeout: None,
+    }
+}
+
 fn random_state(base_url: &str, routes: &[(&str, &[&str])]) -> TestResult<ServerState> {
     random_state_with_retries(base_url, routes, 0)
 }
@@ -898,16 +913,9 @@ fn random_state_with_retries(
     max_retries: u32,
 ) -> TestResult<ServerState> {
     let backend = Backend::OpenAiChat(HttpBackendConfig {
-        base_url: base_url.to_string(),
         api_key: Some("test-key".to_string()),
-        forward_auth: false,
-        extra_headers: BTreeMap::new(),
-        extra_body: BTreeMap::new(),
-        omit_body_fields: BTreeSet::new(),
-        reasoning_effort: None,
         max_retries,
-        failure_cooldown: std::time::Duration::ZERO,
-        timeout: None,
+        ..backend_config(base_url)
     });
     let target_models = routes
         .iter()
@@ -7932,18 +7940,7 @@ async fn mixed_native_and_custom_request_keeps_both_provider_charges() -> TestRe
     }
     let upstream = MockUpstream::start().await?;
     let log_dir = tempfile::tempdir()?;
-    let backend = Backend::OpenAiChat(HttpBackendConfig {
-        base_url: upstream.base_url.clone(),
-        api_key: None,
-        forward_auth: false,
-        extra_headers: BTreeMap::new(),
-        extra_body: BTreeMap::new(),
-        omit_body_fields: BTreeSet::new(),
-        reasoning_effort: None,
-        max_retries: 0,
-        failure_cooldown: std::time::Duration::ZERO,
-        timeout: None,
-    });
+    let backend = Backend::OpenAiChat(backend_config(&upstream.base_url));
     let native: Arc<dyn RoutedLlmClient> =
         Arc::new(TranslatingLlmClient::new(&[ModelConfig::new(
             "native-alias",
