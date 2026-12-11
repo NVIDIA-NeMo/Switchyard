@@ -51,6 +51,7 @@ impl MockUpstream {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/props", get(upstream_props))
+            .route("/model/provider:1/{operation}", post(upstream_converse))
             .route("/v1/chat/completions", post(upstream_chat))
             .route("/buffered/responses", post(upstream_buffered_responses))
             .route(
@@ -69,7 +70,7 @@ impl MockUpstream {
                 post(upstream_responses_auxiliary),
             )
             .route("/v1/responses/compact", post(upstream_responses_auxiliary))
-            .route("/future/provider/endpoint", post(upstream_fallback))
+            .route("/model/team/route/invoke", post(upstream_fallback))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::clone(&calls));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -117,6 +118,42 @@ fn has_system_prompt(call: &Value, expected: &str) -> bool {
             message["role"] == "system" && message["content"].as_str() == Some(expected)
         })
     })
+}
+
+async fn upstream_converse(
+    State(calls): State<Arc<Mutex<Vec<Value>>>>,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> HttpResponse {
+    calls.lock().await.push(json!({
+        "path": uri.path(), "body": body, "authorization": headers["authorization"].to_str().unwrap()
+    }));
+    if uri.path().ends_with("/converse-stream") {
+        let events = [
+            json!({"messageStart":{"role":"assistant"}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"hello"}}}),
+            json!({"contentBlockStop":{"contentBlockIndex":0}}),
+            json!({"messageStop":{"stopReason":"end_turn"}}),
+            json!({"metadata":{"usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}}}),
+        ];
+        let bytes: Vec<u8> = events
+            .iter()
+            .flat_map(|event| {
+                switchyard_translation::codecs::converse::encode_frame(event).unwrap()
+            })
+            .collect();
+        return (
+            [("content-type", "application/vnd.amazon.eventstream")],
+            bytes,
+        )
+            .into_response();
+    }
+    Json(json!({
+        "output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},
+        "stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}
+    }))
+    .into_response()
 }
 
 async fn upstream_props(State(calls): State<Arc<Mutex<Vec<Value>>>>) -> Json<Value> {
@@ -889,13 +926,19 @@ async fn test_app(routes: &[(&str, &[&str])]) -> TestResult<(MockUpstream, Route
     Ok((upstream, app))
 }
 
-// Embedders expose only the three primary inference endpoints and own every other route.
+// Embedders expose only the primary inference endpoints and own every other route.
 #[tokio::test]
 async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
     let state = random_state("http://127.0.0.1:1/v1", &[(ROUTE_MODEL, &["model/weak"])])?;
     let app = build_llm_router(state);
 
-    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+    for path in [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/model/example/converse",
+        "/model/example/converse-stream",
+    ] {
         assert_eq!(
             send(&app, "GET", path, None).await?.status,
             StatusCode::METHOD_NOT_ALLOWED,
@@ -914,7 +957,7 @@ async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
         "/v1/routing/session-stats",
         "/metrics",
         "/health",
-        "/future/provider/endpoint",
+        "/model/team/route/invoke",
     ] {
         assert_eq!(
             send(&app, "POST", path, None).await?.status,
@@ -922,6 +965,118 @@ async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
             "{path} should not be registered"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn converse_routes_url_model_and_returns_the_requested_wire_format() -> TestResult {
+    use futures_util::TryStreamExt;
+    use switchyard_translation::{LlmResponseChunk, TranslationEngine};
+
+    let upstream = MockUpstream::start().await?;
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+fallback_client = "bedrock"
+[llm_clients.bedrock]
+format = "amazon_converse"
+base_url = "{}"
+forward_auth = true
+max_retries = 0
+[targets.provider]
+id = "provider:1"
+llm_client = "bedrock"
+reasoning_effort_map = {{ xhigh = "max" }}
+[routes.test]
+id = "team/route"
+type = "passthrough"
+target = "provider"
+"#,
+        upstream.base_url
+    ))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/model", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_switchyard_router(state))
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let body = json!({
+        "messages": [{"role":"user","content":[{"text":"hi"}]}],
+        "guardrailConfig": {"guardrailIdentifier":"test123","guardrailVersion":"1"},
+        "outputConfig": {"effort":"xhigh"}
+    });
+    let mut expected_body = body.clone();
+    expected_body["outputConfig"]["effort"] = json!("max");
+    for (route, operation) in [
+        ("team/route", "converse"),
+        ("team%2Froute", "converse-stream"),
+    ] {
+        let response = client
+            .post(format!("{url}/{route}/{operation}"))
+            .bearer_auth("caller")
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(
+            response.headers()["x-model-router-selected-model"],
+            "provider:1"
+        );
+        if operation == "converse" {
+            assert_eq!(
+                response.json::<Value>().await?["output"]["message"]["content"][0]["text"],
+                "hello"
+            );
+        } else {
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/vnd.amazon.eventstream"
+            );
+            let bytes = response.bytes().await?.to_vec();
+            let events: Vec<_> = TranslationEngine::default()
+                .decode_stream(
+                    WireFormat::AmazonConverse,
+                    futures_util::stream::iter([Ok(bytes)]),
+                )?
+                .try_collect()
+                .await?;
+            assert!(
+                events.iter().flat_map(|e| e.normalized()).any(
+                    |e| matches!(e, LlmResponseChunk::TextDelta { text, .. } if text == "hello")
+                )
+            );
+            assert!(
+                matches!(events.last().unwrap().normalized(), [LlmResponseChunk::Usage(u)] if u.total_tokens == Some(3))
+            );
+        }
+        assert_eq!(
+            upstream.calls.lock().await.last(),
+            Some(&json!({
+                "path":format!("/model/provider:1/{operation}"), "body":expected_body, "authorization":"Bearer caller"
+            }))
+        );
+    }
+    for model in [
+        "arn:aws:bedrock:region:account:prompt/prompt:1",
+        "arn%3Aaws%3Abedrock%3Aregion%3Aaccount%3Aprompt%2Fprompt%3A1",
+        "",
+    ] {
+        let response = client
+            .post(format!("{url}/{model}/converse"))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+        assert_eq!(
+            response.headers()["x-amzn-errortype"],
+            "ValidationException"
+        );
+        assert!(response.json::<Value>().await?["message"].is_string());
+    }
+    assert_eq!(upstream.calls.lock().await.len(), 2);
+    server.abort();
     Ok(())
 }
 
@@ -4272,7 +4427,7 @@ target = "weak"
     let response = send_with_headers(
         &app,
         "POST",
-        "/future/provider/endpoint?mode=raw",
+        "/model/team/route/invoke?mode=raw",
         Some(json!({
             "model": "provider/model",
             "provider_field": {"nested": true}
@@ -4316,7 +4471,7 @@ target = "weak"
 
     let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/weak"])])?;
     let app = build_switchyard_router(state);
-    let response = send(&app, "POST", "/future/provider/endpoint", None).await?;
+    let response = send(&app, "POST", "/model/team/route/invoke", None).await?;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
     Ok(())
 }
@@ -4771,6 +4926,11 @@ target = "shared"
         .collect::<BTreeMap<_, _>>();
     let capabilities = |id: &str| &entries[id]["capabilities"];
 
+    assert!(
+        capabilities("declared")["supported_inbound_formats"]
+            .as_array()
+            .is_some_and(|formats| formats.contains(&json!("amazon-converse")))
+    );
     assert_eq!(entries["declared"]["context_length"], json!(1_000_000));
     assert_eq!(capabilities("declared")["tool_calling"], json!(true));
     assert_eq!(entries["restricted"]["context_length"], json!(262_000));

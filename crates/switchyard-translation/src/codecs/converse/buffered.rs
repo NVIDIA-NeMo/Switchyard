@@ -8,7 +8,9 @@ use std::fmt::Display;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
-use super::{CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, usage_fields};
+use super::{
+    CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, new_response_id, usage_fields,
+};
 use crate::codecs::common::{
     allowed_function_tools, is_anthropic_request, provider_extensions, scale_temperature,
 };
@@ -226,9 +228,6 @@ impl FormatCodec for AmazonConverseCodec {
                 policy,
             )?);
         }
-        if !system.is_empty() {
-            body.insert("system".into(), system.into());
-        }
         let mut messages: Vec<Value> = Vec::new();
         let mut previous_tool_result = false;
         for (index, message) in request.messages.iter().enumerate() {
@@ -244,7 +243,7 @@ impl FormatCodec for AmazonConverseCodec {
                 Role::Tool => Role::User,
                 other => other,
             };
-            let content = encode_blocks(
+            let mut content = encode_blocks(
                 &message.content,
                 format_args!("$.messages[{index}].content"),
                 role,
@@ -252,6 +251,24 @@ impl FormatCodec for AmazonConverseCodec {
                 &mut diagnostics,
                 policy,
             )?;
+            if role == Role::System {
+                // Some Converse models accept instruction text only in the top-level system
+                // field. Native operations such as toolAddition must stay at their position.
+                let (text, inline): (Vec<_>, Vec<_>) = content
+                    .into_iter()
+                    .partition(|block| block["text"].is_string());
+                if !text.is_empty() && !messages.is_empty() {
+                    push_lossy(
+                        &mut diagnostics,
+                        policy,
+                        format!(
+                            "Moving instruction text from messages[{index}] to the Converse system field makes it apply before earlier turns"
+                        ),
+                    )?;
+                }
+                system.extend(text);
+                content = inline;
+            }
             if content.is_empty() {
                 continue;
             }
@@ -274,6 +291,9 @@ impl FormatCodec for AmazonConverseCodec {
                 messages.push(message);
             }
             previous_tool_result = tool_result;
+        }
+        if !system.is_empty() {
+            body.insert("system".into(), system.into());
         }
         if !messages.is_empty() {
             body.insert("messages".into(), messages.into());
@@ -379,16 +399,8 @@ impl FormatCodec for AmazonConverseCodec {
             }
         }
         if let Some(effort) = &request.reasoning.effort {
-            if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-                body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
-                    effort.clone().into();
-            } else {
-                push_lossy(
-                    &mut diagnostics,
-                    policy,
-                    format!("Unsupported Converse reasoning effort: {effort}"),
-                )?;
-            }
+            body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
+                effort.clone().into();
         }
         if policy.preservation == crate::PreservationPolicy::Embed {
             return Err(TranslationError::LossyConversion(
@@ -418,6 +430,7 @@ impl FormatCodec for AmazonConverseCodec {
             normalized
         });
         let mut response = AggLlmResponse {
+            id: Some(new_response_id()),
             outputs: vec![ResponseOutput {
                 role: Role::Assistant,
                 content,
@@ -1028,6 +1041,12 @@ fn encode_blocks(
             ContentBlock::Unknown { provider, raw } => {
                 if provider.as_str() == FORMAT.as_str() {
                     raw.clone()
+                } else if role == Role::Assistant
+                    && provider.as_str() == WireFormat::AnthropicMessages.as_str()
+                    && raw["type"] == "redacted_thinking"
+                    && let Some(data) = raw["data"].as_str()
+                {
+                    json!({"reasoningContent":{"redactedContent":data}})
                 } else {
                     reject_responses_native_input_item(provider, raw, FORMAT)?;
                     if role == Role::System {

@@ -1171,7 +1171,8 @@ impl DeploymentConfig {
             )?;
             let (Backend::OpenAiChat(config)
             | Backend::OpenAiResponses(config)
-            | Backend::Anthropic(config)) = backend;
+            | Backend::Anthropic(config)
+            | Backend::AmazonConverse(config)) = backend;
             if let Some(key) = config.api_key {
                 provider_api_keys.push(key);
             }
@@ -1199,13 +1200,14 @@ impl DeploymentConfig {
                         "target {target_name} reasoning_effort must not be empty"
                     )));
                 }
-                // Anthropic rejects any other value with a 400 on every request.
-                if matches!(client_config.format, ClientFormat::AnthropicMessages)
-                    && !ANTHROPIC_EFFORTS.contains(&effort.as_str())
+                // Anthropic and Converse reject any other value with a 400 on every request.
+                if let Some(allowed) = client_config.format.reasoning_efforts()
+                    && !allowed.contains(&effort.as_str())
                 {
                     return Err(RunnerError::configuration(format!(
-                        "target {target_name} reasoning_effort {effort:?} is not an anthropic_messages effort; use one of {}",
-                        ANTHROPIC_EFFORTS.join(", ")
+                        "target {target_name} reasoning_effort {effort:?} is not an {} effort; use one of {}",
+                        client_config.format.wire_format(),
+                        allowed.join(", ")
                     )));
                 }
             }
@@ -1215,12 +1217,13 @@ impl DeploymentConfig {
                         "target {target_name} reasoning_effort_map keys and values must not be empty"
                     )));
                 }
-                if matches!(client_config.format, ClientFormat::AnthropicMessages)
-                    && !ANTHROPIC_EFFORTS.contains(&mapped.as_str())
+                if let Some(allowed) = client_config.format.reasoning_efforts()
+                    && !allowed.contains(&mapped.as_str())
                 {
                     return Err(RunnerError::configuration(format!(
-                        "target {target_name} reasoning_effort_map value {mapped:?} is not an anthropic_messages effort. Use one of {}",
-                        ANTHROPIC_EFFORTS.join(", ")
+                        "target {target_name} reasoning_effort_map value {mapped:?} is not an {} effort. Use one of {}",
+                        client_config.format.wire_format(),
+                        allowed.join(", ")
                     )));
                 }
             }
@@ -1370,12 +1373,12 @@ impl DeploymentConfig {
         // Forwarding clients must share one credential family unless they all use the same
         // scheme, host, and port, such as one LLM gateway that accepts the caller's gateway key
         // on every endpoint. Such a route serves Chat Completions and Responses callers because
-        // Anthropic clients forward the caller's `authorization` header unchanged.
+        // Anthropic and Converse clients forward the caller's `authorization` header unchanged.
         if has_mixed_families {
             if forwarding_origins.len() > 1 {
                 let origins = Vec::from_iter(forwarding_origins).join(", ");
                 return Err(RunnerError::configuration(format!(
-                    "route {route_name} cannot forward both Anthropic and OpenAI caller credentials to different origins ({origins}); point all of its forwarding clients at one origin (same scheme, host, and port), such as an LLM gateway, or set api_key_env instead of forward_auth on one provider's clients"
+                    "route {route_name} cannot forward caller credentials from different provider families to different origins ({origins}); point all of its forwarding clients at one origin (same scheme, host, and port), such as an LLM gateway, or set api_key_env instead of forward_auth on one provider's clients"
                 )));
             }
             caller_auth = Some(CallerAuthKind::OpenAi);
@@ -1545,9 +1548,6 @@ impl DeploymentConfig {
     }
 }
 
-/// Values Anthropic accepts for `output_config.effort`.
-const ANTHROPIC_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
 fn count_tokens_priority(target_name: &str, model_id: &ModelId) -> usize {
     let target_name = target_name.to_ascii_lowercase();
     let model_id = model_id.to_ascii_lowercase();
@@ -1673,20 +1673,33 @@ enum ClientFormat {
     OpenAiResponses,
     #[serde(rename = "anthropic_messages")]
     AnthropicMessages,
+    #[serde(rename = "amazon_converse")]
+    AmazonConverse,
 }
 
 impl ClientFormat {
+    const fn reasoning_efforts(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::AnthropicMessages | Self::AmazonConverse => {
+                Some(&["low", "medium", "high", "xhigh", "max"])
+            }
+            Self::OpenAiChat | Self::OpenAiResponses => None,
+        }
+    }
+
     const fn wire_format(self) -> WireFormat {
         match self {
             Self::OpenAiChat => WireFormat::OpenAiChat,
             Self::OpenAiResponses => WireFormat::OpenAiResponses,
             Self::AnthropicMessages => WireFormat::AnthropicMessages,
+            Self::AmazonConverse => WireFormat::AmazonConverse,
         }
     }
 
     const fn caller_auth_kind(self) -> CallerAuthKind {
         match self {
             Self::AnthropicMessages => CallerAuthKind::Anthropic,
+            Self::AmazonConverse => CallerAuthKind::AmazonBedrock,
             Self::OpenAiChat | Self::OpenAiResponses => CallerAuthKind::OpenAi,
         }
     }
@@ -1735,6 +1748,7 @@ fn build_backend(
         ClientFormat::OpenAiChat => Backend::OpenAiChat(http),
         ClientFormat::OpenAiResponses => Backend::OpenAiResponses(http),
         ClientFormat::AnthropicMessages => Backend::Anthropic(http),
+        ClientFormat::AmazonConverse => Backend::AmazonConverse(http),
     };
     Ok(backend)
 }
@@ -3204,16 +3218,14 @@ classify_trigger"#,
         let blank = VALID_CONFIG.replace(strong, &format!("{strong}\nreasoning_effort = \" \""));
         assert!(error_message(&blank).contains("reasoning_effort must not be empty"));
 
-        let anthropic = VALID_CONFIG.replace(weak, &format!("{weak}\nreasoning_effort = \"high\""));
-        runner_from_toml(&anthropic)?;
-
-        let minimal =
-            VALID_CONFIG.replace(weak, &format!("{weak}\nreasoning_effort = \"minimal\""));
-        assert!(
-            error_message(&minimal).contains("is not an anthropic_messages effort"),
-            "{}",
-            error_message(&minimal)
-        );
+        for format in ["anthropic_messages", "amazon_converse"] {
+            let config = VALID_CONFIG.replace("anthropic_messages", format);
+            runner_from_toml(
+                &config.replace(weak, &format!("{weak}\nreasoning_effort = \"high\"")),
+            )?;
+            let minimal = config.replace(weak, &format!("{weak}\nreasoning_effort = \"minimal\""));
+            assert!(error_message(&minimal).contains(&format!("is not an {format} effort")));
+        }
         Ok(())
     }
 
@@ -3250,7 +3262,19 @@ classify_trigger"#,
     fn target_reasoning_effort_map_checks_the_mapped_value() -> RunnerResult<()> {
         let weak = "[targets.weak]\nid = \"weak/model\"\nllm_client = \"anthropic\"";
         let config = |setting| VALID_CONFIG.replace(weak, &format!("{weak}\n{setting}"));
-        runner_from_toml(&config(r#"reasoning_effort_map = { minimal = "low" }"#))?;
+        for format in ["anthropic_messages", "amazon_converse"] {
+            let valid = config(r#"reasoning_effort_map = { minimal = "low" }"#)
+                .replace("anthropic_messages", format);
+            runner_from_toml(&valid)?;
+            let invalid = valid.replace(r#"minimal = "low""#, r#"low = "minimal""#);
+            let message = error_message(&invalid);
+            assert!(
+                message.contains(&format!(
+                    "reasoning_effort_map value \"minimal\" is not an {format} effort"
+                )),
+                "{message}"
+            );
+        }
 
         for (setting, expected) in [
             (
@@ -3260,10 +3284,6 @@ classify_trigger"#,
             (
                 r#"reasoning_effort_map = { minimal = "" }"#,
                 "reasoning_effort_map keys and values must not be empty",
-            ),
-            (
-                r#"reasoning_effort_map = { low = "minimal" }"#,
-                "reasoning_effort_map value \"minimal\" is not an anthropic_messages effort",
             ),
         ] {
             let message = error_message(&config(setting));
@@ -4033,9 +4053,8 @@ target = "azure"
         }
     }
 
-    /// Returns a config whose `mixed` route has a GPT target on a Responses client and a Claude
-    /// target on a Messages client at `messages_url`. Its `claude` route uses Claude only.
-    fn mixed_forwarding_config(messages_url: &str) -> String {
+    // The mixed route pairs a forwarding Responses client with the target under test.
+    fn mixed_forwarding_config(format: WireFormat, base_url: &str, auth: &str) -> String {
         format!(
             r#"
 schema_version = 1
@@ -4045,56 +4064,83 @@ format = "openai_responses"
 base_url = "https://gateway.example.test/v1"
 forward_auth = true
 
-[llm_clients.messages]
-format = "anthropic_messages"
-base_url = "{messages_url}"
-forward_auth = true
+[llm_clients.other]
+format = "{format}"
+base_url = "{base_url}"
+{auth}
 
 [targets]
 gpt = {{ id = "gpt/model", llm_client = "responses" }}
-claude = {{ id = "claude/model", llm_client = "messages" }}
+other = {{ id = "other/model", llm_client = "other" }}
 
 [routes.mixed]
 id = "switchyard/mixed"
 type = "random"
-targets = ["gpt", "claude"]
+targets = ["gpt", "other"]
 
-[routes.claude]
-id = "switchyard/claude"
+[routes.single]
+id = "switchyard/single"
 type = "passthrough"
-target = "claude"
+target = "other"
 "#
         )
     }
 
-    /// A forwarding route can mix OpenAI and Anthropic clients only when they all use the same
-    /// scheme, host, and port.
     #[test]
-    fn forwarding_route_mixes_formats_only_on_one_host() -> RunnerResult<()> {
-        // Same host, different paths: the mixed route serves OpenAI callers, and the route that
-        // uses only the Messages client keeps serving Messages callers.
-        let runner = runner_from_toml(&mixed_forwarding_config("https://gateway.example.test"))?;
-        let caller_auth = |id| runner.route(id).and_then(Route::caller_auth);
-        assert_eq!(
-            caller_auth("switchyard/mixed"),
-            Some(CallerAuthKind::OpenAi)
-        );
-        assert_eq!(
-            caller_auth("switchyard/claude"),
-            Some(CallerAuthKind::Anthropic)
-        );
-
-        // A different host, port, or scheme fails, and the error names it.
-        for other in [
-            "https://api.anthropic.test",
-            "https://gateway.example.test:8443",
-            "http://gateway.example.test",
+    fn forwarding_route_mixes_credential_families_only_on_one_origin() -> RunnerResult<()> {
+        let gateway = "https://gateway.example.test";
+        let other_host = "https://other.example.test";
+        for (format, family) in [
+            (WireFormat::OpenAiResponses, CallerAuthKind::OpenAi),
+            (WireFormat::OpenAiChat, CallerAuthKind::OpenAi),
+            (WireFormat::AnthropicMessages, CallerAuthKind::Anthropic),
+            (WireFormat::AmazonConverse, CallerAuthKind::AmazonBedrock),
         ] {
-            let error = error_message(&mixed_forwarding_config(other));
-            assert!(
-                error.contains("different origins") && error.contains(other),
-                "{error}"
+            let forwarding = |url| mixed_forwarding_config(format, url, "forward_auth = true");
+            let runner = runner_from_toml(&forwarding(gateway))?;
+            let single = runner.route("switchyard/single").expect("single route");
+            assert_eq!(single.caller_auth(), Some(family));
+            single.check_caller_format(format)?;
+            assert_eq!(
+                single
+                    .check_caller_format(WireFormat::OpenAiResponses)
+                    .is_ok(),
+                family == CallerAuthKind::OpenAi
             );
+            assert_eq!(
+                runner
+                    .route("switchyard/mixed")
+                    .and_then(Route::caller_auth),
+                Some(CallerAuthKind::OpenAi)
+            );
+
+            if family == CallerAuthKind::OpenAi {
+                runner_from_toml(&forwarding(other_host))?;
+            } else {
+                for other in [
+                    other_host,
+                    "https://gateway.example.test:8443",
+                    "http://gateway.example.test",
+                ] {
+                    let error = error_message(&forwarding(other));
+                    assert!(
+                        error.contains("different origins") && error.contains(other),
+                        "{error}"
+                    );
+                }
+            }
+
+            let configured = mixed_forwarding_config(format, other_host, r#"api_key_env = "PATH""#);
+            let runner = runner_from_toml(&configured)?;
+            let single = runner.route("switchyard/single").expect("single route");
+            assert_eq!(
+                single
+                    .target(&ModelId::from("other"))
+                    .expect("target")
+                    .format,
+                format
+            );
+            single.check_caller_format(WireFormat::OpenAiResponses)?;
         }
         Ok(())
     }

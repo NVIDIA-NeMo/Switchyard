@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use switchyard_translation::codecs::converse::{decode_response, encode_response};
 use switchyard_translation::{
     ContentBlock, LossyConversionPolicy, PreservationPolicy, Result, Role, StopReason,
-    TranslationError, TranslationPolicy, UrlCitation, WireFormat,
+    TranslationEngine, TranslationError, TranslationPolicy, UrlCitation, WireFormat,
 };
 
 fn response(content: Value) -> Value {
@@ -32,7 +32,20 @@ fn decodes_one_ordered_output_including_parallel_tool_calls() -> Result<()> {
     let decoded = decode_response(&body, &TranslationPolicy::default())?;
     assert!(decoded.diagnostics.is_empty());
     let response = decoded.response;
-    assert_eq!((response.id, response.model), (None, None));
+    let uuid = response
+        .id
+        .as_deref()
+        .unwrap()
+        .strip_prefix("converse_id_")
+        .unwrap();
+    assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 7);
+    assert_ne!(
+        response.id,
+        decode_response(&body, &TranslationPolicy::default())?
+            .response
+            .id
+    );
+    assert_eq!(response.model, None);
     assert_eq!(response.outputs.len(), 1);
     let output = &response.outputs[0];
     assert_eq!(output.role, Role::Assistant);
@@ -235,6 +248,15 @@ fn rebuilds_native_response_with_zero_latency_and_specific_stop_reason() -> Resu
     let encoded = encode_response(&ir, &policy)?;
     assert_eq!(encoded.body, body);
     assert!(encoded.diagnostics.is_empty());
+    let anthropic = TranslationEngine::default().encode_response(
+        WireFormat::AnthropicMessages,
+        &ir,
+        &policy,
+    )?;
+    assert_eq!(
+        anthropic.body["content"][1],
+        json!({"type":"redacted_thinking","data":"AQID"})
+    );
     ir.outputs[0].stop_reason = Some(StopReason::MaxTokens);
     assert_eq!(
         encode_response(&ir, &policy)?.body["stopReason"],
