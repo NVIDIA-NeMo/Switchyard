@@ -7,12 +7,12 @@ name = "embedding-router"
 version = "0.1.0"
 description = "Embedding-model router served as a Switchyard decision service"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "torch>=2.6",
     "transformers>=5.2,<6",
-    "sentence-transformers>=5.4.1,<6",
-    "tokenizers",
+    "sentence-transformers>=5.7,<6",
 ]
 
 [dependency-groups]

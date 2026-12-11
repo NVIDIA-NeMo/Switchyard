@@ -142,7 +142,6 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "sentence-transformers" },
-    { name = "tokenizers" },
     { name = "torch" },
     { name = "transformers" },
 ]
@@ -154,8 +153,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "sentence-transformers", specifier = ">=5.4.1,<6" },
-    { name = "tokenizers" },
+    { name = "sentence-transformers", specifier = ">=5.7,<6" },
     { name = "torch", specifier = ">=2.6" },
     { name = "transformers", specifier = ">=5.2,<6" },
 ]

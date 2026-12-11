@@ -1,19 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Decision service for Switchyard's `llm_classifier` route in capability mode.
-
-Switchyard sends the conversation in the OpenAI Decisions format and asks one
-question, `route`, with the choices `capable` and `efficient`. The service answers
-with P(efficient) = p and P(capable) = 1 - p, where p is the router score. The
-threshold lives in the Switchyard route: `cutoff = 1 - T` serves the efficient
-model when p >= T.
-
-    python -m embedding_router.server --checkpoint DIR --port 8765
-
-Endpoints: `POST /v1/decisions` and `GET /health`. When the environment variable
-named by `--api-key-env` is set, every POST must carry it as a bearer token.
-"""
+"""Decision service for Switchyard's llm_classifier route in capability mode. See README.md."""
 
 from __future__ import annotations
 
@@ -28,49 +16,33 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CHOICES = {"capable", "efficient"}
 
 
-def _block_text(blocks) -> str:
-    out = []
-    for block in blocks or []:
-        if isinstance(block, dict) and block.get("type") == "text":
-            out.append(str(block.get("text", "")))
-        elif isinstance(block, str):
-            out.append(block)
-    return "\n".join(out)
+def _text(blocks: list[dict]) -> str:
+    return "\n".join(block["text"] for block in blocks if block.get("type") == "text")
 
 
-def to_chat(messages: list[dict] | str) -> list[dict]:
-    """Switchyard's messages (role and typed content blocks) as chat-completions messages.
+def to_chat(messages: list[dict]) -> list[dict]:
+    """Switchyard's messages as chat-completions messages, the format the router reads.
 
-    The router was trained on chat-completions messages. Text blocks become text parts,
-    `tool_call` blocks become assistant `tool_calls`, and `tool_result` blocks become
-    `tool` messages. Other blocks are dropped because the router does not read them.
+    Text blocks become text parts, `tool_call` blocks become assistant `tool_calls`, and
+    `tool_result` blocks become `tool` messages. Other blocks are dropped.
     """
-    if isinstance(messages, str):  # the OpenAI Decisions client sends the messages as a JSON string
-        messages = json.loads(messages)
     chat: list[dict] = []
     for message in messages:
-        role = message.get("role")
-        content = message.get("content")
-        if isinstance(content, str) or content is None or "tool_calls" in message:
-            chat.append(message)
-            continue
+        role = message["role"]
         texts, calls, results = [], [], []
-        for block in content:
-            kind = block.get("type") if isinstance(block, dict) else None
+        for block in message["content"]:
+            kind = block.get("type")
             if kind == "text":
-                texts.append({"type": "text", "text": block.get("text", "")})
+                texts.append({"type": "text", "text": block["text"]})
             elif kind == "tool_call":
                 arguments = block.get("arguments")
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments)
                 calls.append(
                     {
                         "id": block.get("id"),
                         "type": "function",
-                        "function": {
-                            "name": block.get("name", ""),
-                            "arguments": arguments
-                            if isinstance(arguments, str)
-                            else json.dumps(arguments),
-                        },
+                        "function": {"name": block.get("name", ""), "arguments": arguments},
                     }
                 )
             elif kind == "tool_result":
@@ -78,11 +50,11 @@ def to_chat(messages: list[dict] | str) -> list[dict]:
                     {
                         "role": "tool",
                         "tool_call_id": block.get("tool_call_id"),
-                        "content": _block_text(block.get("content")),
+                        "content": _text(block.get("content") or []),
                     }
                 )
         if role == "tool":
-            chat.extend(results or [{"role": "tool", "content": _block_text(content)}])
+            chat.extend(results or [{"role": "tool", "content": _text(message["content"])}])
             continue
         if texts or calls or role != "assistant":
             chat_message = {"role": role, "content": texts}
@@ -93,53 +65,49 @@ def to_chat(messages: list[dict] | str) -> list[dict]:
     return chat
 
 
-def answer(request: dict, score: float) -> dict:
-    """The Decisions response for one score. Rejects any question other than capable/efficient."""
-    answers = []
-    for question in request.get("questions", []):
-        options = [choice.get("value") for choice in question.get("choices") or []]
-        if set(options) != CHOICES:
-            raise ValueError(
-                f"question {question.get('name')!r} must offer capable and efficient, got {options}"
-            )
-        probabilities = {"efficient": score, "capable": 1.0 - score}
-        answers.append(
-            {
-                "name": question["name"],
-                "type": "choice",
-                "choice": "efficient" if score >= 0.5 else "capable",
-                "probabilities": [{"value": o, "probability": probabilities[o]} for o in options],
-            }
-        )
-    return {
-        "model": request.get("model", "embedding-router"),
-        "answers": answers,
-        # Switchyard's Decisions client requires every usage field. The router uses no LLM tokens.
-        "usage": {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-            "output_tokens_details": {"reasoning_tokens": 0},
-        },
-    }
-
-
 class Service:
-    """Scores conversations with one router. `router` needs `prepare` and `score`."""
-
     def __init__(self, router, api_key: str | None):
         self.router = router
         self.api_key = api_key
-        self.lock = threading.Lock()  # one model on one GPU: one forward pass at a time
+        self.lock = threading.Lock()
         self.counts = {"scored": 0, "errors": 0}
 
     def decide(self, request: dict) -> dict:
-        prepared = self.router.prepare(to_chat(request["input"]))
+        questions = request["questions"]
+        for question in questions:
+            options = [choice["value"] for choice in question["choices"]]
+            if set(options) != CHOICES:
+                raise ValueError(
+                    f"question {question['name']!r} must offer capable and efficient, got {options}"
+                )
+        # Switchyard sends the conversation as a JSON string.
+        score = self.router.score(to_chat(json.loads(request["input"])))
         with self.lock:
-            score = self.router.score(prepared)
             self.counts["scored"] += 1
-        return answer(request, score)
+        probabilities = {"efficient": score, "capable": 1.0 - score}
+        return {
+            "model": request["model"],
+            "answers": [
+                {
+                    "name": question["name"],
+                    "type": "choice",
+                    "choice": "efficient" if score >= 0.5 else "capable",
+                    "probabilities": [
+                        {"value": choice["value"], "probability": probabilities[choice["value"]]}
+                        for choice in question["choices"]
+                    ],
+                }
+                for question in questions
+            ],
+            # Switchyard requires every usage field. The router uses no LLM tokens.
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        }
 
 
 def make_handler(service: Service):
@@ -165,48 +133,50 @@ def make_handler(service: Service):
             return hmac.compare_digest(token.encode(), service.api_key.encode())
 
         def do_GET(self):
-            if self.path.rstrip("/") == "/health":
-                return self._send(200, {"ok": True, **service.counts})
+            if self.path == "/health":
+                with service.lock:
+                    return self._send(200, {"ok": True, **service.counts})
             return self._send(404, {"error": "not found"})
 
         def do_POST(self):
-            length = int(self.headers.get("content-length", "0"))
-            body = self.rfile.read(length)
+            body = self.rfile.read(int(self.headers.get("content-length") or 0))
             if not self._authorized():
                 return self._send(401, {"error": "unauthorized"})
-            if self.path.split("?", 1)[0].rstrip("/") != "/v1/decisions":
+            if self.path != "/v1/decisions":
                 return self._send(404, {"error": "not found"})
             try:
-                request = json.loads(body or b"{}")
-            except json.JSONDecodeError as error:
-                return self._send(400, {"error": f"invalid JSON: {error}"})
-            try:
-                return self._send(200, service.decide(request))
-            except Exception as error:  # noqa: BLE001 - Switchyard's fail_open decides what a failure means
-                service.counts["errors"] += 1
+                response = service.decide(json.loads(body))
+            except (ValueError, KeyError, TypeError) as error:
+                return self._send(400, {"error": f"{type(error).__name__}: {error}"[:500]})
+            except Exception as error:  # noqa: BLE001 - Switchyard's fail_open sends the call to the capable model
+                with service.lock:
+                    service.counts["errors"] += 1
                 print(
                     f"decision failed: {type(error).__name__}: {error}", file=sys.stderr, flush=True
                 )
                 return self._send(500, {"error": f"{type(error).__name__}: {error}"[:500]})
+            return self._send(200, response)
 
     return Handler
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--model", required=True, help="Hugging Face repo id or local directory of the router"
     )
-    parser.add_argument("--checkpoint", required=True, help="router checkpoint directory")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--api-key-env", default="EMBEDDING_ROUTER_API_KEY")
     args = parser.parse_args()
 
-    from .model import EmbeddingRouter
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
+    # The model repo carries its own code: how to render a conversation and score it.
+    router_class = get_class_from_dynamic_module("router.EmbeddingRouter", args.model)
     service = Service(
-        EmbeddingRouter(args.checkpoint, args.device), os.environ.get(args.api_key_env)
+        router_class.from_pretrained(args.model, args.device),
+        os.environ.get("EMBEDDING_ROUTER_API_KEY"),
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
     server.daemon_threads = True

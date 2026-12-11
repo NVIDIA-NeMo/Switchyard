@@ -1,7 +1,4 @@
-# Switchyard config for the embedding router. Start the router service first:
-#   EMBEDDING_ROUTER_API_KEY=... embedding-router --checkpoint DIR --port 8765
-# then Switchyard with the same key in its environment:
-#   EMBEDDING_ROUTER_API_KEY=... NVIDIA_API_KEY=... switchyard-server --config switchyard.toml
+# Switchyard config for the embedding router. See README.md.
 schema_version = 1
 
 [llm_clients.hub]

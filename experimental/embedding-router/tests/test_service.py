@@ -8,10 +8,9 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 
 import pytest
-from embedding_router.render import RenderSettings, SimpleTokenCounter, render
 from embedding_router.server import Service, make_handler, to_chat
 
-# The same conversation in Switchyard's message format and in chat-completions format.
+# A short agent conversation in Switchyard's message format.
 SWITCHYARD_MESSAGES = [
     {"role": "system", "content": [{"type": "text", "text": "You are an agent."}]},
     {"role": "user", "content": [{"type": "text", "text": "Fix the failing test in parser.py"}]},
@@ -37,65 +36,29 @@ SWITCHYARD_MESSAGES = [
             }
         ],
     },
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "tool_call", "id": "c2", "name": "edit", "arguments": {"path": "parser.py"}}
-        ],
-    },
-    {
-        "role": "user",
-        "content": [
-            {
-                "type": "tool_result",
-                "tool_call_id": "c2",
-                "content": [{"type": "text", "text": "ok\n\nCommand exited with code 2"}],
-            }
-        ],
-    },
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "tool_call", "id": "c3", "name": "bash", "arguments": {"command": "ls"}}
-        ],
-    },
-    {
-        "role": "user",
-        "content": [
-            {
-                "type": "tool_result",
-                "tool_call_id": "c3",
-                "content": [{"type": "text", "text": "parser.py"}],
-            }
-        ],
-    },
 ]
 
-# Output of the training code's render for this conversation with these settings.
-EXPECTED_TEXT = (
-    "[TASK]\nFix the failing test in parser.py\n\n"
-    "[STEP 1]\nCOMMAND: pytest -q\nOUTPUT (exit 0):\n1 failed, 3 passed\n\n"
-    '[STEP 2]\nCALL edit: {"path": "parser.py"}\nOUTPUT (exit 2):\nok\n\n'
-    "[STEP 3]\nCOMMAND: ls\nOUTPUT (exit 0):\nparser.py"
-)
-SETTINGS = RenderSettings(budget_tokens=500, last_steps=3, assume_exit_zero=True)
+CHAT_MESSAGES = [
+    {"role": "system", "content": [{"type": "text", "text": "You are an agent."}]},
+    {"role": "user", "content": [{"type": "text", "text": "Fix the failing test in parser.py"}]},
+    {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Let me look."}],
+        "tool_calls": [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "bash", "arguments": '{"command": "pytest -q"}'},
+            }
+        ],
+    },
+    {"role": "user", "content": []},
+    {"role": "tool", "tool_call_id": "c1", "content": "1 failed, 3 passed"},
+]
 
 
-def test_switchyard_messages_render_like_training():
-    text = render(to_chat(SWITCHYARD_MESSAGES), SETTINGS, SimpleTokenCounter()).text
-    assert text == EXPECTED_TEXT
-
-
-def test_render_drops_oldest_steps_over_budget():
-    text = render(
-        to_chat(SWITCHYARD_MESSAGES),
-        RenderSettings(budget_tokens=60, last_steps=3),
-        SimpleTokenCounter(),
-    ).text
-    assert text.startswith(
-        "[TASK]\nFix the failing test in parser.py\n\n[2 earlier steps not shown]"
-    )
-    assert text.endswith("[STEP 3]\nCOMMAND: ls\nOUTPUT:\nparser.py")
+def test_switchyard_messages_become_chat_messages():
+    assert to_chat(SWITCHYARD_MESSAGES) == CHAT_MESSAGES
 
 
 class FakeRouter:
@@ -103,11 +66,8 @@ class FakeRouter:
         self.value = score
         self.seen = None
 
-    def prepare(self, messages):
+    def score(self, messages):
         self.seen = messages
-        return messages
-
-    def score(self, prepared):
         if isinstance(self.value, Exception):
             raise self.value
         return self.value
@@ -143,9 +103,10 @@ def post(url, body, key="secret"):
 
 
 def decision_request(choices=("capable", "efficient")):
+    # Shaped like Switchyard's OpenAI Decisions request: the conversation is a JSON string.
     return {
         "model": "embedding-router",
-        "input": SWITCHYARD_MESSAGES,
+        "input": json.dumps(SWITCHYARD_MESSAGES),
         "questions": [
             {
                 "name": "route",
@@ -166,18 +127,10 @@ def test_answers_route_question_with_score(serve):
     assert route["choice"] == "capable"
     probabilities = {p["value"]: p["probability"] for p in route["probabilities"]}
     assert probabilities == {"capable": pytest.approx(0.7), "efficient": 0.3}
-    assert router.seen == to_chat(SWITCHYARD_MESSAGES)
-    # Switchyard's Decisions client rejects a response without these usage fields.
+    assert router.seen == CHAT_MESSAGES
+    # Switchyard rejects a response without these usage fields.
     assert body["usage"]["input_tokens_details"] == {"cached_tokens": 0, "cache_write_tokens": 0}
     assert body["usage"]["output_tokens_details"] == {"reasoning_tokens": 0}
-
-
-def test_accepts_messages_as_a_json_string(serve):
-    router = FakeRouter(0.3)
-    request = decision_request()
-    request["input"] = json.dumps(SWITCHYARD_MESSAGES)
-    assert post(serve(router), request)[0] == 200
-    assert router.seen == to_chat(SWITCHYARD_MESSAGES)
 
 
 def test_rejects_missing_or_wrong_key(serve):
@@ -186,10 +139,12 @@ def test_rejects_missing_or_wrong_key(serve):
     assert post(url, decision_request(), key="wrong")[0] == 401
 
 
-def test_rejects_other_questions(serve):
-    status, body = post(serve(FakeRouter(0.3)), decision_request(choices=("yes", "no")))
-    assert status == 500
+def test_rejects_other_questions_before_scoring(serve):
+    router = FakeRouter(0.3)
+    status, body = post(serve(router), decision_request(choices=("yes", "no")))
+    assert status == 400
     assert "capable and efficient" in body["error"]
+    assert router.seen is None
 
 
 def test_scoring_failure_is_a_server_error(serve):

@@ -1,10 +1,8 @@
 # Embedding router
 
 This service scores each model call with a fine-tuned embedding model. Switchyard
-uses the score to send the call to a capable model or an efficient model.
-
-The service runs next to Switchyard. Switchyard calls it through a decision
-client. No Switchyard code is specific to this router.
+uses the score to send the call to a capable model or an efficient model. The
+service runs next to Switchyard, which calls it as a decision client.
 
 ## How it works
 
@@ -12,36 +10,36 @@ Before each model call, Switchyard's `llm_classifier` route in `capability` mode
 sends the conversation to the service. It asks one question, `route`, with the
 choices `capable` and `efficient`.
 
-The service turns the conversation into router text. The text holds the task
-statement and the most recent steps the agent ran, with their outputs. The
-embedding model and a linear head turn this text into one score, p. The score is
-the probability that the efficient model can take the next call.
+The service passes the conversation to the router model. The router returns one
+score, p: the probability that the efficient model can take the next call. The
+service answers P(efficient) = p and P(capable) = 1 - p.
 
-The service answers P(efficient) = p and P(capable) = 1 - p. The route serves the
-capable model when P(capable) is above its `cutoff`. With `cutoff = 1 - T`, the
-efficient model serves when p >= T.
+The route serves the capable model when P(capable) is above its `cutoff`. With
+`cutoff = 1 - T`, the efficient model serves when p >= T. If the service fails or
+times out, `fail_open = true` sends the call to the capable model.
 
-If the service fails or times out, `fail_open = true` sends the call to the
-capable model.
+## The router model
 
-## Checkpoint
+The router is a Hugging Face model repo. It holds its own code, so this service
+has no code specific to one router:
 
-A checkpoint is a directory with:
+- `router.py`: the `EmbeddingRouter` class. `score(messages)` takes chat-completions
+  messages and returns p.
+- `render.py`: turns the conversation into the text the model was trained on.
+- `router_head.py` and `3_RouterHead/`: the linear head, as the last
+  sentence-transformers module.
+- `router.json`: the input prompt, the render settings and the maximum input length.
 
-- a sentence-transformers model (`model.safetensors`, tokenizer files and module config)
-- `head.pt`, the linear head
-- `router.json`, with the prompt, the render settings and the model's maximum input length
-
-The render code in `embedding_router/render.py` must match the code the
-checkpoint was trained with. A change to it changes the scores.
+The service loads `router.EmbeddingRouter` with Hugging Face's remote-code loader.
+This runs the repo's code, so only use a router repo you trust.
 
 ## Run
 
-The service needs a GPU. One A100 served about 5 calls a second.
+The service needs a GPU.
 
 ```bash
 uv sync
-EMBEDDING_ROUTER_API_KEY=change-me uv run embedding-router --checkpoint /path/to/checkpoint --port 8765
+EMBEDDING_ROUTER_API_KEY=change-me uv run embedding-router --model <repo id or directory> --port 8765
 ```
 
 Then start Switchyard with [`switchyard.toml`](switchyard.toml) and the same key:
@@ -54,9 +52,9 @@ EMBEDDING_ROUTER_API_KEY=change-me NVIDIA_API_KEY=... switchyard-server --config
 
 ## Choose the threshold
 
-Pick T on validation data. For example, take the score below which 70% of
-validation calls fall to send about 70% of calls to the capable model. Set
-`cutoff = 1 - T` in the route.
+Pick T on validation data. Calls with p below T go to the capable model. To send
+about 70% of calls to the capable model, set T to the 70th percentile of the
+validation scores. Then set `cutoff = 1 - T` in the route.
 
 ## Tests
 
@@ -64,4 +62,4 @@ validation calls fall to send about 70% of calls to the capable model. Set
 uv run pytest tests
 ```
 
-The tests do not need a GPU or a checkpoint.
+The tests use a stand-in router, so they need no GPU or model.
