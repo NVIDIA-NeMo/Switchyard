@@ -107,7 +107,6 @@ async fn reflected_response(format: WireFormat, streaming: bool, fail: bool) {
     let runtime = SwitchyardRuntime::new(SwitchyardConfig {
         capture_routing_payloads: false,
         max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
-        pricing_file: None,
         priority: 0,
         switchyard_config_path: None,
         switchyard_config: Some(deployment.as_object().unwrap().clone()),
@@ -210,7 +209,6 @@ fn client_visible_errors_preserve_only_nonsecret_diagnostics() {
     let runtime = SwitchyardRuntime {
         runner: Runner::new(Vec::new()),
         translation: TranslationEngine::default(),
-        pricing: Arc::new(switchyard_costs::Pricing::bundled().unwrap()),
         redactor: Arc::new(ProviderKeyRedactor::new(&[KEY.into()])),
     };
     let execution: Execution<()> = runtime.sanitize_execution(Execution {

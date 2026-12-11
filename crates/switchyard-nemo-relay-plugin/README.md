@@ -322,18 +322,19 @@ behavior. The plugin does not maintain a separate trusted-default target or
 rerun routing after an execution failure. Failures outside the shared runner,
 including response translation failures, are returned to Relay.
 
-### Decision accounting
+### Decision telemetry
 
-The `switchyard.routing.decision_call` mark includes the provider model in
-`data.selected_model`. Its `data.cost` contains USD and its source, or null when
-usage or pricing is unavailable.
-The plugin uses Switchyard's bundled catalog. Set `pricing_file` to the catalog
-used by your Switchyard server to apply the same custom rates. A provider-reported
-zero is a known charge. Payload capture can stay disabled.
+Each completed classifier call emits one `switchyard.routing.decision_call` mark.
+Its data includes the provider model in `selected_model`, the `outcome`,
+`latency_ms`, `call_index`, and `call_role: "routing"`.
 
-When a decision fails, the same mark has `outcome: "error"` and retains
-available normalized `data.usage`. A valid provider charge (including zero)
-takes precedence over the proxy cost header and catalog estimates.
-`data.usage_final` is false on these marks because the failure can interrupt
-usage reporting. A null cost means that the available evidence could not price
-the call.
+The mark's `usage` contains the available normalized token counts and any
+provider-reported charge in `usage.provider_cost`, including an explicit zero.
+A null `usage` means that no usage was available. Payload capture can stay
+disabled.
+
+Successful calls have `outcome: "ok"` and `usage_final: true`. HTTP failures and
+rejected decision responses have `outcome: "error"` and `usage_final: false`,
+because the failure can interrupt usage reporting. The mark retains any usage
+recovered by the decision client. The plugin forwards that evidence without
+estimating a monetary cost or loading a pricing catalog.

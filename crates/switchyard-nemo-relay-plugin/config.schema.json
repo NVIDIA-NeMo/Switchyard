@@ -20,11 +20,6 @@
       "default": 262144,
       "description": "Maximum encoded bytes per routing request or buffered response, per attempt. Larger bodies are omitted entirely with body=null and truncated=true."
     },
-    "pricing_file": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Custom Switchyard pricing catalog. Defaults to the bundled catalog."
-    },
     "priority": {
       "type": "integer",
       "default": 0,
