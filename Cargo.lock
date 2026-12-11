@@ -3277,6 +3277,7 @@ name = "switchyard-libsy"
 version = "0.4.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "futures",
  "http",
  "jsonptr",
@@ -3285,6 +3286,8 @@ dependencies = [
  "parking_lot",
  "rand 0.10.2",
  "regex",
+ "ruff_python_ast",
+ "ruff_python_parser",
  "serde",
  "serde_json",
  "shlex",
@@ -3459,6 +3462,7 @@ dependencies = [
  "switchyard-libsy",
  "switchyard-llm-client",
  "switchyard-protocol",
+ "switchyard-translation",
  "thiserror 2.0.18",
  "tokio",
  "toml",

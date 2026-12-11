@@ -305,6 +305,34 @@ Every route takes the common keys below, plus the keys for its type.
 | `reasoning_levels` | No | unset | Reasoning efforts advertised in `GET /v1/models` as `data[].supported_reasoning_efforts`. Unset values appear as `null` and do not restrict requests. When `[]`, the server rejects reasoning controls with HTTP 400 before dispatch. When non-empty, the server rejects a reasoning effort outside the list with HTTP 400. Declare only efforts that every target the route can select accepts. This key replaces `reasoning`. |
 | `vision` | No | unset | Image-input support advertised in `GET /v1/models` under `data[].capabilities.vision`. When `false`, the server rejects images with HTTP 400 before dispatch, including images in tool results. Unset values appear as `false` in `GET /v1/models`. Explicit `true` and unset values do not restrict requests. Declare `true` only when every target the route can select accepts images. |
 
+### Request processors
+
+Register processors in `[[routes.<name>.request_processors]]`. Before sending a completion, Switchyard runs them in order on the selected target’s copy of the request. Each fallback gets its own copy. In Rust, register a processor with <a href="../../rust/switchyard_llm_client/run/struct.ClientRouter.html#method.with_request_processor"><code>ClientRouter::with_request_processor</code></a>.
+
+#### Experimental Python tool output pruning
+
+Nemotron Decide can select which Python functions and methods reach the answer model.
+The example uses a decision target you have configured as `nemotron_decide`. Register your file-read tool by name. You can also use another decision target that returns predicate probabilities.
+
+```toml
+[[routes.example.request_processors]]
+type = "tool_output_pruning"
+tool = "read_file"
+decision_target = "nemotron_decide"
+```
+
+Add an optional string argument named `context_focus_question` to your read tool.
+Switchyard includes a standing system instruction from the first request offering that field. It asks the model to supply a question for focused reads and omit it for full reads.
+For example, the agent could call `read_file` with
+`{"path":"client.py","context_focus_question":"How are the database name and extra arguments ordered?"}`.
+The harness executes the read and returns the full text using the same tool call ID.
+
+Before dispatch, Switchyard pairs the result with that question. For reads over 500 characters, it sends the full numbered Python text and a list of functions and methods to the decision target. It keeps definitions scoring at least 0.5 and marks omitted lines. Each call evaluates at most 48 definitions against the full read. The decision client’s `timeout_ms` covers the entire pruning pass for one candidate. Unfinished reads go through in full. Replayed reads reuse recent selections. The original tool output goes through if the question is missing, the result cannot be parsed, or the decision service fails.
+
+Wang et al. introduced the approach of asking the coding agent for a focus question and using it to prune a file read. Their 0.6B model selects lines. Switchyard adapts the approach by asking a stock decision model to score whole functions and methods. [SWE-Pruner paper](https://arxiv.org/abs/2601.16746)
+
+The processor acts on visible, single-text tool results for outbound completions, including fallbacks. For a stored continuation, the request must contain both the tool call and its result. A host using the decision-only endpoint owns final dispatch.
+
 ### Optional infrastructure check
 
 A capability `llm_classifier` route without escalation may include `[routes.<name>.infra]`. Both tiers must have one model; each model may have

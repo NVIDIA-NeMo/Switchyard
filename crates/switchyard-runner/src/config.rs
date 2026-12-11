@@ -180,6 +180,25 @@ pub(crate) struct RouteConfig {
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
+    request_processors: Vec<RequestProcessorConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum RequestProcessorConfig {
+    ToolOutputPruning {
+        tool: String,
+        decision_target: String,
+    },
+}
+impl RequestProcessorConfig {
+    fn decision_target(&self) -> &str {
+        match self {
+            Self::ToolOutputPruning {
+                decision_target, ..
+            } => decision_target,
+        }
+    }
 }
 
 /// A route's algorithm and model groups with their source configuration.
@@ -370,6 +389,7 @@ struct DecisionTargetMapping<'a> {
 struct ResolvedDecisionTarget<'a> {
     model: &'a ModelId,
     client: &'a Arc<dyn RoutedDecisionClient>,
+    timeout: Duration,
 }
 
 impl<'de> Deserialize<'de> for RouteConfig {
@@ -399,6 +419,8 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let vision = take_optional(&mut table, "vision")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
+        let request_processors =
+            take_optional(&mut table, "request_processors")?.unwrap_or_default();
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
@@ -410,6 +432,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
             algorithm,
             infra,
             eligibility,
+            request_processors,
         })
     }
 }
@@ -452,6 +475,19 @@ impl RouteConfig {
 
     fn callable_target_names(&self) -> Vec<&str> {
         self.algorithm.callable_target_names()
+    }
+
+    fn processor_targets(&self) -> impl Iterator<Item = &str> {
+        self.request_processors
+            .iter()
+            .map(RequestProcessorConfig::decision_target)
+    }
+
+    fn targets_with_processors(&self) -> BTreeSet<&str> {
+        self.callable_target_names()
+            .into_iter()
+            .chain(self.processor_targets())
+            .collect()
     }
 }
 
@@ -540,7 +576,7 @@ impl DeploymentConfig {
             .eligibility
             .as_ref()
             .ok_or_else(|| RunnerError::configuration("route has no eligibility configuration"))?;
-        let callable = callable_targets(&route.algorithm);
+        let callable = route.targets_with_processors();
         let bindings: Vec<_> = callable
             .iter()
             .filter_map(|name| {
@@ -581,7 +617,16 @@ impl DeploymentConfig {
             .routes
             .get(route_name)
             .ok_or_else(|| RunnerError::configuration(format!("unknown route {route_name}")))?;
-        let allowed = bindings.iter().map(|(name, _)| name.as_str()).collect();
+        let allowed: BTreeSet<_> = bindings.iter().map(|(name, _)| name.as_str()).collect();
+        if let Some(name) = route
+            .processor_targets()
+            .find(|name| !allowed.contains(name))
+        {
+            return Err(LlmClientError::InvalidRequest {
+                message: format!("target requirements exclude required processor target {name}"),
+            }
+            .into());
+        }
         route.algorithm.restricted_to(&allowed).map_err(|error| {
             LlmClientError::InvalidRequest {
                 message: error.to_string(),
@@ -794,7 +839,7 @@ impl DeploymentConfig {
         }
         for (route_name, config) in &self.routes {
             if let Some(eligibility) = &config.eligibility {
-                self.validate_eligibility(route_name, &config.algorithm, eligibility)?;
+                self.validate_eligibility(route_name, config, eligibility)?;
             }
         }
         Ok(())
@@ -924,7 +969,7 @@ impl DeploymentConfig {
                 Some((algorithm, models)),
             )?;
             // Judges are included so a judge answer maps to its provider model too.
-            let mut target_names = callable_targets(&config.algorithm);
+            let mut target_names = config.targets_with_processors();
             if let Some(eligibility) = &config.eligibility {
                 target_names.extend(
                     eligibility
@@ -1002,19 +1047,19 @@ impl DeploymentConfig {
     fn validate_eligibility(
         &self,
         route_name: &str,
-        algorithm: &AlgorithmSpec,
+        route: &RouteConfig,
         config: &TargetEligibilityConfig,
     ) -> RunnerResult<()> {
-        if !algorithm.supports_target_restrictions() {
+        if !route.algorithm.supports_target_restrictions() {
             return Err(RunnerError::configuration(format!(
                 "route {route_name} cannot use eligibility with prefill_router"
             )));
         }
-        let callable = callable_targets(algorithm);
+        let callable = route.targets_with_processors();
         for (source, alternatives) in &config.target_alternatives {
             if !callable.contains(source.as_str()) {
                 return Err(RunnerError::configuration(format!(
-                    "route {route_name} target_alternatives source {source} is not used by the algorithm"
+                    "route {route_name} target_alternatives source {source} is not used by the route"
                 )));
             }
             if alternatives.is_empty() {
@@ -1094,6 +1139,7 @@ impl DeploymentConfig {
         algorithm
             .decision_target_names()
             .into_iter()
+            .chain(self.routes[route_name].processor_targets())
             .map(|name| {
                 let bound = bound_target(name, overrides);
                 let target = self.decision_targets.get(bound).ok_or_else(|| {
@@ -1112,6 +1158,9 @@ impl DeploymentConfig {
                     ResolvedDecisionTarget {
                         model: &target.id,
                         client,
+                        timeout: Duration::from_millis(
+                            self.decision_clients[&target.decision_client].timeout_ms,
+                        ),
                     },
                 ))
             })
@@ -1411,7 +1460,7 @@ impl DeploymentConfig {
             .into_iter()
             .map(|name| ModelId::from(targets[name].name))
             .collect::<Vec<_>>();
-        let router = ClientRouter::new_with_decision_clients(
+        let mut router = ClientRouter::new_with_decision_clients(
             by_model,
             decisions_by_model,
             prompts,
@@ -1429,6 +1478,23 @@ impl DeploymentConfig {
                 })
                 .collect(),
         );
+        for processor in &self.routes[route_name].request_processors {
+            match processor {
+                RequestProcessorConfig::ToolOutputPruning {
+                    tool,
+                    decision_target,
+                } => {
+                    validate_value("tool_output_pruning.tool", tool)?;
+                    let decision = &decisions[decision_target.as_str()];
+                    router = router.with_request_processor(libsy::ToolOutputPruner::new(
+                        tool.clone(),
+                        decision.model.clone(),
+                        Arc::clone(decision.client),
+                        decision.timeout,
+                    ));
+                }
+            }
+        }
         Ok((router, caller_auth))
     }
 
@@ -2212,7 +2278,7 @@ cutoff = 0.4
         for (invalid, expected) in [
             (
                 format!("{config}typo = ['approved_weak']\n"),
-                "not used by the algorithm",
+                "not used by the route",
             ),
             (
                 config.replace("weak = ['approved_weak']", "weak = ['missing']"),

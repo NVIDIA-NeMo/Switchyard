@@ -17,6 +17,9 @@ categories = ["asynchronous", "web-programming"]
 publish = ["crates-io"]
 
 [dependencies]
+blake3 = "1"
+ruff_python_ast = "0.0.12"
+ruff_python_parser = "0.0.12"
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

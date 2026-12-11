@@ -36,6 +36,7 @@ switchyard-costs.workspace = true
 switchyard-llm-client.workspace = true
 
 [dev-dependencies]
+switchyard-translation.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 tokio.workspace = true

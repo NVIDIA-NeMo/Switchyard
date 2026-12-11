@@ -4,6 +4,9 @@
 #![warn(missing_docs)]
 #![doc = include_str!("../README.md")]
 
+mod request_processors;
+pub use request_processors::{RequestProcessor, ToolOutputPruner};
+
 mod core;
 pub use core::algorithm::{
     Algorithm, AnswerSummary, Call, CallDecision, CallModel, Driver, RoutingOutcome, RuntimeModels,
