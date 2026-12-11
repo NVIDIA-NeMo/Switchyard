@@ -1448,7 +1448,7 @@ async fn handle_llm_request(
         };
     // Only the Codex namespace mapping is needed downstream, not the whole request.
     let request_extensions = request.llm_request.extensions.clone();
-    let stats = state.stats.for_route(route.clone());
+    let stats = state.stats.for_request(route.clone());
     let observer = stats_observer(
         stats.clone(),
         state.routing_log.clone().zip(routing_log_context.clone()),
@@ -1466,6 +1466,7 @@ async fn handle_llm_request(
     let output = match result {
         Ok(output) => output,
         Err(error) => {
+            stats.record_request_failure();
             if let RunnerError::Algorithm(LibsyError::ClientCall {
                 target,
                 source:
