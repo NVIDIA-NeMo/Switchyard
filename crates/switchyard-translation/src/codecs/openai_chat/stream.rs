@@ -468,17 +468,44 @@ fn openai_stream_id(state: &StreamTranslationState) -> String {
 // Maps provider stop reasons into OpenAI's finish-reason vocabulary.
 fn openai_finish_reason(reason: Option<&str>) -> String {
     match reason {
-        Some("end_turn") | Some("stop_sequence") | None => "stop".to_string(),
         Some("max_tokens") => "length".to_string(),
         Some("tool_use") => "tool_calls".to_string(),
         Some("refusal") => "stop".to_string(),
-        Some(other) => other.to_string(),
+        // Already valid in OpenAI's vocabulary (e.g. from a Responses upstream).
+        Some(valid @ ("stop" | "length" | "tool_calls" | "content_filter" | "function_call")) => {
+            valid.to_string()
+        }
+        // Reasons with no OpenAI equivalent (e.g. `pause_turn`,
+        // `model_context_window_exceeded`) must not leak into `finish_reason`;
+        // the buffered encoder reports them as `stop` too.
+        _ => "stop".to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_reason_maps_unknown_provider_reasons_into_openai_vocabulary() {
+        assert_eq!(openai_finish_reason(Some("end_turn")), "stop");
+        assert_eq!(openai_finish_reason(Some("max_tokens")), "length");
+        assert_eq!(openai_finish_reason(Some("tool_use")), "tool_calls");
+        assert_eq!(openai_finish_reason(Some("refusal")), "stop");
+        // OpenAI-native values pass through unchanged.
+        assert_eq!(openai_finish_reason(Some("length")), "length");
+        assert_eq!(openai_finish_reason(Some("tool_calls")), "tool_calls");
+        assert_eq!(
+            openai_finish_reason(Some("content_filter")),
+            "content_filter"
+        );
+        // Reasons with no OpenAI equivalent must not leak through verbatim.
+        assert_eq!(openai_finish_reason(Some("pause_turn")), "stop");
+        assert_eq!(
+            openai_finish_reason(Some("model_context_window_exceeded")),
+            "stop"
+        );
+    }
 
     #[test]
     fn recognizes_stream_completion() {
