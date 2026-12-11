@@ -318,4 +318,65 @@ mod tests {
         tokens.extend([plain("</think>"), plain("yes")]);
         assert_eq!(p_yes(&reasoned("yes", tokens), true), None);
     }
+
+    /// A control token as llama.cpp reports it: its alternatives carry no text.
+    fn control(token: &str) -> Value {
+        entry(token, json!([{"token": "", "logprob": 0.0}]))
+    }
+
+    /// A reply captured from a llama.cpp server for a model that reasons before every
+    /// answer, decoded the way a live reply is. The reasoning is shortened; the
+    /// control tokens and the answer keep their captured text and logprobs.
+    fn captured_reasoned_reply() -> AggLlmResponse {
+        let body = json!({
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "no",
+                    "reasoning_content": "Reasonable first step. No escalation."
+                },
+                "logprobs": {"content": [
+                    control("<|message_model|>"),
+                    control("<|content_thinking|>"),
+                    plain("Reasonable"),
+                    plain(" first"),
+                    plain(" step"),
+                    plain("."),
+                    plain(" No"),
+                    plain(" escal"),
+                    plain("ation"),
+                    plain("."),
+                    control("<|end_message|>"),
+                    control("<|message_model|>"),
+                    control("<|content_text|>"),
+                    entry("no", json!([
+                        {"token": "no", "logprob": 0.0},
+                        {"token": " no", "logprob": -22.6718},
+                        {"token": "yes", "logprob": -23.2522},
+                        {"token": "No", "logprob": -23.8699},
+                        {"token": "n", "logprob": -24.9157},
+                        {"token": "non", "logprob": -25.4847},
+                        {"token": "none", "logprob": -25.6962},
+                        {"token": "", "logprob": -26.0449}
+                    ])),
+                    control("<|end_message|>"),
+                    control("")
+                ]}
+            }]
+        });
+        switchyard_translation::decode_aggregated_response(&body, WireFormat::OpenAiChat)
+            .expect("the reply decodes")
+    }
+
+    #[test]
+    fn a_captured_reasoned_reply_is_scored_once_decoded() {
+        let response = captured_reasoned_reply();
+        // The answer is `no`, with "yes" far behind it.
+        let score = p_yes(&response, true);
+        assert!(score.is_some_and(|score| score < 1e-9));
+        // The first token is a control token, so the default readout finds no verdict.
+        assert_eq!(p_yes(&response, false), None);
+    }
 }
