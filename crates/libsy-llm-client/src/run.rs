@@ -41,6 +41,11 @@ use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
 
 use crate::{metrics, observability};
 
+type RoutingRequests = Arc<Mutex<Vec<Arc<LlmRequest>>>>;
+
+// Correlate the returned response with the exact call, even when several calls use the same target.
+const ROUTING_REQUEST_INDEX: &str = "switchyard.routing_request_index";
+
 /// Request-scoped callback for the finalized answer and its normalized request.
 /// The host can append the call to its own session. Keep this callback fast because
 /// it runs inline, including while the host drains a streaming response.
@@ -86,12 +91,22 @@ pub async fn run_with_session_observer(
     // This says if we have an observer, put Some(..) in routing_observations.
     // No observer means we don't want any routing_observations.
     let routing_observations = observer.as_ref().map(|_| Arc::new(Mutex::new(Vec::new())));
+    let routing_requests = (session_observer.is_some() || algorithm.tracks_calls(&request))
+        .then(|| Arc::new(Mutex::new(Vec::new())));
     let outcome = match clients.stored_state_owner(&request) {
         Some(owner) => Ok(continue_on(owner, &algorithm_name, request)),
         None => {
             drive(Arc::clone(&algorithm), request, models, {
                 let routing_observations = routing_observations.clone();
-                move |call| serve(routing_clients.clone(), call, routing_observations.clone())
+                let routing_requests = routing_requests.clone();
+                move |call| {
+                    serve(
+                        routing_clients.clone(),
+                        call,
+                        routing_observations.clone(),
+                        routing_requests.clone(),
+                    )
+                }
             })
             .await
         }
@@ -120,7 +135,10 @@ pub async fn run_with_session_observer(
     let collect_call = (tracks_calls && session.is_some()) || session_observer.is_some();
     // Prepared request of the target that answered, including a successful fallback.
     let mut sent_request = None;
-    let result = if let Some(response) = outcome.response {
+    let result = if let Some(mut response) = outcome.response {
+        if let Some(requests) = &routing_requests {
+            sent_request = take_routing_request(&mut response, requests);
+        }
         let result = clients.remember_state_owner(&outcome.request, response);
         let served_model = result
             .as_ref()
@@ -179,7 +197,7 @@ pub async fn run_with_session_observer(
             served_model: Some(target.clone()),
             ..Default::default()
         });
-        // A response that the algorithm produced while routing has no recorded request.
+        // An algorithm can return a synthesized response with no matching upstream request.
         if let Some(bytes) = sent_bytes {
             call.record_sent_request(bytes);
         }
@@ -340,7 +358,7 @@ pub async fn decide(
         Some(owner) => continue_on(owner, algorithm.name(), request),
         None => {
             drive(algorithm, request, models, move |call| {
-                serve(routing_clients.clone(), call, None)
+                serve(routing_clients.clone(), call, None, None)
             })
             .await?
         }
@@ -417,6 +435,7 @@ async fn serve(
     clients: ClientRouter,
     call: Call,
     observations: Option<Arc<Mutex<Vec<RunObservation>>>>,
+    routing_requests: Option<RoutingRequests>,
 ) -> Result<()> {
     let call = match call {
         Call::Model(call) => *call,
@@ -433,17 +452,47 @@ async fn serve(
     let request = clients.prepare_routing_request(call.request.clone(), &target);
     let algorithm = call.algorithm.clone();
     let candidates = call.models.len();
-    call.respond(call_one(
-        &clients,
-        &target,
-        request,
-        &algorithm,
-        &observe,
-        0,
-        candidates,
-        CallPhase::Routing,
-    ))
+    call.respond(async {
+        let sent_request = routing_requests
+            .as_ref()
+            .map(|_| Arc::new(request.llm_request.clone()));
+        let mut response = call_one(
+            &clients,
+            &target,
+            request,
+            &algorithm,
+            &observe,
+            0,
+            candidates,
+            CallPhase::Routing,
+        )
+        .await?;
+        if let Some((requests, sent_request)) = routing_requests.zip(sent_request) {
+            let mut requests = requests.lock();
+            response
+                .metadata
+                .get_or_insert_default()
+                .extra_metadata
+                .get_or_insert_default()
+                .insert(ROUTING_REQUEST_INDEX.to_owned(), requests.len().to_string());
+            requests.push(sent_request);
+        }
+        Ok(response)
+    })
     .await
+}
+
+fn take_routing_request(
+    response: &mut Response,
+    requests: &RoutingRequests,
+) -> Option<Arc<LlmRequest>> {
+    let metadata = response.metadata.as_mut()?;
+    let extra = metadata.extra_metadata.as_mut()?;
+    let index = extra.remove(ROUTING_REQUEST_INDEX)?.parse::<usize>().ok()?;
+    if extra.is_empty() {
+        metadata.extra_metadata = None;
+    }
+    requests.lock().get(index).cloned()
 }
 
 /// Try candidates in order until one succeeds or a failure stops fallback.
@@ -1783,7 +1832,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn answered_outcome_does_not_make_a_second_model_call() -> Result<()> {
+    async fn answered_outcome_does_not_make_a_second_model_call()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let client = Arc::new(CandidateClient {
             calls: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
@@ -1792,21 +1842,47 @@ mod tests {
         let observations = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&observations);
         let observer: RunObserver = Arc::new(move |event| observed.lock().push(event));
+        let session_calls = Arc::new(Mutex::new(Vec::new()));
+        let session_observer: SessionCallObserver = {
+            let session_calls = Arc::clone(&session_calls);
+            Arc::new(move |call| session_calls.lock().push(call))
+        };
+        let routed_client: Arc<dyn RoutedLlmClient> = client.clone();
+        let clients = ClientRouter::new_with_target_prompts(
+            HashMap::from([("weak".into(), routed_client)]),
+            HashMap::from([("weak".into(), "answer prompt".into())]),
+            Some("weak".into()),
+        );
 
-        let (selected, response) = run(
+        let (selected, response) = run_with_session_observer(
             Arc::new(AnsweredAlgorithm {
                 model: "weak".into(),
             }),
-            ClientRouter::single(client.clone()),
+            clients,
             request(),
             Arc::new(RuntimeModels::default()),
             Some(observer),
+            Some(session_observer),
         )
         .await?;
 
         assert_eq!(selected, "weak");
         assert_eq!(response.served_model().map(ModelId::as_str), Some("weak"));
+        assert!(response.metadata.as_ref().unwrap().extra_metadata.is_none());
         assert_eq!(&*client.calls.lock(), &[ModelId::from("weak")]);
+        let LlmResponse::Stream(mut stream) = response.llm_response else {
+            panic!("expected stream");
+        };
+        while stream.try_next().await?.is_some() {}
+        let requests = client.requests.lock();
+        assert_eq!(instruction_text(&requests[0]), ["answer prompt"]);
+        let recorded = session_calls.lock();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(*recorded[0].observed.request, requests[0].llm_request);
+        assert_eq!(
+            recorded[0].sent_prompt_bytes(),
+            Some(prompt_bytes(&requests[0].llm_request))
+        );
         let observations = observations.lock();
         assert!(matches!(observations[0], RunObservation::AnswerCall(_)));
         assert!(matches!(
