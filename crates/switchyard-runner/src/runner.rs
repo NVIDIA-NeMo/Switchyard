@@ -11,7 +11,7 @@ use std::time::Duration;
 use libsy::RoutingOutcome;
 use serde_json::Value;
 use switchyard_costs::Pricing;
-use switchyard_llm_client::TranslatingLlmClient;
+use switchyard_llm_client::{ReasoningFormat, TranslatingLlmClient};
 use switchyard_protocol::{ModelId, WireFormat};
 
 use crate::config;
@@ -54,6 +54,8 @@ pub struct DecisionTarget {
     pub reasoning_effort: Option<String>,
     /// Rewrites caller effort when a decision consumer dispatches the request.
     pub reasoning_effort_map: BTreeMap<String, String>,
+    /// Chat field this target expects for earlier assistant reasoning.
+    pub reasoning_format: Option<ReasoningFormat>,
 }
 
 #[derive(Clone)]

@@ -42,7 +42,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use switchyard_llm_client::observed_translation;
-use switchyard_llm_client::{AuxiliaryOperation, RunObservation, RunObserver};
+use switchyard_llm_client::{AuxiliaryOperation, ReasoningFormat, RunObservation, RunObserver};
 use switchyard_protocol::{LlmClientError, Metadata, ModelId, ProviderExtensions, Request, Usage};
 use switchyard_runner::{
     CallerAuthKind, DecisionTarget, ModelCapabilities, ModelInfo, Route, RunOutput, Runner,
@@ -186,6 +186,8 @@ struct DecisionTargetResponse {
     reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     reasoning_effort_map: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_format: Option<ReasoningFormat>,
 }
 
 /// Non-secret client settings needed to call a selected model.
@@ -409,6 +411,7 @@ fn decision_response(
         extra_body: target.extra_body,
         reasoning_effort: target.reasoning_effort,
         reasoning_effort_map: target.reasoning_effort_map,
+        reasoning_format: target.reasoning_format,
     };
     Some(DecisionResponse {
         selected: convert(description.selected),

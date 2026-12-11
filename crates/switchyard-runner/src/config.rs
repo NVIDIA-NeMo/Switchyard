@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use switchyard_llm_client::{
     AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, MediaConfig,
-    ModelConfig, OpenAiDecisionClient, ResponsesReasoningPolicy, SystemOneClient,
+    ModelConfig, OpenAiDecisionClient, ReasoningFormat, ResponsesReasoningPolicy, SystemOneClient,
     TranslatingLlmClient,
 };
 use switchyard_protocol::{
@@ -710,6 +710,7 @@ impl DeploymentConfig {
             extra_body: target.extra_body.clone(),
             reasoning_effort: target.reasoning_effort.clone(),
             reasoning_effort_map: target.reasoning_effort_map.clone(),
+            reasoning_format: target.reasoning_format,
         })
     }
 
@@ -1224,6 +1225,13 @@ impl DeploymentConfig {
                     )));
                 }
             }
+            if target.reasoning_format.is_some()
+                && !matches!(client_config.format, ClientFormat::OpenAiChat)
+            {
+                return Err(RunnerError::configuration(format!(
+                    "target {target_name} reasoning_format is only valid for openai_chat clients"
+                )));
+            }
             let mut model_config = ModelConfig::new(
                 target_name.as_str(),
                 build_backend(
@@ -1240,6 +1248,9 @@ impl DeploymentConfig {
             .with_provider_model(target.id.clone());
             if let Some(media) = &target.media {
                 model_config = model_config.with_media(media.clone());
+            }
+            if let Some(reasoning_format) = target.reasoning_format {
+                model_config = model_config.with_reasoning_format(reasoning_format);
             }
             model_configs.push(model_config);
         }
@@ -1663,6 +1674,9 @@ struct TargetConfig {
     reasoning_effort_map: BTreeMap<String, String>,
     /// Media preparation for every outgoing call to this target.
     media: Option<MediaConfig>,
+    /// Chat field the target expects assistant reasoning under: `openai` for `reasoning`,
+    /// `deepseek` for `reasoning_content`. Only valid on `openai_chat` clients.
+    reasoning_format: Option<ReasoningFormat>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -3244,6 +3258,40 @@ classify_trigger"#,
             "{valid}\n[targets.duplicate]\nid = \"strong/model\"\nllm_client = \"responses\"\nmedia = {{ video = \"frames\", video_max_frames = 1 }}\n"
         );
         assert!(runner_from_toml(&distinct).is_ok());
+    }
+
+    #[test]
+    fn a_target_reasoning_format_is_only_valid_on_chat_clients() -> RunnerResult<()> {
+        let chat = "[targets.classifier]\nid = \"classifier/model\"\nllm_client = \"primary\"";
+        let strong = "[targets.strong]\nid = \"strong/model\"\nllm_client = \"responses\"";
+        let weak = "[targets.weak]\nid = \"weak/model\"\nllm_client = \"anthropic\"";
+        assert!(VALID_CONFIG.contains(chat) && VALID_CONFIG.contains(strong));
+        assert!(VALID_CONFIG.contains(weak));
+
+        for format in ["openai", "deepseek"] {
+            let config =
+                VALID_CONFIG.replace(chat, &format!("{chat}\nreasoning_format = \"{format}\""));
+            runner_from_toml(&config)?;
+        }
+        for target in [strong, weak] {
+            let config = VALID_CONFIG.replace(
+                target,
+                &format!("{target}\nreasoning_format = \"deepseek\""),
+            );
+            assert!(
+                error_message(&config)
+                    .contains("reasoning_format is only valid for openai_chat clients"),
+                "{}",
+                error_message(&config)
+            );
+        }
+        let unknown = VALID_CONFIG.replace(chat, &format!("{chat}\nreasoning_format = \"gpt\""));
+        assert!(
+            error_message(&unknown).contains("unknown variant"),
+            "{}",
+            error_message(&unknown)
+        );
+        Ok(())
     }
 
     #[test]
