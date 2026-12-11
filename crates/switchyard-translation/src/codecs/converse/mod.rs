@@ -58,14 +58,14 @@ fn usage_fields(usage: &Usage) -> Value {
     wire
 }
 
-fn decode_usage(value: &Value) -> Usage {
+pub(crate) fn decode_usage(value: &Value) -> Usage {
     let cache_details = value["cacheDetails"].as_array();
     let cache_writes = value["cacheWriteInputTokens"].as_u64().or_else(|| {
-        cache_details.map(|details| {
+        cache_details.and_then(|details| {
             details
                 .iter()
                 .filter_map(|detail| detail["inputTokens"].as_u64())
-                .fold(0_u64, u64::saturating_add)
+                .reduce(u64::saturating_add)
         })
     });
     let mut cache = Usage::cache_details(value["cacheReadInputTokens"].as_u64(), cache_writes);
