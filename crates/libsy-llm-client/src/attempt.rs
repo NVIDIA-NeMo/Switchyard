@@ -15,7 +15,7 @@ use switchyard_protocol::{
 };
 use tracing::Span;
 
-use crate::accounting::{Guard, Outcome, Unit};
+use crate::accounting::{Guard, Outcome};
 use switchyard_translation::StreamCodecRegistry;
 
 pub(crate) struct AttemptGuard {
@@ -38,15 +38,7 @@ impl AttemptGuard {
             model = %target, wire_format = %format, attempt = ordinal, max_attempts, retry = ordinal > 1,
             openinference.span.kind = "CHAIN", outcome = tracing::field::Empty, status_code = tracing::field::Empty,
             will_retry = tracing::field::Empty, retry_delay_ms = tracing::field::Empty);
-        let leaf = logical_id.and_then(|id| {
-            Guard::issue(
-                Unit::CompletionAttempt,
-                target,
-                model,
-                Some(id.to_owned()),
-                Some(ordinal),
-            )
-        });
+        let leaf = logical_id.and_then(|id| Guard::new(target, model, id, ordinal));
         Self {
             span,
             leaf,
@@ -123,7 +115,7 @@ impl AttemptGuard {
             },
         );
         if let Some(mut leaf) = self.leaf.take() {
-            leaf.record.outcome = Some(outcome);
+            leaf.record.outcome = outcome;
             leaf.record.usage_final = self.final_usage;
             if self.usage != Usage::default() {
                 leaf.record.usage = Some(std::mem::take(&mut self.usage));
@@ -269,10 +261,10 @@ mod tests {
             }
         }).await;
         let records = records.lock();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[1].outcome, Some(Outcome::Error));
-        assert_eq!(records[1].usage.as_ref().unwrap().total_tokens, Some(14));
-        assert!(records[1].usage_final);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, Outcome::Error);
+        assert_eq!(records[0].usage.as_ref().unwrap().total_tokens, Some(14));
+        assert!(records[0].usage_final);
     }
 
     #[tokio::test]
@@ -295,10 +287,10 @@ mod tests {
             stream.next().await.unwrap().unwrap();
         }).await;
         let records = records.lock();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[1].outcome, Some(Outcome::Cancelled));
-        assert!(!records[1].usage_final);
-        let usage = records[1].usage.as_ref().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, Outcome::Cancelled);
+        assert!(!records[0].usage_final);
+        let usage = records[0].usage.as_ref().unwrap();
         assert_eq!(usage.input_tokens, Some(5));
         assert_eq!(usage.cached_input_tokens(), Some(7));
         assert_eq!(usage.cache_creation_input_tokens(), Some(2));
@@ -335,9 +327,9 @@ mod tests {
         .await;
         drop(stream);
         let records = records.lock();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[1].outcome, Some(Outcome::Cancelled));
-        assert_eq!(records[1].usage.as_ref().unwrap().provider_cost, Some(0.0));
-        assert!(!records[1].usage_final);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, Outcome::Cancelled);
+        assert_eq!(records[0].usage.as_ref().unwrap().provider_cost, Some(0.0));
+        assert!(!records[0].usage_final);
     }
 }

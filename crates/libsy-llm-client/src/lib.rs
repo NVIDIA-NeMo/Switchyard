@@ -24,7 +24,6 @@ pub mod accounting;
 mod attempt;
 pub mod backend;
 pub mod client;
-mod decision_http;
 pub mod error;
 #[cfg(feature = "media")]
 mod media;

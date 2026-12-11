@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::{DecisionRequest, DecisionResponse, ModelId, Request, Response, Usage};
+use crate::{DecisionRequest, DecisionResponse, ModelId, Request, Response};
 
 /// A boxed client-specific error preserved as the source of a routed call failure.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -221,15 +221,4 @@ pub trait RoutedLlmClient: Send + Sync {
 pub trait RoutedDecisionClient: Send + Sync {
     /// Evaluate the request using its selected model.
     async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse, LlmClientError>;
-
-    /// Evaluate a decision and retain available provider usage if the call fails.
-    /// The original error still determines the routing outcome.
-    async fn call_with_error_usage(
-        &self,
-        request: DecisionRequest,
-        error_usage: &mut Option<Usage>,
-    ) -> Result<DecisionResponse, LlmClientError> {
-        *error_usage = None;
-        self.call(request).await
-    }
 }

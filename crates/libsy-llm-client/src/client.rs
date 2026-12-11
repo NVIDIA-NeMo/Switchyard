@@ -3615,18 +3615,14 @@ mod tests {
         assert_eq!(completion_text(&agg), "recovered");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let records = records.lock();
-        assert_eq!(records.len(), 4);
-        assert_eq!(records[0].id, records[1].id);
-        assert_eq!(records[2].id, records[3].id);
-        assert_ne!(records[1].id, records[3].id);
-        assert_eq!(records[1].logical_call_id, records[3].logical_call_id);
-        assert_eq!(records[1].usage.as_ref().unwrap().provider_cost, Some(0.02));
-        assert_eq!(records[1].outcome, Some(crate::accounting::Outcome::Error));
-        assert_eq!(
-            records[3].outcome,
-            Some(crate::accounting::Outcome::Success)
-        );
-        assert_eq!(records[3].attempt, Some(2));
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].id, records[1].id);
+        assert_eq!(records[0].logical_call_id, records[1].logical_call_id);
+        assert_eq!(records[0].usage.as_ref().unwrap().provider_cost, Some(0.02));
+        assert_eq!(records[0].outcome, crate::accounting::Outcome::Error);
+        assert_eq!(records[0].attempt, 1);
+        assert_eq!(records[1].outcome, crate::accounting::Outcome::Success);
+        assert_eq!(records[1].attempt, 2);
         Ok(())
     }
 

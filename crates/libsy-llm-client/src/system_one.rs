@@ -51,21 +51,12 @@ impl SystemOneClient {
 #[async_trait]
 impl RoutedDecisionClient for SystemOneClient {
     async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
-        self.call_with_error_usage(request, &mut None).await
-    }
-
-    async fn call_with_error_usage(
-        &self,
-        request: DecisionRequest,
-        error_usage: &mut Option<Usage>,
-    ) -> Result<DecisionResponse> {
-        *error_usage = None;
         let builder = self
             .client
             .post(self.endpoint.clone())
             .bearer_auth(&self.api_key)
             .json(&encode(&request)?);
-        let response = async {
+        let mut response = async {
             let request = builder.build()?;
             if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
                 crate::payload_capture::record("request", || String::from_utf8_lossy(body));
@@ -75,22 +66,25 @@ impl RoutedDecisionClient for SystemOneClient {
         .await
         .inspect_err(|_| metrics::record_upstream_attempt(None))
         .map_err(convert_reqwest_error)?;
-        crate::decision_http::finish(
-            response,
-            &self.api_key,
-            error_usage,
-            system_one_usage,
-            |body| Self::decode(request, body),
-        )
-        .await
-    }
-}
-
-impl SystemOneClient {
-    fn decode(request: DecisionRequest, body: &[u8]) -> Result<DecisionResponse> {
-        tracing::trace!(body = %String::from_utf8_lossy(body), "System One decision response");
+        let status = response.status();
+        let headers = std::mem::take(response.headers_mut());
+        let body = response
+            .bytes()
+            .await
+            .inspect_err(|_| metrics::record_upstream_attempt(None))
+            .map_err(convert_reqwest_error)?;
+        metrics::record_upstream_attempt(Some(status.as_u16()));
+        if !status.is_success() {
+            return Err(LlmClientError::UpstreamHttp {
+                status,
+                body: String::from_utf8_lossy(&body).replace(&self.api_key, "[REDACTED]"),
+                headers: Box::new(headers),
+            });
+        }
+        crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
+        tracing::trace!(body = %String::from_utf8_lossy(&body), "System One decision response");
         let response: WireResponse =
-            serde_json::from_slice(body).map_err(|source| LlmClientError::InvalidResponse {
+            serde_json::from_slice(&body).map_err(|source| LlmClientError::InvalidResponse {
                 source: Box::new(source),
             })?;
         if !response.answers.keys().eq(request.questions.keys()) {
@@ -175,10 +169,6 @@ impl SystemOneClient {
             usage: response.usage,
         })
     }
-}
-
-fn system_one_usage(value: &Value) -> Usage {
-    Usage::deserialize(value).unwrap_or_default()
 }
 
 fn encode(request: &DecisionRequest) -> Result<Value> {
