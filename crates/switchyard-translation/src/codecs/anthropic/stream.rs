@@ -234,16 +234,30 @@ fn encode_anthropic_stream(
             }));
             out
         }
-        LlmResponseChunk::ReasoningDetailsDelta { text, .. } => {
-            if text.is_empty() {
+        LlmResponseChunk::ReasoningDetailsDelta { text, details, .. } => {
+            let mut signatures = details
+                .iter()
+                .filter(|detail| detail["type"] == "anthropic.signature_delta")
+                .filter_map(|detail| detail["signature"].as_str())
+                .peekable();
+            if text.is_empty() && signatures.peek().is_none() {
                 return Vec::new();
             }
             let mut out = ensure_anthropic_reasoning_block(state);
-            out.push(json!({
-                "type": "content_block_delta",
-                "index": state.reasoning_block_index.unwrap_or(0),
-                "delta": {"type": "thinking_delta", "thinking": text},
-            }));
+            let index = state.reasoning_block_index.unwrap_or(0);
+            if !text.is_empty() {
+                out.push(json!({
+                    "type": "content_block_delta", "index": index,
+                    "delta": {"type": "thinking_delta", "thinking": text},
+                }));
+            }
+            for signature in signatures {
+                out.push(json!({
+                    "type": "content_block_delta", "index": index,
+                    "delta": {"type": "signature_delta", "signature": signature},
+                }));
+                state.anthropic_signature_emitted = true;
+            }
             out
         }
         LlmResponseChunk::ToolCallDelta {
@@ -531,6 +545,7 @@ fn ensure_anthropic_reasoning_block(state: &mut StreamTranslationState) -> Vec<V
     state.next_content_index += 1;
     state.reasoning_block_index = Some(index);
     state.reasoning_block_started = true;
+    state.anthropic_signature_emitted = false;
     state.emitted_content_block = true;
     out.push(json!({
         "type": "content_block_start",
@@ -547,11 +562,13 @@ fn close_anthropic_reasoning_block(state: &mut StreamTranslationState) -> Vec<Va
     }
     let mut out = Vec::new();
     if let Some(index) = state.reasoning_block_index {
-        out.push(json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": {"type": "signature_delta", "signature": ""},
-        }));
+        if !state.anthropic_signature_emitted {
+            out.push(json!({
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "signature_delta", "signature": ""},
+            }));
+        }
         out.push(json!({"type": "content_block_stop", "index": index}));
     }
     state.reasoning_block_started = false;
