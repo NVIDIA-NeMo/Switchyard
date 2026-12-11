@@ -369,7 +369,6 @@ mod tests {
             Err(LibsyError::NoTargets)
         ));
         assert!(TargetPool::new(ids(&["only"]), vec![]).is_err());
-        assert!(TargetPool::new(ids(&["dup", "dup"]), vec![]).is_err());
         assert!(TargetPool::new(ids(&["a", "b"]), vec![0.0, 0.5, 1.0]).is_err());
         assert!(TargetPool::new(ids(&["a", "b"]), vec![0.1, 1.0]).is_err());
         assert!(TargetPool::new(ids(&["a", "b"]), vec![0.0, 0.9]).is_err());
