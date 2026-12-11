@@ -33,11 +33,6 @@ pub extern "C" fn sy_abi_version() -> u32 {
     1
 }
 
-/// WASI reactor initialization hook; Rust initializes static data during instantiation.
-#[cfg(target_arch = "wasm32")]
-#[unsafe(no_mangle)]
-pub extern "C" fn _initialize() {}
-
 /// Allocates guest memory for a host-provided buffer.
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
