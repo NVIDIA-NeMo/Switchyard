@@ -5789,3 +5789,109 @@ fn openai_prompt_caching_translates_to_anthropic_unless_explicitly_disabled() ->
     }
     Ok(())
 }
+
+#[test]
+fn non_anthropic_formats_add_cache_control_for_anthropic_models_unless_disabled() -> TestResult {
+    let engine = TranslationEngine::default();
+    let default_policy = TranslationPolicy::default();
+
+    for (source, target, body, expected) in [
+        (
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiResponses,
+            json!({"model": "anthropic/claude-sonnet-4.5", "input": "hello"}),
+            Some(json!({"type": "ephemeral"})),
+        ),
+        (
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiChat,
+            json!({"model": "claude-sonnet-4-5", "prompt_cache_options": {"ttl": "12h"}, "messages": [{"role": "user", "content": "hello"}]}),
+            Some(json!({"type": "ephemeral", "ttl": "1h"})),
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            json!({"model": "anthropic/claude-sonnet-4.5", "input": "hello"}),
+            Some(json!({"type": "ephemeral"})),
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiResponses,
+            json!({"model": "anthropic/claude-sonnet-4.5", "prompt_cache_options": {"mode": "explicit"}, "input": "hello"}),
+            None,
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiResponses,
+            json!({"model": "openai/gpt-5.4", "input": "hello"}),
+            None,
+        ),
+        (
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiChat,
+            json!({"model": "anthropic/claude-sonnet-4.5", "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}]}),
+            None,
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            WireFormat::OpenAiResponses,
+            json!({"model": "anthropic/claude-sonnet-4.5", "max_tokens": 64, "cache_control": {"type": "ephemeral", "ttl": "1h"}, "messages": [{"role": "user", "content": "hello"}]}),
+            Some(json!({"type": "ephemeral", "ttl": "1h"})),
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            WireFormat::OpenAiResponses,
+            json!({"model": "gpt-5.4", "max_tokens": 64, "cache_control": {"type": "ephemeral"}, "messages": [{"role": "user", "content": "hello"}]}),
+            None,
+        ),
+    ] {
+        let output = engine
+            .translate_request(source, target, &body, &default_policy)?
+            .body;
+        assert_eq!(output.get("cache_control"), expected.as_ref());
+    }
+
+    let explicit_with_marker = json!({
+        "model": "anthropic/claude-sonnet-4.5",
+        "prompt_cache_options": {"mode": "explicit"},
+        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+        let output = engine
+            .translate_request(
+                WireFormat::OpenAiChat,
+                target,
+                &explicit_with_marker,
+                &normalized_policy(),
+            )?
+            .body;
+        assert_eq!(
+            output["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    let converse_claude = engine
+        .translate_request(
+            WireFormat::OpenAiResponses,
+            WireFormat::AmazonConverse,
+            &json!({"model": "us.anthropic.claude-sonnet-4-6", "input": "hello"}),
+            &normalized_policy(),
+        )?
+        .body;
+    assert_eq!(
+        converse_claude["additionalModelRequestFields"]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    let converse_other = engine
+        .translate_request(
+            WireFormat::OpenAiResponses,
+            WireFormat::AmazonConverse,
+            &json!({"model": "amazon.nova-pro-v1:0", "input": "hello"}),
+            &normalized_policy(),
+        )?
+        .body;
+    assert!(converse_other.get("additionalModelRequestFields").is_none());
+    Ok(())
+}

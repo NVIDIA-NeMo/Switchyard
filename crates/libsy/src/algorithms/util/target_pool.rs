@@ -32,12 +32,6 @@ impl TargetPool {
                 message: "pool needs at least two targets".to_string(),
             });
         }
-        let mut seen = HashSet::with_capacity(targets.len());
-        if !targets.iter().all(|target| seen.insert(target)) {
-            return Err(LibsyError::AlgorithmError {
-                message: "pool targets must be distinct".to_string(),
-            });
-        }
         let (anchors, boundaries) = if positions.is_empty() {
             let count = targets.len();
             let count_f = count as f64;

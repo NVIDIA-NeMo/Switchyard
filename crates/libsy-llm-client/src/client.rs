@@ -2268,6 +2268,51 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn openai_gateway_adds_cache_control_for_rewritten_anthropic_model()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp_1", "object": "response", "status": "completed",
+                "model": "anthropic/claude-sonnet-4.5",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = TranslatingLlmClient::new(&[
+            ModelConfig::new(
+                "claude",
+                Backend::OpenAiResponses(config(&server.uri())),
+                None,
+            )
+            .with_provider_model("anthropic/claude-sonnet-4.5"),
+            ModelConfig::new("gpt", Backend::OpenAiResponses(config(&server.uri())), None)
+                .with_provider_model("openai/gpt-5.4"),
+        ])?;
+        for target in ["claude", "gpt"] {
+            let req = wire_request(
+                json!({"model": "switchyard/route", "input": "hello"}),
+                None,
+                WireFormat::OpenAiResponses,
+            )?;
+            client
+                .call_rewrite_model(req, Some(&ModelId::from(target)))
+                .await?;
+        }
+
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        let claude: Value = serde_json::from_slice(&calls[0].body)?;
+        let gpt: Value = serde_json::from_slice(&calls[1].body)?;
+        assert_eq!(claude["cache_control"], json!({"type": "ephemeral"}));
+        assert!(gpt.get("cache_control").is_none());
+        Ok(())
+    }
+
     // A request that pins `format` in its metadata, so the client resolves that
     // wire format instead of the model's default backend.
     fn request_with_wire_format(model: &str, format: WireFormat) -> Request {
