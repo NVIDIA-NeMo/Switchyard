@@ -15,7 +15,7 @@ use switchyard_protocol::{
     DecisionValue, Message, Request, Response, Role, ToolCall,
 };
 
-use super::fall_through::FallThrough;
+use super::fall_through::{FallThrough, session_from_prompt_cache_key};
 use super::util::llm_judge::libsy_error_reason;
 use crate::{
     Algorithm, Classification, Classifier, Driver, LibsyError, Result, RoutingOutcome, Score,
@@ -85,18 +85,8 @@ impl Algorithm for HandoffRouter {
     ) -> Result<RoutingOutcome> {
         let capable = driver.models_for(&Category::Capable).to_vec();
         let original_metadata = request.metadata.clone();
+        session_from_prompt_cache_key(&mut request);
         let metadata = request.metadata.get_or_insert_default();
-        if metadata.session_id.as_deref().is_none_or(str::is_empty) {
-            // Relays that resend Codex requests drop its session header but keep the
-            // body's per-conversation `prompt_cache_key`.
-            metadata.session_id = request
-                .llm_request
-                .extensions
-                .fields
-                .get("prompt_cache_key")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-        }
         if let Some(session) = metadata.session_id.as_deref().filter(|s| !s.is_empty()) {
             // Scope both the lock and session-final cleanup to this task/agent.
             // Restore the public metadata before forwarding the actor request.

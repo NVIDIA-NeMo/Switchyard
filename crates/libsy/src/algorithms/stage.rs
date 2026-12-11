@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::fall_through::FallThrough;
+use super::fall_through::{FallThrough, session_from_prompt_cache_key};
 use super::llm_class::{
     CustomClassifierConfig, LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig,
 };
@@ -316,9 +316,14 @@ impl Algorithm for StageRouter {
     async fn route(
         self: Arc<Self>,
         driver: Driver,
-        request: Request,
+        mut request: Request,
     ) -> Result<crate::RoutingOutcome> {
-        self.route.execute(driver, request).await
+        // Key holds and sticky pins by the session; restore the caller's metadata after.
+        let original_metadata = request.metadata.clone();
+        session_from_prompt_cache_key(&mut request);
+        let mut outcome = self.route.execute(driver, request).await?;
+        outcome.request.metadata = original_metadata;
+        Ok(outcome)
     }
 }
 
@@ -1044,6 +1049,44 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Relayed Codex requests carry no session ID. The body's `prompt_cache_key` keys the
+    /// session instead, so the plan-execute pin holds for that conversation only.
+    #[tokio::test]
+    async fn prompt_cache_key_keeps_the_pin_without_a_session_id() -> Result<()> {
+        let mut config = StageRouterConfig::new(PickerMode::CapableFirst, 0.0);
+        config.hold_turns = 0;
+        config.efficient_sticky = Some(true);
+        let router = recording_router(config)?;
+        let recorder = Arc::new(Recorder::default());
+        let headerless = |mut request: Request, key: Option<&str>| {
+            request.metadata.as_mut().unwrap().session_id = None;
+            if let Some(key) = key {
+                let fields = &mut request.llm_request.extensions.fields;
+                fields.insert("prompt_cache_key".into(), serde_json::json!(key));
+            }
+            request
+        };
+        // Planning, the switch on a clean write, then a critical error per conversation.
+        let requests = [
+            headerless(turn_request(true), Some("thread-a")),
+            headerless(production_request(), Some("thread-a")),
+            headerless(turn_request(true), Some("thread-a")),
+            headerless(turn_request(true), Some("thread-b")),
+            headerless(turn_request(true), None),
+        ];
+        for request in requests {
+            test_drive_with_models(router.clone(), request, runtime_models(), recorder.serve())
+                .await?;
+        }
+        let actual: Vec<_> = recorder
+            .routed()
+            .into_iter()
+            .map(|call| call.target)
+            .collect();
+        assert_eq!(actual, ["strong", "weak", "weak", "strong", "strong"]);
         Ok(())
     }
 
