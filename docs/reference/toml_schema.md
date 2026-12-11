@@ -307,7 +307,7 @@ Every route takes the common keys below, plus the keys for its type.
 
 ### Request processors
 
-Register processors in `[[routes.<name>.request_processors]]`. Before sending a completion, Switchyard runs them in order on the selected target’s copy of the request. Each fallback gets its own copy. In Rust, use `ClientRouter::with_request_processor`.
+Register processors in `[[routes.<name>.request_processors]]`. Before sending a completion, Switchyard runs them in order on the selected target’s copy of the request. Each fallback gets its own copy. In Rust, register a processor with <a href="../../rust/switchyard_llm_client/run/struct.ClientRouter.html#method.with_request_processor"><code>ClientRouter::with_request_processor</code></a>.
 
 #### Experimental Python tool output pruning
 
@@ -327,7 +327,7 @@ For example, the agent could call `read_file` with
 `{"path":"client.py","context_focus_question":"How are the database name and extra arguments ordered?"}`.
 The harness executes the read and returns the full text using the same tool call ID.
 
-Before dispatch, Switchyard pairs the result with that question. For reads over 500 characters, it sends the full numbered Python text and a list of functions and methods to the decision target. It keeps definitions scoring at least 0.5 and marks omitted lines. Each call evaluates at most 48 definitions against the full read. Replayed reads reuse recent selections. The original tool output goes through if the question is missing, the result cannot be parsed, or the decision service fails.
+Before dispatch, Switchyard pairs the result with that question. For reads over 500 characters, it sends the full numbered Python text and a list of functions and methods to the decision target. It keeps definitions scoring at least 0.5 and marks omitted lines. Each call evaluates at most 48 definitions against the full read. The decision client’s `timeout_ms` covers the entire pruning pass for one candidate. Unfinished reads go through in full. Replayed reads reuse recent selections. The original tool output goes through if the question is missing, the result cannot be parsed, or the decision service fails.
 
 Wang et al. introduced the approach of asking the coding agent for a focus question and using it to prune a file read. Their 0.6B model selects lines. Switchyard adapts the approach by asking a stock decision model to score whole functions and methods. [SWE-Pruner paper](https://arxiv.org/abs/2601.16746)
 

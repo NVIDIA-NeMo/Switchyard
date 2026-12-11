@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use python::{Method, Read};
@@ -31,17 +31,24 @@ pub struct ToolOutputPruner {
     tool: String,
     model: ModelId,
     client: Arc<dyn RoutedDecisionClient>,
+    timeout: Duration,
     // Replayed histories and fallbacks reuse line ranges without retaining source text.
     selections: Mutex<VecDeque<(blake3::Hash, Selection)>>,
 }
 
 impl ToolOutputPruner {
     /// Use the configured decision model to score reads with a context_focus_question argument.
-    pub fn new(tool: String, model: ModelId, client: Arc<dyn RoutedDecisionClient>) -> Self {
+    pub fn new(
+        tool: String,
+        model: ModelId,
+        client: Arc<dyn RoutedDecisionClient>,
+        timeout: Duration,
+    ) -> Self {
         Self {
             tool,
             model,
             client,
+            timeout,
             selections: Mutex::default(),
         }
     }
@@ -55,6 +62,12 @@ impl RequestProcessor for ToolOutputPruner {
         request: &mut LlmRequest,
         observer: Option<&RunObserver>,
     ) {
+        let _ = tokio::time::timeout(self.timeout, self.prepare_reads(request, observer)).await;
+    }
+}
+
+impl ToolOutputPruner {
+    async fn prepare_reads(&self, request: &mut LlmRequest, observer: Option<&RunObserver>) {
         if request
             .tools
             .iter()
@@ -136,9 +149,7 @@ impl RequestProcessor for ToolOutputPruner {
             }
         }
     }
-}
 
-impl ToolOutputPruner {
     async fn prune(
         &self,
         text: &str,

@@ -375,6 +375,7 @@ struct DecisionTargetMapping<'a> {
 struct ResolvedDecisionTarget<'a> {
     model: &'a ModelId,
     client: &'a Arc<dyn RoutedDecisionClient>,
+    timeout: Duration,
 }
 
 impl<'de> Deserialize<'de> for RouteConfig {
@@ -1138,6 +1139,9 @@ impl DeploymentConfig {
                     ResolvedDecisionTarget {
                         model: &target.id,
                         client,
+                        timeout: Duration::from_millis(
+                            self.decision_clients[&target.decision_client].timeout_ms,
+                        ),
                     },
                 ))
             })
@@ -1463,6 +1467,7 @@ impl DeploymentConfig {
                         tool.clone(),
                         decision.model.clone(),
                         Arc::clone(decision.client),
+                        decision.timeout,
                     ));
                 }
             }

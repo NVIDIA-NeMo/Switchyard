@@ -71,7 +71,7 @@ pruner = ["private_pruner"]
     Mock::given(method("POST")).and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id":"r","model":"worker","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
-        }))).expect(5).mount(&server).await;
+        }))).expect(6).mount(&server).await;
     let read = format!(
         "def keep():\n    return 1\n\ndef drop():\n    return '{}'\n",
         "z".repeat(550)
@@ -183,5 +183,33 @@ pruner = ["private_pruner"]
         );
     }
     assert_eq!(bodies[4]["messages"][2]["content"], read);
+    // Four distinct reads share one deadline even when each decision would time out later.
+    Mock::given(method("POST"))
+        .and(path("/v1/decisions"))
+        .respond_with(ResponseTemplate::new(503).set_delay(std::time::Duration::from_millis(1250)))
+        .expect(1..=2)
+        .mount(&server)
+        .await;
+    let mut messages = Vec::new();
+    for i in 0..4 {
+        let id = format!("slow-{i}");
+        let args =
+            json!({"context_focus_question":format!("Which method returns {i}?")}).to_string();
+        messages.push(json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"read_file","arguments":args}}]}));
+        messages.push(json!({"role":"tool","tool_call_id":id,"content":read}));
+    }
+    let raw = json!({"model":"coding","messages":messages});
+    route
+        .execute(
+            Request {
+                llm_request: decode_request(WireFormat::OpenAiChat, &raw)?,
+                ..Request::default()
+            },
+            None,
+        )
+        .await?;
+    let calls = server.received_requests().await.unwrap();
+    let last = calls.last().unwrap().body_json::<Value>()?;
+    assert_eq!(last["messages"], raw["messages"]);
     Ok(())
 }
