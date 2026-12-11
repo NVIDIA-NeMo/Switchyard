@@ -53,8 +53,8 @@ async fn fallback_credit_retry_does_not_leak_token() -> TestResult {
         "TRACE logging was not captured"
     );
     assert!(
-        stderr.contains("libsy.upstream_attempt"),
-        "client span fields were not captured"
+        stderr.lines().any(|line| line.contains("libsy.upstream_attempt") && line.contains(r#"outcome="ok""#)),
+        "successful buffered completion did not record its attempt outcome"
     );
     Ok(())
 }

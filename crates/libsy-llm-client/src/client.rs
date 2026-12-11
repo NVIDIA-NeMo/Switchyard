@@ -616,14 +616,17 @@ impl TranslatingLlmClient {
                             upstream_headers,
                             ..
                         } => {
-                            if !accounting {
+                            let attempt = if accounting {
+                                Some(Box::new(guard))
+                            } else {
                                 guard.success();
-                            }
+                                None
+                            };
                             EncodedResponse::Buffered {
                                 status,
                                 body,
                                 upstream_headers,
-                                attempt: guard.enabled().then(|| Box::new(guard)),
+                                attempt,
                             }
                         }
                     });
