@@ -19,32 +19,30 @@ use tokio::sync::Semaphore;
 
 use crate::{MediaConfig, VideoMode};
 
-impl MediaConfig {
-    /// Validate bounds and native video compatibility at client construction time.
-    pub(crate) fn validate(&self, format: WireFormat) -> Result<()> {
-        if self
-            .image_max_edge
-            .is_some_and(|edge| !(1..=4096).contains(&edge))
-            || !(1..=4096).contains(&self.frame_max_edge)
-            || !(1..=64).contains(&self.video_max_frames)
-            || self.max_images.is_some_and(|count| count > 128)
-            || !(1..=256 * 1024 * 1024).contains(&self.max_input_bytes)
-            || !(1..=256 * 1024 * 1024).contains(&self.max_output_bytes)
-            || !(1..=300_000).contains(&self.timeout_ms)
-        {
-            return Err(MediaError::Invalid(
-                "invalid media limits: edges 1..4096, frames 1..64, images 0..128, bytes 1..256MiB, timeout 1..300000ms",
-            ));
-        }
-        if matches!(self.video, VideoMode::VideoUrl | VideoMode::File)
-            && format != WireFormat::OpenAiChat
-        {
-            return Err(MediaError::Invalid(
-                "video_url and file media modes require an openai_chat target",
-            ));
-        }
-        Ok(())
+/// Validate bounds and native video compatibility at client construction time.
+pub(crate) fn validate(config: &MediaConfig, format: WireFormat) -> Result<()> {
+    if config
+        .image_max_edge
+        .is_some_and(|edge| !(1..=4096).contains(&edge))
+        || !(1..=4096).contains(&config.frame_max_edge)
+        || !(1..=64).contains(&config.video_max_frames)
+        || config.max_images.is_some_and(|count| count > 128)
+        || !(1..=256 * 1024 * 1024).contains(&config.max_input_bytes)
+        || !(1..=256 * 1024 * 1024).contains(&config.max_output_bytes)
+        || !(1..=300_000).contains(&config.timeout_ms)
+    {
+        return Err(MediaError::Invalid(
+            "invalid media limits: edges 1..4096, frames 1..64, images 0..128, bytes 1..256MiB, timeout 1..300000ms",
+        ));
     }
+    if matches!(config.video, VideoMode::VideoUrl | VideoMode::File)
+        && format != WireFormat::OpenAiChat
+    {
+        return Err(MediaError::Invalid(
+            "video_url and file media modes require an openai_chat target",
+        ));
+    }
+    Ok(())
 }
 
 /// Media failures contain no input URLs, credentials, or encoded media.

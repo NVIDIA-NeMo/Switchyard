@@ -3243,6 +3243,7 @@ dependencies = [
 name = "switchyard-costs"
 version = "0.4.0"
 dependencies = [
+ "blake3",
  "chrono",
  "regex",
  "ruff_python_ast",
@@ -3306,6 +3307,8 @@ version = "0.4.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "aws-smithy-eventstream",
+ "aws-smithy-types",
  "base64",
  "dynamo-multimodal",
  "futures",
@@ -3462,6 +3465,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "wiremock",
 ]
 
@@ -3535,6 +3539,7 @@ dependencies = [
  "switchyard-protocol",
  "thiserror 2.0.18",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

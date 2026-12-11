@@ -91,6 +91,8 @@ pub struct StreamTranslationState {
 
     pub(crate) reasoning_block_index: Option<usize>,
     pub(crate) reasoning_block_started: bool,
+    #[serde(default)]
+    pub(crate) anthropic_signature_emitted: bool,
 }
 
 // One Responses reasoning output item under construction by the encoder.

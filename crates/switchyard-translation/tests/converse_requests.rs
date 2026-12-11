@@ -118,6 +118,36 @@ fn tools_and_explicit_history_translate_in_both_directions() -> Result<()> {
 }
 
 #[test]
+fn anthropic_tool_followup_replays_redacted_converse_reasoning() -> Result<()> {
+    let engine = TranslationEngine::default();
+    let converse = WireFormat::AmazonConverse;
+    let anthropic = WireFormat::AnthropicMessages;
+    let mut history = tool_history(json!({"text":"passed"}));
+    let call = history["messages"][1]["content"][0].clone();
+    history["messages"][1]["content"] = json!([
+        {"reasoningContent":{"redactedContent":"+/8="}}, call
+    ]);
+    let reply = engine.translate_response(
+        converse,
+        anthropic,
+        &json!({"output":{"message":history["messages"][1]},"stopReason":"tool_use"}),
+        &strict(),
+    )?;
+    let followup = json!({
+        "model":"test","max_tokens":128,
+        "tools":[{"name":"check","input_schema":{"type":"object"}}],
+        "messages":[
+            {"role":"user","content":"Check the build."},
+            {"role":"assistant","content":reply.body["content"]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"passed"}]}
+        ]
+    });
+    let request = engine.translate_request(anthropic, converse, &followup, &strict())?;
+    assert_eq!(request.body["messages"], history["messages"]);
+    Ok(())
+}
+
+#[test]
 fn only_valid_json_objects_and_arrays_in_tool_text_change_wire_type() -> Result<()> {
     let policy = normalized();
     for (text, result) in [

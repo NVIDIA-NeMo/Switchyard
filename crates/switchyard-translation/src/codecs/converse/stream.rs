@@ -6,14 +6,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use async_stream::try_stream;
-use aws_smithy_eventstream::frame::{DecodedFrame, MessageFrameDecoder};
+use aws_smithy_eventstream::frame::{DecodedFrame, MessageFrameDecoder, write_message_to};
 use aws_smithy_types::event_stream;
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use switchyard_protocol::LlmClientError;
 
-use super::{decode_usage, usage_fields};
+use super::{decode_usage, new_response_id, usage_fields};
 use crate::LlmResponseChunk;
 use crate::codecs::stream::{StreamCodec, StreamTranslationState};
 use crate::format::{FormatId, WireFormat};
@@ -65,7 +65,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
         let index = data["contentBlockIndex"].as_u64().unwrap_or_default() as usize;
         let chunk = match kind.as_str() {
             "messageStart" => LlmResponseChunk::MessageStart {
-                id: None,
+                id: Some(new_response_id()),
                 model: None,
             },
             "contentBlockStart" => {
@@ -456,4 +456,66 @@ pub(crate) fn decode_frames(
             Err(LlmClientError::ResponseTranslation("truncated AWS EventStream frame".into()))?;
         }
     }
+}
+
+/// Encodes one named Converse JSON event or upstream exception as an AWS EventStream frame.
+/// For example, `{"messageStop":{"stopReason":"end_turn"}}` puts `messageStop` in
+/// the `:event-type` header and only `{"stopReason":"end_turn"}` in the payload.
+pub fn encode_frame(event: &Value) -> Result<Vec<u8>, LlmClientError> {
+    use event_stream::{Header, HeaderValue, Message};
+
+    let (kind, data) = event
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.iter().next())
+        .ok_or_else(|| {
+            LlmClientError::ResponseTranslation("expected one named Converse event".into())
+        })?;
+    let error_field = |name: &str| {
+        data[name].as_str().ok_or_else(|| {
+            LlmClientError::ResponseTranslation(format!("missing or invalid Converse error {name}"))
+        })
+    };
+    let string_header = |name: &'static str, value: &str| {
+        Header::new(name, HeaderValue::String(value.to_owned().into()))
+    };
+    let message = if kind == "error" && data.get("payload").is_none() {
+        Message::new_from_parts(
+            vec![
+                Header::new(":message-type", HeaderValue::String("error".into())),
+                string_header(":error-code", error_field("code")?),
+                string_header(":error-message", error_field("message")?),
+            ],
+            Vec::new(),
+        )
+    } else {
+        let (message_type, type_header, name, body) = match kind.as_str() {
+            // frame_event retains an unfamiliar exception under error.code and error.payload.
+            "error" => (
+                "exception",
+                ":exception-type",
+                error_field("code")?,
+                &data["payload"],
+            ),
+            name if name.ends_with("Exception") => ("exception", ":exception-type", name, data),
+            name => ("event", ":event-type", name, data),
+        };
+        let payload = serde_json::to_vec(body)
+            .map_err(|err| LlmClientError::ResponseTranslation(err.to_string()))?;
+        Message::new_from_parts(
+            vec![
+                Header::new(":message-type", HeaderValue::String(message_type.into())),
+                string_header(type_header, name),
+                Header::new(
+                    ":content-type",
+                    HeaderValue::String("application/json".into()),
+                ),
+            ],
+            payload,
+        )
+    };
+    let mut bytes = Vec::new();
+    write_message_to(&message, &mut bytes)
+        .map_err(|err| LlmClientError::ResponseTranslation(err.to_string()))?;
+    Ok(bytes)
 }

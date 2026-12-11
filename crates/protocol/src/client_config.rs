@@ -1,9 +1,35 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Media settings remain available so builds without processing can reject configured targets.
+//! Transport-independent target settings shared by configuration and HTTP clients.
 
 use serde::{Deserialize, Serialize};
+
+/// Controls which Responses reasoning items are replayed to an upstream.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponsesReasoningPolicy {
+    /// Choose from the target on each request.
+    ///
+    /// OpenAI-hosted targets use [`Self::PreserveEncrypted`]. Every other target uses
+    /// [`Self::PreservePlaintext`].
+    #[default]
+    Auto,
+    /// Keep encrypted reasoning and stored IDs. Remove plaintext reasoning.
+    ///
+    /// OpenAI rejects plaintext reasoning `content` and unresolvable stored IDs.
+    PreserveEncrypted,
+    /// Keep plaintext reasoning. Remove opaque encrypted payloads.
+    ///
+    /// Switchyard cannot tell which provider issued an encrypted payload, so it
+    /// removes the payload and keeps any `summary` or `content` beside it.
+    PreservePlaintext,
+    /// Drop all reasoning items while preserving messages and tool-call history.
+    ///
+    /// Use this for local Responses-compatible servers that cannot consume
+    /// another provider's reasoning representation.
+    Drop,
+}
 
 /// Representation expected by the target endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

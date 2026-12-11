@@ -6,6 +6,7 @@
 
 pub mod category;
 pub mod client;
+pub mod client_config;
 pub mod codex_namespaces;
 pub mod decision;
 pub mod envelope;
@@ -18,6 +19,7 @@ pub mod stream;
 
 pub use category::*;
 pub use client::*;
+pub use client_config::*;
 pub use decision::*;
 pub use envelope::*;
 pub use format::*;

@@ -28,7 +28,6 @@ mod decision_http;
 pub mod error;
 #[cfg(feature = "media")]
 mod media;
-mod media_config;
 pub mod metrics;
 mod observability;
 pub mod observed_translation;
@@ -41,12 +40,11 @@ mod system_one;
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
-pub use media_config::{MediaConfig, VideoMode};
 pub use openai_decisions::OpenAiDecisionClient;
 pub use payload_capture::with_payload_capture;
-pub use responses_reasoning::ResponsesReasoningPolicy;
 pub use run::{ClientRouter, decide, run};
 pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
+pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};
 pub use switchyard_translation::RawEventStream;
 pub use system_one::SystemOneClient;
 

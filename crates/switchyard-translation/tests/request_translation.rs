@@ -2081,6 +2081,16 @@ fn responses_rebuild_preserves_inline_instructions() -> TestResult {
         "Top-level guidance.\n\nInitial system.\n\nInitial developer.\n\nLater system.\n\nLater developer.\n\nSeparate message."
     );
     assert_eq!(anthropic["messages"].as_array().map(Vec::len), Some(2));
+    let converse = engine.encode_request(WireFormat::AmazonConverse, &request, &policy)?;
+    assert_eq!(
+        converse.body["system"],
+        json!([
+            {"text":"Top-level guidance."}, {"text":"Initial system."},
+            {"text":"Initial developer."}, {"text":"Later system."},
+            {"text":"Later developer."}, {"text":"Separate message."}
+        ])
+    );
+    assert_eq!(converse.body["messages"].as_array().map(Vec::len), Some(2));
     request.messages.last_mut().ok_or("missing suffix")?.content = vec![ContentBlock::Text {
         text: "Edited suffix.".into(),
     }];
@@ -2169,24 +2179,26 @@ fn chat_rebuild_preserves_inline_instructions() -> TestResult {
     let converse = engine.encode_request(WireFormat::AmazonConverse, &request, &policy)?;
     assert_eq!(
         converse.body["system"],
-        json!([{"text":"Initial system."},{"text":"Initial developer."}])
+        json!([
+            {"text":"Initial system."},{"text":"Initial developer."},{"text":"Later system."},
+            {"text":"Later developer."},{"text":"Separate message."}
+        ])
     );
     assert_eq!(
         converse.body["messages"],
         json!([
             {"role":"user","content":[{"text":"Hello."}]},
-            {"role":"system","content":[{"text":"Later system."}]},
-            {"role":"system","content":[{"text":"Later developer."}]},
-            {"role":"system","content":[{"text":"Separate message."}]},
             {"role":"user","content":[{"text":"Original suffix."}]}
         ])
     );
-    assert_eq!(converse.diagnostics.len(), 3);
-    assert!(
+    assert_eq!(converse.diagnostics.len(), 6);
+    assert_eq!(
         converse
             .diagnostics
             .iter()
-            .all(|d| d.message.contains("developer"))
+            .filter(|d| d.message.contains("before earlier turns"))
+            .count(),
+        3
     );
     // A suffix-only edit leaves earlier messages unchanged.
     request.messages.last_mut().ok_or("missing suffix")?.content = vec![ContentBlock::Text {
@@ -2200,6 +2212,42 @@ fn chat_rebuild_preserves_inline_instructions() -> TestResult {
             .body,
         expected
     );
+    Ok(())
+}
+
+#[test]
+fn converse_moves_later_instruction_text_but_keeps_tool_changes_inline() -> TestResult {
+    let engine = TranslationEngine::default();
+    let format = WireFormat::AmazonConverse;
+    let tool_change = json!({"toolRemoval":{"tool":{"toolReference":{"name":"lookup"}}}});
+    let user = json!({"role":"user","content":[{"text":"Hello."}]});
+    let body = json!({"messages":[user, {
+        "role":"system","content":[{"text":"Be brief."}, tool_change]
+    }]});
+    let request = engine
+        .decode_request(format, &body, &TranslationPolicy::default())?
+        .request;
+    assert_eq!(
+        engine
+            .encode_request(format, &request, &TranslationPolicy::default())?
+            .body,
+        body
+    );
+    let normalized = engine.encode_request(format, &request, &normalized_policy())?;
+    assert_eq!(
+        normalized.body,
+        json!({
+            "system":[{"text":"Be brief."}],
+            "messages":[user, {"role":"system","content":[tool_change]}]
+        })
+    );
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    assert!(matches!(engine.encode_request(format, &request, &strict),
+        Err(TranslationError::LossyConversion(message)) if message.contains("before earlier turns")
+    ));
     Ok(())
 }
 

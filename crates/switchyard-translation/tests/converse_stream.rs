@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use aws_smithy_eventstream::frame::write_message_to;
+use aws_smithy_eventstream::frame::{read_message_from, write_message_to};
 use aws_smithy_types::event_stream::{Header, HeaderValue, Message};
 use futures::{StreamExt, TryStreamExt, executor::block_on, stream};
 use serde_json::{Value, json};
 use switchyard_protocol::{
     LlmClientError, LlmResponseChunk, LlmResponseStreamEvent, LlmStreamError,
 };
+use switchyard_translation::codecs::converse::encode_frame;
 use switchyard_translation::{StreamTranslationState, TranslationEngine, WireFormat};
 
 const CONVERSE: WireFormat = WireFormat::AmazonConverse;
@@ -20,14 +21,6 @@ fn frame(headers: &[(&'static str, &str)], body: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     write_message_to(&Message::new_from_parts(headers, body.to_vec()), &mut bytes).unwrap();
     bytes
-}
-
-fn event_frame(event: &Value) -> Vec<u8> {
-    let (kind, body) = event.as_object().unwrap().iter().next().unwrap();
-    frame(
-        &[(":message-type", "event"), (":event-type", kind)],
-        &serde_json::to_vec(body).unwrap(),
-    )
 }
 
 #[test]
@@ -51,7 +44,10 @@ fn converse_replays_native_events_and_translates_supported_chunks() {
             json!({"messageStop":{"stopReason":"tool_use"}}),
             json!({"metadata":{"usage":{"inputTokens":4,"outputTokens":2,"totalTokens":6},"metrics":{"latencyMs":42}}}),
         ];
-        let bytes: Vec<u8> = events.iter().flat_map(event_frame).collect();
+        let bytes: Vec<u8> = events
+            .iter()
+            .flat_map(|event| encode_frame(event).unwrap())
+            .collect();
         let chunks: Vec<_> = bytes.chunks(13).map(|c| Ok(c.to_vec())).collect();
         let decoded = engine
             .decode_stream(CONVERSE, stream::iter(chunks))
@@ -96,7 +92,15 @@ fn converse_replays_native_events_and_translates_supported_chunks() {
                     .unwrap();
                 assert_eq!(start.len(), 1);
                 assert_eq!(start[0]["choices"][0]["delta"], json!({"role":"assistant"}));
-                assert_eq!(wire.first(), start.first());
+                assert_eq!(wire[0]["choices"], start[0]["choices"]);
+                assert!(
+                    wire[0]["id"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("chatcmpl_converse_id_")
+                );
+                assert_ne!(wire[0]["id"], start[0]["id"]);
+                assert!(wire.iter().all(|chunk| chunk["id"] == wire[0]["id"]));
                 assert!(
                     wire[1..]
                         .iter()
@@ -224,9 +228,19 @@ fn converse_distinguishes_upstream_exceptions_from_invalid_frames() {
                 vec![
                     (":message-type", "exception"),
                     (":exception-type", "throttlingException"),
+                    (":content-type", "application/json"),
                 ],
                 br#"{"message":"slow down"}"#.as_slice(),
                 "throttlingException",
+            ),
+            (
+                vec![
+                    (":message-type", "exception"),
+                    (":exception-type", "futureFailure"),
+                    (":content-type", "application/json"),
+                ],
+                br#"{"message":"slow down","retry":5}"#.as_slice(),
+                "error",
             ),
             (
                 vec![
@@ -259,9 +273,19 @@ fn converse_distinguishes_upstream_exceptions_from_invalid_frames() {
                 .await
                 .unwrap()
                 .unwrap_err();
-            assert!(
-                matches!(error, LlmStreamError::Upstream(event) if event[kind]["message"] == "slow down")
-            );
+            let LlmStreamError::Upstream(event) = error else {
+                panic!("expected an upstream error");
+            };
+            assert_eq!(event[kind]["message"], "slow down");
+            let bytes = encode_frame(&event).unwrap();
+            let replay = read_message_from(bytes.as_slice()).unwrap();
+            for (name, value) in headers {
+                assert!(replay.headers().contains(&Header::new(
+                    name,
+                    HeaderValue::String(value.to_owned().into())
+                )));
+            }
+            assert_eq!(replay.payload().as_ref(), body);
         }
         // A source can close before supplying a fragmented tool's name.
         let partial = LlmResponseStreamEvent::new(vec![LlmResponseChunk::ToolCallDelta {
@@ -280,13 +304,13 @@ fn converse_distinguishes_upstream_exceptions_from_invalid_frames() {
             matches!(result, Err(LlmStreamError::Upstream(event)) if event["internalServerException"]["message"].as_str().unwrap().contains("tool ID and name"))
         );
 
-        let complete = event_frame(&json!({"messageStop":{"stopReason":"end_turn"}}));
+        let complete = encode_frame(&json!({"messageStop":{"stopReason":"end_turn"}})).unwrap();
         let mut corrupt = complete.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         for bytes in [
             corrupt,
             complete[..12].to_vec(),
-            event_frame(&json!({"messageStart":{"role":"assistant"}})),
+            encode_frame(&json!({"messageStart":{"role":"assistant"}})).unwrap(),
             frame(
                 &[(":message-type", "event"), (":event-type", "messageStop")],
                 b"{",

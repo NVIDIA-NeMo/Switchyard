@@ -9,7 +9,7 @@ use crate::Usage;
 
 mod buffered;
 pub(crate) mod stream;
-pub use stream::AmazonConverseStreamCodec;
+pub use stream::{AmazonConverseStreamCodec, encode_frame};
 
 pub(super) use buffered::inline_image_part;
 pub use buffered::{
@@ -21,6 +21,11 @@ pub(crate) const CONVERSE_NATIVE_FIELDS_KEY: &str = "switchyard_converse_fields"
 // Temperature range: 0.0..=1.0.
 // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InferenceConfiguration.html#bedrock-Type-runtime_InferenceConfiguration-temperature
 pub(crate) const MAX_TEMPERATURE: f64 = 1.0;
+
+// Converse omits a response ID, so assign one to each decoded response.
+fn new_response_id() -> String {
+    format!("converse_id_{}", uuid::Uuid::now_v7())
+}
 
 fn usage_fields(usage: &Usage) -> Value {
     let read = usage.cached_input_tokens();
