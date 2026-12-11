@@ -32,7 +32,7 @@ pub(crate) async fn finish(
         convert_reqwest_error(error)
     })?;
     metrics::record_upstream_attempt(Some(status.as_u16()));
-    let result = if status.is_success() {
+    let mut result = if status.is_success() {
         crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
         decode(&body)
     } else {
@@ -42,7 +42,16 @@ pub(crate) async fn finish(
             headers: Box::new(headers),
         })
     };
-    if result.is_err() {
+    if let Ok(decision) = &mut result {
+        if let Some(usd) = header_cost
+            && !decision
+                .usage
+                .provider_cost
+                .is_some_and(|cost| cost.is_finite() && cost >= 0.0)
+        {
+            decision.usage.provider_cost = Some(usd);
+        }
+    } else {
         let json = serde_json::from_slice::<Value>(&body).ok();
         let wire = json.as_ref().and_then(|body| body.get("usage"));
         let mut usage = wire.map(parse_usage).unwrap_or_default();

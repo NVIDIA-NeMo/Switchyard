@@ -34,27 +34,92 @@ async fn decision_cost_uses_configured_rates_and_preserves_reported_zero() {
         "[[prices]]\nmodels=['decision/model']\ninput=2\noutput=5\ncache_read=0\ncache_write=0\n",
     )
     .unwrap();
-    for (usage, source, amount) in [
+    let tokens = json!({"input_tokens":10,"output_tokens":2,"total_tokens":12,
+        "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},
+        "output_tokens_details":{"reasoning_tokens":0}});
+    for (format, usage, header, source, amount) in [
         (
-            json!({"input_tokens":10,"output_tokens":2}),
+            "system_one",
+            tokens.clone(),
+            None,
             json!("estimated"),
             json!(0.00003),
         ),
         (
+            "system_one",
             json!({"provider_cost":0.0}),
+            Some("0.03"),
             json!("provider_reported"),
             json!(0.0),
         ),
-        (json!({}), Json::Null, Json::Null),
+        (
+            "system_one",
+            json!({"provider_cost":0.02}),
+            Some("0.03"),
+            json!("provider_reported"),
+            json!(0.02),
+        ),
+        ("system_one", json!({}), None, Json::Null, Json::Null),
+        (
+            "system_one",
+            tokens.clone(),
+            Some("0.03"),
+            json!("provider_reported"),
+            json!(0.03),
+        ),
+        (
+            "system_one",
+            tokens.clone(),
+            Some("0"),
+            json!("provider_reported"),
+            json!(0.0),
+        ),
+        (
+            "openai_decisions",
+            tokens.clone(),
+            Some("0.03"),
+            json!("provider_reported"),
+            json!(0.03),
+        ),
+        (
+            "openai_decisions",
+            tokens.clone(),
+            Some("0"),
+            json!("provider_reported"),
+            json!(0.0),
+        ),
+        (
+            "openai_decisions",
+            tokens,
+            Some("NaN"),
+            json!("estimated"),
+            json!(0.00003),
+        ),
     ] {
         let server = MockServer::start().await;
-        Mock::given(method("POST")).and(path("/decisions")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "answers":{"route":{"type":"choice","choice":"capable_first","confidence":1.0,"probabilities":{"capable_first":1.0,"efficient_first":0.0}}},"usage":usage
-        }))).expect(1).mount(&server).await;
+        let answers = if format == "system_one" {
+            json!({"route":{"type":"choice","choice":"capable_first","confidence":1.0,
+                "probabilities":{"capable_first":1.0,"efficient_first":0.0}}})
+        } else {
+            json!([{"type":"choice","name":"route","choice":"capable_first","confidence":1.0,
+                "probabilities":[{"value":"capable_first","probability":1.0},{"value":"efficient_first","probability":0.0}]}])
+        };
+        let mut response = ResponseTemplate::new(200).set_body_json(json!({
+            "model":"decision/model","answers":answers,"usage":usage
+        }));
+        if let Some(header) = header {
+            response = response.insert_header("x-litellm-response-cost", header);
+        }
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
         Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "model":"answer/model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
         }))).mount(&server).await;
-        let runtime = runtime(&server, catalog.path(), "system_one");
+        let runtime = runtime(&server, catalog.path(), format);
         let request = Request {
             llm_request: text_request(Some("switchyard/default".into()), "private prompt"),
             ..Default::default()
@@ -74,6 +139,7 @@ async fn decision_cost_uses_configured_rates_and_preserves_reported_zero() {
             })
             .collect();
         assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["outcome"], "ok");
         assert_eq!(decisions[0]["selected_model"], "decision/model");
         assert_eq!(decisions[0]["cost"]["usd"], amount);
         assert_eq!(decisions[0]["cost"]["source"], source);
