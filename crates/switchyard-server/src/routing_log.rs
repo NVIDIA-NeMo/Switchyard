@@ -844,82 +844,57 @@ mod tests {
         assert_eq!(stats.models["answer"].calls, 1);
     }
 
-    /// Observed targets cannot suppress a custom target sharing their request and provider model.
+    /// Canonical costs replace only their own target, with aliases or provider dispatch keys.
     #[test]
-    fn mixed_request_preserves_unobserved_target_spend() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("routing.jsonl");
-        let mut log = RoutingLog::new(&path).expect("routing log");
-        let context = RoutingLogContext::from_metadata(&Metadata {
-            session_id: Some("mixed".to_string()),
-            ..Metadata::default()
-        })
-        .with_request_id("observed".to_string());
-        let mut native = attempt("native", "shared-provider", Some(0.02));
-        native.target = Some("native-alias".into());
-        native.purpose = CallPurpose::Routing;
-        log.append_attempt(context.clone(), native, &Pricing::default())
-            .expect("native attempt");
-        for (target, cost) in [("native-alias", 0.02), ("custom-alias", 0.05)] {
-            // A routing response can become the answer, so purpose is not part of coverage.
-            log.append(
-                context.clone(),
-                target,
-                "shared-provider",
-                None,
-                &Usage {
-                    provider_cost: Some(cost),
-                    input_tokens: Some(10),
-                    output_tokens: Some(5),
-                    ..Usage::default()
-                },
-            )
-            .expect("logical summary");
+    fn native_attempts_replace_only_their_target_even_without_an_alias() {
+        for target in [Some("native-alias"), None] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("routing.jsonl");
+            let mut log = RoutingLog::new(&path).expect("routing log");
+            let context = RoutingLogContext::from_metadata(&Metadata {
+                session_id: Some("mixed".to_string()),
+                ..Metadata::default()
+            })
+            .with_request_id("observed".to_string());
+            let mut native = attempt("native", "shared-provider", Some(0.02));
+            native.target = target.map(ModelId::from);
+            native.purpose = if target.is_some() {
+                CallPurpose::Routing
+            } else {
+                CallPurpose::Decision
+            };
+            let purpose = native.purpose;
+            log.append_attempt(context.clone(), native, &Pricing::default())
+                .expect("native attempt");
+            // A conflicting legacy charge proves that the canonical attempt replaces it.
+            for (target, cost) in [
+                (target.unwrap_or("shared-provider"), 9.0),
+                ("custom-alias", 0.05),
+            ] {
+                log.append(
+                    context.clone(),
+                    target,
+                    "shared-provider",
+                    None,
+                    &Usage {
+                        provider_cost: Some(cost),
+                        ..Usage::default()
+                    },
+                )
+                .expect("logical summary");
+            }
+            let stats = snapshot(&path, "mixed")
+                .expect("snapshot")
+                .expect("mixed session");
+            assert!((stats.cost.known_usd - 0.07).abs() < 1e-12);
+            assert_eq!(stats.cost.provider_reported_calls, 2);
+            assert_eq!(stats.cost.unknown_calls, 0);
+            assert_eq!(stats.total_calls, 2);
+            assert_eq!(stats.attempts.total_attempts, 1);
+            assert_eq!(stats.attempts.purposes[&purpose].attempts, 1);
+            assert!((stats.models["shared-provider"].cost.known_usd - 0.07).abs() < 1e-12);
+            assert!((stats.targets["custom-alias"].stats.cost.known_usd - 0.05).abs() < 1e-12);
         }
-        let stats = snapshot(&path, "mixed")
-            .expect("snapshot")
-            .expect("mixed session");
-        assert!((stats.cost.known_usd - 0.07).abs() < 1e-12);
-        assert_eq!(stats.cost.provider_reported_calls, 2);
-        assert_eq!(stats.cost.unknown_calls, 0);
-        assert_eq!(stats.total_calls, 2);
-        assert_eq!(stats.attempts.total_attempts, 1);
-        assert!((stats.models["shared-provider"].cost.known_usd - 0.07).abs() < 1e-12);
-        assert!((stats.targets["custom-alias"].stats.cost.known_usd - 0.05).abs() < 1e-12);
-    }
-
-    /// Decision attempts without a unique alias still replace summaries keyed by provider ID.
-    #[test]
-    fn unknown_decision_target_uses_provider_dispatch_identity() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("routing.jsonl");
-        let mut log = RoutingLog::new(&path).expect("routing log");
-        let context = RoutingLogContext::from_metadata(&Metadata {
-            session_id: Some("decision".to_string()),
-            ..Metadata::default()
-        })
-        .with_request_id("observed".to_string());
-        let mut decision = attempt("decision", "provider-key", Some(0.02));
-        decision.target = None;
-        decision.purpose = CallPurpose::Decision;
-        log.append_attempt(context.clone(), decision, &Pricing::default())
-            .expect("decision attempt");
-        log.append(
-            context,
-            "provider-key",
-            "provider-key",
-            Some("classifier"),
-            &Usage {
-                provider_cost: Some(0.02),
-                ..Usage::default()
-            },
-        )
-        .expect("decision summary");
-        let stats = snapshot(&path, "decision")
-            .expect("snapshot")
-            .expect("decision session");
-        assert_eq!(stats.cost.provider_reported_calls, 1);
-        assert!((stats.cost.known_usd - 0.02).abs() < 1e-12);
     }
 
     /// Incomplete usage stays unknown unless the provider supplied a valid charge, including zero.

@@ -2363,6 +2363,7 @@ target = "worker"
             (value["cost"]["known_usd"].as_f64().expect("known cost") - 0.000015).abs() < 1e-12
         );
         assert_eq!(value["cost"]["estimated_calls"], 1);
+        assert_eq!(value["cost"]["unknown_calls"], 0);
         assert_eq!(value["total_calls"], 1);
         assert_eq!(value["attempts"]["total_attempts"], 1);
         // A fresh reader uses persisted amounts instead of its current catalog.

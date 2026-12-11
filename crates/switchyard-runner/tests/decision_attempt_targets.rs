@@ -70,6 +70,7 @@ efficient = {{ classifier = {{ target = "secondary", decision = {{ cutoff = 0.4 
     );
     let runner = Runner::from_toml(&source)?;
     for (route_id, expected_target) in [("unique", Some("primary")), ("shared", None)] {
+        let calls_before = server.received_requests().await.unwrap().len();
         let records = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&records);
         let context = RequestUsageContext::new(Arc::new(move |record| output.lock().push(record)));
@@ -84,7 +85,13 @@ efficient = {{ classifier = {{ target = "secondary", decision = {{ cutoff = 0.4 
                 context,
             )
             .await?;
+        let dispatched = server.received_requests().await.unwrap().len() - calls_before;
         let records = records.lock();
+        assert_eq!(
+            records.len(),
+            dispatched,
+            "one report per {route_id} dispatch"
+        );
         assert!(
             !records.is_empty(),
             "{route_id} dispatched its decision judge"

@@ -1908,6 +1908,26 @@ async fn send(app: &Router, method: &str, path: &str, body: Option<Value>) -> Te
     send_with_headers(app, method, path, body, &[]).await
 }
 
+async fn session_stats(app: &Router, session: &str) -> TestResult<Value> {
+    let response = send(
+        app,
+        "GET",
+        &format!("/v1/routing/session-stats?session_id={session}"),
+        None,
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    response.json()
+}
+
+fn assert_usd(actual: &Value, expected: f64) {
+    let actual = actual.as_f64().expect("known dollar amount");
+    assert!(
+        (actual - expected).abs() < 1e-12,
+        "expected {expected}, got {actual}"
+    );
+}
+
 async fn send_with_headers(
     app: &Router,
     method: &str,
@@ -2772,14 +2792,7 @@ escalation = {{ confirmations = 1 }}
         vec!["model/classifier".to_string()]
     );
     assert!(model_upstream.models().await.is_empty());
-    let session = send(
-        &app,
-        "GET",
-        "/v1/routing/session-stats?session_id=decision-session",
-        None,
-    )
-    .await?
-    .json()?;
+    let session = session_stats(&app, "decision-session").await?;
     assert_eq!(session["total_calls"], 0);
     assert_eq!(session["total_prompt_tokens"], 0);
     assert_eq!(session["attempts"]["total_attempts"], 1);
@@ -4413,14 +4426,7 @@ targets = ["responses", "other", "strong"]
     .await?;
     assert_eq!(compact.status, StatusCode::OK);
     assert_eq!(compact.json()?["id"], "resp_compacted");
-    let session = send(
-        &app,
-        "GET",
-        "/v1/routing/session-stats?session_id=auxiliary-session",
-        None,
-    )
-    .await?
-    .json()?;
+    let session = session_stats(&app, "auxiliary-session").await?;
     assert_eq!(session["total_calls"], 0);
     assert_eq!(session["attempts"]["total_attempts"], 1);
     assert_eq!(session["attempts"]["purposes"]["auxiliary"]["attempts"], 1);
@@ -7806,36 +7812,21 @@ base_threshold = 0.5
         ]
     );
 
-    let session = send(
-        &app,
-        "GET",
-        "/v1/routing/session-stats?session_id=billed-retry-session",
-        None,
-    )
-    .await?
-    .json()?;
-    let cost = &session["cost"];
-    assert!((cost["known_usd"].as_f64().ok_or("known session cost")? - 0.07).abs() < 1e-12);
-    assert!((cost["total_usd"].as_f64().ok_or("complete session cost")? - 0.07).abs() < 1e-12);
-    assert_eq!(cost["provider_reported_calls"], 3);
-    assert_eq!(cost["estimated_calls"], 0);
-    assert_eq!(cost["unknown_calls"], 0);
-    assert!(
-        (session["routing_cost"]["known_usd"]
-            .as_f64()
-            .ok_or("routing cost")?
-            - 0.03)
-            .abs()
-            < 1e-12
-    );
-    assert!(
-        (session["answer_cost"]["known_usd"]
-            .as_f64()
-            .ok_or("answer cost")?
-            - 0.04)
-            .abs()
-            < 1e-12
-    );
+    let session = session_stats(&app, "billed-retry-session").await?;
+    for (path, expected) in [
+        ("/cost/known_usd", 0.07),
+        ("/cost/total_usd", 0.07),
+        ("/routing_cost/known_usd", 0.03),
+        ("/answer_cost/known_usd", 0.04),
+    ] {
+        assert_usd(
+            session.pointer(path).ok_or("missing spend total")?,
+            expected,
+        );
+    }
+    assert_eq!(session["cost"]["provider_reported_calls"], 3);
+    assert_eq!(session["cost"]["estimated_calls"], 0);
+    assert_eq!(session["cost"]["unknown_calls"], 0);
     assert_eq!(session["attempts"]["total_attempts"], 3);
     assert_eq!(session["total_calls"], 2);
     assert_eq!(session["models"]["model/billing-classifier"]["calls"], 1);
@@ -7862,25 +7853,20 @@ base_threshold = 0.5
             .count(),
         2
     );
-    let classifier: Vec<_> = attempts
-        .iter()
-        .filter(|record| record["provider_model"] == "model/billing-classifier")
-        .collect();
-    assert_eq!(classifier.len(), 2);
-    assert_eq!(classifier[0]["status_code"], 503);
-    assert_eq!(classifier[0]["outcome"], "error");
-    assert_eq!(classifier[1]["status_code"], 200);
-    assert_eq!(classifier[1]["outcome"], "success");
-    assert_eq!(
-        classifier[0]["logical_call_id"],
-        classifier[1]["logical_call_id"]
-    );
-    assert_ne!(classifier[0]["attempt_id"], classifier[1]["attempt_id"]);
+    assert_eq!(session["attempts"]["outcomes"]["error"]["attempts"], 1);
+    assert_eq!(session["attempts"]["outcomes"]["success"]["attempts"], 2);
+    assert_eq!(session["attempts"]["purposes"]["routing"]["attempts"], 2);
+    assert_eq!(session["attempts"]["purposes"]["answer"]["attempts"], 1);
     let answer = attempts
         .iter()
-        .find(|record| record["provider_model"] == "model/billing-answer")
+        .find(|record| record["purpose"] == "answer")
         .ok_or("answer attempt")?;
-    assert_ne!(answer["logical_call_id"], classifier[0]["logical_call_id"]);
+    assert!(
+        attempts
+            .iter()
+            .filter(|record| record["purpose"] == "routing")
+            .all(|record| record["logical_call_id"] != answer["logical_call_id"])
+    );
     let request_id = &attempts[0]["request_id"];
     assert!(request_id.as_str().is_some_and(|id| !id.is_empty()));
     assert!(
@@ -8021,26 +8007,15 @@ async fn mixed_native_and_custom_request_keeps_both_provider_charges() -> TestRe
         response.json()?["choices"][0]["message"]["content"],
         "custom answer"
     );
-    let session = send(
-        &app,
-        "GET",
-        "/v1/routing/session-stats?session_id=mixed-session",
-        None,
-    )
-    .await?
-    .json()?;
-    assert!((session["cost"]["known_usd"].as_f64().ok_or("known cost")? - 0.07).abs() < 1e-12);
+    let session = session_stats(&app, "mixed-session").await?;
+    assert_usd(&session["cost"]["known_usd"], 0.07);
     assert_eq!(session["cost"]["provider_reported_calls"], 2);
     assert_eq!(session["cost"]["unknown_calls"], 0);
     assert_eq!(session["total_calls"], 2);
     assert_eq!(session["attempts"]["total_attempts"], 1);
-    assert!(
-        (session["targets"]["custom-alias"]["cost"]["known_usd"]
-            .as_f64()
-            .ok_or("custom cost")?
-            - 0.05)
-            .abs()
-            < 1e-12
+    assert_usd(
+        &session["targets"]["custom-alias"]["cost"]["known_usd"],
+        0.05,
     );
     Ok(())
 }

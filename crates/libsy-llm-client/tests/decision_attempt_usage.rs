@@ -3,10 +3,9 @@
 
 //! Native decision adapters report billing independently of response validation.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use switchyard_llm_client::{LlmClientError, OpenAiDecisionClient, SystemOneClient};
@@ -26,21 +25,13 @@ enum Adapter {
 }
 
 impl Adapter {
-    fn client(
-        self,
-        url: &str,
-    ) -> Result<Box<dyn RoutedDecisionClient>, Box<dyn std::error::Error>> {
+    fn client(self, url: &str) -> switchyard_llm_client::Result<Box<dyn RoutedDecisionClient>> {
+        let endpoint = url.parse().expect("mock URL");
+        let key = "test-key".into();
+        let timeout = Duration::from_secs(2);
         Ok(match self {
-            Self::SystemOne => Box::new(SystemOneClient::new(
-                url.parse()?,
-                "test-key".into(),
-                Duration::from_secs(2),
-            )?),
-            Self::OpenAi => Box::new(OpenAiDecisionClient::new(
-                url.parse()?,
-                "test-key".into(),
-                Duration::from_secs(2),
-            )?),
+            Self::SystemOne => Box::new(SystemOneClient::new(endpoint, key, timeout)?),
+            Self::OpenAi => Box::new(OpenAiDecisionClient::new(endpoint, key, timeout)?),
         })
     }
 
@@ -95,7 +86,7 @@ fn observer() -> (CallUsageContext, Arc<Mutex<Vec<AttemptUsage>>>) {
 
 // Body charges, including zero, take precedence over the gateway's fallback charge.
 #[tokio::test]
-async fn both_adapters_report_success_and_charged_failures_once() -> TestResult {
+async fn both_adapters_report_success_and_failed_attempts_once() -> TestResult {
     let server = MockServer::start().await;
     for adapter in [Adapter::SystemOne, Adapter::OpenAi] {
         for (status, body_cost, invalid_answer, invalid_primary_cost) in [
@@ -103,10 +94,15 @@ async fn both_adapters_report_success_and_charged_failures_once() -> TestResult 
             (200, Some(0.0), false, true),
             (200, None, false, false),
             (503, Some(0.023), false, false),
+            (503, None, false, false),
             (200, Some(0.023), true, false),
         ] {
             server.reset().await;
+            let unknown_usage = status == 503 && body_cost.is_none();
             let mut body = adapter.body(body_cost);
+            if unknown_usage {
+                body = json!({"error": "unavailable"});
+            }
             if invalid_answer {
                 body["answers"] = json!(null);
             }
@@ -114,12 +110,14 @@ async fn both_adapters_report_success_and_charged_failures_once() -> TestResult 
                 body["usage"]["provider_cost"] = json!(-1.0);
                 body["usage"]["cost"] = json!(0.0);
             }
+            let response = ResponseTemplate::new(status).set_body_json(body);
+            let response = if unknown_usage {
+                response
+            } else {
+                response.insert_header("x-litellm-response-cost", "0.09")
+            };
             Mock::given(method("POST"))
-                .respond_with(
-                    ResponseTemplate::new(status)
-                        .insert_header("x-litellm-response-cost", "0.09")
-                        .set_body_json(body),
-                )
+                .respond_with(response)
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -133,7 +131,11 @@ async fn both_adapters_report_success_and_charged_failures_once() -> TestResult 
                 assert!(result.is_ok(), "{adapter:?}: {result:?}");
                 AttemptOutcome::Success
             } else {
-                assert!(result.is_err());
+                if status != 200 {
+                    assert!(matches!(result, Err(LlmClientError::UpstreamHttp { .. })));
+                } else {
+                    assert!(result.is_err());
+                }
                 AttemptOutcome::Error
             };
             let records = records.lock();
@@ -150,7 +152,11 @@ async fn both_adapters_report_success_and_charged_failures_once() -> TestResult 
             assert_eq!(record.purpose, CallPurpose::Decision);
             assert_eq!(record.outcome, expected);
             assert_eq!(record.status_code, Some(status));
-            assert!(record.usage_final);
+            assert_eq!(record.usage_final, !unknown_usage);
+            if unknown_usage {
+                assert_eq!(record.usage, None);
+                continue;
+            }
             let usage = record.usage.as_ref().expect("reported billing evidence");
             assert_eq!(usage.provider_cost, Some(body_cost.unwrap_or(0.09)));
             assert_eq!(usage.input_tokens, Some(30));
@@ -183,60 +189,35 @@ async fn both_adapters_skip_reports_for_local_request_errors() -> TestResult {
     Ok(())
 }
 
-// A failed provider attempt without billing evidence remains unknown rather than free.
-#[tokio::test]
-async fn both_adapters_preserve_unknown_usage_on_http_errors() -> TestResult {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"error": "unavailable"})))
-        .expect(2)
-        .mount(&server)
-        .await;
-    for adapter in [Adapter::SystemOne, Adapter::OpenAi] {
-        let client = adapter.client(&server.uri())?;
-        let (context, records) = observer();
-        assert!(matches!(
-            client
-                .call_with_usage_observer(request(), Some(context))
-                .await,
-            Err(LlmClientError::UpstreamHttp { .. })
-        ));
-        let records = records.lock();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].outcome, AttemptOutcome::Error);
-        assert_eq!(records[0].status_code, Some(503));
-        assert_eq!(records[0].usage, None);
-        assert!(!records[0].usage_final);
-    }
-    server.verify().await;
-    Ok(())
-}
-
 // Dropping a dispatched future reports cancellation once even before response headers arrive.
 #[tokio::test]
 async fn both_adapters_report_cancelled_calls_once() -> TestResult {
     let server = MockServer::start().await;
     for adapter in [Adapter::SystemOne, Adapter::OpenAi] {
         server.reset().await;
+        let dispatched = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&dispatched);
         Mock::given(method("POST"))
-            .respond_with(
+            .respond_with(move |_: &wiremock::Request| {
+                signal.notify_one();
                 ResponseTemplate::new(200)
                     .set_delay(Duration::from_secs(1))
-                    .set_body_json(adapter.body(Some(0.023))),
-            )
+                    .set_body_json(adapter.body(Some(0.023)))
+            })
             .expect(1)
             .mount(&server)
             .await;
         let client = adapter.client(&server.uri())?;
         let (context, records) = observer();
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                client.call_with_usage_observer(request(), Some(context)),
-            )
-            .await
-            .is_err()
-        );
+        let mut call = Box::pin(client.call_with_usage_observer(request(), Some(context)));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = call.as_mut() => panic!("call completed before cancellation: {result:?}"),
+                () = dispatched.notified() => {}
+            }
+        })
+        .await?;
+        drop(call);
         server.verify().await;
         let records = records.lock();
         assert_eq!(records.len(), 1);

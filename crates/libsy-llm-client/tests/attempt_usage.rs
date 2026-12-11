@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use parking_lot::Mutex;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use switchyard_llm_client::{
 };
 use switchyard_protocol::{
     AttemptOutcome, AttemptUsage, CallPurpose, CallUsageContext, LlmResponse, Request,
-    RequestUsageContext, RoutedLlmClient, text_request,
+    RequestUsageContext, Response, RoutedLlmClient, text_request,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -72,6 +73,54 @@ fn chat_response(usage: Value) -> Value {
             "index":0, "message":{"role":"assistant","content":"hello"}, "finish_reason":"stop"
         }], "usage":usage
     })
+}
+
+async fn observed(
+    client: &TranslatingLlmClient,
+    streaming: bool,
+) -> Result<(Response, Reports), Box<dyn std::error::Error + Send + Sync>> {
+    let (context, reports) = context(CallPurpose::Answer);
+    let response = client
+        .call_with_usage_observer(request(streaming), Some(context))
+        .await?;
+    Ok((response, reports))
+}
+
+fn single_report(reports: &Reports) -> AttemptUsage {
+    let reports = reports.lock();
+    assert_eq!(reports.len(), 1, "one terminal report per dispatch");
+    reports[0].clone()
+}
+
+fn anthropic_start() -> Value {
+    json!({"type":"message_start","message":{
+        "id":"message-1","type":"message","role":"assistant","model":"provider","content":[],
+        "usage":{"input_tokens":10,"cache_read_input_tokens":3}
+    }})
+}
+
+fn chat_chunk(content: &str, usage: Value) -> Value {
+    json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":null}],"usage":usage})
+}
+
+fn sse(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+}
+
+async fn mount_stream(server: &MockServer, events: &[Value]) {
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-litellm-response-cost", "0.4")
+                .set_body_string(format!("{}data: [DONE]\n\n", sse(events))),
+        )
+        .expect(1)
+        .mount(server)
+        .await;
 }
 
 /// Billed failures remain separate from the successful retry, including explicit zero cost.
@@ -155,160 +204,12 @@ async fn buffered_semantic_failure_retains_usage() -> TestResult {
             .await
             .is_err()
     );
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Error);
-    assert_eq!(reports[0].status_code, Some(200));
-    assert_eq!(reports[0].usage.as_ref().unwrap().total_tokens, Some(6));
-    assert_eq!(reports[0].usage.as_ref().unwrap().provider_cost, Some(0.3));
-    assert!(reports[0].usage_final);
-    Ok(())
-}
-
-fn anthropic_start() -> Value {
-    json!({"type":"message_start","message":{
-        "id":"message-1","type":"message","role":"assistant","model":"provider","content":[],
-        "usage":{"input_tokens":10,"cache_read_input_tokens":3}
-    }})
-}
-
-fn sse(events: &[Value]) -> String {
-    events
-        .iter()
-        .map(|event| format!("data: {event}\n\n"))
-        .collect()
-}
-
-/// Returning a stream has no terminal report; even an unpolled stream owns its partial evidence.
-#[tokio::test]
-async fn unpolled_stream_drop_reports_cancelled_with_partial_usage_and_header_charge() -> TestResult
-{
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .insert_header("x-litellm-response-cost", "0.4")
-                .set_body_string(sse(&[anthropic_start(), json!({"type":"message_stop"})])),
-        )
-        .mount(&server)
-        .await;
-    let client = client(Backend::Anthropic(config(server.uri(), 0)))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    let response = client
-        .call_with_usage_observer(request(true), Some(context))
-        .await?;
-    assert!(reports.lock().is_empty());
-    drop(response);
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Cancelled);
-    assert_eq!(reports[0].status_code, Some(200));
-    let usage = reports[0].usage.as_ref().unwrap();
-    assert_eq!(usage.input_tokens, Some(10));
-    assert_eq!(usage.cached_input_tokens(), Some(3));
-    assert_eq!(usage.output_tokens, None);
-    assert_eq!(usage.provider_cost, Some(0.4));
-    assert!(!reports[0].usage_final);
-    Ok(())
-}
-
-/// Final usage snapshots replace prior values, and consuming the terminal event is sufficient.
-#[tokio::test]
-async fn terminal_event_reports_success_before_stream_is_dropped() -> TestResult {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(sse(&[
-                anthropic_start(),
-                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
-                json!({"type":"message_stop"}),
-            ])))
-        .mount(&server).await;
-    let client = client(Backend::Anthropic(config(server.uri(), 0)))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    let response = client
-        .call_with_usage_observer(request(true), Some(context))
-        .await?;
-    let LlmResponse::Stream(mut stream) = response.llm_response else {
-        panic!("expected stream")
-    };
-    while let Some(event) = stream.next().await {
-        if event?
-            .preservation()
-            .is_some_and(|event| event.raw()["type"] == "message_stop")
-        {
-            break;
-        }
-    }
-    assert_eq!(reports.lock().len(), 1);
-    drop(stream);
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Success);
-    let usage = reports[0].usage.as_ref().unwrap();
-    assert_eq!(usage.input_tokens, Some(10));
-    assert_eq!(usage.cached_input_tokens(), Some(3));
-    assert_eq!(usage.output_tokens, Some(2));
-    assert_eq!(usage.total_tokens, Some(15));
-    assert!(reports[0].usage_final);
-    Ok(())
-}
-
-/// A semantic streaming failure retains initial usage even when no final snapshot arrives.
-#[tokio::test]
-async fn stream_error_retains_partial_usage() -> TestResult {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(sse(&[
-                anthropic_start(),
-                json!({"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}),
-            ])))
-        .mount(&server).await;
-    let client = client(Backend::Anthropic(config(server.uri(), 0)))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    let response = client
-        .call_with_usage_observer(request(true), Some(context))
-        .await?;
-    assert!(response.llm_response.into_agg().await.is_err());
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Error);
-    assert_eq!(reports[0].usage.as_ref().unwrap().input_tokens, Some(10));
-    assert!(!reports[0].usage_final);
-    Ok(())
-}
-
-/// Transport deadlines fail the dispatched attempt rather than classifying cancellation.
-#[tokio::test]
-async fn timeout_reports_one_error_attempt() -> TestResult {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(100))
-                .set_body_json(chat_response(json!({}))),
-        )
-        .mount(&server)
-        .await;
-    let mut backend = config(server.uri(), 2);
-    backend.timeout = Some(Duration::from_millis(20));
-    let client = client(Backend::OpenAiChat(backend))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    assert!(
-        client
-            .call_with_usage_observer(request(false), Some(context))
-            .await
-            .is_err()
-    );
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Error);
-    assert_eq!(reports[0].status_code, None);
-    assert_eq!(reports[0].usage, None);
+    let report = single_report(&reports);
+    assert_eq!(report.outcome, AttemptOutcome::Error);
+    assert_eq!(report.status_code, Some(200));
+    assert_eq!(report.usage.as_ref().unwrap().total_tokens, Some(6));
+    assert_eq!(report.usage.as_ref().unwrap().provider_cost, Some(0.3));
+    assert!(report.usage_final);
     Ok(())
 }
 
@@ -347,10 +248,9 @@ async fn predispatch_failure_and_cooldown_skip_have_no_attempt() -> TestResult {
             .await
             .is_err()
     );
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].usage.as_ref().unwrap().provider_cost, Some(0.2));
-    assert!(!reports[0].usage_final);
+    let report = single_report(&reports);
+    assert_eq!(report.usage.as_ref().unwrap().provider_cost, Some(0.2));
+    assert!(!report.usage_final);
     Ok(())
 }
 
@@ -377,11 +277,10 @@ async fn auxiliary_call_reports_success() -> TestResult {
         )
         .await?;
     assert_eq!(response["input_tokens"], 10);
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Success);
-    assert_eq!(reports[0].purpose, CallPurpose::Auxiliary);
-    assert_eq!(reports[0].usage.as_ref().unwrap().provider_cost, Some(0.1));
+    let report = single_report(&reports);
+    assert_eq!(report.outcome, AttemptOutcome::Success);
+    assert_eq!(report.purpose, CallPurpose::Auxiliary);
+    assert_eq!(report.usage.as_ref().unwrap().provider_cost, Some(0.1));
     Ok(())
 }
 
@@ -447,205 +346,14 @@ async fn buffered_formats_preserve_response_usage_with_and_without_observer() ->
             .into_agg()
             .await?;
         assert_eq!(original.usage, observed.usage);
-        let reports = reports.lock();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].outcome, AttemptOutcome::Success);
-        assert_eq!(reports[0].usage.as_ref().unwrap(), &observed.usage);
+        let report = single_report(&reports);
+        assert_eq!(report.outcome, AttemptOutcome::Success);
+        assert_eq!(report.usage.as_ref().unwrap(), &observed.usage);
         assert_eq!(observed.usage.input_tokens, Some(5));
         assert_eq!(observed.usage.cached_input_tokens(), Some(3));
         assert_eq!(observed.usage.total_tokens, Some(10));
-        assert!(reports[0].usage_final);
+        assert!(report.usage_final);
     }
-    Ok(())
-}
-
-/// Responses terminal events carry the final billing even if no EOF poll follows them.
-#[tokio::test]
-async fn responses_terminal_event_reports_before_drop() -> TestResult {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(sse(&[
-                json!({"type":"response.created","response":{"id":"response-1","model":"provider","status":"in_progress"}}),
-                json!({"type":"response.completed","response":{
-                    "id":"response-1","model":"provider","status":"completed","output":[],
-                    "usage":{"input_tokens":8,"output_tokens":2,"total_tokens":10,"cost":0.0}
-                }}),
-            ])))
-        .mount(&server).await;
-    let client = client(Backend::OpenAiResponses(config(server.uri(), 0)))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    let response = client
-        .call_with_usage_observer(request(true), Some(context))
-        .await?;
-    let LlmResponse::Stream(mut stream) = response.llm_response else {
-        panic!("expected stream")
-    };
-    while let Some(event) = stream.next().await {
-        if event?
-            .preservation()
-            .is_some_and(|event| event.raw()["type"] == "response.completed")
-        {
-            break;
-        }
-    }
-    assert_eq!(reports.lock().len(), 1);
-    drop(stream);
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Success);
-    assert_eq!(reports[0].usage.as_ref().unwrap().total_tokens, Some(10));
-    assert_eq!(reports[0].usage.as_ref().unwrap().provider_cost, Some(0.0));
-    assert!(reports[0].usage_final);
-    Ok(())
-}
-
-/// Dropping a dispatched call before headers reports cancellation rather than a transport error.
-#[tokio::test]
-async fn cancelling_in_flight_call_reports_one_cancelled_attempt() -> TestResult {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(100))
-                .set_body_json(chat_response(json!({}))),
-        )
-        .mount(&server)
-        .await;
-    let client = client(Backend::OpenAiChat(config(server.uri(), 0)))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    let result = tokio::time::timeout(
-        Duration::from_millis(20),
-        client.call_with_usage_observer(request(false), Some(context)),
-    )
-    .await;
-    assert!(result.is_err());
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Cancelled);
-    assert_eq!(reports[0].status_code, None);
-    assert_eq!(reports[0].usage, None);
-    Ok(())
-}
-
-/// Content-bearing Chat snapshots remain partial if a later error or cancellation interrupts them.
-#[tokio::test]
-async fn interim_chat_usage_stays_partial_on_error_and_drop() -> TestResult {
-    for fail in [false, true] {
-        let server = MockServer::start().await;
-        let mut events = vec![json!({
-            "id":"chat-1","model":"provider","choices":[{
-                "index":0,"delta":{"content":"partial"},"finish_reason":null
-            }],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}
-        })];
-        if fail {
-            events.push(json!({"error":{"message":"interrupted","type":"upstream_error"}}));
-        }
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(sse(&events)),
-            )
-            .mount(&server)
-            .await;
-        let client = client(Backend::OpenAiChat(config(server.uri(), 0)))?;
-        let (context, reports) = context(CallPurpose::Answer);
-        let response = client
-            .call_with_usage_observer(request(true), Some(context))
-            .await?;
-        if fail {
-            assert!(response.llm_response.into_agg().await.is_err());
-        } else {
-            drop(response);
-        }
-        let reports = reports.lock();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(
-            reports[0].outcome,
-            if fail {
-                AttemptOutcome::Error
-            } else {
-                AttemptOutcome::Cancelled
-            }
-        );
-        assert_eq!(reports[0].usage.as_ref().unwrap().input_tokens, Some(8));
-        assert_eq!(reports[0].usage.as_ref().unwrap().output_tokens, Some(1));
-        assert!(!reports[0].usage_final);
-    }
-    Ok(())
-}
-
-/// A clean Chat EOF finalizes the latest snapshot even when no usage-only frame was sent.
-#[tokio::test]
-async fn clean_chat_eof_finalizes_latest_usage_snapshot() -> TestResult {
-    let server = MockServer::start().await;
-    let events = sse(&[json!({
-        "id":"chat-1","model":"provider","choices":[{
-            "index":0,"delta":{"content":"answer"},"finish_reason":"stop"
-        }],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}
-    })]);
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(format!("{events}data: [DONE]\n\n")),
-        )
-        .mount(&server)
-        .await;
-    let client = client(Backend::OpenAiChat(config(server.uri(), 0)))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    client
-        .call_with_usage_observer(request(true), Some(context))
-        .await?
-        .llm_response
-        .into_agg()
-        .await?;
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Success);
-    assert_eq!(reports[0].usage.as_ref().unwrap().total_tokens, Some(10));
-    assert!(reports[0].usage_final);
-    Ok(())
-}
-
-/// A usage-only Chat frame supplies final billing independently of a later stream drop.
-#[tokio::test]
-async fn usage_only_chat_frame_is_final_before_eof() -> TestResult {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(sse(&[
-                json!({"id":"chat-1","model":"provider","choices":[{
-                    "index":0,"delta":{"content":"answer"},"finish_reason":"stop"
-                }]}),
-                json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}),
-            ])))
-        .mount(&server).await;
-    let client = client(Backend::OpenAiChat(config(server.uri(), 0)))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    let response = client
-        .call_with_usage_observer(request(true), Some(context))
-        .await?;
-    let LlmResponse::Stream(mut stream) = response.llm_response else {
-        panic!("expected stream")
-    };
-    while let Some(event) = stream.next().await {
-        if event?
-            .preservation()
-            .is_some_and(|event| event.raw()["choices"] == json!([]))
-        {
-            break;
-        }
-    }
-    drop(stream);
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Cancelled);
-    assert_eq!(reports[0].usage.as_ref().unwrap().total_tokens, Some(10));
-    assert!(reports[0].usage_final);
     Ok(())
 }
 
@@ -675,185 +383,370 @@ async fn attempt_model_matches_final_outgoing_body_override() -> TestResult {
     client
         .call_with_usage_observer(request(false), Some(context))
         .await?;
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].provider_model.as_str(), "alternate-provider");
+    let report = single_report(&reports);
+    assert_eq!(report.provider_model.as_str(), "alternate-provider");
     assert_eq!(
-        reports[0].target.as_ref().map(|target| target.as_str()),
+        report.target.as_ref().map(|target| target.as_str()),
         Some("route")
     );
     Ok(())
 }
 
-/// Later aggregate input counts reuse known cache detail without charging those tokens twice.
+/// An upstream deadline is an error; dropping the caller is cancellation.
 #[tokio::test]
-async fn openai_snapshots_merge_aggregate_input_before_subtracting_known_cache() -> TestResult {
-    for responses in [false, true] {
+async fn dispatched_timeout_and_cancellation_report_once() -> TestResult {
+    for cancel in [false, true] {
         let server = MockServer::start().await;
-        let backend_config = config(server.uri(), 0);
-        let (backend, events) = if responses {
-            (
-                Backend::OpenAiResponses(backend_config),
-                vec![
-                    json!({"type":"response.created","response":{
-                        "id":"response-1","model":"provider","status":"in_progress",
-                        "usage":{"input_tokens":8,"input_tokens_details":{"cached_tokens":3}}
-                    }}),
-                    json!({"type":"response.completed","response":{
-                        "id":"response-1","model":"provider","status":"completed","output":[],
-                        "usage":{"input_tokens":10,"output_tokens":2}
-                    }}),
-                ],
-            )
-        } else {
-            (
-                Backend::OpenAiChat(backend_config),
-                vec![
-                    json!({"id":"chat-1","model":"provider","choices":[{
-                    "index":0,"delta":{"content":"answer"},"finish_reason":"stop"
-                }],"usage":{"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":3}}}),
-                    json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
-                ],
-            )
-        };
+        let dispatched = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&dispatched);
         Mock::given(method("POST"))
-            .respond_with(
+            .respond_with(move |_: &wiremock::Request| {
+                signal.notify_one();
                 ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(format!("{}data: [DONE]\n\n", sse(&events))),
-            )
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(chat_response(json!({})))
+            })
+            .expect(1)
             .mount(&server)
             .await;
-        let client = client(backend)?;
+        let mut backend = config(server.uri(), 2);
+        if !cancel {
+            backend.timeout = Some(Duration::from_millis(500));
+        }
+        let client = client(Backend::OpenAiChat(backend))?;
         let (context, reports) = context(CallPurpose::Answer);
-        client
-            .call_with_usage_observer(request(true), Some(context))
-            .await?
-            .llm_response
-            .into_agg()
-            .await?;
-        let reports = reports.lock();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].outcome, AttemptOutcome::Success);
-        let usage = reports[0].usage.as_ref().unwrap();
-        assert_eq!(usage.input_tokens, Some(7));
-        assert_eq!(usage.cached_input_tokens(), Some(3));
-        assert_eq!(usage.output_tokens, Some(2));
-        assert_eq!(usage.total_tokens, Some(12));
-        assert!(reports[0].usage_final);
+        let mut call = Box::pin(client.call_with_usage_observer(request(false), Some(context)));
+        if cancel {
+            tokio::select! {
+                _ = dispatched.notified() => {},
+                _ = &mut call => panic!("call finished before cancellation"),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("provider dispatch never arrived"),
+            }
+            drop(call);
+        } else {
+            assert!(call.await.is_err());
+        }
+        let report = single_report(&reports);
+        assert_eq!(
+            report.outcome,
+            if cancel {
+                AttemptOutcome::Cancelled
+            } else {
+                AttemptOutcome::Error
+            }
+        );
+        assert_eq!(report.status_code, None);
+        assert_eq!(report.usage, None);
     }
     Ok(())
 }
 
-/// Prefetch can already observe a completed provider stream before its caller polls it.
+enum Consume {
+    Drop,
+    Drain,
+    Error,
+    StopAt(&'static str),
+    Prefetched,
+}
+
+struct StreamCase {
+    name: &'static str,
+    backend: fn(HttpBackendConfig) -> Backend,
+    frames: Vec<Value>,
+    consume: Consume,
+    outcome: AttemptOutcome,
+    usage_final: bool,
+    // Input, cached input, output, and total token counts.
+    expected_counts: [Option<u64>; 4],
+    expected_charge: f64,
+}
+
+/// These cases differ in when observation ends, not in HTTP setup.
 #[tokio::test]
-async fn prefetched_terminal_or_clean_empty_stream_reports_success_before_drop() -> TestResult {
-    for responses in [false, true] {
+async fn stream_lifecycle_preserves_usage_and_reports_once() -> TestResult {
+    use AttemptOutcome::{Cancelled, Error, Success};
+    use Consume::{Drain, Drop, Prefetched, StopAt};
+    let cases = [
+        StreamCase {
+            name: "unpolled Anthropic",
+            backend: Backend::Anthropic as fn(HttpBackendConfig) -> Backend,
+            frames: vec![anthropic_start(), json!({"type":"message_stop"})],
+            consume: Drop,
+            outcome: Cancelled,
+            usage_final: false,
+            expected_counts: [Some(10), Some(3), None, None],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "Anthropic terminal",
+            backend: Backend::Anthropic,
+            frames: vec![
+                anthropic_start(),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ],
+            consume: StopAt("message_stop"),
+            outcome: Success,
+            usage_final: true,
+            expected_counts: [Some(10), Some(3), Some(2), Some(15)],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "Anthropic error",
+            backend: Backend::Anthropic,
+            frames: vec![
+                anthropic_start(),
+                json!({"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}),
+            ],
+            consume: Consume::Error,
+            outcome: Error,
+            usage_final: false,
+            expected_counts: [Some(10), Some(3), None, None],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "Responses terminal",
+            backend: Backend::OpenAiResponses,
+            frames: vec![
+                json!({"type":"response.created","response":{"id":"response-1","model":"provider","status":"in_progress"}}),
+                json!({"type":"response.completed","response":{"id":"response-1","model":"provider","status":"completed","output":[],"usage":{"input_tokens":8,"output_tokens":2,"total_tokens":10,"cost":0.0}}}),
+            ],
+            consume: StopAt("response.completed"),
+            outcome: Success,
+            usage_final: true,
+            expected_counts: [Some(8), None, Some(2), Some(10)],
+            expected_charge: 0.0,
+        },
+        StreamCase {
+            name: "interim Chat dropped",
+            backend: Backend::OpenAiChat,
+            frames: vec![chat_chunk(
+                "partial",
+                json!({"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}),
+            )],
+            consume: Drop,
+            outcome: Cancelled,
+            usage_final: false,
+            expected_counts: [Some(8), None, Some(1), Some(9)],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "interim Chat error",
+            backend: Backend::OpenAiChat,
+            frames: vec![
+                chat_chunk(
+                    "partial",
+                    json!({"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}),
+                ),
+                json!({"error":{"message":"interrupted","type":"upstream_error"}}),
+            ],
+            consume: Consume::Error,
+            outcome: Error,
+            usage_final: false,
+            expected_counts: [Some(8), None, Some(1), Some(9)],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "latest Chat usage at EOF",
+            backend: Backend::OpenAiChat,
+            frames: vec![chat_chunk(
+                "answer",
+                json!({"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}),
+            )],
+            consume: Drain,
+            outcome: Success,
+            usage_final: true,
+            expected_counts: [Some(8), None, Some(2), Some(10)],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "stale Chat usage at EOF",
+            backend: Backend::OpenAiChat,
+            frames: vec![
+                chat_chunk("early", json!({"prompt_tokens":8,"completion_tokens":1})),
+                chat_chunk("later", Value::Null),
+            ],
+            consume: Drain,
+            outcome: Success,
+            usage_final: false,
+            expected_counts: [Some(8), None, Some(1), Some(9)],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "Chat usage frame before drop",
+            backend: Backend::OpenAiChat,
+            frames: vec![
+                chat_chunk("answer", Value::Null),
+                json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}),
+            ],
+            consume: StopAt("usage"),
+            outcome: Cancelled,
+            usage_final: true,
+            expected_counts: [Some(8), None, Some(2), Some(10)],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "prefetched Responses terminal",
+            backend: Backend::OpenAiResponses,
+            frames: vec![
+                json!({"type":"response.completed","response":{"id":"response-1","model":"provider","status":"completed","output":[],"usage":{"input_tokens":8,"output_tokens":2,"total_tokens":10}}}),
+            ],
+            consume: Prefetched,
+            outcome: Success,
+            usage_final: true,
+            expected_counts: [Some(8), None, Some(2), Some(10)],
+            expected_charge: 0.4,
+        },
+        StreamCase {
+            name: "empty Chat",
+            backend: Backend::OpenAiChat,
+            frames: vec![],
+            consume: Prefetched,
+            outcome: Success,
+            usage_final: false,
+            expected_counts: [None, None, None, None],
+            expected_charge: 0.4,
+        },
+    ];
+    for StreamCase {
+        name,
+        backend,
+        frames,
+        consume,
+        outcome,
+        usage_final,
+        expected_counts,
+        expected_charge,
+    } in cases
+    {
         let server = MockServer::start().await;
-        let body = if responses {
-            sse(&[json!({"type":"response.completed","response":{
-                "id":"response-1","model":"provider","status":"completed","output":[],
-                "usage":{"input_tokens":8,"output_tokens":2,"total_tokens":10}
-            }})])
-        } else {
-            "data: [DONE]\n\n".to_string()
-        };
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(body),
-            )
-            .mount(&server)
-            .await;
-        let backend = if responses {
-            Backend::OpenAiResponses(config(server.uri(), 0))
-        } else {
-            Backend::OpenAiChat(config(server.uri(), 0))
-        };
-        let client = client(backend)?;
-        let (context, reports) = context(CallPurpose::Answer);
-        let response = client
-            .call_with_usage_observer(request(true), Some(context))
-            .await?;
-        assert_eq!(reports.lock().len(), 1);
-        drop(response);
-        let reports = reports.lock();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].outcome, AttemptOutcome::Success);
+        mount_stream(&server, &frames).await;
+        let client = client(backend(config(server.uri(), 0)))?;
+        let (response, reports) = observed(&client, true).await?;
+        match consume {
+            Drop => {
+                assert!(reports.lock().is_empty(), "{name}");
+                drop(response);
+            }
+            Prefetched => {
+                assert_eq!(reports.lock().len(), 1, "{name}");
+                drop(response);
+            }
+            Drain => {
+                response.llm_response.into_agg().await?;
+            }
+            Consume::Error => {
+                assert!(response.llm_response.into_agg().await.is_err(), "{name}");
+            }
+            StopAt(terminal) => {
+                let LlmResponse::Stream(mut stream) = response.llm_response else {
+                    panic!("expected stream: {name}")
+                };
+                let mut seen = false;
+                while let Some(event) = stream.next().await {
+                    if event?.preservation().is_some_and(|frame| {
+                        frame.raw()["type"] == terminal
+                            || (terminal == "usage" && frame.raw()["choices"] == json!([]))
+                    }) {
+                        seen = true;
+                        break;
+                    }
+                }
+                assert!(seen, "missing terminal frame: {name}");
+                assert_eq!(
+                    reports.lock().len(),
+                    usize::from(outcome == Success),
+                    "report before EOF/drop: {name}"
+                );
+                drop(stream);
+            }
+        }
+        let report = single_report(&reports);
+        assert_eq!(report.outcome, outcome, "{name}");
+        assert_eq!(report.status_code, Some(200), "{name}");
+        assert_eq!(report.usage_final, usage_final, "{name}");
+        let usage = report.usage.unwrap();
+        assert_eq!(
+            [
+                usage.input_tokens,
+                usage.cached_input_tokens(),
+                usage.output_tokens,
+                usage.total_tokens
+            ],
+            expected_counts,
+            "{name}"
+        );
+        assert_eq!(usage.provider_cost, Some(expected_charge), "{name}");
     }
     Ok(())
 }
 
-/// A later content frame cannot make an earlier interim usage snapshot final at EOF.
+/// Sparse usage merges aggregate input before subtracting retained cache counts.
 #[tokio::test]
-async fn clean_chat_eof_keeps_stale_interim_usage_partial() -> TestResult {
-    let server = MockServer::start().await;
-    let body = sse(&[
-        json!({"choices":[{"index":0,"delta":{"content":"early"},"finish_reason":null}],
-            "usage":{"prompt_tokens":8,"completion_tokens":1}}),
-        json!({"choices":[{"index":0,"delta":{"content":"later"},"finish_reason":"stop"}]}),
-    ]);
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(format!("{body}data: [DONE]\n\n")),
-        )
-        .mount(&server)
-        .await;
-    let client = client(Backend::OpenAiChat(config(server.uri(), 0)))?;
-    let (context, reports) = context(CallPurpose::Answer);
-    client
-        .call_with_usage_observer(request(true), Some(context))
-        .await?
-        .llm_response
-        .into_agg()
-        .await?;
-    let reports = reports.lock();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, AttemptOutcome::Success);
-    assert_eq!(reports[0].usage.as_ref().unwrap().output_tokens, Some(1));
-    assert!(!reports[0].usage_final);
-    Ok(())
-}
-
-/// Explicit totals, including zero, survive sparse snapshots; unrepresentable derived totals stay unknown.
-#[tokio::test]
-async fn sparse_known_totals_and_overflow_survive_native_observation() -> TestResult {
-    for total in [Some(0), Some(10), None] {
-        let server = MockServer::start().await;
-        let events = if let Some(total) = total {
+async fn sparse_stream_snapshots_preserve_cache_totals_and_overflow() -> TestResult {
+    let mut cases = vec![
+        (
+            Backend::OpenAiChat as fn(HttpBackendConfig) -> Backend,
             vec![
-                json!({"choices":[{"index":0,"delta":{"content":"early"},"finish_reason":null}],
-                    "usage":{"prompt_tokens":8,"total_tokens":total}}),
+                chat_chunk(
+                    "answer",
+                    json!({"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":3}}),
+                ),
+                json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
+            ],
+            Some(7),
+            Some(3),
+            Some(12),
+        ),
+        (
+            Backend::OpenAiResponses,
+            vec![
+                json!({"type":"response.created","response":{"id":"response-1","model":"provider","status":"in_progress","usage":{"input_tokens":8,"input_tokens_details":{"cached_tokens":3}}}}),
+                json!({"type":"response.completed","response":{"id":"response-1","model":"provider","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2}}}),
+            ],
+            Some(7),
+            Some(3),
+            Some(12),
+        ),
+    ];
+    for total in [0, 10] {
+        cases.push((
+            Backend::OpenAiChat,
+            vec![
+                chat_chunk("early", json!({"prompt_tokens":8,"total_tokens":total})),
                 json!({"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":3}}}),
-            ]
-        } else {
-            vec![json!({"choices":[],"usage":{"prompt_tokens":u64::MAX,"completion_tokens":1}})]
-        };
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(format!("{}data: [DONE]\n\n", sse(&events))),
-            )
-            .mount(&server)
-            .await;
-        let client = client(Backend::OpenAiChat(config(server.uri(), 0)))?;
-        let (context, reports) = context(CallPurpose::Answer);
-        let response = client
-            .call_with_usage_observer(request(true), Some(context))
-            .await?;
+            ],
+            Some(5),
+            Some(3),
+            Some(total),
+        ));
+    }
+    cases.push((
+        Backend::OpenAiChat,
+        vec![json!({"choices":[],"usage":{"prompt_tokens":u64::MAX,"completion_tokens":1}})],
+        Some(u64::MAX),
+        None,
+        None,
+    ));
+    for (backend, frames, input, cached, total) in cases {
+        let server = MockServer::start().await;
+        mount_stream(&server, &frames).await;
+        let client = client(backend(config(server.uri(), 0)))?;
+        let (response, reports) = observed(&client, true).await?;
+        // Drain events directly: aggregating an overflowing provider total is a separate concern.
         let LlmResponse::Stream(mut stream) = response.llm_response else {
-            panic!("stream")
+            panic!("expected stream")
         };
         while let Some(event) = stream.next().await {
             event?;
         }
-        let reports = reports.lock();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].usage.as_ref().unwrap().total_tokens, total);
+        let report = single_report(&reports);
+        assert_eq!(report.outcome, AttemptOutcome::Success);
+        assert!(report.usage_final);
+        let usage = report.usage.unwrap();
+        assert_eq!(usage.input_tokens, input);
+        assert_eq!(usage.cached_input_tokens(), cached);
+        assert_eq!(usage.total_tokens, total);
     }
     Ok(())
 }
