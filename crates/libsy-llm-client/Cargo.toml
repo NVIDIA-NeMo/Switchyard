@@ -20,6 +20,7 @@ publish = ["crates-io"]
 media = ["dep:dynamo-multimodal", "dep:image", "dep:base64", "dep:url"]
 
 [dependencies]
+uuid.workspace = true
 base64 = { workspace = true, optional = true }
 dynamo-multimodal = { version = "0.2.0", default-features = false, features = ["fetch", "video-decode"], optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }

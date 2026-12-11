@@ -16,3 +16,4 @@ pub use stream::AnthropicMessagesStreamCodec;
 pub(crate) const MAX_TEMPERATURE: f64 = 1.0;
 pub(crate) const DEFAULT_TEMPERATURE: f64 = 1.0;
 pub(crate) const DEFAULT_TOP_P: f64 = 1.0;
+pub(crate) use buffered::decode_anthropic_usage;
