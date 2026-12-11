@@ -2682,38 +2682,93 @@ mod tests {
         Ok(())
     }
 
-    /// Complete JSON usage survives a later HTTP body truncation without becoming final.
+    /// Completion and decision clients retain body charges when a later read fails.
     #[tokio::test]
     async fn observed_response_body_failure_retains_partial_billing()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        let body =
-            json!({"usage":{"prompt_tokens":2,"completion_tokens":1,"cost":0.2}}).to_string();
-        let (base_url, server) = truncated_response_server("application/json", &body)?;
-        let client = TranslatingLlmClient::new(&chat_map(&base_url))?;
-        let records = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let sink = Arc::clone(&records);
-        let context = switchyard_protocol::RequestUsageContext::new(Arc::new(move |record| {
-            sink.lock().push(record);
-        }))
-        .call(
-            "gpt".into(),
-            "gpt".into(),
-            switchyard_protocol::CallPurpose::Answer,
-        );
-        let result = client
-            .call_with_usage_observer(request_for(Some("gpt"), false), Some(context))
-            .await;
-        server
-            .join()
-            .map_err(|_| std::io::Error::other("response server thread panicked"))??;
-        assert!(matches!(result, Err(LlmClientError::Transport { .. })));
-        let records = records.lock();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].outcome, AttemptOutcome::Error);
-        assert_eq!(records[0].status_code, Some(200));
-        assert_eq!(records[0].usage.as_ref().unwrap().provider_cost, Some(0.2));
-        assert_eq!(records[0].usage.as_ref().unwrap().input_tokens, Some(2));
-        assert!(!records[0].usage_final);
+        use crate::{OpenAiDecisionClient, SystemOneClient};
+        use switchyard_protocol::{
+            CallPurpose, DecisionRequest, RequestUsageContext, RoutedDecisionClient,
+        };
+
+        enum Client {
+            Chat,
+            SystemOne,
+            Decisions,
+        }
+        for (kind, usage, cost) in [
+            (
+                Client::Chat,
+                json!({"prompt_tokens":2,"completion_tokens":1,"cost":0.2}),
+                0.2,
+            ),
+            (
+                Client::SystemOne,
+                json!({"input_tokens":2,"output_tokens":1,"provider_cost":0.0}),
+                0.0,
+            ),
+            (
+                Client::Decisions,
+                json!({"input_tokens":2,"output_tokens":1,"cost":0.0}),
+                0.0,
+            ),
+        ] {
+            let body = json!({"usage":usage}).to_string();
+            let (base_url, server) = response_sequence_server(vec![format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-litellm-response-cost: 0.4\r\nConnection: close\r\n\r\n{body}",
+                body.len() + 100
+            )])?;
+            let records = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&records);
+            let context =
+                RequestUsageContext::new(Arc::new(move |record| sink.lock().push(record))).call(
+                    "gpt".into(),
+                    "gpt".into(),
+                    if matches!(kind, Client::Chat) {
+                        CallPurpose::Answer
+                    } else {
+                        CallPurpose::Decision
+                    },
+                );
+            let decision = DecisionRequest {
+                model: Some("gpt".into()),
+                input: json!("evaluate"),
+                questions: serde_json::from_value(json!({"q":{
+                    "instructions":"Is it safe?", "kind":{"type":"boolean","data":{}}
+                }}))?,
+            };
+            let result = match kind {
+                Client::Chat => TranslatingLlmClient::new(&chat_map(&base_url))?
+                    .call_with_usage_observer(request_for(Some("gpt"), false), Some(context))
+                    .await
+                    .map(|_| ()),
+                Client::SystemOne => {
+                    SystemOneClient::new(base_url.parse()?, "key".into(), Duration::from_secs(2))?
+                        .call_with_usage_observer(decision, Some(context))
+                        .await
+                        .map(|_| ())
+                }
+                Client::Decisions => OpenAiDecisionClient::new(
+                    base_url.parse()?,
+                    "key".into(),
+                    Duration::from_secs(2),
+                )?
+                .call_with_usage_observer(decision, Some(context))
+                .await
+                .map(|_| ()),
+            };
+            server
+                .join()
+                .map_err(|_| std::io::Error::other("response server thread panicked"))??;
+            assert!(matches!(result, Err(LlmClientError::Transport { .. })));
+            let records = records.lock();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].outcome, AttemptOutcome::Error);
+            assert_eq!(records[0].status_code, Some(200));
+            assert_eq!(records[0].usage.as_ref().unwrap().provider_cost, Some(cost));
+            assert_eq!(records[0].usage.as_ref().unwrap().input_tokens, Some(2));
+            assert!(!records[0].usage_final);
+        }
         Ok(())
     }
 
