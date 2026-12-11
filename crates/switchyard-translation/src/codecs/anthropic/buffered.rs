@@ -1412,11 +1412,11 @@ pub(crate) fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
             cache_creation_input_tokens,
         ),
         output_tokens,
-        total_tokens: input_tokens.zip(output_tokens).map(|(input, output)| {
+        total_tokens: input_tokens.and_then(|input| {
             input
-                + cached_input_tokens.unwrap_or(0)
-                + cache_creation_input_tokens.unwrap_or(0)
-                + output
+                .checked_add(cached_input_tokens.unwrap_or(0))?
+                .checked_add(cache_creation_input_tokens.unwrap_or(0))?
+                .checked_add(output_tokens?)
         }),
         reasoning_tokens: value.get("output_tokens_details").and_then(|details| {
             details

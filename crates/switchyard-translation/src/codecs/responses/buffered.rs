@@ -2169,7 +2169,7 @@ pub(crate) fn decode_responses_usage(value: Option<&Value>) -> Usage {
             .or_else(|| {
                 aggregate_input_tokens
                     .zip(output_tokens)
-                    .map(|(input, output)| input + output)
+                    .and_then(|(input, output)| input.checked_add(output))
             }),
         reasoning_tokens: value
             .get("output_tokens_details")

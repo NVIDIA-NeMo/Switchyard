@@ -53,3 +53,19 @@ fn responses_terminal_failures_preserve_usage_and_original_event() {
         }
     });
 }
+
+#[test]
+fn buffered_overflow_preserves_individual_counters() {
+    let body = json!({"usage":{"input_tokens":u64::MAX,"output_tokens":1}});
+    for format in [WireFormat::AnthropicMessages, WireFormat::OpenAiResponses] {
+        let usage = response_usage(&body, format);
+        assert_eq!(usage.input_tokens, Some(u64::MAX));
+        assert_eq!(usage.output_tokens, Some(1));
+        assert_eq!(usage.total_tokens, None);
+    }
+    let body = json!({"usage":{"input_tokens":1,"cache_creation_input_tokens":u64::MAX,"output_tokens":0}});
+    assert_eq!(
+        response_usage(&body, WireFormat::AnthropicMessages).total_tokens,
+        None
+    );
+}
