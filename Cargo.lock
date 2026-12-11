@@ -3345,6 +3345,7 @@ dependencies = [
  "nemo-relay-plugin",
  "serde",
  "serde_json",
+ "switchyard-costs",
  "switchyard-llm-client",
  "switchyard-protocol",
  "switchyard-runner",

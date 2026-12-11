@@ -26,6 +26,10 @@ use crate::span_capture::CapturedSpan;
 use crate::translation;
 
 #[cfg(test)]
+#[path = "decision_accounting_tests.rs"]
+mod decision_accounting_tests;
+
+#[cfg(test)]
 #[path = "redaction_tests.rs"]
 mod redaction_tests;
 
@@ -86,16 +90,23 @@ struct RoutedResponse {
 
 pub(crate) struct SwitchyardRuntime {
     runner: Runner,
+    pricing: Arc<switchyard_costs::Pricing>,
     translation: TranslationEngine,
     redactor: Arc<ProviderKeyRedactor>,
 }
 
 impl SwitchyardRuntime {
     pub(crate) fn new(config: SwitchyardConfig) -> Result<Self, String> {
-        let runner = config.load_runner()?;
+        let mut runner = config.load_runner()?;
+        let pricing = Arc::new(match config.pricing_file.as_deref() {
+            Some(path) => switchyard_costs::Pricing::load(path)?,
+            None => switchyard_costs::Pricing::bundled()?,
+        });
+        runner.set_pricing(pricing.clone());
         let redactor = Arc::new(ProviderKeyRedactor::new(runner.provider_api_keys()));
         Ok(Self {
             runner,
+            pricing,
             translation: TranslationEngine::default(),
             redactor,
         })
@@ -419,15 +430,27 @@ impl SwitchyardRuntime {
         let outcome = if call.is_success { "ok" } else { "error" };
         let latency_ms = call.duration.as_secs_f64() * 1_000.0;
         let token_metrics = token_usage_metrics("routing", &call, metadata);
+        let mut data = json!({
+            "call_index": call_index,
+            "selected_model": call.selected_model.as_str(),
+            "call_role": "routing",
+            "outcome": outcome,
+            "latency_ms": latency_ms,
+        });
+        if mark_name == "switchyard.routing.decision_call" {
+            let cost = call
+                .usage
+                .as_ref()
+                .and_then(|usage| self.pricing.cost(call.selected_model.as_str(), usage));
+            data["cost"] = json!(cost);
+            if !call.is_success {
+                data["usage"] = json!(call.usage);
+                data["usage_final"] = json!(false);
+            }
+        }
         events.push(RoutingEvent::Mark(RoutingMark {
             name: mark_name.into(),
-            data: json!({
-                "call_index": call_index,
-                "selected_model": call.selected_model.as_str(),
-                "call_role": "routing",
-                "outcome": outcome,
-                "latency_ms": latency_ms,
-            }),
+            data,
             metadata: metadata.clone(),
             severity: Some(LogSeverity::Debug),
         }));
@@ -947,6 +970,7 @@ mod tests {
         SwitchyardRuntime {
             runner: Runner::new(vec![(ModelId::from(model), route)]),
             translation: TranslationEngine::default(),
+            pricing: Arc::new(switchyard_costs::Pricing::bundled().unwrap()),
             redactor: Arc::default(),
         }
     }
@@ -978,6 +1002,7 @@ mod tests {
         SwitchyardRuntime::new(crate::config::SwitchyardConfig {
             capture_routing_payloads: false,
             max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
+            pricing_file: None,
             priority: 0,
             switchyard_config_path: None,
             switchyard_config: Some(deployment.as_object().unwrap().clone()),
@@ -1144,6 +1169,7 @@ seed = 17
         let runtime = SwitchyardRuntime {
             runner,
             translation: TranslationEngine::default(),
+            pricing: Arc::new(switchyard_costs::Pricing::bundled().unwrap()),
             redactor: Arc::default(),
         };
         let request = runtime.decode_request(WireFormat::OpenAiChat, RelayRequest {
@@ -1246,6 +1272,7 @@ seed = 17
         let runtime = SwitchyardRuntime::new(crate::config::SwitchyardConfig {
             capture_routing_payloads: false,
             max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
+            pricing_file: None,
             priority: 0,
             switchyard_config_path: None,
             switchyard_config: Some(
