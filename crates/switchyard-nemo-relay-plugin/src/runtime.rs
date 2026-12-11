@@ -443,6 +443,10 @@ impl SwitchyardRuntime {
                 .as_ref()
                 .and_then(|usage| self.pricing.cost(call.selected_model.as_str(), usage));
             data["cost"] = json!(cost);
+            if !call.is_success {
+                data["usage"] = json!(call.usage);
+                data["usage_final"] = json!(false);
+            }
         }
         events.push(RoutingEvent::Mark(RoutingMark {
             name: mark_name.into(),
