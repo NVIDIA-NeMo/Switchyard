@@ -22,6 +22,26 @@ It depends on `switchyard-libsy`, `switchyard-protocol`, and
 With the opt-in `media` Cargo feature, per-target [media settings](MEDIA.md) use `dynamo-multimodal` to fetch media,
 resize images, and decode video frames. The client formats the result for each provider.
 
+## Provider-attempt usage
+
+For request-scoped usage reporting, create a protocol `RequestUsageContext` with a `UsageObserver`
+and attach it to a `ClientRouter` clone with `with_usage_observer`. The configured runner exposes
+`Route::execute_with_usage_observer` and `Route::decide_with_usage_observer` for the same purpose.
+Direct clients accept an optional `CallUsageContext` through `call_with_usage_observer`.
+
+Each actual provider dispatch reports once when it succeeds, fails, or is cancelled. Retries share
+a logical-call ID and receive distinct attempt IDs. A returned stream retains its observer until
+completion or drop. Usage received before a failure or cancellation is retained; missing values
+remain unknown and reported zeroes remain zero. Token snapshots replace prior values rather than
+being added together. The report contains no conversation content or credentials.
+
+The observer runs inline, including during stream drop, so it should return quickly. Native clients
+report their own transport attempts. Custom `RoutedLlmClient` and `RoutedDecisionClient`
+implementations keep their existing behavior and can override the provided observer method when
+they own the transport. A host must observe every client in a request to use attempts as that
+request's complete spend source. Reported purpose describes why the call was issued; it is separate
+from the task's activity phase.
+
 ## Concepts
 
 - **Target configs.** Each [`ModelConfig`] has a target name, a default [`Backend`],

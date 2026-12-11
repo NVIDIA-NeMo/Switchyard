@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use switchyard_protocol::{
-    AggLlmResponse, Category, LlmClientError, Message, ModelId, Request, Response, Role,
+    AggLlmResponse, CallPurpose, Category, LlmClientError, Message, ModelId, Request, Response,
+    Role,
 };
 
 use super::util::buffered_response::buffer_response;
@@ -148,10 +149,11 @@ impl EscalationClassifier {
         }
 
         let capable_response = match driver
-            .call_model_with_error_recovery(
+            .call_model_with_purpose(
                 request.clone(),
                 vec![capable.clone(), efficient.clone()],
                 true,
+                CallPurpose::Answer,
             )
             .await
         {
@@ -315,7 +317,12 @@ impl Classifier for EscalationClassifier {
         );
         let maybe_efficient_response = async {
             let efficient_response = driver
-                .call_model_with_error_recovery(request.clone(), vec![efficient.clone()], true)
+                .call_model_with_purpose(
+                    request.clone(),
+                    vec![efficient.clone()],
+                    true,
+                    CallPurpose::Answer,
+                )
                 .await?;
             buffer_response(efficient.as_str(), efficient_response).await
         }
