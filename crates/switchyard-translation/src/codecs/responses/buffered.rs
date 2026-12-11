@@ -11,8 +11,9 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
     OPENAI_REQUEST_KEY, collect_responses_reasoning_text, encrypted_reasoning_data,
-    encrypted_reasoning_item_id, is_anthropic_request, is_known_role_name, provider_extensions,
-    reasoning_text_from_blocks, scale_temperature, text_from_blocks,
+    encrypted_reasoning_item_id, is_anthropic_request, is_known_role_name,
+    openai_effort_for_request, provider_extensions, reasoning_text_from_blocks, scale_temperature,
+    text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -267,7 +268,7 @@ impl FormatCodec for OpenAiResponsesCodec {
             );
         }
         // An Anthropic request's raw reasoning is its `thinking` object, which Responses
-        // does not accept. Keep only whether thinking is disabled.
+        // does not accept. Keep whether thinking is disabled and the effort derived from it.
         let mut reasoning = if is_anthropic_request(request) {
             let mut reasoning = Map::new();
             if request
@@ -290,7 +291,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 .cloned()
                 .unwrap_or_default()
         };
-        if let Some(effort) = &request.reasoning.effort {
+        if let Some(effort) = openai_effort_for_request(request, &mut diagnostics, policy)? {
             reasoning.insert("effort".to_string(), json!(effort));
         }
         if !reasoning.is_empty() {
