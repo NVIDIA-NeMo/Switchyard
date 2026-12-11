@@ -178,7 +178,7 @@ impl SystemOneClient {
 }
 
 fn system_one_usage(value: &Value) -> Usage {
-    serde_json::from_value(value.clone()).unwrap_or_default()
+    Usage::deserialize(value).unwrap_or_default()
 }
 
 fn encode(request: &DecisionRequest) -> Result<Value> {
