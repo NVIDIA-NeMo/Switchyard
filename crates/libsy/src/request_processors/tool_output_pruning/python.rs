@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use ruff_python_ast::Stmt;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 
 pub(super) struct Method {
     pub name: String,
@@ -52,28 +53,50 @@ impl Read {
         }
         let module = ruff_python_parser::parse_module(&source).ok()?;
         let mut methods = Vec::new();
-        collect(&module.syntax().body, "", &starts, &mut methods);
+        MethodCollector {
+            starts: &starts,
+            prefix: String::new(),
+            methods: &mut methods,
+        }
+        .visit_body(&module.syntax().body);
         (!methods.is_empty()).then_some(Self { methods, numbered })
     }
 }
 
-fn collect(stmts: &[Stmt], prefix: &str, starts: &[usize], methods: &mut Vec<Method>) {
-    for stmt in stmts {
+struct MethodCollector<'a> {
+    starts: &'a [usize],
+    prefix: String,
+    methods: &'a mut Vec<Method>,
+}
+
+impl<'ast> StatementVisitor<'ast> for MethodCollector<'_> {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         match stmt {
             Stmt::FunctionDef(f) => {
                 let start = f
                     .decorator_list
                     .first()
                     .map_or(f.range.start(), |d| d.range.start());
-                let first = starts.partition_point(|&pos| pos <= usize::from(start)) - 1;
-                let end = starts.partition_point(|&pos| pos < usize::from(f.range.end()));
-                methods.push(Method {
-                    name: format!("{prefix}{}", f.name),
+                let first = self
+                    .starts
+                    .partition_point(|&pos| pos <= usize::from(start))
+                    - 1;
+                let end = self
+                    .starts
+                    .partition_point(|&pos| pos < usize::from(f.range.end()));
+                self.methods.push(Method {
+                    name: format!("{}{}", self.prefix, f.name),
                     lines: first..end,
                 });
             }
-            Stmt::ClassDef(c) => collect(&c.body, &format!("{prefix}{}.", c.name), starts, methods),
-            _ => {}
+            Stmt::ClassDef(c) => {
+                let len = self.prefix.len();
+                self.prefix.push_str(c.name.as_str());
+                self.prefix.push('.');
+                self.visit_body(&c.body);
+                self.prefix.truncate(len);
+            }
+            _ => walk_stmt(self, stmt),
         }
     }
 }
@@ -103,6 +126,26 @@ pub(super) fn render(original: &str, kept: &[Range<usize>]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_methods_are_separate_and_function_bodies_stay_whole() {
+        let read = Read::parse(
+            "class C:\n    if windows:\n        def open_file(self):\n            def nested(): ...\n    else:\n        def open_file(self): ...\ndef unrelated(): ...",
+        ).unwrap();
+        let methods: Vec<_> = read
+            .methods
+            .iter()
+            .map(|m| (m.name.as_str(), m.lines.clone()))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                ("C.open_file", 2..4),
+                ("C.open_file", 5..6),
+                ("unrelated", 6..7)
+            ]
+        );
+    }
 
     #[test]
     fn numbered_decorated_methods_keep_original_lines() {
