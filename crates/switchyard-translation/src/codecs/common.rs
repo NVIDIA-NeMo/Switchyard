@@ -3,7 +3,7 @@
 
 //! Provider-agnostic helpers shared by wire-format codecs.
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::error::{Result, TranslationError};
@@ -39,6 +39,86 @@ pub fn is_prompt_caching_explicit(request: &LlmRequest) -> bool {
         .and_then(|options| options.get("mode"))
         .and_then(Value::as_str)
         == Some("explicit")
+}
+
+/// Handles direct names (`claude-*`), slash-prefixed gateway IDs, and
+/// Bedrock dot-prefixed IDs or ARNs.
+pub(crate) fn is_anthropic_model(model: Option<&str>) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    let tail = model
+        .rsplit_once('/')
+        .map_or(model, |(_, tail)| tail)
+        .to_ascii_lowercase();
+    let name = tail
+        .strip_prefix("anthropic.")
+        .or_else(|| tail.split_once(".anthropic.").map(|(_, rest)| rest))
+        .unwrap_or(&tail);
+    name == "claude" || name.starts_with("claude-")
+}
+
+/// OpenAI enables prompt caching by default while Anthropic requires opt-in.
+pub(crate) fn anthropic_cache_control(request: &LlmRequest) -> Option<Value> {
+    if is_anthropic_request(request) {
+        return request.extensions.fields.get("cache_control").cloned();
+    }
+    if !is_openai_request(request) {
+        return None;
+    }
+    if let Some(cache_control) = request.extensions.fields.get("cache_control") {
+        return Some(cache_control.clone());
+    }
+    if is_prompt_caching_explicit(request) {
+        return None;
+    }
+    let ttl = request
+        .extensions
+        .fields
+        .get("prompt_cache_options")
+        .and_then(|options| options.get("ttl"))
+        .and_then(Value::as_str);
+    // Map OpenAI's 12h TTL to Anthropic's 1h TTL: 1h is Anthropic's maximum
+    // and carries a similar write cost multiple (2x vs OpenAI's 2.5x).
+    // OpenAI's 30m default maps to Anthropic's 5m default, the closest available option.
+    if ttl == Some("12h") {
+        Some(json!({"type": "ephemeral", "ttl": "1h"}))
+    } else {
+        Some(json!({"type": "ephemeral"}))
+    }
+}
+
+/// Gateways like OpenRouter accept top-level `cache_control` on OpenAI Chat and
+/// Responses requests to enable Anthropic caching. Existing markers are left alone
+/// so callers managing their own breakpoints stay within Anthropic's 4-block limit.
+pub(crate) fn apply_anthropic_cache_control_if_target(
+    body: &mut Map<String, Value>,
+    request: &LlmRequest,
+) {
+    if !is_anthropic_model(request.model.as_deref()) || map_has_cache_control(body) {
+        return;
+    }
+    if let Some(cache_control) = anthropic_cache_control(request) {
+        body.insert("cache_control".to_string(), cache_control);
+    }
+}
+
+fn map_has_cache_control(map: &Map<String, Value>) -> bool {
+    if map.contains_key("cache_control") {
+        return true;
+    }
+    map.iter().any(|(key, value)| {
+        // Ignore embedded preservation envelopes from earlier hops.
+        key != crate::util::SWITCHYARD_METADATA_KEY && value_has_cache_control(value)
+    })
+}
+
+fn value_has_cache_control(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map_has_cache_control(map),
+        Value::Array(items) => items.iter().any(value_has_cache_control),
+        _ => false,
+    }
 }
 
 /// Converts an OpenAI allowed-tools policy to a restricted function list and mode.
@@ -398,5 +478,23 @@ mod tests {
             encoded["cost_details"],
             json!({"upstream_inference_cost": 0.0})
         );
+    }
+
+    #[test]
+    fn anthropic_model_detection_matches_direct_gateway_and_bedrock_ids() {
+        for (model, expected) in [
+            (Some("claude-sonnet-4-5"), true),
+            (Some("anthropic/claude-opus-4.6:beta"), true),
+            (Some("us.anthropic.claude-sonnet-5-5"), true),
+            (
+                Some("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-6"),
+                true,
+            ),
+            (Some("openai/gpt-5.6-sol"), false),
+            (Some("claudette"), false),
+            (None, false),
+        ] {
+            assert_eq!(is_anthropic_model(model), expected, "{model:?}");
+        }
     }
 }

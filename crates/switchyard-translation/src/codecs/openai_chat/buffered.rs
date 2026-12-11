@@ -8,8 +8,9 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    OPENAI_REQUEST_KEY, first_nonempty_string, is_known_role_name, provider_extensions,
-    reasoning_text_from_blocks, reasoning_text_from_details, scale_temperature, text_from_blocks,
+    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, first_nonempty_string,
+    is_known_role_name, provider_extensions, reasoning_text_from_blocks,
+    reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -210,9 +211,12 @@ impl FormatCodec for OpenAiChatCodec {
         request: &LlmRequest,
         policy: &TranslationPolicy,
     ) -> Result<EncodedRequest> {
-        if let Some(body) =
+        if let Some(mut body) =
             exact_preserved_request(&request.preservation, WireFormat::OpenAiChat, policy)
         {
+            if let Some(object) = body.as_object_mut() {
+                apply_anthropic_cache_control_if_target(object, request);
+            }
             return Ok(EncodedRequest {
                 body,
                 diagnostics: Vec::new(),
@@ -283,6 +287,7 @@ impl FormatCodec for OpenAiChatCodec {
             body.insert("response_format".to_string(), format);
         }
         copy_openai_chat_request_extensions(&mut body, &request.extensions.fields);
+        apply_anthropic_cache_control_if_target(&mut body, request);
 
         let body = embed_preservation(Value::Object(body), &request.preservation, policy);
         Ok(EncodedRequest { body, diagnostics })

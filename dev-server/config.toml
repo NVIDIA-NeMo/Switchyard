@@ -133,6 +133,8 @@ llm_client = "openrouter"
 [targets.opus]
 id = "anthropic/claude-opus-5-5"
 llm_client = "openrouter"
+# Include for Anthropic models on OpenRouter, if not using Claude. Should default.
+# extra_body = { cache_control = { type = "ephemeral" } }
 
 [decision_targets.classifier]
 id = "openai/gpt-6-luna-decisions"

@@ -12,7 +12,8 @@ use super::{
     CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, new_response_id, usage_fields,
 };
 use crate::codecs::common::{
-    allowed_function_tools, is_anthropic_request, provider_extensions, scale_temperature,
+    allowed_function_tools, anthropic_cache_control, is_anthropic_model, is_anthropic_request,
+    provider_extensions, scale_temperature,
 };
 use crate::codecs::media::{file_payload, image_payload, split_base64_data_uri};
 use crate::codecs::{
@@ -401,6 +402,20 @@ impl FormatCodec for AmazonConverseCodec {
         if let Some(effort) = &request.reasoning.effort {
             body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
                 effort.clone().into();
+        }
+        // Bedrock Prompt Management rejects `additionalModelRequestFields` alongside `promptVariables`.
+        if is_anthropic_model(request.model.as_deref())
+            && !body.contains_key("promptVariables")
+            && let Some(cache_control) = anthropic_cache_control(request)
+        {
+            let additional = body
+                .entry("additionalModelRequestFields".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(fields) = additional.as_object_mut() {
+                fields
+                    .entry("cache_control".to_string())
+                    .or_insert(cache_control);
+            }
         }
         if policy.preservation == crate::PreservationPolicy::Embed {
             return Err(TranslationError::LossyConversion(

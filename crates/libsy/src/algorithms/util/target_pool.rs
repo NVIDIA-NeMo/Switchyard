@@ -32,12 +32,6 @@ impl TargetPool {
                 message: "pool needs at least two targets".to_string(),
             });
         }
-        let mut seen = HashSet::with_capacity(targets.len());
-        if !targets.iter().all(|target| seen.insert(target)) {
-            return Err(LibsyError::AlgorithmError {
-                message: "pool targets must be distinct".to_string(),
-            });
-        }
         let (anchors, boundaries) = if positions.is_empty() {
             let count = targets.len();
             let count_f = count as f64;
@@ -375,7 +369,6 @@ mod tests {
             Err(LibsyError::NoTargets)
         ));
         assert!(TargetPool::new(ids(&["only"]), vec![]).is_err());
-        assert!(TargetPool::new(ids(&["dup", "dup"]), vec![]).is_err());
         assert!(TargetPool::new(ids(&["a", "b"]), vec![0.0, 0.5, 1.0]).is_err());
         assert!(TargetPool::new(ids(&["a", "b"]), vec![0.1, 1.0]).is_err());
         assert!(TargetPool::new(ids(&["a", "b"]), vec![0.0, 0.9]).is_err());
