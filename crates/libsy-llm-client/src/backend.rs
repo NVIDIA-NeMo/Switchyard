@@ -231,12 +231,32 @@ impl Backend {
             Backend::OpenAiChat(_) => openai_url(base_url, "/chat/completions"),
             Backend::OpenAiResponses(_) => openai_url(base_url, "/responses"),
             Backend::Anthropic(_) => anthropic_url(base_url, ""),
-            Backend::AmazonConverse(_) => converse_url(base_url).map(Into::into),
+            Backend::AmazonConverse(_) => converse_url(base_url),
         };
-        result.unwrap_or_else(|error| {
+        result.map(Into::into).unwrap_or_else(|error| {
             tracing::error!(%error, "Unable to build provider endpoint URL");
             base_url.clone()
         })
+    }
+
+    /// Builds the completion endpoint for the selected model and streaming mode.
+    pub(crate) fn completion_url(&self, model: &str, streaming: bool) -> Result<String> {
+        let Self::AmazonConverse(config) = self else {
+            return Ok(self.url());
+        };
+        let mut url = converse_url(&config.base_url)?;
+        let operation = if streaming {
+            "converse-stream"
+        } else {
+            "converse"
+        };
+        url.path_segments_mut()
+            .map_err(|()| LlmClientError::Configuration {
+                message: "Converse base URL must support path segments".to_string(),
+            })?
+            .push(model)
+            .push(operation);
+        Ok(url.into())
     }
 
     /// Applies this backend's configured auth and version headers to a request builder.
@@ -364,10 +384,12 @@ impl Backend {
     /// URL join as [`url`](Self::url).
     pub fn count_tokens_url(&self) -> String {
         let base_url = &self.config().base_url;
-        anthropic_url(base_url, "/count_tokens").unwrap_or_else(|error| {
-            tracing::error!(%error, "Unable to build Anthropic token-counting URL");
-            base_url.clone()
-        })
+        anthropic_url(base_url, "/count_tokens")
+            .map(Into::into)
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Unable to build Anthropic token-counting URL");
+                base_url.clone()
+            })
     }
 
     /// Whether an upstream 400 `body` looks like a context-window overflow for
@@ -435,7 +457,7 @@ fn oauth_beta_header(value: &HeaderValue) -> Option<HeaderValue> {
 }
 
 // Accept either a root `/v1` URL or an already-specific OpenAI endpoint URL.
-pub(crate) fn openai_url(base_url: &str, suffix: &str) -> Result<String> {
+pub(crate) fn openai_url(base_url: &str, suffix: &str) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(base_url).map_err(|error| LlmClientError::Configuration {
         message: format!("Invalid OpenAI base URL: {error}"),
     })?;
@@ -445,11 +467,11 @@ pub(crate) fn openai_url(base_url: &str, suffix: &str) -> Result<String> {
         .or_else(|| base_path.strip_suffix("/responses"))
         .unwrap_or(base_path);
     url.set_path(&format!("{base_root}{suffix}"));
-    Ok(url.into())
+    Ok(url)
 }
 
 // Accept a bare host, a `/v1` root, or an already-specific `/v1/messages` URL.
-fn anthropic_url(base_url: &str, suffix: &str) -> Result<String> {
+fn anthropic_url(base_url: &str, suffix: &str) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(base_url).map_err(|error| LlmClientError::Configuration {
         message: format!("Invalid Anthropic base URL: {error}"),
     })?;
@@ -462,10 +484,10 @@ fn anthropic_url(base_url: &str, suffix: &str) -> Result<String> {
         format!("{base_path}/v1/messages")
     };
     url.set_path(&format!("{messages_path}{suffix}"));
-    Ok(url.into())
+    Ok(url)
 }
 
-pub(crate) fn converse_url(base_url: &str) -> Result<reqwest::Url> {
+fn converse_url(base_url: &str) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(base_url).map_err(|error| LlmClientError::Configuration {
         message: format!("Invalid Converse base URL: {error}"),
     })?;

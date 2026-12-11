@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::MediaConfig;
-use crate::backend::{Backend, converse_url, openai_url};
+use crate::backend::{Backend, openai_url};
 use crate::error::{LlmClientError, Result};
 #[cfg(feature = "media")]
 use crate::media::{MediaError, MediaProcessor};
@@ -149,10 +149,12 @@ impl AuxiliaryOperation {
             Self::ResponsesCompact => "/responses/compact",
         };
         let base_url = backend.url();
-        openai_url(&base_url, suffix).unwrap_or_else(|error| {
-            tracing::error!(%error, "Unable to build OpenAI auxiliary endpoint URL");
-            base_url
-        })
+        openai_url(&base_url, suffix)
+            .map(Into::into)
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Unable to build OpenAI auxiliary endpoint URL");
+                base_url
+            })
     }
 }
 
@@ -895,22 +897,7 @@ enum UpstreamEndpoint {
 impl UpstreamEndpoint {
     fn url(self, backend: &Backend, model: &str, streaming: bool) -> Result<String> {
         match self {
-            Self::Completion if matches!(backend, Backend::AmazonConverse(_)) => {
-                let mut url = converse_url(backend.base_url())?;
-                let operation = if streaming {
-                    "converse-stream"
-                } else {
-                    "converse"
-                };
-                url.path_segments_mut()
-                    .map_err(|()| LlmClientError::Configuration {
-                        message: "Converse base URL must support path segments".to_string(),
-                    })?
-                    .push(model)
-                    .push(operation);
-                Ok(url.into())
-            }
-            Self::Completion => Ok(backend.url()),
+            Self::Completion => backend.completion_url(model, streaming),
             Self::Auxiliary(operation) => Ok(operation.url(backend)),
         }
     }
