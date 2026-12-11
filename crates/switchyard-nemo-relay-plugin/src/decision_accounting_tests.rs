@@ -2,27 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use std::sync::Once;
 use switchyard_protocol::text_request;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 fn runtime(server: &MockServer, catalog: &std::path::Path, format: &str) -> SwitchyardRuntime {
-    static KEY: Once = Once::new();
-    KEY.call_once(|| unsafe {
-        std::env::set_var(
-            "SWITCHYARD_DECISION_ACCOUNTING_TEST_KEY",
-            "synthetic-decision-key",
-        )
-    });
     let config = serde_json::from_value::<SwitchyardConfig>(serde_json::json!({
         "pricing_file": catalog,
         "switchyard_config": {
             "schema_version": 1,
             "llm_clients": {"local": {"format": "openai_chat", "base_url": format!("{}/v1",server.uri())}},
             "targets": {"answer": {"id": "answer/model", "llm_client": "local"}, "other": {"id":"other/model","llm_client":"local"}},
-            "decision_clients": {"judge": {"format":format, "endpoint":format!("{}/decisions",server.uri()), "api_key_env":"SWITCHYARD_DECISION_ACCOUNTING_TEST_KEY", "timeout_ms":1000}},
+            "decision_clients": {"judge": {"format":format, "endpoint":format!("{}/decisions",server.uri()), "api_key_env":"CARGO_PKG_NAME", "timeout_ms":1000}},
             "decision_targets": {"judge": {"id":"decision/model", "decision_client":"judge"}},
             "routes": {"default": {
                 "id": "switchyard/default", "type": "llm_classifier", "classifier_target":"judge",
