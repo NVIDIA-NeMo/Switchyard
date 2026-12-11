@@ -18,12 +18,14 @@ a configured Switchyard route. For example, if the route is `switchyard/core`
 and its target is `azure/openai/gpt-5.5`, requesting the target name directly
 still delegates the request to Relay.
 
-This plugin build uses `nemo-relay-plugin` 0.10.1 and requires Relay
-`>=0.10.1, <1.0.0`. Relay 0.10 changed the native callback layout; 0.10.1 adds
-the HTTP-error status handling used by this build. If you use an older plugin
-build on Relay 0.8.x or 0.9.0, send unmanaged traffic through a separate Relay
-instance with the plugin disabled. Upgrading Switchyard alone does not upgrade
-the Relay host.
+This plugin build uses `nemo-relay-plugin` 0.11.3 and requires Relay
+`>=0.11.3, <0.12.0`. Upgrade the host and rebuild the native plugin together.
+The 0.11 host provides ABI v8 and keeps the manifest's native API label at `1`.
+See the upstream [0.10 to 0.11 migration guide](https://github.com/NVIDIA/NeMo-Relay/blob/0.11.3/docs/reference/migration-guides.mdx#check-dynamic-plugin-compatibility-and-trust)
+for plugin compatibility and trust changes.
+
+If you use an older plugin build on Relay 0.8.x or 0.9.0, send unmanaged
+traffic through a separate Relay instance with the plugin disabled.
 
 For managed routes, known upstream HTTP errors retain their status through
 Relay's HTTP-error API. The client receives the generic message
@@ -181,7 +183,7 @@ and how it
 
 !!! note "Relay compatibility"
 
-    The plugin requires `relay = ">=0.10.1, <1.0.0"` and native plugin API `1`.
+    The plugin requires `relay = ">=0.11.3, <0.12.0"` and native plugin API `1`.
     The packaged
     [`relay-plugin.toml`](../../crates/switchyard-nemo-relay-plugin/relay-plugin.toml)
     is the source of truth.

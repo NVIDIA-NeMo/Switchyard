@@ -48,7 +48,7 @@ httpdate = "1"
 humantime = "2.4"
 jsonschema = { version = "0.49.4", default-features = false }
 jsonptr = { version = "0.8.1", default-features = false, features = ["std", "json", "resolve"] }
-nemo-relay-plugin = "0.10.1"
+nemo-relay-plugin = "0.11.3"
 # All crates record through one global OpenTelemetry meter, so they must share one version.
 opentelemetry = { version = "0.32", default-features = false }
 opentelemetry_sdk = { version = "0.32", default-features = false }
