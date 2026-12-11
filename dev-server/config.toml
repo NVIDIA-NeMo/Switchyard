@@ -1,14 +1,50 @@
+# Config format version; must be 1.
 schema_version = 1
+
+# Client name under [llm_clients] for forwarding unmatched HTTP paths.
+#fallback_client = <unset>
 
 # Clients
 
 [llm_clients.openrouter]
+# Upstream wire format: openai_chat, openai_responses, or anthropic_messages.
 format = "openai_responses"
+
+# Upstream base URL.
 base_url = "https://openrouter.ai/api/v1"
+
+# Environment variable holding the API key.
 api_key_env = "OPENROUTER_API_KEY"
 
+# Forward the caller's credentials to the upstream.
+#forward_auth = false
+
+# Enable "/props" context discovery ("llama_cpp") for VGR efficient targets.
+#context_discovery = <unset>
+
+# Extra HTTP headers sent on every upstream request.
+#extra_headers = {}
+
+# Maximum retry attempts for transient failures, from 0 to 10.
+#max_retries = 2
+
+# Try the next fallback target when an upstream HTTP 429 exhausts retries.
+#fallback_on_rate_limit = true
+
+# Cooldown in milliseconds after an exhausted transient failure; 0 disables it.
+#failure_cooldown_ms = 5000
+
+# Total deadline in milliseconds for all attempts and the complete response.
+#timeout_ms = <unset>
+
+# Responses reasoning replay: auto, preserve_encrypted, preserve_plaintext, or drop.
+#responses_reasoning = "auto"
+
 [decision_clients.decisions]
+# Decision API format: system_one or openai_decisions.
 format = "system_one"
+
+# Full decision API URL including the path.
 endpoint = "https://openrouter.ai/api/alpha/decisions"
 api_key_env = "OPENROUTER_API_KEY"
 timeout_ms = 5000
@@ -16,8 +52,55 @@ timeout_ms = 5000
 # The models
 
 [targets.ds1017]
+# Exact model ID sent to the upstream provider.
 id = "deepseek/deepseek-v4.1-flash-1017"
+
+# Key under [llm_clients] used to call this target.
 llm_client = "openrouter"
+
+# Labels matched against request target requirements for eligibility routing.
+#labels = []
+
+# JSON fields merged into the outbound request when absent.
+#extra_body = {}
+
+# Top-level outbound request fields removed before extra_body is merged.
+#omit_body_fields = []
+
+# System prompt prepended when this target serves a completion.
+#system_prompt = <unset>
+
+# Reasoning effort forced on every request to this target.
+#reasoning_effort = <unset>
+
+# Maps exact caller reasoning effort strings to target effort strings.
+#reasoning_effort_map = {}
+
+# Optional per-target media preparation settings (requires the media Cargo feature).
+#[targets.ds1017.media]
+# Maximum pixel edge for downscaling still images.
+#image_max_edge = <unset>
+
+# Maximum images and video frames per call; 0 omits them and unset is unlimited.
+#max_images = <unset>
+
+# Target video format: passthrough, frames, video_url, file, or omit.
+#video = "passthrough"
+
+# Maximum frames sampled per video when video = "frames".
+#video_max_frames = 4
+
+# Maximum edge in pixels for extracted video frames.
+#frame_max_edge = 640
+
+# Maximum input bytes downloaded or decoded per media source (32 MiB).
+#max_input_bytes = 33554432
+
+# Maximum combined bytes of prepared images before base64 encoding (32 MiB).
+#max_output_bytes = 33554432
+
+# Maximum wait in milliseconds for media downloads and decoding.
+#timeout_ms = 30000
 
 [targets.kimipro]
 id = "moonshotai/kimi-k3.1-pro"
@@ -53,91 +136,286 @@ llm_client = "openrouter"
 
 [decision_targets.classifier]
 id = "openai/gpt-6-luna-decisions"
+
+# Key under [decision_clients] used to call this decision target.
 decision_client = "decisions"
+#labels = []
 
 # Best routes
 
 
 [routes.auto]
+# Public model ID that callers send in requests.
 id = "switchyard/auto"
+
+# Routing algorithm for this route.
 type = "composite"
+
+# Token count advertised as context_length by GET /v1/models.
 context_window = 1048576
+
+# Advertise and allow tool calling; false rejects tool definitions and tool history.
+#tool_calling = true
+
+# Advertise image input support; false rejects images before dispatch.
 vision = true
+
+# Allowed reasoning efforts advertised by GET /v1/models; [] rejects reasoning.
 reasoning_levels = ["none", "low", "high", "max"]
 
 [routes.auto.stage]
+# Target used for the capable tier.
 capable_target = "kimipro"
+
+# Target used for the efficient tier.
 efficient_target = "ds1017"
+
+# Signal confidence needed to switch after an efficient verdict (0 to 1; default 0.4).
 efficient_first_threshold = 0.5
+
+# Signal confidence needed to switch after a capable verdict (0 to 1; default 0.0).
 capable_first_threshold = 0.2
 
+# Number of recent tool results used to score stage signals.
+#recent_turn_window = 3
+
+# Force the capable tier after context compaction.
+#compaction_override = true
+
+# Turns kept on a tier after switching; defaults to 2 for EF and 0 for CF (0 disables).
+#hold_turns = <unset>
+
+# Pin the capable tier after switching until the session resets.
+#capable_sticky = false
+
+# Pin the efficient tier after switching; defaults to false for EF and true for CF.
+#efficient_sticky = <unset>
+
+# System prompt prepended on capable turns; CF defaults to a planning prompt, "" disables.
+#capable_system_prompt = <unset>
+
+# System prompt prepended on efficient turns.
+#efficient_system_prompt = <unset>
+
+# Optional domain tool names added to the built-in stage signal vocabulary.
+#[routes.auto.stage.tool_semantics]
+# Exact tool names that count as read-only inspection.
+#observe = []
+
+# Exact tool names that count as state-changing edits.
+#mutate = []
+
+# Exact tool names that count as planning or task decomposition.
+#plan = []
+
+# Exact tool names that show neutral forward progress.
+#new = []
+
 [routes.auto.classifier]
+# Target called to run the classifier judge.
 target = "classifier"
+
+# Classifier mode: capability, escalation, custom, or direct.
+#mode = "capability"
+
+# How often the judge runs: every_request, user_turn, or new_session.
 classify_trigger = "user_turn"
+
+# Use the fallback route when the judge or advisor fails.
 fail_open = true
 
+# Key session affinity on a hash of the first user message when no session ID exists.
+#message_hash_fallback = false
 
-[routes.auto-openai]
-id = "switchyard/auto-openai"
+# Number of recent messages sent to the judge (10 for decision judges; unset for LLM).
+#recent_turn_window = 10
+
+# Max images kept on the latest user message for the judge; 0 omits them, unset is unlimited.
+#judge_max_images = <unset>
+
+# Decision judge settings, inferred automatically for decision targets.
+#[routes.auto.classifier.decision]
+# Route capable when the apply_cutoff_to probability exceeds this cutoff (0 to 1).
+#cutoff = 0.92
+
+# Replace the built-in decision question instructions.
+#instructions = <built-in>
+
+# Choice options sent to the decision model as { id, description } tables.
+#choices = [{ id = "capable", description = "..." }, { id = "efficient", description = "..." }]
+
+# Choice ID whose probability is compared against cutoff.
+#apply_cutoff_to = "capable"
+
+# Optional stage profile overrides when the classifier selects efficient.
+#[routes.auto.efficient]
+
+# Optional stage profile overrides when the classifier selects capable.
+#[routes.auto.capable]
+
+# Optional separate routing policy for delegated sub-agent requests.
+#[routes.auto.subagents]
+# Sub-agent routing type: passthrough or llm_classifier (custom mode).
+#type = "passthrough"
+
+# Target that serves delegated sub-agent requests.
+#target = <unset>
+
+# Optional target admission and label-matching policy for this route.
+#[routes.auto.eligibility]
+# Reject requests that omit explicit target label requirements.
+#require_explicit_requirements = false
+
+# Map from a route target name to ordered replacement target names.
+#target_alternatives = {}
+
+# How long target requirements persist: request or task.
+#scope = "request"
+
+
+[routes.luna-astra]
+id = "switchyard/luna-astra"
 type = "composite"
 context_window = 1050000
 vision = true
 reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 
-[routes.auto-openai.stage]
+[routes.luna-astra.stage]
 capable_target = "astra"
 efficient_target = "luna"
 efficient_first_threshold = 0.5
 capable_first_threshold = 0.2
 
-[routes.auto-openai.classifier]
+[routes.luna-astra.classifier]
 target = "classifier"
 classify_trigger = "user_turn"
 fail_open = true
 
 
-[routes.auto-openai-pool]
-id = "switchyard/auto-openai-pool"
+[routes.auto-openai-four]
+id = "switchyard/auto-openai-four"
 type = "composite"
 vision = true
 reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 
-[routes.auto-openai-pool.stage]
+[routes.auto-openai-four.stage]
 capable_target = "astra"
 efficient_target = "luna"
+
 # Shrink the ambiguous band between pool models to a single point
 efficient_first_threshold = 0.0
 capable_first_threshold = 0.2
 
-[routes.auto-openai-pool.stage.pool]
+[routes.auto-openai-four.stage.pool]
+# Ordered targets from efficient_target to capable_target for score-based routing.
 targets = ["luna", "terra", "sol", "astra"]
 
-[routes.auto-openai-pool.classifier]
+# Anchor positions in [0.0, 1.0] for each pool target; empty splits evenly.
+#positions = []
+
+[routes.auto-openai-four.classifier]
 target = "classifier"
 classify_trigger = "user_turn"
 fail_open = false
 
 
-[routes.auto-three-pool]
-id = "switchyard/auto-three-pool"
+[routes.luna-terra-sol]
+id = "switchyard/luna-terra-sol"
 type = "composite"
 vision = true
 reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 
-[routes.auto-three-pool.stage]
-capable_target = "opus"
-efficient_target = "ds1017"
+[routes.luna-terra-sol.stage]
+capable_target = "sol"
+efficient_target = "luna"
+
 # Shrink the ambiguous band between pool models to a single point
 efficient_first_threshold = 0.0
 capable_first_threshold = 0.2
 
-[routes.auto-three-pool.stage.pool]
-targets = ["ds1017", "luna", "opus"]
+[routes.luna-terra-sol.stage.pool]
+targets = ["luna", "terra", "sol"]
 
-[routes.auto-three-pool.classifier]
+[routes.luna-terra-sol.classifier]
 target = "classifier"
 classify_trigger = "user_turn"
 fail_open = false
+
+
+[routes.luna-terra]
+id = "switchyard/luna-terra"
+type = "composite"
+context_window = 1050000
+vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+
+[routes.luna-terra.stage]
+capable_target = "terra"
+efficient_target = "luna"
+efficient_first_threshold = 0.5
+capable_first_threshold = 0.2
+
+[routes.luna-terra.classifier]
+target = "classifier"
+classify_trigger = "user_turn"
+fail_open = true
+
+
+[routes.luna-sol]
+id = "switchyard/luna-sol"
+type = "composite"
+context_window = 1050000
+vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+
+[routes.luna-sol.stage]
+capable_target = "sol"
+efficient_target = "luna"
+efficient_first_threshold = 0.5
+capable_first_threshold = 0.2
+
+[routes.luna-sol.classifier]
+target = "classifier"
+classify_trigger = "user_turn"
+fail_open = true
+
+
+[routes.terra-sol]
+id = "switchyard/terra-sol"
+type = "composite"
+context_window = 1050000
+vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+
+[routes.terra-sol.stage]
+capable_target = "sol"
+efficient_target = "terra"
+efficient_first_threshold = 0.5
+capable_first_threshold = 0.2
+
+[routes.terra-sol.classifier]
+target = "classifier"
+classify_trigger = "user_turn"
+fail_open = true
+
+
+[routes.terra-astra]
+id = "switchyard/terra-astra"
+type = "composite"
+context_window = 1050000
+vision = true
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+
+[routes.terra-astra.stage]
+capable_target = "astra"
+efficient_target = "terra"
+efficient_first_threshold = 0.5
+capable_first_threshold = 0.2
+
+[routes.terra-astra.classifier]
+target = "classifier"
+classify_trigger = "user_turn"
+fail_open = true
 
 
 # The algos
@@ -145,15 +423,26 @@ fail_open = false
 [routes.random]
 id = "switchyard/random"
 type = "random"
+
+# Target names to choose from at random.
 targets = ["astra", "luna", "glm", "glm-flash", "kimipro", "ds1017"]
+
+# Relative selection weights in targets order; equal weights when unset.
+#weights = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
 context_window = 1048576
 vision = true
+
 # This are the only levels all models in the list have
 reasoning_levels = ["low", "high", "max"]
+
+# Random seed for a repeatable selection sequence; unset picks randomly.
+seed = 99
 
 [routes.passthrough-ds1017]
 id = "switchyard/passthrough-ds1017"
 type = "passthrough"
+
+# Target that serves every request on this route.
 target = "ds1017"
 context_window = 1048576
 vision = true
@@ -171,6 +460,22 @@ reasoning_levels = ["none", "low", "high", "max"]
 id = "switchyard/passthrough-luna"
 type = "passthrough"
 target = "luna"
+context_window = 1050000
+vision = true
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
+
+[routes.passthrough-terra]
+id = "switchyard/passthrough-terra"
+type = "passthrough"
+target = "terra"
+context_window = 1050000
+vision = true
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
+
+[routes.passthrough-sol]
+id = "switchyard/passthrough-sol"
+type = "passthrough"
+target = "sol"
 context_window = 1050000
 vision = true
 reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
@@ -223,17 +528,38 @@ id = "switchyard/stage-ef"
 type = "stage_router"
 capable_target = "astra"
 efficient_target = "luna"
+
+# Default tier when tool signals are ambiguous: efficient_first or capable_first.
 picker = "efficient_first"
+
+# Signal confidence needed for a decisive tier pick (0 to 1; alias: efficient_first_threshold).
 confidence_threshold = 0.5
+#capable_first_threshold = 0.0
+
+# Check estimated cold-cache cost before switching to a pricier model.
+#cache_aware = false
+
+# Maximum cold-cache cost multiplier allowed when cache_aware is true (1.0 or higher).
+#max_cache_penalty = 2.5
 recent_turn_window = 3
+#compaction_override = true
+hold_turns = 2
+#capable_sticky = false
+#efficient_sticky = false
+#capable_system_prompt = <unset>
+#efficient_system_prompt = <unset>
 context_window = 1048576
 vision = true
-hold_turns = 2
 reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 
 [routes.stage-ef.handoff_notes]
+# Note appended to the request when signals escalate to the capable tier.
 escalation_note = "[router-guidance] Continue the repository task from the current working tree and conversation. Inspect the latest tool results and any failing checks before changing approach. Identify the root cause, make the smallest correct fix, and run focused tests with the installed tools. Preserve valid existing edits and task constraints. Do not modify the evaluator or weaken tests to obtain a pass. Leave intended source changes in the working tree for the harness to capture."
+
+# Note appended to the request when signals pick the efficient tier; unset omits it.
 deescalation_note = "[router-guidance] Continue from the existing edits and findings. Complete the next concrete implementation step and run focused regression checks. Preserve unrelated changes and avoid repeating completed investigation. Leave intended source changes in the working tree for patch capture."
+
+# Send escalation_note only on signal-driven escalations.
 only_on_wrong_signal_escalation = true
 
 # Capable first
@@ -256,25 +582,97 @@ capable_system_prompt = "You are in the planning phase. Inspect the task and the
 id = "switchyard/classifier"
 type = "llm_classifier"
 mode = "capability"
+
+# Target called to run the judge model.
 classifier_target = "kimipro"
+
+# Capable target chosen when the task exceeds the efficient tier.
 strong_target = "kimipro"
+
+# Efficient target chosen when the task meets the solve threshold.
 weak_target = "ds1017"
+
+# Lowest solve probability that still routes to weak_target (0 to 1).
 base_threshold = 0.5
+
+# Threshold increase added once for uncertain verdicts and twice for unsupported ones.
+#threshold_step = 0.0
+
+# Number of threshold_step increments applied to an unmatched verdict (0, 1, or 2).
+#unmatched_steps = 1
+#fail_open = true
 classify_trigger = "new_session"
 message_hash_fallback = true
+#recent_turn_window = <unset>
+#judge_max_images = <unset>
+
+# Replace the built-in classifier judge prompt.
+#prompt = <built-in>
+
+# Structured-output mode for the LLM judge: json_schema or json_object.
+#response_format_type = "json_schema"
+
+# Maximum completion tokens for one judge verdict.
+#max_output_tokens = 4096
+
+# Total deadline in milliseconds for one judge call; unset is unbounded.
+#judge_deadline_ms = <unset>
 context_window = 1048576
 reasoning_levels = ["none", "low", "high", "max"]
+
+# Optional queue-based spillover from weak_target to strong_target.
+#[routes.classifier.infra]
+# Maximum age in milliseconds for pool load signals (required when infra is set).
+#max_signal_age_ms = <required>
+
+# Minimum waiting requests on every efficient worker before spilling over.
+#min_waiting_requests = <required>
+
+# Maximum running or local capable requests before blocking spillover.
+#max_capable_inflight = <required>
 
 # Advisor
 
 [routes.advisor]
 id = "switchyard/advisor"
 type = "advisor"
+
+# Target that produces every client-visible turn.
 executor_target = "ds1017"
+
+# Target that reviews gated turns before they reach the caller.
 advisor_target = "kimipro"
+
+# Replace the built-in APPROVE/REDO advisor system prompt.
+#reviewer_system_prompt = <built-in>
+
+# Replace the built-in text prepended to a REDO plan sent back to the executor.
+#redo_feedback_prefix = <built-in>
+
+# Condition that triggers a review: no_tool_call or pattern.
+#gate_trigger = "no_tool_call"
+
+# Regex matched against turn text when gate_trigger = "pattern".
+#gate_trigger_pattern = <unset>
+
+# Maximum advisor reviews allowed per session (default 1).
 max_reviews = 3
+
+# Assistant turns before a mid-task review checkpoint; 0 disables it (default 0).
 gate_stall_turns = 30
+
+# Tool results required before a no_tool_call turn can be reviewed (default 0).
 gate_min_tool_results = 3
+
+# Maximum output tokens allowed for one advisor review.
+#advisor_max_tokens = 2048
+
+# Sampling temperature for advisor reviews; omitted when unset.
+#advisor_temperature = <unset>
+
+# Maximum characters of transcript sent to the advisor before middle trimming.
+#transcript_max_chars = 200000
+#fail_open = true
 context_window = 1048576
 reasoning_levels = ["none", "low", "high", "max"]
 
@@ -292,4 +690,3 @@ type = "passthrough"
 target = "ds1017"
 context_window = 1048576
 reasoning_levels = ["none", "low", "high", "max"]
-
