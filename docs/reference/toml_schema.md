@@ -322,6 +322,7 @@ decision_target = "nemotron_decide"
 ```
 
 Add an optional string argument named `context_focus_question` to your read tool.
+Switchyard includes a standing system instruction from the first request offering that field. It asks the model to supply a question for focused reads and omit it for full reads.
 For example, the agent could call `read_file` with
 `{"path":"client.py","context_focus_question":"How are the database name and extra arguments ordered?"}`.
 The harness executes the read and returns the full text using the same tool call ID.

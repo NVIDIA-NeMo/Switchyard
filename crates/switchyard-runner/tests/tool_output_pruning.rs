@@ -72,7 +72,7 @@ decision_target = "pruner"
     Mock::given(method("POST")).and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id":"r","model":"worker","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
-        }))).expect(3).mount(&server).await;
+        }))).expect(5).mount(&server).await;
     let read = format!(
         "def keep():\n    return 1\n\ndef drop():\n    return '{}'\n",
         "z".repeat(550)
@@ -95,6 +95,24 @@ decision_target = "pruner"
     let observer = Arc::new(move |e| {
         tx.send(e).unwrap();
     });
+    let mut first_turn = json!({"model":"coding","messages":[{"role":"user","content":"Inspect sample.py"}],
+        "tools":[{"type":"function","function":{"name":"read_file","parameters":{
+            "type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]});
+    for enabled in [false, true] {
+        if enabled {
+            first_turn["tools"][0]["function"]["parameters"]["properties"]["context_focus_question"] =
+                json!({"type":"string"});
+        }
+        route
+            .execute(
+                Request {
+                    llm_request: decode_request(WireFormat::OpenAiChat, &first_turn)?,
+                    ..Request::default()
+                },
+                None,
+            )
+            .await?;
+    }
     let req = make_request(focus)?;
     route.decide(req.clone()).await?;
     for _ in 0..2 {
@@ -133,7 +151,17 @@ decision_target = "pruner"
         .filter(|r| r.url.path() == "/v1/chat/completions")
         .map(|r| r.body_json::<Value>())
         .collect::<Result<Vec<_>, _>>()?;
-    for body in &bodies[..2] {
+    assert_eq!(bodies[0]["messages"], first_turn["messages"]);
+    assert_eq!(bodies[1]["tools"], first_turn["tools"]);
+    assert_eq!(bodies[1]["messages"][0]["role"], "system");
+    assert!(
+        bodies[1]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("When calling read_file")
+    );
+    assert_eq!(bodies[1]["messages"][1], first_turn["messages"][0]);
+    for body in &bodies[2..4] {
         assert_eq!(body["model"], "worker");
         assert_eq!(body["messages"][1]["content"], "other data");
         assert_eq!(
@@ -141,6 +169,6 @@ decision_target = "pruner"
             "def keep():\n    return 1\n(filtered 3 lines)\n"
         );
     }
-    assert_eq!(bodies[2]["messages"][2]["content"], read);
+    assert_eq!(bodies[4]["messages"][2]["content"], read);
     Ok(())
 }

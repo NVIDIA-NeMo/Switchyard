@@ -55,6 +55,28 @@ impl RequestProcessor for ToolOutputPruner {
         request: &mut LlmRequest,
         observer: Option<&RunObserver>,
     ) {
+        if request
+            .tools
+            .iter()
+            .filter_map(|tool| tool.function())
+            .any(|tool| {
+                tool.name == self.tool
+                    && tool.parameters["properties"]
+                        .get("context_focus_question")
+                        .is_some()
+            })
+        {
+            let prompt = format!(
+                "When calling {}, put the specific question you want the code to answer in context_focus_question. Omit it when you need the full read.",
+                self.tool
+            );
+            let already_present = request.instructions.iter().flat_map(|i| &i.content).any(|b| {
+                matches!(b, ContentBlock::Text { text } if text.lines().any(|line| line == prompt))
+            });
+            if !already_present {
+                crate::prepend_system_prompt(request, &prompt);
+            }
+        }
         let mut bodies = request.preservation.requests.iter_mut();
         let mut preserved = bodies
             .next()
