@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use switchyard_costs::{
+    Pricing,
     session::{
         CallAnnotations, Metadata, ModelCallObservation, ObservedCall, SessionCall, SessionState,
     },
@@ -140,6 +141,79 @@ fn classify(name: &str, arguments: Value) -> CallAnnotations {
         .unwrap()
         .annotations()
         .clone()
+}
+
+#[test]
+fn groups_spend_by_ir_phase_and_prices_by_provider_model() {
+    let pricing = Pricing::parse(
+        br#"{"selected-model":{"input":1,"output":2,"cache_read":0.5,"cache_write":1}}"#,
+    )
+    .unwrap();
+    let mut state = SessionState::new("session", Vec::new());
+    let outcomes = [
+        (Some(0.0), vec!["rg parser src", "cargo test"], true),
+        (None, vec!["cargo test"], true),
+        (Some(3.0), vec!["rg parser src"], true),
+        (None, vec![], false),
+    ];
+    for (index, (provider_cost, commands, measured)) in outcomes.into_iter().enumerate() {
+        let mut response = response(
+            commands
+                .into_iter()
+                .enumerate()
+                .map(|(tool_index, cmd)| {
+                    tool(
+                        &format!("{index}-{tool_index}"),
+                        "exec_command",
+                        json!({"cmd": cmd}),
+                    )
+                })
+                .collect(),
+            StopReason::EndTurn,
+        );
+        response.usage = Usage {
+            provider_cost,
+            input_tokens: measured.then_some(1_000_000),
+            output_tokens: measured.then_some(1_000_000),
+            ..Usage::default()
+        };
+        response.usage.set_cached_input_tokens(2_000_000);
+        let mut call = call(LlmRequest::default(), Some(response), None);
+        call.response_metadata = Some(Metadata {
+            served_model: Some("route-target".into()),
+            ..Default::default()
+        });
+        if index == 1 {
+            call.observed.outcome.usage = None;
+        }
+        state.append_call(call).unwrap();
+    }
+    assert_eq!(
+        state.calls()[0].annotations().states,
+        [Category::Exploration, Category::Verification]
+    );
+    let phases = state.spend_by_phase(Some(&pricing));
+    let [uncategorized, verification, exploration] = phases.as_slice() else {
+        panic!("expected three spend rows");
+    };
+    assert_eq!(uncategorized.phase, None);
+    assert_eq!(uncategorized.unknown_calls, 1);
+    assert_eq!(verification.phase, Some(Category::Verification));
+    assert_eq!(
+        (verification.observed_calls, verification.estimated_calls),
+        (1, 1)
+    );
+    assert_eq!(
+        (verification.observed_usd, verification.estimated_usd),
+        (0.0, 4.0)
+    );
+    assert_eq!(verification.unknown_calls, 0);
+    assert_eq!(exploration.phase, Some(Category::Exploration));
+    assert_eq!(
+        (exploration.observed_usd, exploration.estimated_usd),
+        (3.0, 0.0)
+    );
+    assert_eq!(state.spend_by_phase(None)[1].unknown_calls, 1);
 }
 
 #[test]

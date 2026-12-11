@@ -7,7 +7,9 @@ mod cache;
 mod prediction;
 mod trajectory;
 
-use std::{fmt, ops::RangeInclusive};
+use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
+
+use serde::Serialize;
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use cache::prompt_bytes;
@@ -21,6 +23,7 @@ pub use switchyard_protocol::{
 };
 pub use trajectory::CallAnnotations;
 
+use crate::trajectory::Category;
 use trajectory::TrajectoryHistory;
 
 /// A completed harness call and the evidence retained for it.
@@ -112,6 +115,19 @@ impl SessionCall {
         }
     }
 
+    fn priced_spend(&self, pricing: Option<&Pricing>) -> Option<RecordedCost> {
+        self.spend().cost.or_else(|| {
+            let pricing = pricing?;
+            let model = self.observed.outcome.selected_model.as_str();
+            self.observed
+                .outcome
+                .usage
+                .as_ref()
+                .and_then(|usage| pricing.estimate(model, usage))
+                .or_else(|| pricing.estimate(model, &self.observed.response.as_ref()?.usage))
+        })
+    }
+
     /// Zero-based append position, assigned when the session records the call.
     pub fn call_index(&self) -> Option<usize> {
         self.call_index
@@ -127,6 +143,23 @@ impl SessionCall {
             .and_then(|metadata| metadata.served_model.as_ref())
             .unwrap_or(&self.observed.outcome.selected_model)
     }
+}
+
+/// Spend attributed to one activity category in a session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PhaseSpend {
+    /// The call's highest-priority IR category. `None` covers calls without activity labels.
+    pub phase: Option<Category>,
+    /// Sum of charges supplied by providers, in USD.
+    pub observed_usd: f64,
+    /// Sum priced from recorded token usage when no provider charge was available, in USD.
+    pub estimated_usd: f64,
+    /// Number of calls with a provider charge, including explicit zeroes.
+    pub observed_calls: u64,
+    /// Number of calls priced from the catalog.
+    pub estimated_calls: u64,
+    /// Number of recorded calls with insufficient usage or pricing.
+    pub unknown_calls: u64,
 }
 
 /// The model pool is the ordered list declared by the host at session creation.
@@ -182,6 +215,38 @@ impl SessionState {
     /// Completed calls in append order.
     pub fn calls(&self) -> &[SessionCall] {
         &self.calls
+    }
+
+    /// Group completed calls by their IR activity category, with one charge per call.
+    /// The existing category priority resolves calls with several activity labels.
+    /// Pass a rate table to estimate charges from recorded usage and provider model IDs.
+    pub fn spend_by_phase(&self, pricing: Option<&Pricing>) -> Vec<PhaseSpend> {
+        let mut phases = BTreeMap::new();
+        for call in self.calls() {
+            let phase = call.annotations().states.iter().copied().min();
+            let spend = phases.entry(phase).or_insert_with(|| PhaseSpend {
+                phase,
+                ..PhaseSpend::default()
+            });
+            match call.priced_spend(pricing) {
+                Some(RecordedCost {
+                    usd,
+                    source: CostSource::ProviderReported,
+                }) => {
+                    spend.observed_usd += usd;
+                    spend.observed_calls += 1;
+                }
+                Some(RecordedCost {
+                    usd,
+                    source: CostSource::Estimated,
+                }) => {
+                    spend.estimated_usd += usd;
+                    spend.estimated_calls += 1;
+                }
+                None => spend.unknown_calls += 1,
+            }
+        }
+        phases.into_values().collect()
     }
 
     /// Index of the latest appended call, if any.
