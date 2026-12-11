@@ -318,10 +318,13 @@ fn decode_responses_stream(
             {
                 for (position, item) in items.iter().enumerate() {
                     if let Some(item) = item.as_object() {
-                        out.extend(decode_responses_completed_item(item, position, state));
-                        if matches!(out.last(), Some(LlmResponseChunk::DecodeError { .. })) {
+                        let chunks = decode_responses_completed_item(item, position, state);
+                        if matches!(chunks.last(), Some(LlmResponseChunk::DecodeError { .. })) {
+                            decode_terminal_usage(state, event, &mut out);
+                            out.extend(chunks);
                             return out;
                         }
+                        out.extend(chunks);
                     }
                 }
             }

@@ -240,6 +240,32 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    async fn conflicting_terminal_snapshot_retains_usage_on_error() {
+        use switchyard_translation::{StreamTranslationState, TranslationEngine};
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let captured = records.clone();
+        accounting::observe(Arc::new(move |record| captured.lock().push(record.clone())), async {
+            let format = WireFormat::OpenAiResponses;
+            let mut guard = AttemptGuard::new(&"alias".into(), &"model".into(), format, 1, 1, Some("call"));
+            let engine = TranslationEngine::default();
+            let mut state = StreamTranslationState::new(format, format);
+            for frame in [
+                serde_json::json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"hello"}),
+                serde_json::json!({"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"goodbye"}]}],"usage":{"input_tokens":11,"output_tokens":3}}}),
+            ] {
+                let event = engine.decode_stream_event(&mut state, format, frame).unwrap();
+                guard.observe(&Ok(event));
+            }
+        }).await;
+        let records = records.lock();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].outcome, Some(Outcome::Error));
+        assert_eq!(records[1].usage.as_ref().unwrap().total_tokens, Some(14));
+        assert!(records[1].usage_final);
+    }
+
+    #[tokio::test]
     async fn dropping_stream_preserves_partial_usage_and_provider_zero() {
         let records = Arc::new(Mutex::new(Vec::new()));
         let captured = records.clone();
