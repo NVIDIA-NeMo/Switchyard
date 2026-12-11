@@ -138,6 +138,16 @@ impl AttemptGuard {
         static CODECS: LazyLock<StreamCodecRegistry> =
             LazyLock::new(StreamCodecRegistry::with_builtins);
         let terminal = event.preservation().is_some_and(|raw| {
+            if raw.source().as_str() == WireFormat::AnthropicMessages.as_str()
+                && raw.raw()["type"].as_str() == Some("message_start")
+                && let Some(message) = raw.raw().get("message")
+            {
+                let mut usage =
+                    switchyard_translation::response_usage(message, WireFormat::AnthropicMessages);
+                // Output can grow in later deltas, so a total derived at start would go stale.
+                usage.total_tokens = None;
+                self.record_usage(&usage, false);
+            }
             CODECS.codec(raw.source().clone()).is_ok_and(|codec| {
                 codec.stops_at_terminal_event() && codec.is_terminal_event(raw.raw())
             })
@@ -263,6 +273,36 @@ mod tests {
         assert_eq!(records[1].outcome, Some(Outcome::Error));
         assert_eq!(records[1].usage.as_ref().unwrap().total_tokens, Some(14));
         assert!(records[1].usage_final);
+    }
+
+    #[tokio::test]
+    async fn dropping_anthropic_stream_after_start_retains_partial_usage() {
+        use futures::StreamExt;
+        use switchyard_translation::{StreamTranslationState, TranslationEngine};
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let captured = records.clone();
+        accounting::observe(Arc::new(move |record| captured.lock().push(record.clone())), async {
+            let format = WireFormat::AnthropicMessages;
+            let frame = serde_json::json!({"type":"message_start","message":{"usage":{
+                "input_tokens":5,"cache_read_input_tokens":7,"cache_creation_input_tokens":2,"output_tokens":0
+            }}});
+            let event = TranslationEngine::default().decode_stream_event(
+                &mut StreamTranslationState::new(format, format), format, frame
+            ).unwrap();
+            let guard = AttemptGuard::new(&"alias".into(), &"model".into(), format, 1, 1, Some("call"));
+            let mut stream = guard.wrap(Box::pin(futures::stream::iter([Ok(event)])));
+            stream.next().await.unwrap().unwrap();
+        }).await;
+        let records = records.lock();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].outcome, Some(Outcome::Cancelled));
+        assert!(!records[1].usage_final);
+        let usage = records[1].usage.as_ref().unwrap();
+        assert_eq!(usage.input_tokens, Some(5));
+        assert_eq!(usage.cached_input_tokens(), Some(7));
+        assert_eq!(usage.cache_creation_input_tokens(), Some(2));
+        assert_eq!(usage.output_tokens, Some(0));
     }
 
     #[tokio::test]
