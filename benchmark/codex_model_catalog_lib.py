@@ -106,7 +106,9 @@ def _build_codex_model_catalog(
     entries: Sequence[CodexModelCatalogEntry],
 ) -> dict[str, list[dict[str, Any]]]:
     """Build Codex catalog JSON for Switchyard route ids."""
-    template = _load_codex_model_template(codex_bin)
+    # A newer host CLI can omit fields required by the pinned container CLI.
+    # Fill missing compatibility fields without overriding bundled capabilities.
+    template = {**_fallback_codex_model_template(), **_load_codex_model_template(codex_bin)}
     template.setdefault("supports_reasoning_summaries", True)
     models: list[dict[str, Any]] = []
     for priority, (model_id, display_name, description) in enumerate(entries):
