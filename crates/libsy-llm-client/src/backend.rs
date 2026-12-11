@@ -14,7 +14,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use switchyard_protocol::{Metadata, WireFormat};
 
-use crate::error::{LlmClientError, Result, is_overflow_body};
+use crate::error::{LlmClientError, Result, contains_any, is_overflow_body};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -48,6 +48,8 @@ const ANTHROPIC_OVERFLOW_PHRASES: &[&str] = &[
     "context window",
     "context length",
 ];
+
+const BEDROCK_OVERFLOW_PHRASES: &[&str] = &["input is too long for requested model"];
 
 /// Shared HTTP configuration for one upstream backend.
 #[derive(Clone)]
@@ -119,6 +121,8 @@ pub enum Backend {
     OpenAiResponses(HttpBackendConfig),
     /// Anthropic Messages API.
     Anthropic(HttpBackendConfig),
+    /// Amazon Bedrock Converse API.
+    AmazonConverse(HttpBackendConfig),
 }
 
 impl Backend {
@@ -155,6 +159,7 @@ impl Backend {
                         && (name.eq_ignore_ascii_case("authorization")
                             || name.eq_ignore_ascii_case("anthropic-beta")))
             }
+            Backend::AmazonConverse(_) => name.eq_ignore_ascii_case("authorization"),
         });
         if let Some(name) = invalid_name {
             return Err(LlmClientError::Configuration {
@@ -168,7 +173,7 @@ impl Backend {
             return Ok(());
         };
         let valid_api_key = match self {
-            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) => {
+            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) | Backend::AmazonConverse(_) => {
                 HeaderValue::try_from(format!("Bearer {api_key}")).is_ok()
             }
             Backend::Anthropic(_) => HeaderValue::from_str(api_key).is_ok(),
@@ -189,6 +194,7 @@ impl Backend {
             Backend::OpenAiChat(_) => WireFormat::OpenAiChat,
             Backend::OpenAiResponses(_) => WireFormat::OpenAiResponses,
             Backend::Anthropic(_) => WireFormat::AnthropicMessages,
+            Backend::AmazonConverse(_) => WireFormat::AmazonConverse,
         }
     }
 
@@ -197,7 +203,8 @@ impl Backend {
         match self {
             Backend::OpenAiChat(config)
             | Backend::OpenAiResponses(config)
-            | Backend::Anthropic(config) => config,
+            | Backend::Anthropic(config)
+            | Backend::AmazonConverse(config) => config,
         }
     }
 
@@ -214,7 +221,7 @@ impl Backend {
         &self.config().base_url
     }
 
-    /// The fully resolved upstream URL for this backend's endpoint.
+    /// The upstream endpoint URL. For Converse, this is the prefix ending in `/model`.
     ///
     /// Tolerates base URLs that already include the provider path (or a bare
     /// `/v1`), matching the join rules of the existing native backends.
@@ -224,22 +231,43 @@ impl Backend {
             Backend::OpenAiChat(_) => openai_url(base_url, "/chat/completions"),
             Backend::OpenAiResponses(_) => openai_url(base_url, "/responses"),
             Backend::Anthropic(_) => anthropic_url(base_url, ""),
+            Backend::AmazonConverse(_) => converse_url(base_url),
         };
-        result.unwrap_or_else(|error| {
+        result.map(Into::into).unwrap_or_else(|error| {
             tracing::error!(%error, "Unable to build provider endpoint URL");
             base_url.clone()
         })
     }
 
+    /// Builds the completion endpoint for the selected model and streaming mode.
+    pub(crate) fn completion_url(&self, model: &str, streaming: bool) -> Result<String> {
+        let Self::AmazonConverse(config) = self else {
+            return Ok(self.url());
+        };
+        let mut url = converse_url(&config.base_url)?;
+        let operation = if streaming {
+            "converse-stream"
+        } else {
+            "converse"
+        };
+        url.path_segments_mut()
+            .map_err(|()| LlmClientError::Configuration {
+                message: "Converse base URL must support path segments".to_string(),
+            })?
+            .push(model)
+            .push(operation);
+        Ok(url.into())
+    }
+
     /// Applies this backend's configured auth and version headers to a request builder.
     ///
-    /// OpenAI variants use `Authorization: Bearer <key>`; Anthropic uses
+    /// OpenAI and Converse use `Authorization: Bearer <key>`; Anthropic uses
     /// `x-api-key: <key>` plus the required `anthropic-version` header. A backend
     /// with `forward_auth` uses the caller's provider credential instead.
     pub fn apply_auth(&self, mut builder: RequestBuilder) -> RequestBuilder {
         let api_key = self.configured_api_key();
         match self {
-            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) => {
+            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) | Backend::AmazonConverse(_) => {
                 if let Some(api_key) = api_key {
                     builder = builder.bearer_auth(api_key);
                 }
@@ -260,7 +288,7 @@ impl Backend {
 
     pub(crate) fn is_provider_owned_header(&self, name: &str) -> bool {
         match self {
-            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) => {
+            Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) | Backend::AmazonConverse(_) => {
                 ["authorization", "chatgpt-account-id", "x-openai-fedramp"]
                     .iter()
                     .any(|owned| name.eq_ignore_ascii_case(owned))
@@ -308,6 +336,11 @@ impl Backend {
                     builder = builder.header("anthropic-beta", value);
                 }
             }
+            Backend::AmazonConverse(_) => {
+                if let Some(value) = headers.get("authorization") {
+                    builder = builder.header("authorization", sensitive_header(value));
+                }
+            }
         }
         builder
     }
@@ -351,10 +384,12 @@ impl Backend {
     /// URL join as [`url`](Self::url).
     pub fn count_tokens_url(&self) -> String {
         let base_url = &self.config().base_url;
-        anthropic_url(base_url, "/count_tokens").unwrap_or_else(|error| {
-            tracing::error!(%error, "Unable to build Anthropic token-counting URL");
-            base_url.clone()
-        })
+        anthropic_url(base_url, "/count_tokens")
+            .map(Into::into)
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Unable to build Anthropic token-counting URL");
+                base_url.clone()
+            })
     }
 
     /// Whether an upstream 400 `body` looks like a context-window overflow for
@@ -381,6 +416,16 @@ impl Backend {
                 OPENAI_OVERFLOW_PHRASES,
             ),
             Backend::Anthropic(_) => is_overflow_body(body, |_| false, ANTHROPIC_OVERFLOW_PHRASES),
+            Backend::AmazonConverse(_) => is_overflow_body(
+                body,
+                |value| {
+                    value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| contains_any(message, BEDROCK_OVERFLOW_PHRASES))
+                },
+                BEDROCK_OVERFLOW_PHRASES,
+            ),
         }
     }
 }
@@ -412,7 +457,7 @@ fn oauth_beta_header(value: &HeaderValue) -> Option<HeaderValue> {
 }
 
 // Accept either a root `/v1` URL or an already-specific OpenAI endpoint URL.
-pub(crate) fn openai_url(base_url: &str, suffix: &str) -> Result<String> {
+pub(crate) fn openai_url(base_url: &str, suffix: &str) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(base_url).map_err(|error| LlmClientError::Configuration {
         message: format!("Invalid OpenAI base URL: {error}"),
     })?;
@@ -422,11 +467,11 @@ pub(crate) fn openai_url(base_url: &str, suffix: &str) -> Result<String> {
         .or_else(|| base_path.strip_suffix("/responses"))
         .unwrap_or(base_path);
     url.set_path(&format!("{base_root}{suffix}"));
-    Ok(url.into())
+    Ok(url)
 }
 
 // Accept a bare host, a `/v1` root, or an already-specific `/v1/messages` URL.
-fn anthropic_url(base_url: &str, suffix: &str) -> Result<String> {
+fn anthropic_url(base_url: &str, suffix: &str) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(base_url).map_err(|error| LlmClientError::Configuration {
         message: format!("Invalid Anthropic base URL: {error}"),
     })?;
@@ -439,7 +484,22 @@ fn anthropic_url(base_url: &str, suffix: &str) -> Result<String> {
         format!("{base_path}/v1/messages")
     };
     url.set_path(&format!("{messages_path}{suffix}"));
-    Ok(url.into())
+    Ok(url)
+}
+
+fn converse_url(base_url: &str) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base_url).map_err(|error| LlmClientError::Configuration {
+        message: format!("Invalid Converse base URL: {error}"),
+    })?;
+    let base_path = url.path().trim_end_matches('/');
+    let root = base_path.strip_suffix("/v1").unwrap_or(base_path);
+    let path = if root.ends_with("/model") {
+        root.to_owned()
+    } else {
+        format!("{root}/model")
+    };
+    url.set_path(&path);
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -465,6 +525,18 @@ mod tests {
     fn openai_chat_url_joins_bare_v1() {
         let backend = Backend::OpenAiChat(config("https://api.openai.com/v1"));
         assert_eq!(backend.url(), "https://api.openai.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn converse_url_normalizes_to_the_model_prefix() {
+        for base in [
+            "https://example.test/bedrock",
+            "https://example.test/bedrock/v1",
+            "https://example.test/bedrock/model",
+        ] {
+            let backend = Backend::AmazonConverse(config(base));
+            assert_eq!(backend.url(), "https://example.test/bedrock/model");
+        }
     }
 
     #[test]
@@ -650,5 +722,19 @@ mod tests {
             )
         );
         assert!(!backend.is_context_overflow(r#"{"error":{"message":"overloaded"}}"#));
+    }
+
+    #[test]
+    fn converse_detects_context_overflow_in_native_and_wrapped_errors() {
+        let backend = Backend::AmazonConverse(config("x"));
+        assert!(
+            backend.is_context_overflow(r#"{"message":"Input is too long for requested model."}"#)
+        );
+        assert!(backend.is_context_overflow(
+            r#"{"error":{"message":"Bedrock: Input is too long for requested model."}}"#
+        ));
+        assert!(!backend.is_context_overflow(
+            r#"{"message":"Guardrail was enabled but input is in incorrect format."}"#
+        ));
     }
 }

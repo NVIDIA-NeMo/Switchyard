@@ -46,6 +46,8 @@ tracing.workspace = true
 tracing-opentelemetry.workspace = true
 
 [dev-dependencies]
+aws-smithy-eventstream.workspace = true
+aws-smithy-types.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # SDK + in-memory exporter to assert what the observability layer records.
 opentelemetry_sdk = { workspace = true, default-features = true, features = ["metrics", "testing", "trace"] }

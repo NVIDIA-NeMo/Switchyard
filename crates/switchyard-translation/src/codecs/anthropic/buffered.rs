@@ -1170,6 +1170,14 @@ fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Opt
 
 // Encodes response content, where synthetic reasoning may be shown to clients.
 fn encode_one_anthropic_response_block(block: &ContentBlock) -> Result<Vec<Value>> {
+    if let ContentBlock::Unknown { provider, raw } = block
+        && provider.as_str() == WireFormat::AmazonConverse.as_str()
+        && let Some(data) = raw
+            .pointer("/reasoningContent/redactedContent")
+            .and_then(Value::as_str)
+    {
+        return Ok(vec![json!({"type": "redacted_thinking", "data": data})]);
+    }
     match block {
         ContentBlock::Reasoning {
             text,

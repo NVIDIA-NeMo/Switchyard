@@ -5,6 +5,7 @@
 
 mod capabilities;
 pub mod config;
+mod converse;
 mod metrics;
 mod observability;
 mod redaction;
@@ -34,7 +35,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, any, get, post};
 use axum::{Extension, Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use libsy::{LibsyError, RoutingOutcome};
@@ -693,16 +694,16 @@ async fn stamp_request_start(mut request: HttpRequest, next: Next) -> Response {
 
 /// Builds an Axum router containing only the primary LLM inference endpoints.
 ///
-/// The registered paths are `/v1/chat/completions`, `/v1/messages`, and `/v1/responses`.
+/// Serves Chat Completions, Messages, Responses, Converse, and ConverseStream.
 /// The router excludes operational, discovery, auxiliary, and fallback proxy routes so an
 /// embedding application can mount those capabilities under its own policies.
 pub fn build_llm_router(state: ServerState) -> Router {
-    finish_router(primary_llm_routes(), state)
+    finish_router(primary_llm_routes(&state, any(not_found)), state)
 }
 
 /// Builds the full Axum router used by the standalone Switchyard server.
 pub fn build_switchyard_router(state: ServerState) -> Router {
-    let mut router = primary_llm_routes()
+    let mut router = primary_llm_routes(&state, any(proxy_unmatched))
         .route("/v1/decision", post(decision))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route(
@@ -722,11 +723,21 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
 }
 
 // Keeps the embedded and standalone servers on the same primary route definitions.
-fn primary_llm_routes() -> Router<ServerState> {
+fn primary_llm_routes(
+    state: &ServerState,
+    model_fallback: MethodRouter<ServerState>,
+) -> Router<ServerState> {
     Router::new()
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/responses", post(openai_responses))
+        .route(
+            "/model/{*path}",
+            model_fallback.layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                converse::dispatch,
+            )),
+        )
 }
 
 // Applies the serving limits and request timing shared by both public router constructors.
@@ -772,7 +783,7 @@ async fn openai_chat_completions(
         started,
         headers,
         body,
-        WireFormat::OpenAiChat,
+        InferenceEndpoint::Json(WireFormat::OpenAiChat),
     )
     .await
 }
@@ -790,7 +801,7 @@ async fn anthropic_messages(
         started,
         headers,
         body,
-        WireFormat::AnthropicMessages,
+        InferenceEndpoint::Json(WireFormat::AnthropicMessages),
     )
     .await
 }
@@ -808,7 +819,7 @@ async fn openai_responses(
         started,
         headers,
         body,
-        WireFormat::OpenAiResponses,
+        InferenceEndpoint::Json(WireFormat::OpenAiResponses),
     )
     .await
 }
@@ -975,7 +986,7 @@ async fn decision_inner(
         &runner,
         metadata_from_headers(headers),
         body.request,
-        input_format,
+        InferenceEndpoint::Json(input_format),
     ) {
         Ok(resolved) => resolved,
         Err(response) => return response,
@@ -1039,7 +1050,7 @@ async fn anthropic_count_tokens(
         &runner,
         metadata_from_headers(headers),
         body,
-        WireFormat::AnthropicMessages,
+        InferenceEndpoint::Json(WireFormat::AnthropicMessages),
     ) {
         Ok(resolved) => resolved,
         Err(response) => return anthropic_error_response(response),
@@ -1110,7 +1121,7 @@ async fn openai_responses_auxiliary(
         &runner,
         metadata_from_headers(headers),
         body,
-        WireFormat::OpenAiResponses,
+        InferenceEndpoint::Json(WireFormat::OpenAiResponses),
     ) {
         Ok(resolved) => resolved,
         Err(response) => return render_error_response(response, WireFormat::OpenAiResponses),
@@ -1132,16 +1143,30 @@ async fn openai_responses_auxiliary(
     )
 }
 
+enum InferenceEndpoint {
+    Json(WireFormat),
+    Converse { model: String, streaming: bool },
+}
+
+impl InferenceEndpoint {
+    fn wire_format(&self) -> WireFormat {
+        match self {
+            Self::Json(format) => *format,
+            Self::Converse { .. } => WireFormat::AmazonConverse,
+        }
+    }
+}
+
 async fn handle_endpoint(
     state: ServerState,
     deployment: ActiveDeployment,
     started: RequestStart,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
-    wire_format: WireFormat,
+    endpoint: InferenceEndpoint,
 ) -> Response {
     let span = observability::request_span(&headers);
-    handle_endpoint_inner(state, deployment, started, headers, body, wire_format)
+    handle_endpoint_inner(state, deployment, started, headers, body, endpoint)
         .instrument(span)
         .await
 }
@@ -1152,28 +1177,31 @@ async fn handle_endpoint_inner(
     started: RequestStart,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
-    wire_format: WireFormat,
+    endpoint: InferenceEndpoint,
 ) -> Response {
     let metadata = metadata_from_headers(headers);
     let routing_log_context = state
         .routing_log
         .as_ref()
         .map(|_| routing_log::RoutingLogContext::from_metadata(&metadata));
+    let wire_format = endpoint.wire_format();
+    let body_fields = body.as_ref().ok().map(|json| &json.0);
+    let (requested_model, streaming) = match &endpoint {
+        InferenceEndpoint::Converse { model, streaming } => (Some(model.clone()), *streaming),
+        InferenceEndpoint::Json(_) => (
+            body_fields
+                .and_then(|v| v["model"].as_str())
+                .map(str::to_owned),
+            body_fields
+                .and_then(|v| v["stream"].as_bool())
+                .unwrap_or(false),
+        ),
+    };
     let request_log = RequestLogContext {
         started: started.0,
         wire_format,
-        requested_model: body
-            .as_ref()
-            .ok()
-            .and_then(|body| body.0.get("model"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        streaming: body
-            .as_ref()
-            .ok()
-            .and_then(|body| body.0.get("stream"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        requested_model,
+        streaming,
         session_id: metadata.session_id.clone(),
         correlation_id: metadata.correlation_id.clone(),
     };
@@ -1192,7 +1220,7 @@ async fn handle_endpoint_inner(
                 started,
                 metadata,
                 body,
-                wire_format,
+                endpoint,
                 routing_log_context,
             )
             .await
@@ -1221,7 +1249,7 @@ fn llm_json_body(
     }
 }
 
-/// Decode `body`, resolve the route named by its `model`, and build the
+/// Decode `body`, resolve the route named in the request body or Converse URL, and build the
 /// [`Request`]. Shared by the completion and `count_tokens` handlers. Returns
 /// the resolved route and the built request — or an error [`Response`]
 /// (invalid body, empty `model` → 400, unknown route → 404).
@@ -1232,8 +1260,9 @@ fn resolve_route(
     runner: &Runner,
     metadata: Metadata,
     mut body: Value,
-    wire_format: WireFormat,
+    endpoint: InferenceEndpoint,
 ) -> std::result::Result<(&Route, Request), Response> {
+    let wire_format = endpoint.wire_format();
     // Only trusted translation hops may supply exact request preservation state.
     // Strip it before decoding and retaining the raw body for upstream replay.
     if let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -1241,6 +1270,10 @@ fn resolve_route(
     }
     let mut llm_request = observed_translation::decode_request(&body, wire_format)
         .map_err(|error| invalid_body_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+    if let InferenceEndpoint::Converse { model, streaming } = endpoint {
+        llm_request.model = Some(model);
+        llm_request.stream = streaming;
+    }
     switchyard_translation::normalize_compaction(&mut llm_request, metadata.http_headers.as_ref());
     let requested_model = llm_request
         .model
@@ -1268,6 +1301,7 @@ fn resolve_route(
         let (provider, expected_endpoint) = match caller_auth {
             CallerAuthKind::Anthropic => ("Anthropic", "/v1/messages"),
             CallerAuthKind::OpenAi => ("OpenAI", "/v1/chat/completions or /v1/responses"),
+            CallerAuthKind::AmazonBedrock => ("Amazon Bedrock", "the Converse API"),
         };
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -1289,7 +1323,7 @@ fn resolve_route(
         ));
     }
     if let Some(capability) =
-        capabilities::unsupported_capability(route.capabilities(), &llm_request, &body)
+        capabilities::unsupported_capability(route.capabilities(), wire_format, &llm_request, &body)
     {
         let declaration = match capability {
             "reasoning" => "reasoning_levels = []".to_string(),
@@ -1321,11 +1355,12 @@ async fn handle_llm_request(
     started: RequestStart,
     metadata: Metadata,
     body: Value,
-    wire_format: WireFormat,
+    endpoint: InferenceEndpoint,
     routing_log_context: Option<routing_log::RoutingLogContext>,
 ) -> Response {
     let cache_probe = state.track_cache_eligibility.then(|| prefix_probe(&body));
-    let (route, request) = match resolve_route(&runner, metadata, body, wire_format) {
+    let wire_format = endpoint.wire_format();
+    let (route, request) = match resolve_route(&runner, metadata, body, endpoint) {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
@@ -1642,7 +1677,14 @@ fn client_error(error: &LlmClientError) -> Response {
 fn upstream_error(status: StatusCode, body: &str, headers: &HeaderMap) -> Response {
     let parsed = serde_json::from_str::<Value>(body).unwrap_or_default();
     let error = &parsed["error"];
-    let message = error["message"].as_str().unwrap_or(body);
+    let message = error["message"]
+        .as_str()
+        .or_else(|| {
+            headers
+                .get("x-amzn-errortype")
+                .and_then(|_| parsed["message"].as_str())
+        })
+        .unwrap_or(body);
     let code = error["code"]
         .as_str()
         .filter(|code| !code.is_empty())
@@ -1700,9 +1742,19 @@ impl ApiError {
                     "code": self.code,
                 }
             }),
-            WireFormat::AmazonConverse => unreachable!("the server has no Converse endpoint"),
+            WireFormat::AmazonConverse => json!({"message": self.message}),
         };
         let mut response = (self.status, Json(body)).into_response();
+        if wire_format == WireFormat::AmazonConverse {
+            let error_type = self
+                .upstream_headers
+                .get("x-amzn-errortype")
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static(converse::error_type(self.status)));
+            response
+                .headers_mut()
+                .insert("x-amzn-errortype", error_type);
+        }
         forward_upstream_headers(response.headers_mut(), &self.upstream_headers);
         response
             .extensions_mut()
@@ -1975,6 +2027,7 @@ fn model_entry_json(
                 "openai-chat-completions",
                 "openai-responses",
                 "anthropic-messages",
+                "amazon-converse",
             ],
         },
     })
@@ -2057,6 +2110,8 @@ fn endpoint_listing(has_routing_log: bool) -> String {
         "  POST /v1/chat/completions    OpenAI Chat Completions",
         "  POST /v1/messages            Anthropic Messages",
         "  POST /v1/responses           OpenAI Responses",
+        "  POST /model/{modelId}/converse         Amazon Bedrock Converse",
+        "  POST /model/{modelId}/converse-stream  Amazon Bedrock ConverseStream",
         "  POST /v1/messages/count_tokens",
         "  POST /v1/responses/input_tokens",
         "  POST /v1/responses/compact",
