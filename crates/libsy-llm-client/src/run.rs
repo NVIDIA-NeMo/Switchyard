@@ -28,8 +28,8 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use switchyard_costs::session::{SessionCall, prompt_bytes};
 use switchyard_libsy::{
-    Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
-    RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
+    Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, RequestProcessor,
+    Result, RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
 };
 use switchyard_observability::{ModelCallObservation, ObservedCall, RunObservation, RunObserver};
 use switchyard_protocol::{
@@ -106,11 +106,6 @@ pub async fn run(
         let served_model = clients.provider_model(served_model).clone();
         metrics::observe_routed_request(&algorithm_name, &served_model, None, result)
     } else {
-        let observe = |observation| {
-            if let Some(observer) = &observer {
-                observer(RunObservation::AnswerCall(observation));
-            }
-        };
         call_first_available(
             &clients,
             &algorithm_name,
@@ -118,7 +113,7 @@ pub async fn run(
             outcome.fallback_request.as_ref(),
             &outcome.candidate_requests,
             &outcome.selected_model_ids,
-            &observe,
+            observer.as_ref(),
             tracks_calls,
         )
         .await
@@ -438,7 +433,7 @@ async fn call_first_available<'a>(
     fallback_request: Option<&'a Request>,
     candidate_requests: &'a HashMap<ModelId, Request>,
     models: &[ModelId],
-    observe: &(dyn Fn(ModelCallObservation) + Send + Sync),
+    observer: Option<&RunObserver>,
     track_request: bool,
 ) -> Result<(&'a Request, Response, Option<Arc<LlmRequest>>)> {
     for (index, target) in models.iter().enumerate() {
@@ -448,14 +443,23 @@ async fn call_first_available<'a>(
                 Some(fallback) if index > 0 => fallback,
                 _ => request,
             });
-        let prepared = clients.prepare_completion_request(request.clone(), target);
+        let mut prepared = clients.prepare_completion_request(request.clone(), target);
+        for processor in clients.request_processors.iter() {
+            processor
+                .prepare(target, &mut prepared.llm_request, observer)
+                .await;
+        }
         let sent_request = track_request.then(|| Arc::new(prepared.llm_request.clone()));
         match call_one(
             clients,
             target,
             prepared,
             algorithm,
-            observe,
+            &|call| {
+                if let Some(observer) = observer {
+                    observer(RunObservation::AnswerCall(call));
+                }
+            },
             index,
             models.len(),
             CallPhase::Completion,
@@ -844,6 +848,7 @@ fn conversation_id(fields: &serde_json::Map<String, Value>) -> Option<&str> {
 pub struct ClientRouter {
     inner: Arc<ClientRouting>,
     rate_limit_fallback_disabled: Arc<HashSet<ModelId>>,
+    request_processors: Arc<Vec<Arc<dyn RequestProcessor>>>,
 }
 
 struct ClientRouting {
@@ -931,6 +936,7 @@ impl ClientRouter {
             .is_some_and(|first| clients.any(|client| !Arc::ptr_eq(first, client)));
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            request_processors: Arc::default(),
             inner: Arc::new(ClientRouting {
                 routing: Routing::ByModel(by_model),
                 decision_clients,
@@ -958,6 +964,7 @@ impl ClientRouter {
     ) -> Self {
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            request_processors: Arc::default(),
             inner: Arc::new(ClientRouting {
                 routing: Routing::Single(client),
                 decision_clients,
@@ -967,6 +974,12 @@ impl ClientRouter {
                 track_provider_state: false,
             }),
         }
+    }
+
+    /// Append a processor to the outbound completion chain.
+    pub fn with_request_processor(mut self, processor: impl RequestProcessor + 'static) -> Self {
+        Arc::make_mut(&mut self.request_processors).push(Arc::new(processor));
+        self
     }
 
     /// Stop completion fallback on HTTP 429 for the given models.
@@ -2882,7 +2895,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_fallback_candidate_receives_only_its_own_prompt() -> Result<()> {
+    async fn each_candidate_gets_its_own_prompt_and_ordered_processors() -> Result<()> {
+        struct Append(&'static str);
+        #[async_trait]
+        impl RequestProcessor for Append {
+            async fn prepare(
+                &self,
+                target: &ModelId,
+                req: &mut LlmRequest,
+                _: Option<&RunObserver>,
+            ) {
+                req.messages.push(Message::text(
+                    switchyard_protocol::Role::User,
+                    format!("{target}/{}", self.0),
+                ));
+            }
+        }
         let client = Arc::new(CandidateClient {
             calls: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
@@ -2899,7 +2927,9 @@ mod tests {
                 ("strong".into(), "strong prompt".to_string()),
             ]),
             None,
-        );
+        )
+        .with_request_processor(Append("first"))
+        .with_request_processor(Append("second"));
 
         run(
             Arc::new(CandidateAlgorithm {}),
@@ -2914,6 +2944,19 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(instruction_text(&calls[0]), ["weak prompt"]);
         assert_eq!(instruction_text(&calls[1]), ["strong prompt"]);
+        for (call, target) in calls.iter().zip(["weak", "strong"]) {
+            let added: Vec<_> = call
+                .llm_request
+                .messages
+                .iter()
+                .skip(request().llm_request.messages.len())
+                .filter_map(|m| m.text_content(""))
+                .collect();
+            assert_eq!(
+                added,
+                [format!("{target}/first"), format!("{target}/second")]
+            );
+        }
         Ok(())
     }
 

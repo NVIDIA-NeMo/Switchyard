@@ -171,6 +171,25 @@ pub(crate) struct RouteConfig {
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
+    request_processors: Vec<RequestProcessorConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum RequestProcessorConfig {
+    ToolOutputPruning {
+        tool: String,
+        decision_target: String,
+    },
+}
+impl RequestProcessorConfig {
+    fn decision_target(&self) -> &str {
+        match self {
+            Self::ToolOutputPruning {
+                decision_target, ..
+            } => decision_target,
+        }
+    }
 }
 
 /// A route's algorithm and model groups with their source configuration.
@@ -385,6 +404,8 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let vision = take_optional(&mut table, "vision")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
+        let request_processors =
+            take_optional(&mut table, "request_processors")?.unwrap_or_default();
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
@@ -396,6 +417,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
             algorithm,
             infra,
             eligibility,
+            request_processors,
         })
     }
 }
@@ -908,6 +930,12 @@ impl DeploymentConfig {
             )?;
             // Judges are included so a judge answer maps to its provider model too.
             let mut target_names = callable_targets(&config.algorithm);
+            target_names.extend(
+                config
+                    .request_processors
+                    .iter()
+                    .map(RequestProcessorConfig::decision_target),
+            );
             if let Some(eligibility) = &config.eligibility {
                 target_names.extend(
                     eligibility
@@ -1075,6 +1103,12 @@ impl DeploymentConfig {
         algorithm
             .decision_target_names()
             .into_iter()
+            .chain(
+                self.routes[route_name]
+                    .request_processors
+                    .iter()
+                    .map(RequestProcessorConfig::decision_target),
+            )
             .map(|name| {
                 let bound = bound_target(name, overrides);
                 let target = self.decision_targets.get(bound).ok_or_else(|| {
@@ -1388,7 +1422,7 @@ impl DeploymentConfig {
             .into_iter()
             .map(|name| ModelId::from(targets[name].name))
             .collect::<Vec<_>>();
-        let router = ClientRouter::new_with_decision_clients(
+        let mut router = ClientRouter::new_with_decision_clients(
             by_model,
             decisions_by_model,
             prompts,
@@ -1406,6 +1440,22 @@ impl DeploymentConfig {
                 })
                 .collect(),
         );
+        for processor in &self.routes[route_name].request_processors {
+            match processor {
+                RequestProcessorConfig::ToolOutputPruning {
+                    tool,
+                    decision_target,
+                } => {
+                    validate_value("tool_output_pruning.tool", tool)?;
+                    let decision = &decisions[decision_target.as_str()];
+                    router = router.with_request_processor(libsy::ToolOutputPruner::new(
+                        tool.clone(),
+                        decision.model.clone(),
+                        Arc::clone(decision.client),
+                    ));
+                }
+            }
+        }
         Ok((router, caller_auth))
     }
 
