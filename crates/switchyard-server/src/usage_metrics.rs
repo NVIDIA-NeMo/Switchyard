@@ -3,15 +3,37 @@
 
 //! Response usage and full-turn latency metrics for routed requests.
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use opentelemetry::{KeyValue, global};
 use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
+use switchyard_translation::StreamCodecRegistry;
 
 use crate::SharedRoutingLog;
 use crate::routing_log::RoutingLogContext;
 use crate::stats::{StatsAccumulator, TokenUsage};
+
+/// A dropped response is a request failure even if its backend dispatched successfully.
+struct RequestCompletion {
+    stats: StatsAccumulator,
+    finished: bool,
+}
+
+impl RequestCompletion {
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stats.record_request_failure();
+        }
+    }
+}
 
 /// Observes a routed response without changing its aggregate or streaming contents.
 /// `model` is the served target; stats retain both target and provider aggregates.
@@ -41,6 +63,10 @@ pub(crate) fn observe(
             LlmResponse::Agg(agg)
         }
         LlmResponse::Stream(mut stream) => {
+            let mut completion = RequestCompletion {
+                stats: stats.clone(),
+                finished: false,
+            };
             let wrapped = async_stream::stream! {
                 let mut latest_usage = None;
                 let mut terminal_seen = false;
@@ -75,6 +101,7 @@ pub(crate) fn observe(
                     }
                     if failed {
                         record_stream_error(&stats, &model);
+                        completion.finish();
                     }
                     // Responses clients may stop polling immediately after the terminal event.
                     // Commit first when that event already carries the final usage.
@@ -86,6 +113,17 @@ pub(crate) fn observe(
                             log.append(context.clone(), &model, &provider_model, None, usage);
                         }
                         recorded = true;
+                    }
+                    // Native terminal events may be the last item a consumer polls.
+                    if !failed && let Ok(event) = &item
+                        && let Some(frame) = event.preservation()
+                    {
+                        static CODECS: LazyLock<StreamCodecRegistry> = LazyLock::new(StreamCodecRegistry::with_builtins);
+                        if CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
+                            codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
+                        }) {
+                            completion.finish();
+                        }
                     }
                     yield item;
                     if failed {
@@ -99,6 +137,7 @@ pub(crate) fn observe(
                         log.append(context, &model, &provider_model, None, &usage);
                     }
                 }
+                completion.finish();
             };
             LlmResponse::Stream(Box::pin(wrapped))
         }

@@ -58,7 +58,7 @@ fn usage_fields(usage: &Usage) -> Value {
     wire
 }
 
-fn decode_usage(value: &Value) -> Usage {
+pub(crate) fn decode_usage(value: &Value) -> Usage {
     let cache_details = value["cacheDetails"].as_array();
     let cache_writes = value["cacheWriteInputTokens"].as_u64().or_else(|| {
         cache_details.map(|details| {

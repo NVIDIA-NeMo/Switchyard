@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::{Mutex, MutexGuard};
 use prometheus::Registry;
@@ -33,6 +34,7 @@ pub(crate) struct TokenUsage {
 pub(crate) struct StatsAccumulator {
     inner: Arc<Mutex<StatsAccumulatorInner>>,
     route: Option<Route>,
+    request_failed: Option<Arc<AtomicBool>>,
 }
 
 impl Default for StatsAccumulator {
@@ -50,6 +52,7 @@ impl StatsAccumulator {
         Self {
             inner: Arc::new(Mutex::new(StatsAccumulatorInner::new(registry, algorithms))),
             route: None,
+            request_failed: None,
         }
     }
 
@@ -63,6 +66,29 @@ impl StatsAccumulator {
         Self {
             inner: Arc::clone(&self.inner),
             route: Some(route),
+            request_failed: self.request_failed.clone(),
+        }
+    }
+
+    /// Starts one accepted logical request; model fallback keeps this same scope.
+    pub(crate) fn for_request(&self, route: Route) -> Self {
+        let mut stats = self.for_route(route);
+        stats.request_failed = Some(Arc::new(AtomicBool::new(false)));
+        let mut inner = stats.lock();
+        inner.total_requests = inner.total_requests.saturating_add(1);
+        drop(inner);
+        stats
+    }
+
+    /// Counts a terminal request failure once, independently of failed candidates.
+    pub(crate) fn record_request_failure(&self) {
+        if self
+            .request_failed
+            .as_ref()
+            .is_none_or(|failed| !failed.swap(true, Ordering::Relaxed))
+        {
+            let mut inner = self.lock();
+            inner.total_errors = inner.total_errors.saturating_add(1);
         }
     }
 
@@ -77,7 +103,9 @@ impl StatsAccumulator {
     /// Records one successful routed backend call.
     pub(crate) fn record_success(&self, model: impl Into<ModelId>, backend_latency_ms: f64) {
         let mut inner = self.lock();
-        inner.total_requests = inner.total_requests.saturating_add(1);
+        if self.request_failed.is_none() {
+            inner.total_requests = inner.total_requests.saturating_add(1);
+        }
         for stats in inner.model_stats_mut(model.into(), self.route.as_ref()) {
             stats.calls = stats.calls.saturating_add(1);
             stats.model_call_latency.record(backend_latency_ms);
@@ -87,8 +115,10 @@ impl StatsAccumulator {
     /// Records one failed routed backend call.
     pub(crate) fn record_error(&self, model: impl Into<ModelId>) {
         let mut inner = self.lock();
-        inner.total_requests = inner.total_requests.saturating_add(1);
-        inner.total_errors = inner.total_errors.saturating_add(1);
+        if self.request_failed.is_none() {
+            inner.total_requests = inner.total_requests.saturating_add(1);
+            inner.total_errors = inner.total_errors.saturating_add(1);
+        }
         for stats in inner.model_stats_mut(model.into(), self.route.as_ref()) {
             stats.errors = stats.errors.saturating_add(1);
         }
@@ -97,8 +127,8 @@ impl StatsAccumulator {
     /// Record a failure while processing a buffered response or stream after its routed call
     /// was already counted.
     pub(crate) fn record_response_error(&self, model: impl Into<ModelId>) {
+        self.record_request_failure();
         let mut inner = self.lock();
-        inner.total_errors = inner.total_errors.saturating_add(1);
         for stats in inner.model_stats_mut(model.into(), self.route.as_ref()) {
             stats.errors = stats.errors.saturating_add(1);
         }
@@ -671,6 +701,15 @@ targets = ["efficient", "capable"]
         assert_eq!(stats.prefix_eligibility(&"efficient".into(), &probe), 1.0);
         root.reset();
         assert_eq!(root.snapshot(), StatsSnapshot::default());
+        // A recovered candidate failure is still one successful incoming request.
+        let request = root.for_request(runner.route("route").unwrap().clone());
+        request.record_error("efficient");
+        request.record_success("capable", 10.0);
+        assert_eq!(root.snapshot().total_requests, 1);
+        assert_eq!(root.snapshot().total_errors, 0);
+        request.record_request_failure();
+        request.record_request_failure();
+        assert_eq!(root.snapshot().total_errors, 1);
         assert_eq!(stats.prefix_eligibility(&"efficient".into(), &probe), 0.0);
     }
 

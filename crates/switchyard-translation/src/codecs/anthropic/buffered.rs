@@ -1400,7 +1400,7 @@ fn encode_anthropic_tool_choice(choice: &ToolChoice) -> Value {
 }
 
 // Normalizes Anthropic usage fields.
-fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
+pub(crate) fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
     let Some(value) = value.and_then(Value::as_object) else {
         return Usage::default();
     };
@@ -1420,11 +1420,11 @@ fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
             cache_creation_input_tokens,
         ),
         output_tokens,
-        total_tokens: input_tokens.zip(output_tokens).map(|(input, output)| {
+        total_tokens: input_tokens.zip(output_tokens).and_then(|(input, output)| {
             input
-                + cached_input_tokens.unwrap_or(0)
-                + cache_creation_input_tokens.unwrap_or(0)
-                + output
+                .checked_add(cached_input_tokens.unwrap_or(0))?
+                .checked_add(cache_creation_input_tokens.unwrap_or(0))?
+                .checked_add(output)
         }),
         reasoning_tokens: value.get("output_tokens_details").and_then(|details| {
             details

@@ -9,7 +9,7 @@ mod stream;
 pub use buffered::OpenAiChatCodec;
 pub use stream::OpenAiChatStreamCodec;
 
-pub(crate) use buffered::{decode_file_source, decode_image_source};
+pub(crate) use buffered::{decode_file_source, decode_image_source, decode_openai_usage};
 
 // Temperature range: 0.0..=2.0.
 // https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create

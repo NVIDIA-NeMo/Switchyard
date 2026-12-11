@@ -14,6 +14,7 @@ mod helpers;
 pub mod policy;
 mod sse;
 pub mod stream;
+mod usage;
 pub mod util;
 
 pub use codecs::common::is_prompt_caching_explicit;
@@ -35,6 +36,7 @@ pub use helpers::*;
 pub use llm::*;
 pub use policy::*;
 pub use stream::*;
+pub use usage::{UsageAccumulator, extract_usage, is_final_usage_event};
 pub use util::{
     PRESERVATION_METADATA_KEY, normalize_anthropic_tool_use_ids, prepare_request_for_target,
     remap_reasoning_effort, sanitize_anthropic_tool_use_id,

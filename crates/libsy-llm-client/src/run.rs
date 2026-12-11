@@ -33,9 +33,10 @@ use switchyard_libsy::{
 };
 use switchyard_observability::{ModelCallObservation, ObservedCall, RunObservation, RunObserver};
 use switchyard_protocol::{
-    AggLlmResponse, LlmClientError, LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream,
-    Message, Metadata, ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient,
-    RoutedLlmClient, RoutingFallbackReason, Usage, WireFormat,
+    AggLlmResponse, CallPurpose, CallUsageContext, LlmClientError, LlmRequest, LlmResponse,
+    LlmResponseChunk, LlmResponseStream, Message, Metadata, ModelId, Request, RequestUsageContext,
+    Response, ResponseAccumulator, RoutedDecisionClient, RoutedLlmClient, RoutingFallbackReason,
+    Usage, WireFormat,
 };
 use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
 
@@ -385,9 +386,21 @@ async fn serve_decision(
     let client = clients.route_decision(&call.model);
     let model = call.model.clone();
     let request = call.request.clone();
+    let usage_context = clients.usage_context.as_ref().map(|context| {
+        let mut context = context.call(model.clone(), model.clone(), CallPurpose::Decision);
+        if let Some(target) = clients.decision_usage_targets.get(&model) {
+            context.target = target.clone();
+        }
+        context
+    });
     call.respond(async {
         let started = Instant::now();
-        let result = async { client?.call(request).await }.await;
+        let result = async {
+            client?
+                .call_with_usage_observer(request, usage_context)
+                .await
+        }
+        .await;
         tracing::Span::current().record("outcome", if result.is_ok() { "ok" } else { "error" });
         if let Some(observations) = observations {
             observations
@@ -452,6 +465,7 @@ async fn serve(
     let request = clients.prepare_routing_request(call.request.clone(), &target);
     let algorithm = call.algorithm.clone();
     let candidates = call.models.len();
+    let purpose = call.purpose();
     call.respond(async {
         let sent_request = routing_requests
             .as_ref()
@@ -464,6 +478,7 @@ async fn serve(
             &observe,
             0,
             candidates,
+            purpose,
             CallPhase::Routing,
         )
         .await?;
@@ -524,6 +539,7 @@ async fn call_first_available<'a>(
             observe,
             index,
             models.len(),
+            CallPurpose::Answer,
             CallPhase::Completion,
         )
         .await
@@ -632,6 +648,7 @@ async fn call_one(
     index: usize,
     // count is for span log
     count: usize,
+    purpose: CallPurpose,
     phase: CallPhase,
 ) -> Result<Response> {
     let is_routing = matches!(phase, CallPhase::Routing);
@@ -647,12 +664,17 @@ async fn call_one(
     // Resolved before the clock starts: picking the client is Switchyard's work, not
     // the provider's, so it belongs in the routing overhead.
     let client = clients.route(model_id);
+    let usage_context = clients.call_usage_context(model_id, purpose);
     let started = Instant::now();
     let mut routing_usage = None;
     let result = async {
-        let response = async { client?.call(request).await }
-            .await
-            .map_err(|source| LibsyError::client_call(model_id.clone(), source));
+        let response = async {
+            client?
+                .call_with_usage_observer(request, usage_context)
+                .await
+        }
+        .await
+        .map_err(|source| LibsyError::client_call(model_id.clone(), source));
         // Observe dispatch and live I/O once; buffering must not re-observe replay.
         let mut response = observability::observe_client_call(response)?;
         if is_routing && let LlmResponse::Stream(chunks) = response.llm_response {
@@ -910,6 +932,8 @@ fn conversation_id(fields: &serde_json::Map<String, Value>) -> Option<&str> {
 pub struct ClientRouter {
     inner: Arc<ClientRouting>,
     rate_limit_fallback_disabled: Arc<HashSet<ModelId>>,
+    decision_usage_targets: Arc<HashMap<ModelId, Option<ModelId>>>,
+    usage_context: Option<RequestUsageContext>,
 }
 
 struct ClientRouting {
@@ -997,6 +1021,8 @@ impl ClientRouter {
             .is_some_and(|first| clients.any(|client| !Arc::ptr_eq(first, client)));
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            decision_usage_targets: Arc::default(),
+            usage_context: None,
             inner: Arc::new(ClientRouting {
                 routing: Routing::ByModel(by_model),
                 decision_clients,
@@ -1024,6 +1050,8 @@ impl ClientRouter {
     ) -> Self {
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            decision_usage_targets: Arc::default(),
+            usage_context: None,
             inner: Arc::new(ClientRouting {
                 routing: Routing::Single(client),
                 decision_clients,
@@ -1043,6 +1071,32 @@ impl ClientRouter {
     pub fn without_rate_limit_fallback(mut self, models: HashSet<ModelId>) -> Self {
         self.rate_limit_fallback_disabled = Arc::new(models);
         self
+    }
+
+    /// Attaches reporting to this execution's clone, without changing shared clients.
+    pub fn with_usage_observer(mut self, context: RequestUsageContext) -> Self {
+        self.usage_context = Some(context);
+        self
+    }
+
+    /// Supplies configured decision targets separately from their provider dispatch keys.
+    /// `None` marks keys shared by several aliases, whose originating target is unknown.
+    pub fn with_decision_usage_targets(
+        mut self,
+        targets: HashMap<ModelId, Option<ModelId>>,
+    ) -> Self {
+        self.decision_usage_targets = Arc::new(targets);
+        self
+    }
+
+    fn call_usage_context(
+        &self,
+        target: &ModelId,
+        purpose: CallPurpose,
+    ) -> Option<CallUsageContext> {
+        self.usage_context.as_ref().map(|context| {
+            context.call(target.clone(), self.provider_model(target).clone(), purpose)
+        })
     }
 
     /// Resolves a target for model telemetry, including calls that fail before a response.
