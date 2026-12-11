@@ -25,8 +25,8 @@ use tracing::Instrument;
 /// [`switchyard_protocol::LlmResponse`] carries either a live
 /// [`switchyard_protocol::LlmResponseStream`] or the terminal aggregate.
 use switchyard_protocol::{
-    AggLlmResponse, Category, ContentBlock, DecisionRequest, DecisionResponse, ModelId, Request,
-    Response, StopReason,
+    AggLlmResponse, CallPurpose, Category, ContentBlock, DecisionRequest, DecisionResponse,
+    ModelId, Request, Response, StopReason,
 };
 
 use crate::{DriverError, LibsyError, Result, State, observability};
@@ -184,6 +184,7 @@ pub struct CallModel {
     pub models: Vec<ModelId>,
     /// Return client errors to the algorithm so it can apply its fallback policy.
     pub recover_errors: bool,
+    purpose: CallPurpose,
     telemetry_model: ModelId,
     /// How to send the response back to the algorithm. `None` once the call is recorded.
     reply: Option<oneshot::Sender<Result<Response>>>,
@@ -193,6 +194,11 @@ pub struct CallModel {
 }
 
 impl CallModel {
+    /// Why the algorithm issued this model call, independent of its execution phase.
+    pub fn purpose(&self) -> CallPurpose {
+        self.purpose
+    }
+
     /// Run host work until it completes or the algorithm stops waiting for this call.
     /// Dropping the waiting [`Driver::call_model`] future drops `work` and returns `Ok(())`.
     /// Errors stop the host's run unless [`Self::recover_errors`] is enabled.
@@ -529,6 +535,17 @@ impl Driver {
     }
 
     /// Allows a routing policy to handle a failed call when recovery is enabled.
+    pub(crate) async fn call_model_with_error_recovery(
+        &self,
+        request: Request,
+        models: Vec<ModelId>,
+        recover_errors: bool,
+    ) -> Result<Response> {
+        self.call_model_with_purpose(request, models, recover_errors, CallPurpose::Routing)
+            .await
+    }
+
+    /// Requests model work with explicit intent and optional algorithm-owned error recovery.
     #[tracing::instrument(
         target = "libsy",
         name = "libsy.llm_call",
@@ -544,11 +561,12 @@ impl Driver {
             reasoning_tokens = tracing::field::Empty,
         )
     )]
-    pub(crate) async fn call_model_with_error_recovery(
+    pub(crate) async fn call_model_with_purpose(
         &self,
         mut request: Request,
         models: Vec<ModelId>,
         recover_errors: bool,
+        purpose: CallPurpose,
     ) -> Result<Response> {
         let Some(selected_model_id) = models.first() else {
             return Err(LibsyError::NoTargets);
@@ -563,6 +581,7 @@ impl Driver {
             telemetry_model: self.provider_model(selected_model_id).clone(),
             models,
             recover_errors,
+            purpose,
             reply: Some(reply),
             started,
             span: tracing::Span::current(),
@@ -1381,7 +1400,12 @@ mod tests {
             });
             let second = tokio::spawn(async move {
                 driver
-                    .call_model(request(), vec![ModelId::from("second")])
+                    .call_model_with_purpose(
+                        request(),
+                        vec![ModelId::from("second")],
+                        false,
+                        CallPurpose::Answer,
+                    )
                     .await
             });
 
@@ -1396,6 +1420,10 @@ mod tests {
                     .first()
                     .ok_or_else(|| test_error("model call has no candidates"))?
                     .to_string();
+                assert_eq!(
+                    call.purpose(),
+                    if selected_model == "second" { CallPurpose::Answer } else { CallPurpose::Routing }
+                );
                 calls.insert(selected_model, call);
             }
             assert!(
