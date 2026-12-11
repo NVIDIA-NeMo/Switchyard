@@ -211,7 +211,7 @@ impl TranslatingLlmClient {
                 backend.validate_configured_headers(&config.target_name)?;
                 #[cfg(feature = "media")]
                 if let Some(media) = &config.media {
-                    media.validate(backend.wire_format()).map_err(media_error)?;
+                    crate::media::validate(media, backend.wire_format()).map_err(media_error)?;
                 }
             }
             #[cfg(feature = "media")]
@@ -442,10 +442,15 @@ impl TranslatingLlmClient {
                 .and_then(Value::as_str)
                 .unwrap_or(provider_model_id)
                 .to_owned();
-            target_config
+            let policy = target_config
                 .map(|config| config.responses_reasoning)
-                .unwrap_or_default()
-                .normalize(&mut body, backend.base_url(), &outbound_model_id);
+                .unwrap_or_default();
+            crate::responses_reasoning::normalize(
+                policy,
+                &mut body,
+                backend.base_url(),
+                &outbound_model_id,
+            );
         }
         // After the merge on purpose: the effort override must win over both the caller's
         // value and any `reasoning` default a target set through `extra_body`. Token counting
