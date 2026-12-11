@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 use serde_json::{Value, json};
 use switchyard_llm_client::RunObservation;
 use switchyard_protocol::{Request, WireFormat};
-use switchyard_runner::Runner;
+use switchyard_runner::{Runner, require_target_labels};
 use switchyard_translation::decode_request;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -26,14 +26,19 @@ base_url = "{endpoint}/v1"
 [targets.worker]
 id = "worker"
 llm_client = "chat"
+labels = ["private", "restricted"]
 [decision_clients.scorer]
 format = "openai_decisions"
 endpoint = "{endpoint}/v1/decisions"
-api_key_env = "SWITCHYARD_PRUNING_TEST_KEY"
+api_key_env = "CARGO_PKG_NAME"
 timeout_ms = 2000
 [decision_targets.pruner]
 id = "scorer"
 decision_client = "scorer"
+[decision_targets.private_pruner]
+id = "approved/scorer"
+decision_client = "scorer"
+labels = ["private"]
 [routes.coding]
 id = "coding"
 type = "passthrough"
@@ -42,19 +47,13 @@ target = "worker"
 type = "tool_output_pruning"
 tool = "read_file"
 decision_target = "pruner"
+[routes.coding.eligibility.target_alternatives]
+pruner = ["private_pruner"]
 "#
     );
-    // This variable belongs only to this test process.
-    unsafe {
-        std::env::set_var("SWITCHYARD_PRUNING_TEST_KEY", "test");
-    }
-    let runner = Runner::from_toml(&config);
-    unsafe {
-        std::env::remove_var("SWITCHYARD_PRUNING_TEST_KEY");
-    }
-    let runner = runner?;
+    let runner = Runner::from_toml(&config)?;
     let route = runner.route("coding").unwrap();
-    let response = json!({"model":"scorer","answers":[
+    let response = json!({"model":"approved/scorer","answers":[
         {"type":"choice","name":"best","choice":"m0","probabilities":[
            {"value":"m0","probability":1.0},{"value":"m1","probability":0.0},{"value":"none","probability":0.0}]},
         {"type":"predicate","name":"m0","probability":0.5},
@@ -113,7 +112,20 @@ decision_target = "pruner"
             )
             .await?;
     }
-    let req = make_request(focus)?;
+    let mut restricted = Request::default();
+    require_target_labels(&mut restricted, ["restricted"])?;
+    let error = route
+        .decide(restricted)
+        .await
+        .err()
+        .expect("no eligible pruner");
+    assert!(
+        error
+            .to_string()
+            .contains("required processor target pruner")
+    );
+    let mut req = make_request(focus)?;
+    require_target_labels(&mut req, ["private"])?;
     route.decide(req.clone()).await?;
     for _ in 0..2 {
         route.execute(req.clone(), Some(observer.clone())).await?;
@@ -140,6 +152,7 @@ decision_target = "pruner"
         .collect::<Vec<_>>();
     assert_eq!(decisions.len(), 2);
     let decision: Value = decisions[0].body_json()?;
+    assert_eq!(decision["model"], "approved/scorer");
     let prompt = decision["input"].as_str().unwrap();
     assert!(
         prompt.contains(focus)

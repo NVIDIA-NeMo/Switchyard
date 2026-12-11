@@ -460,6 +460,19 @@ impl RouteConfig {
     fn callable_target_names(&self) -> Vec<&str> {
         self.algorithm.callable_target_names()
     }
+
+    fn processor_targets(&self) -> impl Iterator<Item = &str> {
+        self.request_processors
+            .iter()
+            .map(RequestProcessorConfig::decision_target)
+    }
+
+    fn targets_with_processors(&self) -> BTreeSet<&str> {
+        self.callable_target_names()
+            .into_iter()
+            .chain(self.processor_targets())
+            .collect()
+    }
 }
 
 impl DeploymentConfig {
@@ -547,7 +560,7 @@ impl DeploymentConfig {
             .eligibility
             .as_ref()
             .ok_or_else(|| RunnerError::configuration("route has no eligibility configuration"))?;
-        let callable = callable_targets(&route.algorithm);
+        let callable = route.targets_with_processors();
         let bindings: Vec<_> = callable
             .iter()
             .filter_map(|name| {
@@ -588,7 +601,16 @@ impl DeploymentConfig {
             .routes
             .get(route_name)
             .ok_or_else(|| RunnerError::configuration(format!("unknown route {route_name}")))?;
-        let allowed = bindings.iter().map(|(name, _)| name.as_str()).collect();
+        let allowed: BTreeSet<_> = bindings.iter().map(|(name, _)| name.as_str()).collect();
+        if let Some(name) = route
+            .processor_targets()
+            .find(|name| !allowed.contains(name))
+        {
+            return Err(LlmClientError::InvalidRequest {
+                message: format!("target requirements exclude required processor target {name}"),
+            }
+            .into());
+        }
         route.algorithm.restricted_to(&allowed).map_err(|error| {
             LlmClientError::InvalidRequest {
                 message: error.to_string(),
@@ -800,7 +822,7 @@ impl DeploymentConfig {
         }
         for (route_name, config) in &self.routes {
             if let Some(eligibility) = &config.eligibility {
-                self.validate_eligibility(route_name, &config.algorithm, eligibility)?;
+                self.validate_eligibility(route_name, config, eligibility)?;
             }
         }
         Ok(())
@@ -929,13 +951,7 @@ impl DeploymentConfig {
                 Some((algorithm, models)),
             )?;
             // Judges are included so a judge answer maps to its provider model too.
-            let mut target_names = callable_targets(&config.algorithm);
-            target_names.extend(
-                config
-                    .request_processors
-                    .iter()
-                    .map(RequestProcessorConfig::decision_target),
-            );
+            let mut target_names = config.targets_with_processors();
             if let Some(eligibility) = &config.eligibility {
                 target_names.extend(
                     eligibility
@@ -1012,19 +1028,19 @@ impl DeploymentConfig {
     fn validate_eligibility(
         &self,
         route_name: &str,
-        algorithm: &AlgorithmSpec,
+        route: &RouteConfig,
         config: &TargetEligibilityConfig,
     ) -> RunnerResult<()> {
-        if !algorithm.supports_target_restrictions() {
+        if !route.algorithm.supports_target_restrictions() {
             return Err(RunnerError::configuration(format!(
                 "route {route_name} cannot use eligibility with prefill_router"
             )));
         }
-        let callable = callable_targets(algorithm);
+        let callable = route.targets_with_processors();
         for (source, alternatives) in &config.target_alternatives {
             if !callable.contains(source.as_str()) {
                 return Err(RunnerError::configuration(format!(
-                    "route {route_name} target_alternatives source {source} is not used by the algorithm"
+                    "route {route_name} target_alternatives source {source} is not used by the route"
                 )));
             }
             if alternatives.is_empty() {
@@ -1103,12 +1119,7 @@ impl DeploymentConfig {
         algorithm
             .decision_target_names()
             .into_iter()
-            .chain(
-                self.routes[route_name]
-                    .request_processors
-                    .iter()
-                    .map(RequestProcessorConfig::decision_target),
-            )
+            .chain(self.routes[route_name].processor_targets())
             .map(|name| {
                 let bound = bound_target(name, overrides);
                 let target = self.decision_targets.get(bound).ok_or_else(|| {
@@ -2229,7 +2240,7 @@ cutoff = 0.4
         for (invalid, expected) in [
             (
                 format!("{config}typo = ['approved_weak']\n"),
-                "not used by the algorithm",
+                "not used by the route",
             ),
             (
                 config.replace("weak = ['approved_weak']", "weak = ['missing']"),
