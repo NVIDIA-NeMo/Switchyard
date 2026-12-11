@@ -85,9 +85,19 @@ impl Algorithm for HandoffRouter {
     ) -> Result<RoutingOutcome> {
         let capable = driver.models_for(&Category::Capable).to_vec();
         let original_metadata = request.metadata.clone();
-        if let Some(metadata) = &mut request.metadata
-            && let Some(session) = metadata.session_id.as_deref().filter(|s| !s.is_empty())
-        {
+        let metadata = request.metadata.get_or_insert_default();
+        if metadata.session_id.as_deref().is_none_or(str::is_empty) {
+            // Relays that resend Codex requests drop its session header but keep the
+            // body's per-conversation `prompt_cache_key`.
+            metadata.session_id = request
+                .llm_request
+                .extensions
+                .fields
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        if let Some(session) = metadata.session_id.as_deref().filter(|s| !s.is_empty()) {
             // Scope both the lock and session-final cleanup to this task/agent.
             // Restore the public metadata before forwarding the actor request.
             metadata.session_id =

@@ -352,3 +352,38 @@ async fn a_child_without_an_id_cannot_inherit_the_parents_handoff() -> Result<()
     assert_eq!(result.selected_model_ids, vec!["capable"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn prompt_cache_key_keeps_handoff_state_without_a_session_header() -> Result<()> {
+    let router = router();
+    let headerless = |count, key: Option<&str>| {
+        let mut request = request(count);
+        request.metadata = None;
+        if let Some(key) = key {
+            let fields = &mut request.llm_request.extensions.fields;
+            fields.insert("prompt_cache_key".into(), json!(key));
+        }
+        request
+    };
+    run(
+        router.clone(),
+        headerless(1, Some("thread-a")),
+        &[Some(0.8)],
+    )
+    .await?;
+    let (later, _) = run(router.clone(), headerless(3, Some("thread-a")), &[]).await?;
+    assert_eq!(later.selected_model_ids[0], "efficient");
+    assert!(later.request.metadata.is_none());
+    let (other, _) = run(
+        router.clone(),
+        headerless(1, Some("thread-b")),
+        &[Some(0.2)],
+    )
+    .await?;
+    assert_eq!(other.selected_model_ids, vec!["capable"]);
+    // Without a session or key there is no state to keep, so the history is judged again.
+    run(router.clone(), headerless(1, None), &[Some(0.8)]).await?;
+    let (bare, _) = run(router, headerless(2, None), &[Some(0.2), Some(0.2)]).await?;
+    assert_eq!(bare.selected_model_ids, vec!["capable"]);
+    Ok(())
+}

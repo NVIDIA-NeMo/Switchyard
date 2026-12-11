@@ -48,6 +48,13 @@ Use a stable session ID, and distinct task and agent IDs where a session contain
 multiple tasks or agents. SDK callers without a session must carry the returned
 routing state into later calls. Send complete conversation history on each request.
 
+When a request has no session ID, the router uses the request body's
+`prompt_cache_key` as the session ID. Codex sets this field to its conversation
+ID. Some relays resend Codex requests without its session headers but keep the
+body, so the handoff state still carries over between turns. Without a session ID
+or `prompt_cache_key`, the router keeps no state. Each request then judges the full
+history again, which adds one judge call per tool turn.
+
 ## Context and fallback
 
 The judge has no recent-message window. Its input retains every tool observation;
