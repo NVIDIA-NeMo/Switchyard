@@ -51,12 +51,21 @@ impl OpenAiDecisionClient {
 #[async_trait]
 impl RoutedDecisionClient for OpenAiDecisionClient {
     async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        self.call_with_error_usage(request, &mut None).await
+    }
+
+    async fn call_with_error_usage(
+        &self,
+        request: DecisionRequest,
+        error_usage: &mut Option<Usage>,
+    ) -> Result<DecisionResponse> {
+        *error_usage = None;
         let builder = self
             .client
             .post(self.endpoint.clone())
             .bearer_auth(&self.api_key)
             .json(&encode(&request)?);
-        let mut response = async {
+        let response = async {
             let request = builder.build()?;
             if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
                 crate::payload_capture::record("request", || String::from_utf8_lossy(body));
@@ -66,25 +75,18 @@ impl RoutedDecisionClient for OpenAiDecisionClient {
         .await
         .inspect_err(|_| metrics::record_upstream_attempt(None))
         .map_err(convert_reqwest_error)?;
-        let status = response.status();
-        let headers = std::mem::take(response.headers_mut());
-        let body = response
-            .bytes()
-            .await
-            .inspect_err(|_| metrics::record_upstream_attempt(None))
-            .map_err(convert_reqwest_error)?;
-        metrics::record_upstream_attempt(Some(status.as_u16()));
-        if !status.is_success() {
-            return Err(LlmClientError::UpstreamHttp {
-                status,
-                body: String::from_utf8_lossy(&body).replace(&self.api_key, "[REDACTED]"),
-                headers: Box::new(headers),
-            });
-        }
-        crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
-        tracing::trace!(body = %String::from_utf8_lossy(&body), "OpenAI Decisions decision response");
+        crate::decision_http::finish(response, &self.api_key, error_usage, openai_usage, |body| {
+            Self::decode(request, body)
+        })
+        .await
+    }
+}
+
+impl OpenAiDecisionClient {
+    fn decode(request: DecisionRequest, body: &[u8]) -> Result<DecisionResponse> {
+        tracing::trace!(body = %String::from_utf8_lossy(body), "OpenAI Decisions decision response");
         let response: WireResponse =
-            serde_json::from_slice(&body).map_err(|source| LlmClientError::InvalidResponse {
+            serde_json::from_slice(body).map_err(|source| LlmClientError::InvalidResponse {
                 source: Box::new(source),
             })?;
         let mut questions = request.questions;
@@ -190,6 +192,24 @@ impl RoutedDecisionClient for OpenAiDecisionClient {
                 ..Usage::default()
             },
         })
+    }
+}
+
+fn openai_usage(value: &Value) -> Usage {
+    let details = &value["input_tokens_details"];
+    let cached = details["cached_tokens"].as_u64();
+    let written = details["cache_write_tokens"].as_u64();
+    Usage {
+        input_tokens: value["input_tokens"].as_u64().map(|input| {
+            input
+                .saturating_sub(cached.unwrap_or_default())
+                .saturating_sub(written.unwrap_or_default())
+        }),
+        cache: Usage::cache_details(cached, written),
+        output_tokens: value["output_tokens"].as_u64(),
+        total_tokens: value["total_tokens"].as_u64(),
+        reasoning_tokens: value["output_tokens_details"]["reasoning_tokens"].as_u64(),
+        ..Usage::default()
     }
 }
 

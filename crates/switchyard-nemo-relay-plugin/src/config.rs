@@ -34,6 +34,8 @@ pub(crate) struct SwitchyardConfig {
     #[serde(default)]
     pub(crate) priority: i32,
     #[serde(default)]
+    pub(crate) pricing_file: Option<PathBuf>,
+    #[serde(default)]
     pub(crate) switchyard_config_path: Option<PathBuf>,
     #[serde(default)]
     pub(crate) switchyard_config: Option<Map<String, Value>>,
@@ -132,6 +134,7 @@ mod tests {
         let config = SwitchyardConfig {
             capture_routing_payloads: false,
             max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
+            pricing_file: None,
             priority: 0,
             switchyard_config_path: None,
             switchyard_config: Some(inline_deployment()),
@@ -174,6 +177,7 @@ mod tests {
         let config = SwitchyardConfig {
             capture_routing_payloads: false,
             max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
+            pricing_file: None,
             priority: 0,
             switchyard_config_path: Some(deployment.path().to_path_buf()),
             switchyard_config: None,
@@ -285,6 +289,7 @@ mod tests {
         let neither = SwitchyardConfig {
             capture_routing_payloads: false,
             max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
+            pricing_file: None,
             priority: 0,
             switchyard_config_path: None,
             switchyard_config: None,
@@ -297,6 +302,7 @@ mod tests {
         let both = SwitchyardConfig {
             capture_routing_payloads: false,
             max_routing_payload_bytes: crate::config::DEFAULT_ROUTING_PAYLOAD_BYTES,
+            pricing_file: None,
             priority: 0,
             switchyard_config_path: Some(PathBuf::from("routes.toml")),
             switchyard_config: Some(inline_deployment()),
