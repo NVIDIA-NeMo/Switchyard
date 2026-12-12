@@ -4,15 +4,11 @@
 """Decision service for Switchyard's llm_classifier route in capability mode. See README.md."""
 
 import argparse
-import hmac
 import json
 import logging
-import os
 import threading
-from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from switchyard.translation import TranslationEngine
@@ -38,21 +34,11 @@ class DecisionRequest(BaseModel):
     questions: list[Question]
 
 
-def create_app(router, api_key: str | None) -> FastAPI:
+def create_app(router) -> FastAPI:
     app = FastAPI(title="Embedding router")
     engine = TranslationEngine()
     lock = threading.Lock()
     counts = {"scored": 0, "errors": 0}
-    bearer = HTTPBearer(auto_error=False)
-
-    def authorize(
-        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-    ) -> None:
-        if api_key is None:
-            return
-        token = credentials.credentials if credentials else ""
-        if not hmac.compare_digest(token.encode(), api_key.encode()):
-            raise HTTPException(401, "unauthorized")
 
     @app.get("/health")
     def health() -> dict:
@@ -60,7 +46,7 @@ def create_app(router, api_key: str | None) -> FastAPI:
             return {"ok": True, **counts}
 
     # A plain def: FastAPI runs it in a worker thread, so scoring does not block the server.
-    @app.post("/v1/decisions", dependencies=[Depends(authorize)])
+    @app.post("/v1/decisions")
     def decide(request: DecisionRequest) -> dict:
         for question in request.questions:
             options = [choice.value for choice in question.choices]
@@ -129,7 +115,7 @@ def main() -> None:
     # The model repo carries its own code: how to render a conversation and score it.
     router_class = get_class_from_dynamic_module("router.EmbeddingRouter", args.model)
     router = router_class.from_pretrained(args.model, args.device)
-    app = create_app(router, os.environ.get("EMBEDDING_ROUTER_API_KEY"))
+    app = create_app(router)
     uvicorn.run(app, host=args.host, port=args.port)
 
 

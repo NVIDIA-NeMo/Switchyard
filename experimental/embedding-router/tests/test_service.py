@@ -66,13 +66,12 @@ class FakeRouter:
         return self.value
 
 
-def client(router, api_key="secret"):
-    return TestClient(create_app(router, api_key))
+def client(router):
+    return TestClient(create_app(router))
 
 
-def post(client, body, key="secret"):
-    headers = {"authorization": f"Bearer {key}"} if key else {}
-    response = client.post("/v1/decisions", json=body, headers=headers)
+def post(client, body):
+    response = client.post("/v1/decisions", json=body)
     return response.status_code, response.json()
 
 
@@ -107,12 +106,6 @@ def test_answers_route_question_with_score():
     assert body["usage"]["output_tokens_details"] == {"reasoning_tokens": 0}
 
 
-def test_rejects_missing_or_wrong_key():
-    service = client(FakeRouter(0.3))
-    assert post(service, decision_request(), key=None)[0] == 401
-    assert post(service, decision_request(), key="wrong")[0] == 401
-
-
 def test_rejects_other_questions_before_scoring():
     router = FakeRouter(0.3)
     status, body = post(client(router), decision_request(choices=("yes", "no")))
@@ -128,6 +121,6 @@ def test_scoring_failure_is_a_server_error():
 
 
 def test_health():
-    service = client(FakeRouter(0.3), api_key=None)
-    post(service, decision_request(), key=None)
+    service = client(FakeRouter(0.3))
+    post(service, decision_request())
     assert service.get("/health").json() == {"ok": True, "scored": 1, "errors": 0}

@@ -17,7 +17,6 @@ llm_client = "hub"
 [decision_clients.embedding_router]
 format = "openai_decisions"
 endpoint = "http://127.0.0.1:8765/v1/decisions"
-api_key_env = "EMBEDDING_ROUTER_API_KEY"
 timeout_ms = 30000
 
 [decision_targets.embedding_router]

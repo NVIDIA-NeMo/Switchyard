@@ -36,17 +36,18 @@ This runs the repo's code, so only use a router repo you trust.
 
 ## Run
 
-The service needs a GPU.
+The service needs a GPU. It has no authentication, so it listens on localhost
+by default; run it next to Switchyard.
 
 ```bash
 uv sync
-EMBEDDING_ROUTER_API_KEY=change-me uv run embedding-router --model <repo id or directory> --port 8765
+uv run embedding-router --model <repo id or directory> --port 8765
 ```
 
-Then start Switchyard with [`switchyard.toml`](switchyard.toml) and the same key:
+Then start Switchyard with [`switchyard.toml`](switchyard.toml):
 
 ```bash
-EMBEDDING_ROUTER_API_KEY=change-me NVIDIA_API_KEY=... switchyard-server --config switchyard.toml
+NVIDIA_API_KEY=... switchyard-server --config switchyard.toml
 ```
 
 `GET /health` returns how many calls were scored and how many failed.
