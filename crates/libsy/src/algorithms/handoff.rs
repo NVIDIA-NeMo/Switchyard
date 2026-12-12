@@ -233,11 +233,16 @@ impl Classifier for HandoffClassifier {
                 handoff_turn = saved.handoff_turn;
                 let task = fingerprint(&task);
                 let fingerprints: Vec<_> = observations.iter().map(|s| fingerprint(s)).collect();
-                if saved.task.is_some_and(|old| old != task)
-                    || !fingerprints.starts_with(&saved.prefix)
-                {
+                let changed = saved.task.is_some_and(|old| old != task)
+                    || !fingerprints.starts_with(&saved.prefix);
+                if changed && !request.llm_request.has_compaction {
                     reason = "history_changed";
                 } else {
+                    if changed {
+                        // Compaction replaced earlier turns with a summary. Restart the
+                        // history but keep a handoff that already happened.
+                        saved.prefix.clear();
+                    }
                     saved.task = Some(task);
                     if saved.ready {
                         ready = true;

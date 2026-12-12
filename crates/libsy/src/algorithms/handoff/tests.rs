@@ -334,6 +334,40 @@ async fn codex_environment_updates_keep_the_handoff() -> Result<()> {
     Ok(())
 }
 
+fn compacted(count: usize) -> Request {
+    let mut request = request(count);
+    request.llm_request.messages.insert(
+        1,
+        Message::text(
+            Role::User,
+            "Another language model started to solve this problem and produced a summary of its thinking process. Summary.",
+        ),
+    );
+    request.llm_request.has_compaction = true;
+    request
+}
+
+#[tokio::test]
+async fn compaction_restarts_the_history_and_keeps_the_handoff() -> Result<()> {
+    let router = router();
+    run(router.clone(), request(2), &[Some(0.2), Some(0.8)]).await?;
+    for count in [1, 2] {
+        let (result, _) = run(router.clone(), compacted(count), &[]).await?;
+        assert_eq!(result.selected_model_ids[0], "efficient");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compaction_before_handoff_resumes_judging() -> Result<()> {
+    let router = router();
+    run(router.clone(), request(2), &[Some(0.2), Some(0.3)]).await?;
+    let (result, calls) = run(router, compacted(1), &[Some(0.8)]).await?;
+    assert_eq!(result.selected_model_ids[0], "efficient");
+    assert_eq!(calls.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn validates_threshold() {
     for threshold in [-0.1, 1.1, f64::NAN] {
