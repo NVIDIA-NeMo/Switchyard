@@ -6300,6 +6300,8 @@ async fn unavailable_target_fails_over_across_endpoints_and_stops_when_exhausted
     assert_eq!(stats["routing_fallbacks"]["context_window"], 0);
     assert_eq!(stats["models"]["model/strong"]["calls"], 3);
     assert_eq!(stats["models"]["model/weak"]["errors"], 3);
+    assert_eq!(stats["total_requests"], 3);
+    assert_eq!(stats["total_errors"], 0);
 
     let records = std::fs::read_to_string(&log_path)?;
     let records = records

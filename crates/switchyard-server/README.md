@@ -145,6 +145,9 @@ The `attempts` section groups counts and spend by model, purpose, and outcome. L
 token totals stay separate. Top-level `answer_cost`, `routing_cost`, and `auxiliary_cost` partition
 session spend. Each attempt retains the pricing selected when its request began.
 
+Process request counters count each accepted incoming inference request once across model fallbacks.
+Backend counters retain candidate-level failures and latency. A recovered fallback does not count as
+a failed request.
 
 The routing log saves each call's reported charge in USD. When the upstream reports no
 charge, the server estimates it using [bundled rates](../switchyard-costs/prices.toml).
