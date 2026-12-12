@@ -90,6 +90,7 @@ def test_prompt_cli_native_gepa(prompt_case, tmp_path, status, capsys):
     code = main(
         [
             "tune",
+            "decision",
             f"a={tmp_path / 'a.json'}",
             f"b={tmp_path / 'b.json'}",
             str(path),
@@ -283,6 +284,7 @@ def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
     output = tmp_path / "prompt-only"
     args = [
         "tune",
+        "decision",
         f"a={tmp_path / 'a.json'}",
         f"b={tmp_path / 'b.json'}",
         str(path),

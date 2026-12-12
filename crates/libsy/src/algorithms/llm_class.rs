@@ -1766,13 +1766,19 @@ mod tests {
             ..DecisionJudgeConfig::default()
         };
         let mut request = classify_session_request();
-        let history = switchyard_translation::decode_request(
-            switchyard_protocol::WireFormat::OpenAiChat,
-            &json!({"messages": [{"role": "assistant", "content": "visible progress",
-                "reasoning": "private reasoning", "reasoning_content": "private alternate"}]}),
-        )
-        .expect("valid Chat history");
-        request.llm_request.messages.extend(history.messages);
+        request.llm_request.messages.push(Message::new(
+            Role::Assistant,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "private reasoning".into(),
+                    signature: None,
+                    details: vec![],
+                },
+                ContentBlock::Text {
+                    text: "visible progress".into(),
+                },
+            ],
+        ));
         request
             .llm_request
             .messages

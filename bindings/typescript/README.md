@@ -218,8 +218,8 @@ your classifier client to cancel its work too.
 
 ## Buffered JSON translation
 
-Translate complete OpenAI Chat Completions, OpenAI Responses, and Anthropic
-Messages bodies with the built-in codecs and default policy:
+Translate complete OpenAI Chat Completions, OpenAI Responses, Anthropic Messages,
+and Amazon Bedrock Converse bodies with the built-in codecs and default policy:
 
 ```ts
 import { TranslationEngine, WireFormat } from "@switchyard/libsy";

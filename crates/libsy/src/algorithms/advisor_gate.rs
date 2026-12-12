@@ -391,13 +391,7 @@ impl AdvisorGate {
             .instructions
             .iter()
             .map(|block| Message::new(block.role, block.content.clone()))
-            // Replay metadata can still hold reasoning removed from the current content.
-            .chain(base.llm_request.messages.iter().map(|message| Message {
-                role: message.role,
-                content: message.content.clone(),
-                phase: message.phase.clone(),
-                chat_reasoning: None,
-            }))
+            .chain(base.llm_request.messages.iter().cloned())
             .collect();
         let transcript = review_transcript(
             &transcript_messages,

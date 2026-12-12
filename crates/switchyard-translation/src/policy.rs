@@ -47,6 +47,10 @@ pub struct TargetCapabilities {
     pub supports_code_execution: Option<bool>,
     pub supports_safety_settings: Option<bool>,
     pub openai_compatible: Option<bool>,
+    /// Allows Bedrock managed-prompt variables when explicitly enabled by the caller.
+    pub supports_bedrock_prompt_management: Option<bool>,
+    /// Allows Bedrock guardrail configuration and guarded content when explicitly enabled.
+    pub supports_bedrock_guardrails: Option<bool>,
 }
 
 /// End-to-end policy applied by request, response, and stream translation.

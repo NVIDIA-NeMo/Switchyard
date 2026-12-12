@@ -17,25 +17,27 @@ use futures_util::{StreamExt, stream};
 use http::StatusCode;
 use reqwest::RequestBuilder;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use switchyard_protocol::{
     LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, Metadata,
     ModelId, Request, Response, RoutedLlmClient,
 };
-use switchyard_translation::{TranslationError, WireFormat, decode_stream, remap_reasoning_effort};
+use switchyard_translation::{
+    TranslationError, WireFormat, decode_stream, reasoning_text_from_details,
+    remap_reasoning_effort,
+};
 #[cfg(feature = "media")]
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::Instrument;
 
-use crate::MediaConfig;
 use crate::backend::{Backend, openai_url};
 use crate::error::{LlmClientError, Result};
 #[cfg(feature = "media")]
 use crate::media::{MediaError, MediaProcessor};
 use crate::metrics;
 use crate::observed_translation;
+use crate::{MediaConfig, ReasoningFormat};
 
 // Caller headers safe to send when caller auth forwarding is disabled.
 const ALLOWED_METADATA_HEADERS: &[&str] = &["x-request-id", "x-session-id"];
@@ -63,20 +65,6 @@ const NON_FORWARDABLE_HEADERS: &[&str] = &[
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
-
-/// The OpenAI Chat field a target expects assistant reasoning under.
-///
-/// Some OpenAI-compatible models only accept earlier reasoning under the field name
-/// they produced it with, so a target can pin the spelling instead of taking
-/// whatever the encoder or the caller used.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReasoningFormat {
-    /// The `reasoning` field.
-    OpenAi,
-    /// The `reasoning_content` field.
-    Deepseek,
-}
 
 /// A named target's provider model and backends.
 #[derive(Clone, Debug)]
@@ -175,10 +163,12 @@ impl AuxiliaryOperation {
             Self::ResponsesCompact => "/responses/compact",
         };
         let base_url = backend.url();
-        openai_url(&base_url, suffix).unwrap_or_else(|error| {
-            tracing::error!(%error, "Unable to build OpenAI auxiliary endpoint URL");
-            base_url
-        })
+        openai_url(&base_url, suffix)
+            .map(Into::into)
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Unable to build OpenAI auxiliary endpoint URL");
+                base_url
+            })
     }
 }
 
@@ -229,26 +219,24 @@ impl TranslatingLlmClient {
                     ),
                 });
             }
-            if config.reasoning_format.is_some()
-                && !std::iter::once(&config.default_backend)
-                    .chain(config.other_backends.iter().flatten())
-                    .any(|backend| matches!(backend, Backend::OpenAiChat(_)))
+            let mut has_chat_backend = false;
+            for backend in std::iter::once(&config.default_backend)
+                .chain(config.other_backends.iter().flatten())
             {
+                has_chat_backend |= matches!(backend, Backend::OpenAiChat(_));
+                backend.validate_configured_headers(&config.target_name)?;
+                #[cfg(feature = "media")]
+                if let Some(media) = &config.media {
+                    crate::media::validate(media, backend.wire_format()).map_err(media_error)?;
+                }
+            }
+            if config.reasoning_format.is_some() && !has_chat_backend {
                 return Err(LlmClientError::Configuration {
                     message: format!(
                         "model {} reasoning_format requires an OpenAI Chat backend",
                         config.target_name
                     ),
                 });
-            }
-            for backend in std::iter::once(&config.default_backend)
-                .chain(config.other_backends.iter().flatten())
-            {
-                backend.validate_configured_headers(&config.target_name)?;
-                #[cfg(feature = "media")]
-                if let Some(media) = &config.media {
-                    media.validate(backend.wire_format()).map_err(media_error)?;
-                }
             }
             #[cfg(feature = "media")]
             if let Some(media) = &config.media {
@@ -422,7 +410,7 @@ impl TranslatingLlmClient {
         &self,
         backend: &Backend,
         wire_format: WireFormat,
-        mut llm_request: LlmRequest,
+        llm_request: LlmRequest,
         metadata: Option<&Metadata>,
         target_name: &ModelId,
         endpoint: UpstreamEndpoint,
@@ -441,21 +429,15 @@ impl TranslatingLlmClient {
             return Err(LlmClientError::TemporarilyUnavailable);
         }
 
-        let reasoning_format = self
-            .configs_by_target
-            .get(target_name)
-            .and_then(|config| config.reasoning_format);
-        if matches!(backend, Backend::OpenAiChat(_))
-            && let Some(format) = reasoning_format
-        {
-            select_chat_reasoning_text(&mut llm_request, format);
-        }
         let mut body = observed_translation::encode_request(&llm_request, wire_format)
             .map_err(|error| LlmClientError::RequestEncoding(error.to_string()))?;
         // `encode_request` round-trips a preserved same-format body verbatim,
         // which keeps the caller's original `model`. Set the provider model explicitly.
         let provider_model_id = self.provider_model(target_name);
-        set_json_model(&mut body, provider_model_id);
+        let is_converse = wire_format == WireFormat::AmazonConverse;
+        if !is_converse {
+            set_json_model(&mut body, provider_model_id);
+        }
         if matches!(backend, Backend::OpenAiResponses(_)) {
             switchyard_translation::flatten_codex_namespaces_for_provider(&mut body);
         }
@@ -484,10 +466,15 @@ impl TranslatingLlmClient {
                 .and_then(Value::as_str)
                 .unwrap_or(provider_model_id)
                 .to_owned();
-            target_config
+            let policy = target_config
                 .map(|config| config.responses_reasoning)
-                .unwrap_or_default()
-                .normalize(&mut body, backend.base_url(), &outbound_model_id);
+                .unwrap_or_default();
+            crate::responses_reasoning::normalize(
+                policy,
+                &mut body,
+                backend.base_url(),
+                &outbound_model_id,
+            );
         }
         // After the merge on purpose: the effort override must win over both the caller's
         // value and any `reasoning` default a target set through `extra_body`. Token counting
@@ -502,7 +489,9 @@ impl TranslatingLlmClient {
             if nvidia_inference_api_backend(backend) {
                 strip_anthropic_tool_strict(&mut body);
             }
-            enable_anthropic_prompt_caching(&mut body, llm_request.temporary_note_count);
+            if !switchyard_translation::is_prompt_caching_explicit(&llm_request) {
+                enable_anthropic_guidance_caching(&mut body, llm_request.temporary_note_count);
+            }
         }
         if matches!(
             backend,
@@ -517,8 +506,10 @@ impl TranslatingLlmClient {
         }
         if matches!(backend, Backend::OpenAiChat(_)) {
             ensure_openai_stream_usage(&mut body);
-            // The target's field wins over the caller's spelling, and the two are never sent together.
-            apply_reasoning_format(&mut body, reasoning_format);
+            apply_reasoning_format(
+                &mut body,
+                target_config.and_then(|config| config.reasoning_format),
+            );
         }
         // Work on the final owned wire body: preserve native controls and prepare once
         // for all HTTP retries. The routing request remains available for other targets.
@@ -539,9 +530,18 @@ impl TranslatingLlmClient {
                     },
                 })?;
         }
-        let streaming = endpoint.allows_streaming()
-            && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        let url = endpoint.url(backend);
+        let streaming = if is_converse {
+            // Preserved bodies and configured defaults can contain stale transport fields.
+            if let Some(body) = body.as_object_mut() {
+                body.remove("model");
+                body.remove("stream");
+            }
+            llm_request.stream
+        } else {
+            endpoint.allows_streaming()
+                && body.get("stream").and_then(Value::as_bool).unwrap_or(false)
+        };
+        let url = endpoint.url(backend, provider_model_id, streaming)?;
         record_gen_ai_request(&url, provider_model_id, streaming);
 
         let result = self
@@ -930,10 +930,10 @@ enum UpstreamEndpoint {
 }
 
 impl UpstreamEndpoint {
-    fn url(self, backend: &Backend) -> String {
+    fn url(self, backend: &Backend, model: &str, streaming: bool) -> Result<String> {
         match self {
-            UpstreamEndpoint::Completion => backend.url(),
-            UpstreamEndpoint::Auxiliary(operation) => operation.url(backend),
+            Self::Completion => backend.completion_url(model, streaming),
+            Self::Auxiliary(operation) => Ok(operation.url(backend)),
         }
     }
 
@@ -1347,6 +1347,7 @@ fn apply_reasoning_effort(body: &mut Value, backend: &Backend) {
         // Responses nests effort under `reasoning`, Anthropic under `output_config`.
         Backend::OpenAiResponses(_) => set_nested_effort(object, "reasoning", effort),
         Backend::Anthropic(_) => set_nested_effort(object, "output_config", effort),
+        Backend::AmazonConverse(_) => set_nested_effort(object, "outputConfig", effort),
         Backend::OpenAiChat(_) => {
             // Chat Completions takes effort as a top-level field.
             object.insert(
@@ -1357,45 +1358,9 @@ fn apply_reasoning_effort(body: &mut Value, backend: &Backend) {
     }
 }
 
-fn select_chat_reasoning_text(request: &mut LlmRequest, format: ReasoningFormat) {
-    use switchyard_protocol::{ChatReasoningSource, ContentBlock, Role};
-    for message in &mut request.messages {
-        let Some(ChatReasoningSource::Aliases(aliases)) = &message.chat_reasoning else {
-            continue;
-        };
-        if message.role != Role::Assistant {
-            continue;
-        }
-        let mut blocks = message
-            .content
-            .iter_mut()
-            .filter(|block| matches!(block, ContentBlock::Reasoning { .. }));
-        let Some(block) = blocks.next() else {
-            continue;
-        };
-        if blocks.next().is_some() || *block != aliases.normalized {
-            continue;
-        }
-        let selected = match format {
-            ReasoningFormat::OpenAi => aliases
-                .reasoning
-                .as_ref()
-                .or(aliases.reasoning_content.as_ref()),
-            ReasoningFormat::Deepseek => aliases
-                .reasoning_content
-                .as_ref()
-                .or(aliases.reasoning.as_ref()),
-        };
-        if let (ContentBlock::Reasoning { text, .. }, Some(selected)) = (block, selected) {
-            text.clone_from(selected);
-        }
-    }
-}
-
 // Moves assistant reasoning to the Chat field the target expects and removes the other
-// spelling. If a message carries both, the target field's value wins. When neither plain
-// field is set, the text in `reasoning_details` is used, since a target that reads only
-// the plain field ignores the details. Messages from other roles are left alone.
+// spelling. Falls back to `reasoning_details` text when neither plain field is set,
+// since targets that read only the plain field ignore details.
 fn apply_reasoning_format(body: &mut Value, reasoning_format: Option<ReasoningFormat>) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
@@ -1429,7 +1394,14 @@ fn apply_reasoning_format(body: &mut Value, reasoning_format: Option<ReasoningFo
         if message.get(target_field).is_some_and(has_reasoning_value) {
             continue;
         }
-        if let Some(value) = other.or_else(|| reasoning_details_text(message)) {
+        let value = other.or_else(|| {
+            message
+                .get("reasoning_details")
+                .and_then(Value::as_array)
+                .and_then(|details| reasoning_text_from_details(details))
+                .map(Value::String)
+        });
+        if let Some(value) = value {
             message.insert(target_field.to_owned(), value);
         }
     }
@@ -1437,23 +1409,6 @@ fn apply_reasoning_format(body: &mut Value, reasoning_format: Option<ReasoningFo
 
 fn has_reasoning_value(value: &Value) -> bool {
     value.as_str().is_some_and(|text| !text.is_empty())
-}
-
-// Joins the text of a message's `reasoning_details`, or `None` when it has none.
-fn reasoning_details_text(message: &Map<String, Value>) -> Option<Value> {
-    let text = message
-        .get("reasoning_details")?
-        .as_array()?
-        .iter()
-        .filter_map(|detail| {
-            ["text", "summary"]
-                .into_iter()
-                .filter_map(|key| detail.get(key).and_then(Value::as_str))
-                .find(|text| !text.is_empty())
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    (!text.is_empty()).then_some(Value::String(text))
 }
 
 // Replaces only `effort` inside `key`, keeping fields the caller set next to it (`summary` or
@@ -1506,15 +1461,18 @@ fn count_cache_control_blocks(value: &Value) -> usize {
     }
 }
 
-// This helper marks the final caller content block before any temporary notes, if policy permits.
-fn enable_anthropic_prompt_caching(body: &mut Value, temporary_note_count: usize) {
+// Marks the final caller content block before any temporary guidance notes so
+// the next turn can still reuse the prefix once those notes are gone.
+fn enable_anthropic_guidance_caching(body: &mut Value, temporary_note_count: usize) {
+    if temporary_note_count == 0 {
+        return;
+    }
     // Anthropic rejects a fifth cache marker with HTTP 400.
     // This check preserves the caller's markers when the request has reached that limit.
     if count_cache_control_blocks(body) >= MAX_CACHE_CONTROL_BLOCKS {
         return;
     }
-    // Requests with only a top-level `1h` policy can return HTTP 400.
-    // New block markers match the caller's TTL on turns with or without notes.
+    // New block markers match the caller's top-level TTL policy when present.
     let marker = body
         .get("cache_control")
         .cloned()
@@ -1766,6 +1724,122 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn converse_uses_routed_model_and_stream_mode_in_the_url()
+    -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+        use aws_smithy_eventstream::frame::write_message_to;
+        use aws_smithy_types::event_stream::{Header, HeaderValue, Message};
+        use wiremock::matchers::{body_json, header};
+
+        let server = MockServer::start().await;
+        let model = "example/model-v1:0";
+        let messages = json!([{"role":"user","content":[{"text":"Hello"}]}]);
+        let body = json!({"messages":messages,"outputConfig":{"effort":"low"}});
+        let response = json!({
+            "output":{"message":{"role":"assistant","content":[{"text":"Hi"}]}},
+            "stopReason":"end_turn",
+            "usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}
+        });
+
+        let mut frames = Vec::new();
+        for (kind, payload) in [
+            ("messageStart", json!({"role":"assistant"})),
+            (
+                "contentBlockDelta",
+                json!({"contentBlockIndex":0,"delta":{"text":"Hi"}}),
+            ),
+            ("contentBlockStop", json!({"contentBlockIndex":0})),
+            ("messageStop", json!({"stopReason":"end_turn"})),
+            ("metadata", json!({"usage":response["usage"]})),
+        ] {
+            let headers = [
+                (":message-type", "event"),
+                (":event-type", kind),
+                (":content-type", "application/json"),
+            ]
+            .map(|(name, value)| Header::new(name, HeaderValue::String(value.into())));
+            let message = Message::new_from_parts(headers.into(), serde_json::to_vec(&payload)?);
+            write_message_to(&message, &mut frames)?;
+        }
+
+        let base_url = format!("{}/bedrock/v1", server.uri());
+        let mut caller_headers = http::HeaderMap::new();
+        caller_headers.insert("authorization", "Bearer caller".parse()?);
+        caller_headers.insert("chatgpt-account-id", "account".parse()?);
+        caller_headers.insert("x-openai-fedramp", "true".parse()?);
+        for (streaming, operation, backend_config, authorization, template, mut request) in [
+            (
+                false,
+                "converse",
+                config(&base_url),
+                "Bearer secret",
+                ResponseTemplate::new(200).set_body_json(&response),
+                wire_request(
+                    json!({"messages":messages,"model":"stale","stream":true,"outputConfig":{"effort":"low"}}),
+                    None,
+                    WireFormat::AmazonConverse,
+                )?,
+            ),
+            (
+                true,
+                "converse-stream",
+                forwarding_config(&base_url),
+                "Bearer caller",
+                ResponseTemplate::new(200)
+                    .set_body_bytes(frames)
+                    .insert_header("content-type", "application/vnd.amazon.eventstream"),
+                wire_request(
+                    json!({"model":"route","input":"Hello","stream":true,"reasoning":{"effort":"minimal"}}),
+                    Some(caller_headers),
+                    WireFormat::OpenAiResponses,
+                )?,
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/bedrock/model/example%2Fmodel-v1:0/{operation}"
+                )))
+                .and(header("authorization", authorization))
+                .and(|request: &wiremock::Request| {
+                    !request.headers.contains_key("chatgpt-account-id")
+                        && !request.headers.contains_key("x-openai-fedramp")
+                })
+                .and(body_json(&body))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+            request.llm_request.stream = streaming;
+            let client = TranslatingLlmClient::new(&[ModelConfig::new(
+                "route",
+                Backend::AmazonConverse(backend_config),
+                None,
+            )
+            .with_provider_model(model)
+            .with_reasoning_effort_map(BTreeMap::from([("minimal".into(), "low".into())]))])?;
+            let result = client
+                .call_rewrite_model(request, Some(&ModelId::from("route")))
+                .await?;
+            assert_eq!(
+                matches!(result.llm_response, LlmResponse::Stream(_)),
+                streaming
+            );
+            let agg = result.llm_response.into_agg().await?;
+            assert_eq!(completion_text(&agg), "Hi");
+            assert_eq!(agg.usage.total_tokens, Some(3));
+            if !streaming {
+                let encoded = observed_translation::encode_response(
+                    &agg,
+                    WireFormat::AmazonConverse,
+                    Some(model),
+                    &Default::default(),
+                )?;
+                assert_eq!(encoded, response);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "media")]
     #[tokio::test]
     async fn target_media_prepares_preserved_body_without_mutating_answer_or_controls()
@@ -1958,17 +2032,6 @@ mod tests {
         vec![ModelConfig::new("gpt", Backend::OpenAiChat(backend), None)]
     }
 
-    fn chat_map_with_reasoning_format(
-        base_url: &str,
-        reasoning_format: Option<ReasoningFormat>,
-    ) -> Vec<ModelConfig> {
-        let model = ModelConfig::new("gpt", Backend::OpenAiChat(config(base_url)), None);
-        vec![match reasoning_format {
-            Some(format) => model.with_reasoning_format(format),
-            None => model,
-        }]
-    }
-
     fn responses_map_with_effort(base_url: &str, effort: &str) -> Vec<ModelConfig> {
         let mut backend = config(base_url);
         backend.reasoning_effort = Some(effort.to_string());
@@ -2138,13 +2201,19 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_prompt_caching_marks_final_message() {
+    fn anthropic_guidance_caching_marks_block_before_temporary_notes() {
         let caller_managed = json!({
             "cache_control": {"type": "ephemeral", "ttl": "1h"},
-            "messages": [{"role": "user", "content": "hello"}]
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "user", "content": "temporary guidance"}
+            ]
         });
         let mut body = caller_managed.clone();
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 0);
+        assert_eq!(body, caller_managed);
+
+        enable_anthropic_guidance_caching(&mut body, 1);
         assert_eq!(body["cache_control"], caller_managed["cache_control"]);
         assert_eq!(
             body["messages"][0]["content"],
@@ -2153,12 +2222,16 @@ mod tests {
                 "cache_control": {"type": "ephemeral", "ttl": "1h"}
             }])
         );
+        assert_eq!(body["messages"][1]["content"], "temporary guidance");
 
         let mut body = json!({
-            "messages": [{"role": "user", "content": "hello"}]
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "user", "content": "temporary guidance"}
+            ]
         });
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         assert_eq!(
             body["messages"][0]["content"][0]["cache_control"],
@@ -2188,17 +2261,18 @@ mod tests {
                     {"type": "text", "text": "old", "cache_control": {"type": "ephemeral"}}
                 ]},
                 {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
-                {"role": "user", "content": [{"type": "text", "text": "new"}]}
+                {"role": "user", "content": [{"type": "text", "text": "new"}]},
+                {"role": "user", "content": [{"type": "text", "text": "temporary guidance"}]}
             ]
         })
     }
 
     #[test]
-    fn anthropic_prompt_caching_abstains_at_the_cache_control_limit() {
+    fn anthropic_guidance_caching_abstains_at_the_cache_control_limit() {
         let mut body = body_at_the_cache_control_limit();
         assert_eq!(cache_control_blocks(&body), 4);
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         // Anthropic and Bedrock both reject a fifth marker with HTTP 400, which
         // would fail a request that was valid before it reached us.
@@ -2211,19 +2285,113 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_prompt_caching_still_marks_one_below_the_limit() {
+    fn anthropic_guidance_caching_still_marks_one_below_the_limit() {
         let mut body = body_at_the_cache_control_limit();
         // Free one breakpoint, so there is room for ours.
         body["system"].as_array_mut().unwrap().pop();
         assert_eq!(cache_control_blocks(&body), 3);
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         assert_eq!(cache_control_blocks(&body), 4);
         assert_eq!(
             body["messages"][2]["content"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_prompt_caching_respects_openai_explicit_opt_out()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = TranslatingLlmClient::new(&anthropic_map(&server.uri()))?;
+        let raw = json!({
+            "model": "client-facing",
+            "prompt_cache_key": "codex-session-1",
+            "prompt_cache_options": {"mode": "explicit"},
+            "input": "hello"
+        });
+        // Include a temporary guidance note so both translation and client opt-out checks run.
+        let mut request = wire_request(raw, None, WireFormat::OpenAiResponses)?;
+        request
+            .llm_request
+            .messages
+            .push(switchyard_protocol::Message::text(
+                switchyard_protocol::Role::User,
+                "temporary guidance",
+            ));
+        request.llm_request.temporary_note_count = 1;
+
+        client
+            .call_rewrite_model(request, Some(&ModelId::from("claude")))
+            .await?;
+
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        let body: Value = serde_json::from_slice(&calls[0].body)?;
+        assert_eq!(cache_control_blocks(&body), 0);
+        assert_eq!(body["messages"][0]["content"], "hello");
+        assert_eq!(body["messages"][1]["content"], "temporary guidance");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn openai_gateway_adds_cache_control_for_rewritten_anthropic_model()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp_1", "object": "response", "status": "completed",
+                "model": "anthropic/claude-sonnet-4.5",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = TranslatingLlmClient::new(&[
+            ModelConfig::new(
+                "claude",
+                Backend::OpenAiResponses(config(&server.uri())),
+                None,
+            )
+            .with_provider_model("anthropic/claude-sonnet-4.5"),
+            ModelConfig::new("gpt", Backend::OpenAiResponses(config(&server.uri())), None)
+                .with_provider_model("openai/gpt-5.4"),
+        ])?;
+        for target in ["claude", "gpt"] {
+            let req = wire_request(
+                json!({"model": "switchyard/route", "input": "hello"}),
+                None,
+                WireFormat::OpenAiResponses,
+            )?;
+            client
+                .call_rewrite_model(req, Some(&ModelId::from(target)))
+                .await?;
+        }
+
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        let claude: Value = serde_json::from_slice(&calls[0].body)?;
+        let gpt: Value = serde_json::from_slice(&calls[1].body)?;
+        assert_eq!(claude["cache_control"], json!({"type": "ephemeral"}));
+        assert!(gpt.get("cache_control").is_none());
+        Ok(())
     }
 
     // A request that pins `format` in its metadata, so the client resolves that
@@ -4485,344 +4653,159 @@ mod tests {
         Ok(())
     }
 
-    // Sends `body` (a request in `format`) to a Chat target and returns the upstream body.
-    // With `rebuild`, the decoder does not keep a copy of the source body.
-    async fn upstream_chat_body(
-        reasoning_format: Option<ReasoningFormat>,
-        body: Value,
-        format: WireFormat,
-        rebuild: bool,
-    ) -> std::result::Result<Value, Box<dyn Error + Sync + Send + 'static>> {
+    #[tokio::test]
+    async fn reasoning_format_controls_upstream_chat_reasoning_field()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
         use switchyard_translation::{PreservationPolicy, TranslationEngine, TranslationPolicy};
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(chat_success_response())
-            .expect(1)
+            .expect(4)
             .mount(&server)
             .await;
-        let client = TranslatingLlmClient::new(&chat_map_with_reasoning_format(
-            &format!("{}/v1", server.uri()),
-            reasoning_format,
-        ))?;
-        let policy = TranslationPolicy {
-            preservation: if rebuild {
-                PreservationPolicy::Disabled
-            } else {
-                PreservationPolicy::InMemory
-            },
+        let base = format!("{}/v1", server.uri());
+        let client = TranslatingLlmClient::new(&[
+            ModelConfig::new("default", Backend::OpenAiChat(config(&base)), None),
+            ModelConfig::new("deepseek", Backend::OpenAiChat(config(&base)), None)
+                .with_reasoning_format(ReasoningFormat::Deepseek),
+            ModelConfig::new("openai", Backend::OpenAiChat(config(&base)), None)
+                .with_reasoning_format(ReasoningFormat::OpenAi),
+        ])?;
+        let chat_history = json!({"model": "route", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "first", "reasoning_content": "DeepSeek reasoning"},
+            {"role": "assistant", "content": "second", "reasoning": "OpenAI reasoning"},
+        ]});
+        let responses_history = json!({"model": "route", "input": [
+            {"role": "user", "content": "hi"},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Historical reasoning"}]},
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque"},
+            {"role": "assistant", "content": "Visible answer"},
+        ]});
+        let rebuilt = TranslationPolicy {
+            preservation: PreservationPolicy::Disabled,
             ..Default::default()
         };
-        let request = Request {
-            llm_request: TranslationEngine::default()
-                .decode_request(format, &body, &policy)?
-                .request,
-            raw_request: None,
-            metadata: None,
-        };
-        client
-            .call_rewrite_model(request, Some(&ModelId::from("gpt")))
-            .await?;
-        let received = server
+        let preserved = TranslationPolicy::default();
+        for (target, format, body, policy) in [
+            ("default", WireFormat::OpenAiChat, &chat_history, &rebuilt),
+            (
+                "deepseek",
+                WireFormat::OpenAiChat,
+                &chat_history,
+                &preserved,
+            ),
+            ("openai", WireFormat::OpenAiChat, &chat_history, &preserved),
+            (
+                "deepseek",
+                WireFormat::OpenAiResponses,
+                &responses_history,
+                &preserved,
+            ),
+        ] {
+            let request = Request {
+                llm_request: TranslationEngine::default()
+                    .decode_request(format, body, policy)?
+                    .request,
+                raw_request: None,
+                metadata: None,
+            };
+            client
+                .call_rewrite_model(request, Some(&ModelId::from(target)))
+                .await?;
+        }
+        let sent: Vec<Value> = server
             .received_requests()
             .await
-            .ok_or("request recording should be enabled")?;
-        Ok(serde_json::from_slice(
-            &received
-                .first()
-                .ok_or("expected one upstream request")?
-                .body,
-        )?)
-    }
-
-    // The Chat history a caller replays: one assistant turn with reasoning under `field`.
-    fn chat_history_with_reasoning(field: &str) -> Value {
-        json!({
-            "model": "client-facing",
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "Visible answer", (field): "Historical reasoning"},
-                {"role": "user", "content": "go on"},
-            ],
-        })
-    }
-
-    #[tokio::test]
-    async fn chat_replay_keeps_each_assistants_reasoning_field()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        let history = json!({"model": "client-facing", "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "Visible answer", "reasoning_content": "Historical reasoning"},
-            {"role": "user", "content": "go on"},
-            {"role": "assistant", "content": "Next answer", "reasoning": "Next reasoning"}
-        ]});
-        for rebuild in [false, true] {
-            let sent =
-                upstream_chat_body(None, history.clone(), WireFormat::OpenAiChat, rebuild).await?;
-            assert_eq!(sent["messages"], history["messages"], "rebuild={rebuild}");
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn chat_replay_conflicting_aliases_use_the_target_value()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        let mut history = chat_history_with_reasoning("reasoning_content");
-        history["messages"][1]["reasoning"] = json!("OpenAI value");
-        for rebuild in [false, true] {
-            for (format, field, value) in [
-                (Some(ReasoningFormat::OpenAi), "reasoning", "OpenAI value"),
-                (
-                    Some(ReasoningFormat::Deepseek),
-                    "reasoning_content",
-                    "Historical reasoning",
-                ),
-                (None, "reasoning_content", "Historical reasoning"),
-            ] {
-                let sent =
-                    upstream_chat_body(format, history.clone(), WireFormat::OpenAiChat, rebuild)
-                        .await?;
-                assert_eq!(
-                    sent["messages"][1],
-                    json!({"role":"assistant", "content":"Visible answer", (field):value}),
-                    "{format:?} rebuild={rebuild}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn chat_replay_structured_details_and_plaintext()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        let details = json!([{"type":"reasoning.summary", "summary":"short"}]);
-        let mut history = chat_history_with_reasoning("reasoning_content");
-        history["messages"][1]["reasoning_details"] = details.clone();
-        for rebuild in [false, true] {
-            for (format, field) in [
-                (Some(ReasoningFormat::OpenAi), "reasoning"),
-                (Some(ReasoningFormat::Deepseek), "reasoning_content"),
-                (None, "reasoning_content"),
-            ] {
-                let mut expected = json!({"role":"assistant", "content":"Visible answer", "reasoning_details": details});
-                if format.is_some() || !rebuild {
-                    expected[field] = json!("Historical reasoning");
-                }
-                let sent =
-                    upstream_chat_body(format, history.clone(), WireFormat::OpenAiChat, rebuild)
-                        .await?;
-                assert_eq!(
-                    sent["messages"][1], expected,
-                    "{format:?} rebuild={rebuild}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn chat_replay_does_not_restore_replaced_reasoning() -> std::result::Result<(), Box<dyn Error>>
-    {
-        use switchyard_protocol::ContentBlock;
-        let mut history = chat_history_with_reasoning("reasoning_content");
-        history["messages"][1]["reasoning"] = json!("Original OpenAI value");
-        let mut request = observed_translation::decode_request(&history, WireFormat::OpenAiChat)?;
-        request.preservation.requests.clear();
-        let ContentBlock::Reasoning { text, .. } = &mut request.messages[1].content[0] else {
-            return Err("expected assistant reasoning".into());
-        };
-        *text = "Edited".into();
-        select_chat_reasoning_text(&mut request, ReasoningFormat::OpenAi);
-        let mut sent = observed_translation::encode_request(&request, WireFormat::OpenAiChat)?;
-        apply_reasoning_format(&mut sent, Some(ReasoningFormat::OpenAi));
+            .ok_or("request recording should be enabled")?
+            .iter()
+            .map(|req| serde_json::from_slice(&req.body))
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(sent[0]["messages"], chat_history["messages"]);
         assert_eq!(
-            sent["messages"][1],
-            json!({"role":"assistant", "content":"Visible answer", "reasoning":"Edited"})
+            sent[1]["messages"][2]["reasoning_content"],
+            "OpenAI reasoning"
         );
-        Ok(())
-    }
-
-    // A target's format decides the spelling for rebuilt requests and for untouched
-    // same-format requests, whichever spelling the caller used.
-    #[tokio::test]
-    async fn reasoning_format_pins_the_chat_history_field()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        for (format, target_field, other_field) in [
-            (ReasoningFormat::Deepseek, "reasoning_content", "reasoning"),
-            (ReasoningFormat::OpenAi, "reasoning", "reasoning_content"),
-        ] {
-            for sent_field in ["reasoning", "reasoning_content"] {
-                for rebuild in [false, true] {
-                    let upstream = upstream_chat_body(
-                        Some(format),
-                        chat_history_with_reasoning(sent_field),
-                        WireFormat::OpenAiChat,
-                        rebuild,
-                    )
-                    .await?;
-                    let assistant = &upstream["messages"][1];
-                    assert_eq!(
-                        assistant[target_field], "Historical reasoning",
-                        "{format:?} sent {sent_field} rebuild={rebuild}: {upstream}"
-                    );
-                    assert!(
-                        assistant.get(other_field).is_none(),
-                        "{format:?} sent {sent_field} rebuild={rebuild}: {upstream}"
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    // Translating from another wire format ends in the same target-chosen field.
-    #[tokio::test]
-    async fn reasoning_format_applies_to_translated_history()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        for (wire_format, body) in [
-            (
-                WireFormat::OpenAiResponses,
-                json!({"model": "client-facing", "input": [
-                    {"role": "user", "content": "hi"},
-                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Historical reasoning"}]},
-                    {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque"},
-                    {"role": "assistant", "content": "Visible answer"},
-                    {"role": "user", "content": "go on"},
-                ]}),
-            ),
-            (
-                WireFormat::AnthropicMessages,
-                json!({"model": "client-facing", "max_tokens": 32, "messages": [
-                    {"role": "user", "content": "hi"},
-                    {"role": "assistant", "content": [
-                        {"type": "thinking", "thinking": "Historical reasoning"},
-                        {"type": "text", "text": "Visible answer"},
-                    ]},
-                    {"role": "user", "content": "go on"},
-                ]}),
-            ),
-        ] {
-            if wire_format == WireFormat::AnthropicMessages {
-                let sent = upstream_chat_body(None, body.clone(), wire_format, true).await?;
-                assert_eq!(sent["messages"][1]["reasoning"], "Historical reasoning");
-                assert!(sent["messages"][1].get("reasoning_content").is_none());
-            }
-            let upstream =
-                upstream_chat_body(Some(ReasoningFormat::Deepseek), body, wire_format, false)
-                    .await?;
-            let reasoning: Vec<_> = upstream["messages"]
-                .as_array()
-                .ok_or("missing messages")?
-                .iter()
-                .filter(|message| message["role"] == "assistant")
-                .collect();
-            assert!(!reasoning.is_empty(), "{wire_format:?}: {upstream}");
-            assert!(
-                reasoning
-                    .iter()
-                    .any(|message| message["reasoning_content"] == "Historical reasoning"),
-                "{wire_format:?}: {upstream}"
-            );
-            assert!(
-                reasoning
-                    .iter()
-                    .all(|message| message.get("reasoning").is_none()),
-                "{wire_format:?}: {upstream}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn unset_reasoning_format_deduplicates_preserved_aliases() {
-        let mut body = json!({"messages": [
-            {"role": "assistant", "reasoning_content": "keep", "reasoning": "other"},
-            {"role": "assistant", "reasoning_content": null, "reasoning": "keep"},
-            {"role": "assistant", "reasoning_content": false, "reasoning": "keep"},
-            {"role": "assistant", "reasoning_details": [{"text": "details only"}]}
-        ]});
-        apply_reasoning_format(&mut body, None);
+        assert!(sent[1]["messages"][2].get("reasoning").is_none());
+        assert_eq!(sent[2]["messages"][1]["reasoning"], "DeepSeek reasoning");
+        assert!(sent[2]["messages"][1].get("reasoning_content").is_none());
         assert_eq!(
-            body["messages"],
-            json!([
-                {"role": "assistant", "reasoning_content": "keep"},
-                {"role": "assistant", "reasoning": "keep"},
-                {"role": "assistant", "reasoning": "keep"},
-                {"role": "assistant", "reasoning_details": [{"text": "details only"}]}
-            ])
+            sent[3]["messages"][1]["reasoning_content"],
+            "Historical reasoning"
         );
+        assert!(sent[3]["messages"][1].get("reasoning").is_none());
+        Ok(())
     }
 
     #[test]
-    fn reasoning_format_only_rewrites_assistant_messages() {
-        let untouched = json!([
-            {"role": "user", "reasoning": "user extension", "reasoning_content": "keep"},
-            {"role": "system", "reasoning_content": "system extension"},
-            {"role": "tool", "reasoning": "tool extension"},
-            {"reasoning_content": "unknown role"},
-        ]);
-        for format in [ReasoningFormat::OpenAi, ReasoningFormat::Deepseek] {
-            let mut body = json!({"messages": untouched.clone()});
-            apply_reasoning_format(&mut body, Some(format));
-            assert_eq!(body["messages"], untouched);
-        }
-    }
-
-    // One spelling is sent, never both. A set target field wins over a conflicting one,
-    // null and empty placeholders are ignored, and `reasoning_details` text fills in when neither
-    // plain field has text, including on a tool-call turn.
-    #[test]
-    fn reasoning_format_sends_one_field() {
+    fn apply_reasoning_format_rewrites_and_deduplicates_assistant_fields() {
         let details = json!([
             {"type": "reasoning.text", "text": "first"},
             {"type": "reasoning.summary", "summary": "second"},
             {"type": "reasoning.encrypted", "data": "opaque"},
         ]);
-        for (format, target_field, other_field) in [
+        for (format, target, other) in [
             (ReasoningFormat::Deepseek, "reasoning_content", "reasoning"),
             (ReasoningFormat::OpenAi, "reasoning", "reasoning_content"),
         ] {
-            for (message, expected) in [
-                (
-                    json!({"role": "assistant", (target_field): "target", (other_field): "other"}),
-                    Some("target"),
-                ),
-                (
-                    json!({"role": "assistant", (target_field): null, (other_field): "other"}),
-                    Some("other"),
-                ),
-                (
-                    json!({"role": "assistant", (target_field): false, (other_field): "other"}),
-                    Some("other"),
-                ),
-                (
-                    json!({"role": "assistant", (target_field): "", "reasoning_details": details}),
-                    Some("first\nsecond"),
-                ),
-                (
-                    json!({"role": "assistant", (other_field): null, "content": null,
-                           "tool_calls": [], "reasoning_details": details}),
-                    Some("first\nsecond"),
-                ),
-                (
-                    json!({"role": "assistant", "content": "no reasoning"}),
-                    None,
-                ),
-            ] {
-                let mut body = json!({"messages": [message.clone()]});
-                apply_reasoning_format(&mut body, Some(format));
-                let result = &body["messages"][0];
-                assert!(result.get(other_field).is_none(), "{message}: {result}");
-                match expected {
-                    Some(text) => assert_eq!(result[target_field], text, "{message}"),
-                    None => assert_eq!(result.get(target_field), message.get(target_field)),
-                }
-            }
+            let mut body = json!({"messages": [
+                {"role": "assistant", (target): "target", (other): "other"},
+                {"role": "assistant", (target): null, (other): "other"},
+                {"role": "assistant", (target): false, (other): "other"},
+                {"role": "assistant", (target): "", "reasoning_details": details},
+                {"role": "assistant", (other): null, "content": null, "tool_calls": [], "reasoning_details": details},
+                {"role": "assistant", "content": "no reasoning"},
+            ]});
+            apply_reasoning_format(&mut body, Some(format));
+            assert_eq!(
+                body["messages"],
+                json!([
+                    {"role": "assistant", (target): "target"},
+                    {"role": "assistant", (target): "other"},
+                    {"role": "assistant", (target): "other"},
+                    {"role": "assistant", (target): "first\nsecond", "reasoning_details": details},
+                    {"role": "assistant", (target): "first\nsecond", "content": null, "tool_calls": [], "reasoning_details": details},
+                    {"role": "assistant", "content": "no reasoning"},
+                ])
+            );
+        }
+
+        let mut unset = json!({"messages": [
+            {"role": "assistant", "reasoning_content": "keep", "reasoning": "other"},
+            {"role": "assistant", "reasoning_content": null, "reasoning": "keep"},
+            {"role": "assistant", "reasoning_content": false, "reasoning": "keep"},
+            {"role": "assistant", "reasoning_details": [{"text": "details only"}]},
+        ]});
+        apply_reasoning_format(&mut unset, None);
+        assert_eq!(
+            unset["messages"],
+            json!([
+                {"role": "assistant", "reasoning_content": "keep"},
+                {"role": "assistant", "reasoning": "keep"},
+                {"role": "assistant", "reasoning": "keep"},
+                {"role": "assistant", "reasoning_details": [{"text": "details only"}]},
+            ])
+        );
+
+        let non_assistant = json!([
+            {"role": "user", "reasoning": "user", "reasoning_content": "keep"},
+            {"role": "system", "reasoning_content": "system"},
+            {"role": "tool", "reasoning": "tool"},
+            {"reasoning_content": "missing role"},
+        ]);
+        for format in [
+            Some(ReasoningFormat::OpenAi),
+            Some(ReasoningFormat::Deepseek),
+            None,
+        ] {
+            let mut body = json!({"messages": non_assistant.clone()});
+            apply_reasoning_format(&mut body, format);
+            assert_eq!(body["messages"], non_assistant);
         }
     }
 
-    // The setting only means something for a target with a Chat backend.
     #[test]
     fn reasoning_format_requires_a_chat_backend() -> std::result::Result<(), Box<dyn Error>> {
         let anthropic = ModelConfig::new(

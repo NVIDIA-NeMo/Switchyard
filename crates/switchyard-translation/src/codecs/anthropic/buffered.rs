@@ -8,8 +8,8 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, MAX_TEMPERATURE};
 use crate::codecs::common::{
-    is_anthropic_request, is_known_role_name, provider_extensions, scale_temperature,
-    text_from_blocks,
+    anthropic_cache_control, is_anthropic_request, is_known_role_name, provider_extensions,
+    scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
@@ -323,6 +323,12 @@ impl FormatCodec for AnthropicMessagesCodec {
                     body.insert(field.to_string(), value.clone());
                 }
             }
+        }
+        // Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
+        // despite older Anthropic docs claiming Bedrock rejects it.
+        if let Some(cache_control) = anthropic_cache_control(request) {
+            body.entry("cache_control".to_string())
+                .or_insert(cache_control);
         }
         if let Some(stop_sequences) =
             anthropic_stop_sequences_from_extensions(&request.extensions.fields)
@@ -1143,6 +1149,14 @@ fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Opt
 
 // Encodes response content, where synthetic reasoning may be shown to clients.
 fn encode_one_anthropic_response_block(block: &ContentBlock) -> Result<Vec<Value>> {
+    if let ContentBlock::Unknown { provider, raw } = block
+        && provider.as_str() == WireFormat::AmazonConverse.as_str()
+        && let Some(data) = raw
+            .pointer("/reasoningContent/redactedContent")
+            .and_then(Value::as_str)
+    {
+        return Ok(vec![json!({"type": "redacted_thinking", "data": data})]);
+    }
     match block {
         ContentBlock::Reasoning {
             text,
@@ -1205,7 +1219,7 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
             vec![item]
         }
         ContentBlock::Image { source } => vec![match source {
-            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None),
+            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None)?,
             ImageSource::Base64 { media_type, data } => json!({
                 "type": "image",
                 "source": {

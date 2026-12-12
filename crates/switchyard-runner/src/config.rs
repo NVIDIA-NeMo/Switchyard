@@ -4,35 +4,42 @@
 //! Version-1 TOML deployment loading for the shared runner.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+#[cfg(not(target_os = "wasi"))]
+use std::{fs, path::Path, time::Duration};
 
 use libsy::{Algorithm, RuntimeModels};
+#[cfg(not(target_os = "wasi"))]
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+#[cfg(not(target_os = "wasi"))]
 use switchyard_llm_client::{
-    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, MediaConfig,
-    ModelConfig, OpenAiDecisionClient, ReasoningFormat, ResponsesReasoningPolicy, SystemOneClient,
-    TranslatingLlmClient,
+    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
+    OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient,
 };
 use switchyard_protocol::{
-    LlmClientError, ModelId, RoutedDecisionClient, RoutedLlmClient, WireFormat,
+    LlmClientError, MediaConfig, ModelId, ReasoningFormat, ResponsesReasoningPolicy,
 };
+#[cfg(not(target_os = "wasi"))]
+use switchyard_protocol::{RoutedDecisionClient, RoutedLlmClient, WireFormat};
 
 use crate::algorithm_factory::AlgorithmAndModels;
 use crate::eligibility::{EligibilityPolicy, validate_labels};
+#[cfg(not(target_os = "wasi"))]
 use crate::route::ExecutionLane;
+#[cfg(not(target_os = "wasi"))]
 use crate::runner::ModelPropertiesProbe;
+#[cfg(not(target_os = "wasi"))]
 use crate::{
-    AlgorithmFactory, AlgorithmSpec, AuxiliaryTarget, CallerAuthKind, DecisionTarget,
-    ModelCapabilities, Route, Runner, RunnerError,
+    AlgorithmFactory, AuxiliaryTarget, CallerAuthKind, DecisionTarget, ModelCapabilities, Route,
+    Runner,
 };
+use crate::{AlgorithmSpec, RunnerError};
 
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+#[cfg(not(target_os = "wasi"))]
 const MAX_CONFIGURED_RETRIES: u32 = 10;
 
 /// This function returns a deployment's declared credential variable names without reading their values.
@@ -122,6 +129,7 @@ pub fn route_targets(source: &str) -> Result<Vec<RouteTargets>, RunnerError> {
 
 type RunnerResult<T> = Result<T, RunnerError>;
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn load_runner(path: impl AsRef<Path>) -> RunnerResult<Runner> {
     let path = path.as_ref();
     let source = fs::read_to_string(path).map_err(|error| {
@@ -138,12 +146,14 @@ pub(crate) fn load_runner(path: impl AsRef<Path>) -> RunnerResult<Runner> {
     })
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn runner_from_toml(source: &str) -> RunnerResult<Runner> {
     AlgorithmFactory::from_toml(source)?.config.build()
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
 pub(crate) struct DeploymentConfig {
     schema_version: u32,
     fallback_client: Option<String>,
@@ -155,9 +165,14 @@ pub(crate) struct DeploymentConfig {
     #[serde(default)]
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
     routes: BTreeMap<String, RouteConfig>,
+    /// The source document, kept to show each route's configuration in its model description.
+    /// A second parse keeps field-level error locations in the typed parse.
+    #[serde(skip)]
+    pub(crate) source: toml::Table,
 }
 
 #[derive(Debug)]
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
 pub(crate) struct RouteConfig {
     pub(crate) id: ModelId,
     context_window: Option<u32>,
@@ -196,6 +211,7 @@ enum RequirementScope {
     Task,
 }
 
+#[cfg(not(target_os = "wasi"))]
 struct TargetPromptPolicy {
     prompts: HashMap<ModelId, String>,
     routing_answer_target: Option<ModelId>,
@@ -209,6 +225,7 @@ struct ResolvedLlmTarget<'a> {
 
 type LaneTargets<'a> = BTreeMap<&'a str, ResolvedLlmTarget<'a>>;
 type TargetOverrides<'a> = BTreeMap<&'a str, &'a str>;
+#[cfg(not(target_os = "wasi"))]
 type LaneDecisions<'a> = BTreeMap<&'a str, ResolvedDecisionTarget<'a>>;
 
 // Replacements bind logical names once; mappings never chain.
@@ -280,6 +297,7 @@ pub(crate) type TargetBindings = Vec<(String, String)>;
 pub(crate) const MAX_ELIGIBLE_LANES: usize = 128;
 
 // Cache by resolved targets, so equivalent requirements reuse algorithm-owned state.
+#[cfg(not(target_os = "wasi"))]
 pub(crate) struct EligibleLanes {
     deployment: Arc<DeploymentConfig>,
     route_name: String,
@@ -288,6 +306,7 @@ pub(crate) struct EligibleLanes {
     lanes: Mutex<BTreeMap<TargetBindings, Arc<ExecutionLane>>>,
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl EligibleLanes {
     pub(crate) fn select(
         &self,
@@ -349,6 +368,7 @@ struct DecisionTargetMapping<'a> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(not(target_os = "wasi"))]
 struct ResolvedDecisionTarget<'a> {
     model: &'a ModelId,
     client: &'a Arc<dyn RoutedDecisionClient>,
@@ -417,6 +437,7 @@ where
 }
 
 impl RouteConfig {
+    #[cfg(not(target_os = "wasi"))]
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             context_window: self.context_window,
@@ -695,6 +716,7 @@ impl DeploymentConfig {
             .collect()
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn decision_target(&self, name: &str) -> Option<DecisionTarget> {
         let target = self.targets.get(name)?;
         let client = self.llm_clients.get(&target.llm_client)?;
@@ -863,6 +885,7 @@ impl DeploymentConfig {
         Ok(())
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn build(self: Arc<Self>) -> RunnerResult<Runner> {
         self.validate()?;
         self.validate_target_approvals()?;
@@ -914,12 +937,14 @@ impl DeploymentConfig {
                         .map(String::as_str),
                 );
             }
+            let config_toml = self.route_config_toml(route_name, &target_names);
             let route_targets = target_names
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_infra(config.infra.clone())
+                .with_config_toml(config_toml)
                 .with_classifier_mode(match &config.algorithm {
                     AlgorithmSpec::LlmClassifier { config, .. } => Some(config.classifier_mode()),
                     _ => None,
@@ -947,6 +972,33 @@ impl DeploymentConfig {
             .with_provider_api_keys(provider_api_keys)
             .with_model_properties_probes(model_properties_probes);
         Ok(runner)
+    }
+
+    // Returns `None` when the config was parsed without its source document.
+    #[cfg(not(target_os = "wasi"))]
+    fn route_config_toml(&self, route_name: &str, target_names: &BTreeSet<&str>) -> Option<String> {
+        let section = |key: &str| self.source.get(key).and_then(toml::Value::as_table);
+        let route = section("routes")?.get(route_name)?.clone();
+
+        let mut doc = toml::Table::new();
+        doc.insert(
+            "routes".to_owned(),
+            toml::Value::Table(toml::Table::from_iter([(route_name.to_owned(), route)])),
+        );
+        for key in ["targets", "decision_targets"] {
+            let Some(all) = section(key) else { continue };
+            let used: toml::Table = target_names
+                .iter()
+                .filter_map(|&name| Some((name.to_owned(), all.get(name)?.clone())))
+                .collect();
+            if !used.is_empty() {
+                doc.insert(key.to_owned(), toml::Value::Table(used));
+            }
+        }
+
+        toml::to_string_pretty(&doc)
+            .ok()
+            .map(|text| text.trim_end().to_owned())
     }
 
     // Alternatives preserve the router's existing roles and never chain.
@@ -1034,6 +1086,7 @@ impl DeploymentConfig {
             .collect()
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn resolve_decision_targets<'a>(
         &'a self,
         route_name: &str,
@@ -1068,6 +1121,7 @@ impl DeploymentConfig {
             .collect()
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn build_lane(
         &self,
         route_name: &str,
@@ -1112,6 +1166,7 @@ impl DeploymentConfig {
         ))
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn build_clients(
         &self,
         provider_api_keys: &mut Vec<String>,
@@ -1140,7 +1195,8 @@ impl DeploymentConfig {
             )?;
             let (Backend::OpenAiChat(config)
             | Backend::OpenAiResponses(config)
-            | Backend::Anthropic(config)) = backend;
+            | Backend::Anthropic(config)
+            | Backend::AmazonConverse(config)) = backend;
             if let Some(key) = config.api_key {
                 provider_api_keys.push(key);
             }
@@ -1168,13 +1224,14 @@ impl DeploymentConfig {
                         "target {target_name} reasoning_effort must not be empty"
                     )));
                 }
-                // Anthropic rejects any other value with a 400 on every request.
-                if matches!(client_config.format, ClientFormat::AnthropicMessages)
-                    && !ANTHROPIC_EFFORTS.contains(&effort.as_str())
+                // Anthropic and Converse reject any other value with a 400 on every request.
+                if let Some(allowed) = client_config.format.reasoning_efforts()
+                    && !allowed.contains(&effort.as_str())
                 {
                     return Err(RunnerError::configuration(format!(
-                        "target {target_name} reasoning_effort {effort:?} is not an anthropic_messages effort; use one of {}",
-                        ANTHROPIC_EFFORTS.join(", ")
+                        "target {target_name} reasoning_effort {effort:?} is not an {} effort; use one of {}",
+                        client_config.format.wire_format(),
+                        allowed.join(", ")
                     )));
                 }
             }
@@ -1184,12 +1241,13 @@ impl DeploymentConfig {
                         "target {target_name} reasoning_effort_map keys and values must not be empty"
                     )));
                 }
-                if matches!(client_config.format, ClientFormat::AnthropicMessages)
-                    && !ANTHROPIC_EFFORTS.contains(&mapped.as_str())
+                if let Some(allowed) = client_config.format.reasoning_efforts()
+                    && !allowed.contains(&mapped.as_str())
                 {
                     return Err(RunnerError::configuration(format!(
-                        "target {target_name} reasoning_effort_map value {mapped:?} is not an anthropic_messages effort. Use one of {}",
-                        ANTHROPIC_EFFORTS.join(", ")
+                        "target {target_name} reasoning_effort_map value {mapped:?} is not an {} effort. Use one of {}",
+                        client_config.format.wire_format(),
+                        allowed.join(", ")
                     )));
                 }
             }
@@ -1235,6 +1293,7 @@ impl DeploymentConfig {
         Ok(clients)
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn build_decision_clients(
         &self,
         provider_api_keys: &mut Vec<String>,
@@ -1291,6 +1350,7 @@ impl DeploymentConfig {
     /// Builds the client router for one route. The second value is the caller credential family
     /// that the route's forwarding clients need, or `None` when no client forwards the caller's
     /// credential. A request through the other family's APIs fails before any upstream call.
+    #[cfg(not(target_os = "wasi"))]
     fn build_route_clients(
         &self,
         route_name: &str,
@@ -1349,12 +1409,12 @@ impl DeploymentConfig {
         // Forwarding clients must share one credential family unless they all use the same
         // scheme, host, and port, such as one LLM gateway that accepts the caller's gateway key
         // on every endpoint. Such a route serves Chat Completions and Responses callers because
-        // Anthropic clients forward the caller's `authorization` header unchanged.
+        // Anthropic and Converse clients forward the caller's `authorization` header unchanged.
         if has_mixed_families {
             if forwarding_origins.len() > 1 {
                 let origins = Vec::from_iter(forwarding_origins).join(", ");
                 return Err(RunnerError::configuration(format!(
-                    "route {route_name} cannot forward both Anthropic and OpenAI caller credentials to different origins ({origins}); point all of its forwarding clients at one origin (same scheme, host, and port), such as an LLM gateway, or set api_key_env instead of forward_auth on one provider's clients"
+                    "route {route_name} cannot forward caller credentials from different provider families to different origins ({origins}); point all of its forwarding clients at one origin (same scheme, host, and port), such as an LLM gateway, or set api_key_env instead of forward_auth on one provider's clients"
                 )));
             }
             caller_auth = Some(CallerAuthKind::OpenAi);
@@ -1386,6 +1446,7 @@ impl DeploymentConfig {
     }
 
     /// Builds the effective prompt policy for this route's completion targets.
+    #[cfg(not(target_os = "wasi"))]
     fn build_route_target_prompts(
         &self,
         route_name: &str,
@@ -1428,6 +1489,7 @@ impl DeploymentConfig {
         Ok(policy)
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn fallback_base_url(&self) -> RunnerResult<Option<String>> {
         let Some(name) = &self.fallback_client else {
             return Ok(None);
@@ -1440,6 +1502,7 @@ impl DeploymentConfig {
         Ok(Some(config.base_url.as_str().to_string()))
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn build_model_properties_probe(
         &self,
         efficient_target_name: &str,
@@ -1461,6 +1524,7 @@ impl DeploymentConfig {
         })
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn build_anthropic_auxiliary_target(
         &self,
         route: &AlgorithmSpec,
@@ -1489,6 +1553,7 @@ impl DeploymentConfig {
             .map(|(_, _, target)| target)
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn build_responses_auxiliary_target(
         &self,
         route: &AlgorithmSpec,
@@ -1506,6 +1571,7 @@ impl DeploymentConfig {
         })
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn build_auxiliary_target(
         &self,
         name: &str,
@@ -1524,9 +1590,7 @@ impl DeploymentConfig {
     }
 }
 
-/// Values Anthropic accepts for `output_config.effort`.
-const ANTHROPIC_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
+#[cfg(not(target_os = "wasi"))]
 fn count_tokens_priority(target_name: &str, model_id: &ModelId) -> usize {
     let target_name = target_name.to_ascii_lowercase();
     let model_id = model_id.to_ascii_lowercase();
@@ -1541,8 +1605,10 @@ fn count_tokens_priority(target_name: &str, model_id: &ModelId) -> usize {
 /// Holding a `HttpBaseUrl` is proof the value is an absolute HTTP(S) URL, so no
 /// later stage has to re-check it or can forget to.
 #[derive(Clone, Debug)]
-struct HttpBaseUrl(reqwest::Url);
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
+struct HttpBaseUrl(url::Url);
 
+#[cfg(not(target_os = "wasi"))]
 impl HttpBaseUrl {
     fn as_str(&self) -> &str {
         self.0.as_str()
@@ -1555,7 +1621,7 @@ impl<'de> Deserialize<'de> for HttpBaseUrl {
         D: serde::Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        let url = reqwest::Url::parse(raw.trim()).map_err(|error| {
+        let url = url::Url::parse(raw.trim()).map_err(|error| {
             serde::de::Error::custom(format!("base_url must be an absolute HTTP(S) URL: {error}"))
         })?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -1569,6 +1635,7 @@ impl<'de> Deserialize<'de> for HttpBaseUrl {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
 struct LlmClientConfig {
     format: ClientFormat,
     base_url: HttpBaseUrl,
@@ -1579,8 +1646,7 @@ struct LlmClientConfig {
     forward_auth: bool,
     #[serde(default)]
     extra_headers: BTreeMap<String, String>,
-    #[serde(default = "default_max_retries")]
-    max_retries: u32,
+    max_retries: Option<u32>,
     #[serde(default = "default_fallback_on_rate_limit")]
     fallback_on_rate_limit: bool,
     /// Cooldown after an exhausted transient completion failure. Defaults to 5 seconds; zero disables it.
@@ -1599,6 +1665,7 @@ enum ContextDiscovery {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
 struct DecisionClientConfig {
     format: DecisionFormat,
     endpoint: HttpBaseUrl,
@@ -1624,6 +1691,7 @@ struct DecisionTargetConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
 struct TargetConfig {
     #[serde(default)]
     labels: BTreeSet<String>,
@@ -1655,25 +1723,40 @@ enum ClientFormat {
     OpenAiResponses,
     #[serde(rename = "anthropic_messages")]
     AnthropicMessages,
+    #[serde(rename = "amazon_converse")]
+    AmazonConverse,
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl ClientFormat {
+    const fn reasoning_efforts(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::AnthropicMessages | Self::AmazonConverse => {
+                Some(&["low", "medium", "high", "xhigh", "max"])
+            }
+            Self::OpenAiChat | Self::OpenAiResponses => None,
+        }
+    }
+
     const fn wire_format(self) -> WireFormat {
         match self {
             Self::OpenAiChat => WireFormat::OpenAiChat,
             Self::OpenAiResponses => WireFormat::OpenAiResponses,
             Self::AnthropicMessages => WireFormat::AnthropicMessages,
+            Self::AmazonConverse => WireFormat::AmazonConverse,
         }
     }
 
     const fn caller_auth_kind(self) -> CallerAuthKind {
         match self {
             Self::AnthropicMessages => CallerAuthKind::Anthropic,
+            Self::AmazonConverse => CallerAuthKind::AmazonBedrock,
             Self::OpenAiChat | Self::OpenAiResponses => CallerAuthKind::OpenAi,
         }
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn build_backend(
     client_name: &str,
     config: &LlmClientConfig,
@@ -1681,7 +1764,8 @@ fn build_backend(
     omit_body_fields: &BTreeSet<String>,
     reasoning_effort: Option<String>,
 ) -> RunnerResult<Backend> {
-    if config.max_retries > MAX_CONFIGURED_RETRIES {
+    let max_retries = config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
+    if max_retries > MAX_CONFIGURED_RETRIES {
         return Err(RunnerError::configuration(format!(
             "llm client {client_name} max_retries must be at most {MAX_CONFIGURED_RETRIES}"
         )));
@@ -1709,7 +1793,7 @@ fn build_backend(
         extra_body: extra_body.clone(),
         omit_body_fields: omit_body_fields.clone(),
         reasoning_effort,
-        max_retries: config.max_retries,
+        max_retries,
         failure_cooldown: Duration::from_millis(config.failure_cooldown_ms),
         timeout: config.timeout_ms.map(Duration::from_millis),
     };
@@ -1717,10 +1801,12 @@ fn build_backend(
         ClientFormat::OpenAiChat => Backend::OpenAiChat(http),
         ClientFormat::OpenAiResponses => Backend::OpenAiResponses(http),
         ClientFormat::AnthropicMessages => Backend::Anthropic(http),
+        ClientFormat::AmazonConverse => Backend::AmazonConverse(http),
     };
     Ok(backend)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn read_api_key(client: &str, variable: &str) -> RunnerResult<String> {
     if variable.trim().is_empty() {
         return Err(RunnerError::configuration(format!(
@@ -1751,11 +1837,6 @@ fn read_api_key(client: &str, variable: &str) -> RunnerResult<String> {
     Ok(api_key)
 }
 
-// A function so that serde default can use it.
-const fn default_max_retries() -> u32 {
-    DEFAULT_MAX_RETRIES
-}
-
 const fn default_fallback_on_rate_limit() -> bool {
     true
 }
@@ -1773,7 +1854,7 @@ fn validate_value(label: &str, value: &str) -> RunnerResult<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "wasi")))]
 mod tests {
     use super::*;
 
@@ -1856,7 +1937,7 @@ bogus = true
         assert!(message.starts_with("failed to read server config"));
     }
 }
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "wasi")))]
 mod deployment_tests {
     use super::*;
     use crate::require_target_labels;
@@ -3186,16 +3267,14 @@ classify_trigger"#,
         let blank = VALID_CONFIG.replace(strong, &format!("{strong}\nreasoning_effort = \" \""));
         assert!(error_message(&blank).contains("reasoning_effort must not be empty"));
 
-        let anthropic = VALID_CONFIG.replace(weak, &format!("{weak}\nreasoning_effort = \"high\""));
-        runner_from_toml(&anthropic)?;
-
-        let minimal =
-            VALID_CONFIG.replace(weak, &format!("{weak}\nreasoning_effort = \"minimal\""));
-        assert!(
-            error_message(&minimal).contains("is not an anthropic_messages effort"),
-            "{}",
-            error_message(&minimal)
-        );
+        for format in ["anthropic_messages", "amazon_converse"] {
+            let config = VALID_CONFIG.replace("anthropic_messages", format);
+            runner_from_toml(
+                &config.replace(weak, &format!("{weak}\nreasoning_effort = \"high\"")),
+            )?;
+            let minimal = config.replace(weak, &format!("{weak}\nreasoning_effort = \"minimal\""));
+            assert!(error_message(&minimal).contains(&format!("is not an {format} effort")));
+        }
         Ok(())
     }
 
@@ -3266,7 +3345,19 @@ classify_trigger"#,
     fn target_reasoning_effort_map_checks_the_mapped_value() -> RunnerResult<()> {
         let weak = "[targets.weak]\nid = \"weak/model\"\nllm_client = \"anthropic\"";
         let config = |setting| VALID_CONFIG.replace(weak, &format!("{weak}\n{setting}"));
-        runner_from_toml(&config(r#"reasoning_effort_map = { minimal = "low" }"#))?;
+        for format in ["anthropic_messages", "amazon_converse"] {
+            let valid = config(r#"reasoning_effort_map = { minimal = "low" }"#)
+                .replace("anthropic_messages", format);
+            runner_from_toml(&valid)?;
+            let invalid = valid.replace(r#"minimal = "low""#, r#"low = "minimal""#);
+            let message = error_message(&invalid);
+            assert!(
+                message.contains(&format!(
+                    "reasoning_effort_map value \"minimal\" is not an {format} effort"
+                )),
+                "{message}"
+            );
+        }
 
         for (setting, expected) in [
             (
@@ -3276,10 +3367,6 @@ classify_trigger"#,
             (
                 r#"reasoning_effort_map = { minimal = "" }"#,
                 "reasoning_effort_map keys and values must not be empty",
-            ),
-            (
-                r#"reasoning_effort_map = { low = "minimal" }"#,
-                "reasoning_effort_map value \"minimal\" is not an anthropic_messages effort",
             ),
         ] {
             let message = error_message(&config(setting));
@@ -3781,7 +3868,12 @@ target = "azure"
         let Some(primary) = default.llm_clients.get("primary") else {
             return Err(RunnerError::configuration("primary llm client is missing"));
         };
-        assert_eq!(primary.max_retries, DEFAULT_MAX_RETRIES);
+        let (Backend::OpenAiChat(backend)
+        | Backend::OpenAiResponses(backend)
+        | Backend::Anthropic(backend)
+        | Backend::AmazonConverse(backend)) =
+            build_backend("primary", primary, &BTreeMap::new(), &BTreeSet::new(), None)?;
+        assert_eq!(backend.max_retries, DEFAULT_MAX_RETRIES);
 
         let explicit = VALID_CONFIG.replacen(
             "base_url = \"https://example.test/v1\"",
@@ -3794,7 +3886,7 @@ target = "azure"
         let Some(primary) = config.llm_clients.get("primary") else {
             return Err(RunnerError::configuration("primary llm client is missing"));
         };
-        assert_eq!(primary.max_retries, 0);
+        assert_eq!(primary.max_retries, Some(0));
 
         let maximum = VALID_CONFIG.replacen(
             "base_url = \"https://example.test/v1\"",
@@ -3809,7 +3901,7 @@ target = "azure"
         let Some(primary) = config.llm_clients.get("primary") else {
             return Err(RunnerError::configuration("primary llm client is missing"));
         };
-        assert_eq!(primary.max_retries, MAX_CONFIGURED_RETRIES);
+        assert_eq!(primary.max_retries, Some(MAX_CONFIGURED_RETRIES));
         Ok(())
     }
 
@@ -4049,9 +4141,8 @@ target = "azure"
         }
     }
 
-    /// Returns a config whose `mixed` route has a GPT target on a Responses client and a Claude
-    /// target on a Messages client at `messages_url`. Its `claude` route uses Claude only.
-    fn mixed_forwarding_config(messages_url: &str) -> String {
+    // The mixed route pairs a forwarding Responses client with the target under test.
+    fn mixed_forwarding_config(format: WireFormat, base_url: &str, auth: &str) -> String {
         format!(
             r#"
 schema_version = 1
@@ -4061,56 +4152,83 @@ format = "openai_responses"
 base_url = "https://gateway.example.test/v1"
 forward_auth = true
 
-[llm_clients.messages]
-format = "anthropic_messages"
-base_url = "{messages_url}"
-forward_auth = true
+[llm_clients.other]
+format = "{format}"
+base_url = "{base_url}"
+{auth}
 
 [targets]
 gpt = {{ id = "gpt/model", llm_client = "responses" }}
-claude = {{ id = "claude/model", llm_client = "messages" }}
+other = {{ id = "other/model", llm_client = "other" }}
 
 [routes.mixed]
 id = "switchyard/mixed"
 type = "random"
-targets = ["gpt", "claude"]
+targets = ["gpt", "other"]
 
-[routes.claude]
-id = "switchyard/claude"
+[routes.single]
+id = "switchyard/single"
 type = "passthrough"
-target = "claude"
+target = "other"
 "#
         )
     }
 
-    /// A forwarding route can mix OpenAI and Anthropic clients only when they all use the same
-    /// scheme, host, and port.
     #[test]
-    fn forwarding_route_mixes_formats_only_on_one_host() -> RunnerResult<()> {
-        // Same host, different paths: the mixed route serves OpenAI callers, and the route that
-        // uses only the Messages client keeps serving Messages callers.
-        let runner = runner_from_toml(&mixed_forwarding_config("https://gateway.example.test"))?;
-        let caller_auth = |id| runner.route(id).and_then(Route::caller_auth);
-        assert_eq!(
-            caller_auth("switchyard/mixed"),
-            Some(CallerAuthKind::OpenAi)
-        );
-        assert_eq!(
-            caller_auth("switchyard/claude"),
-            Some(CallerAuthKind::Anthropic)
-        );
-
-        // A different host, port, or scheme fails, and the error names it.
-        for other in [
-            "https://api.anthropic.test",
-            "https://gateway.example.test:8443",
-            "http://gateway.example.test",
+    fn forwarding_route_mixes_credential_families_only_on_one_origin() -> RunnerResult<()> {
+        let gateway = "https://gateway.example.test";
+        let other_host = "https://other.example.test";
+        for (format, family) in [
+            (WireFormat::OpenAiResponses, CallerAuthKind::OpenAi),
+            (WireFormat::OpenAiChat, CallerAuthKind::OpenAi),
+            (WireFormat::AnthropicMessages, CallerAuthKind::Anthropic),
+            (WireFormat::AmazonConverse, CallerAuthKind::AmazonBedrock),
         ] {
-            let error = error_message(&mixed_forwarding_config(other));
-            assert!(
-                error.contains("different origins") && error.contains(other),
-                "{error}"
+            let forwarding = |url| mixed_forwarding_config(format, url, "forward_auth = true");
+            let runner = runner_from_toml(&forwarding(gateway))?;
+            let single = runner.route("switchyard/single").expect("single route");
+            assert_eq!(single.caller_auth(), Some(family));
+            single.check_caller_format(format)?;
+            assert_eq!(
+                single
+                    .check_caller_format(WireFormat::OpenAiResponses)
+                    .is_ok(),
+                family == CallerAuthKind::OpenAi
             );
+            assert_eq!(
+                runner
+                    .route("switchyard/mixed")
+                    .and_then(Route::caller_auth),
+                Some(CallerAuthKind::OpenAi)
+            );
+
+            if family == CallerAuthKind::OpenAi {
+                runner_from_toml(&forwarding(other_host))?;
+            } else {
+                for other in [
+                    other_host,
+                    "https://gateway.example.test:8443",
+                    "http://gateway.example.test",
+                ] {
+                    let error = error_message(&forwarding(other));
+                    assert!(
+                        error.contains("different origins") && error.contains(other),
+                        "{error}"
+                    );
+                }
+            }
+
+            let configured = mixed_forwarding_config(format, other_host, r#"api_key_env = "PATH""#);
+            let runner = runner_from_toml(&configured)?;
+            let single = runner.route("switchyard/single").expect("single route");
+            assert_eq!(
+                single
+                    .target(&ModelId::from("other"))
+                    .expect("target")
+                    .format,
+                format
+            );
+            single.check_caller_format(WireFormat::OpenAiResponses)?;
         }
         Ok(())
     }

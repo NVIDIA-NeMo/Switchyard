@@ -11,10 +11,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from switchyard.runner import Runner
-
+from .cache_sweep import sweep_cache
 from .dataset import load_baseline, pair_baselines
-from .evaluate import evaluate
 from .oracle import ORACLES
 
 
@@ -76,49 +74,17 @@ def print_tune_summary(report: dict[str, Any]) -> None:
         print("\nCosts exclude judge and reflection calls. Routing TOML unchanged.")
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the selected workflow and print its results."""
-    parser = argparse.ArgumentParser(prog="ssim")
-    commands = parser.add_subparsers(dest="command", required=True)
-    evaluation = commands.add_parser("eval", help="evaluate paired task baselines")
-    tuning = commands.add_parser("tune", help="tune a decision-model prompt or cutoff")
-    for command in (evaluation, tuning):
-        command.add_argument("baselines", nargs=2, metavar="TARGET=FILE")
-        command.add_argument("routing_toml", type=Path)
-        command.add_argument("--route", help="public route ID; required with multiple routes")
-        command.add_argument(
-            "--timeout", type=float, default=60.0, help="seconds per routing decision"
-        )
-    evaluation.add_argument("--oracle", choices=ORACLES, default="reward_then_cost")
-    tuning.add_argument("--mode", choices=["threshold", "prompt"], default="threshold")
-    tuning.add_argument(
-        "--objectives",
-        help="JSON reward/cost objective and constraints; required for threshold mode",
-    )
-    tuning.add_argument("--seed", type=int, default=0, help="seed for the 80/20 task split")
-    tuning.add_argument("--json", action="store_true", help="print the full JSON report")
-    tuning.add_argument(
-        "--optimize-prompt", action="store_true", help="optimize instructions before the cutoff"
-    )
-    tuning.add_argument(
-        "--reflection-model", help="GEPA/LiteLLM model used to rewrite instructions"
-    )
-    tuning.add_argument(
-        "--reflection-timeout",
-        type=float,
-        default=300.0,
-        help="seconds per reflection attempt (default: 300; up to two transient retries)",
-    )
-    tuning.add_argument(
-        "--max-metric-calls",
-        type=int,
-        default=1000,
-        help="prompt evaluation budget; excludes final calibration and held-out calls",
-    )
-    tuning.add_argument(
-        "--output-dir", type=Path, help="new directory for prompt.txt and result.json"
-    )
-    args = parser.parse_args(argv)
+def _run_cache_penalty(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """Replay recorded Stage sessions at each max_cache_penalty limit."""
+    try:
+        print(json.dumps(sweep_cache(args.config), indent=2, allow_nan=False))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    return 0
+
+
+def _run_paired_workflow(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """Run paired-baseline evaluation or decision-model tuning."""
     if args.command == "tune":
         uses_prompt = args.optimize_prompt or args.mode == "prompt"
         if args.mode == "prompt" and args.objectives is not None:
@@ -160,6 +126,10 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             if args.command == "eval":
+                from switchyard.runner import Runner
+
+                from .evaluate import evaluate
+
                 report = evaluate(
                     tasks,
                     Runner.load(args.routing_toml, model=args.route),
@@ -226,6 +196,78 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if success else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level SSIM parser with nested tune subcommands."""
+    parser = argparse.ArgumentParser(prog="ssim")
+    commands = parser.add_subparsers(dest="command", required=True)
+    evaluation = commands.add_parser("eval", help="evaluate paired task baselines")
+    tuning = commands.add_parser(
+        "tune", help="tune a decision model or Stage's cache-penalty limit"
+    )
+    tune_commands = tuning.add_subparsers(dest="tune_command", required=True)
+    decision = tune_commands.add_parser("decision", help="tune a decision-model prompt or cutoff")
+    cache_penalty = tune_commands.add_parser(
+        "cache-penalty",
+        help="sweep Stage's max_cache_penalty limit over recorded sessions",
+        description=(
+            "Replay recorded Stage sessions with the cache-aware check off and at each "
+            "max_cache_penalty limit, and print the estimated cost as JSON. The command "
+            "calls no model. The JSON config must have exactly these keys: histories (a "
+            "JSONL file), label_prefix, models, prices (USD per million tokens), limits, "
+            "drop, and rescue. A relative histories path starts at the config file's "
+            "directory. docs/tuning/ssim.md explains each key."
+        ),
+    )
+    cache_penalty.add_argument("config", type=Path, metavar="CONFIG.json")
+    cache_penalty.set_defaults(dispatch=_run_cache_penalty)
+    for command in (evaluation, decision):
+        command.add_argument("baselines", nargs=2, metavar="TARGET=FILE")
+        command.add_argument("routing_toml", type=Path)
+        command.add_argument("--route", help="public route ID; required with multiple routes")
+        command.add_argument(
+            "--timeout", type=float, default=60.0, help="seconds per routing decision"
+        )
+        command.set_defaults(dispatch=_run_paired_workflow)
+    evaluation.add_argument("--oracle", choices=ORACLES, default="reward_then_cost")
+    decision.add_argument("--mode", choices=["threshold", "prompt"], default="threshold")
+    decision.add_argument(
+        "--objectives",
+        help="JSON reward/cost objective and constraints; required for threshold mode",
+    )
+    decision.add_argument("--seed", type=int, default=0, help="seed for the 80/20 task split")
+    decision.add_argument("--json", action="store_true", help="print the full JSON report")
+    decision.add_argument(
+        "--optimize-prompt", action="store_true", help="optimize instructions before the cutoff"
+    )
+    decision.add_argument(
+        "--reflection-model", help="GEPA/LiteLLM model used to rewrite instructions"
+    )
+    decision.add_argument(
+        "--reflection-timeout",
+        type=float,
+        default=300.0,
+        help="seconds per reflection attempt (default: 300; up to two transient retries)",
+    )
+    decision.add_argument(
+        "--max-metric-calls",
+        type=int,
+        default=1000,
+        help="prompt evaluation budget; excludes final calibration and held-out calls",
+    )
+    decision.add_argument(
+        "--output-dir", type=Path, help="new directory for prompt.txt and result.json"
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the selected workflow and print its results."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    dispatch: Callable[[argparse.Namespace, argparse.ArgumentParser], int] = args.dispatch
+    return dispatch(args, parser)
 
 
 if __name__ == "__main__":

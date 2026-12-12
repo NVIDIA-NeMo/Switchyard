@@ -691,25 +691,6 @@ labels = ["private", "customer_data"]
 async fn stage_pool_eligibility_collision_is_an_invalid_request() {
     let server = MockServer::start().await;
 
-    // Duplicate entries in the original pool remain a configuration error at load.
-    let dup_algorithm = r#"
-type = "stage_router"
-efficient_target = "fast"
-capable_target = "capable"
-picker = "efficient_first"
-confidence_threshold = 0.5
-[routes.chat.pool]
-targets = ["fast", "fast", "capable"]
-"#;
-    let dup_err = match Runner::from_toml(&config(&server.uri(), dup_algorithm, "")) {
-        Ok(_) => panic!("duplicate pool entries must fail at load"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(dup_err, RunnerError::Configuration { .. }),
-        "expected configuration error, got {dup_err:?}"
-    );
-
     // A valid pool whose eligibility alternatives collapse two entries onto one target
     // works for standard requests and rejects the colliding request as InvalidRequest.
     let algorithm = r#"

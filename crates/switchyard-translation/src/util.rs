@@ -9,6 +9,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use switchyard_protocol::ModelId;
 
+use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
@@ -119,6 +120,38 @@ pub fn validate_request_capabilities(
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<()> {
+    let converse_fields = request.extensions.fields.get(CONVERSE_NATIVE_FIELDS_KEY);
+    if policy
+        .target_capabilities
+        .supports_bedrock_prompt_management
+        != Some(true)
+        && converse_fields
+            .and_then(|fields| fields.get("promptVariables"))
+            .is_some()
+    {
+        return Err(TranslationError::LossyConversion(
+            "Converse promptVariables require explicit target support for Bedrock Prompt Management".into(),
+        ));
+    }
+    if policy.target_capabilities.supports_bedrock_guardrails != Some(true) {
+        let is_guard_content = |block: &ContentBlock| {
+            matches!(block, ContentBlock::Unknown { provider, raw }
+                if provider.as_str() == WireFormat::AmazonConverse.as_str() && raw.get("guardContent").is_some())
+        };
+        if converse_fields
+            .and_then(|fields| fields.get("guardrailConfig"))
+            .is_some()
+            || messages_have_block(&request.messages, is_guard_content)
+            || request
+                .instructions
+                .iter()
+                .any(|instruction| instruction.content.iter().any(is_guard_content))
+        {
+            return Err(TranslationError::LossyConversion(
+                "Converse guardrailConfig and guardContent require explicit target support for Bedrock Guardrails".into(),
+            ));
+        }
+    }
     if policy.target_capabilities.supports_tools == Some(false)
         && (!request.tools.is_empty() || messages_have_tools(&request.messages))
     {
@@ -197,7 +230,7 @@ pub fn validate_request_capabilities(
 }
 
 // Detects whether any message carries tool calls or tool results.
-fn messages_have_tools(messages: &[Message]) -> bool {
+pub(crate) fn messages_have_tools(messages: &[Message]) -> bool {
     messages_have_block(messages, |block| {
         matches!(
             block,
@@ -283,7 +316,7 @@ pub fn exact_preserved_response(
 /// Rewrites a caller-supplied reasoning effort using the selected target's map.
 ///
 /// Apply this to the outgoing provider body after translation. Supported formats
-/// are `openai_chat`, `openai_responses`, `anthropic_messages`, and
+/// are `openai_chat`, `openai_responses`, `anthropic_messages`, `amazon_converse`, and
 /// `gemini_generate_content`. Unknown formats, absent efforts, and efforts with
 /// no matching key leave the body unchanged. Keys are case-sensitive.
 pub fn remap_reasoning_effort(
@@ -300,6 +333,7 @@ pub fn remap_reasoning_effort(
         }
         "openai_chat" | "openai_responses" => "/reasoning/effort",
         "anthropic_messages" => "/output_config/effort",
+        "amazon_converse" => "/outputConfig/effort",
         "gemini_generate_content" => "/generationConfig/thinkingConfig/thinkingLevel",
         _ => return,
     };
@@ -313,12 +347,15 @@ pub fn remap_reasoning_effort(
 
 /// Applies a selected target model.
 ///
-/// Preserved built-in bodies get the new model so exact replay keeps caller fields that are not
-/// represented in the normalized request. Other preserved bodies are removed.
+/// Preserved OpenAI and Anthropic bodies get the new model. Converse carries the model in
+/// the URL, so its preserved body can be replayed unchanged. Other formats are removed.
 pub fn prepare_request_for_target(request: &mut LlmRequest, target: &ModelId) {
     let target = target.to_string();
     request.model = Some(target.clone());
     request.preservation.requests.retain(|format, body| {
+        if format.as_str() == WireFormat::AmazonConverse.as_str() {
+            return body.is_object();
+        }
         if ![
             WireFormat::OpenAiChat.as_str(),
             WireFormat::OpenAiResponses.as_str(),

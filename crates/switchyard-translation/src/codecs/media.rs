@@ -49,9 +49,9 @@ pub fn image_url(block: &Value) -> Option<String> {
     Some(payload.url)
 }
 
-/// Encode a URL or data URI as an image block in the target wire format.
-pub fn image_part(format: WireFormat, url: &str, detail: Option<&str>) -> Value {
-    match format {
+/// Encode a URL or data URI as an image block. Converse requires inline image data.
+pub fn image_part(format: WireFormat, url: &str, detail: Option<&str>) -> Result<Value> {
+    Ok(match format {
         WireFormat::OpenAiChat => {
             let mut source = json!({"url": url});
             if let Some(detail) = detail {
@@ -72,7 +72,8 @@ pub fn image_part(format: WireFormat, url: &str, detail: Option<&str>) -> Value 
             }}),
             None => json!({"type":"image", "source":{"type":"url", "url":url}}),
         },
-    }
+        WireFormat::AmazonConverse => return super::converse::inline_image_part(url),
+    })
 }
 
 // Recognizes common raw image shapes emitted by Anthropic and Responses.

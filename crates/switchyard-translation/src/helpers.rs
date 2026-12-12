@@ -94,7 +94,7 @@ pub fn encode_stream_with_extensions(
     )
 }
 
-/// Decodes provider SSE bytes into normalized stream events.
+/// Decodes SSE or Amazon EventStream bytes into normalized stream events.
 ///
 /// Operates on raw bytes, not any HTTP client type: the caller adapts its
 /// transport's body stream into `Stream<Item = Result<Vec<u8>, _>>`. Frames are
