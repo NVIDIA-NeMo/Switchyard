@@ -880,6 +880,41 @@ fn openai_chat_mixed_reasoning_and_content_stream_in_reasoning_first_order() -> 
     Ok(())
 }
 
+// Verifies Mistral's typed content parts keep the answer text that shares a chunk with thinking.
+#[test]
+fn openai_chat_typed_content_parts_keep_text_beside_thinking() -> TestResult {
+    let engine = TranslationEngine::default();
+    let target = WireFormat::AnthropicMessages;
+    let mut state = StreamTranslationState::new(WireFormat::OpenAiChat, target);
+    let thinking = |text| json!({"type": "thinking", "thinking": [{"type": "text", "text": text}]});
+    let mut events = Vec::new();
+    for content in [
+        json!([thinking("First.")]),
+        json!([thinking(" Second."), {"type": "text", "text": "Hello"}]),
+        json!(" world"),
+    ] {
+        let chunk = json!({"choices": [{"index": 0, "delta": {"content": content}}]});
+        events.extend(engine.translate_event(
+            &mut state,
+            WireFormat::OpenAiChat,
+            target,
+            &chunk,
+        )?);
+    }
+    let joined = |field| -> String {
+        events
+            .iter()
+            .filter_map(|event| event.pointer(field).and_then(Value::as_str))
+            .collect()
+    };
+    assert_eq!(joined("/delta/thinking"), "First. Second.");
+    assert_eq!(joined("/delta/text"), "Hello world");
+    let labels = event_labels(&events);
+    let first_text = labels.iter().position(|label| label == "text_delta");
+    assert!(labels.iter().rposition(|label| label == "thinking_delta") < first_text);
+    Ok(())
+}
+
 // Verifies Anthropic usage and stop events become terminal OpenAI chunks.
 #[test]
 fn anthropic_stream_usage_and_stop_translate_to_openai_chunks() -> TestResult {

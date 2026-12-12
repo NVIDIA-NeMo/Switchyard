@@ -735,6 +735,28 @@ fn openai_chat_cache_write_aliases_translate_to_anthropic_usage_fields() -> Test
     Ok(())
 }
 
+// Verifies a Mistral thinking part becomes an Anthropic thinking block.
+#[test]
+fn openai_chat_thinking_part_translates_to_reasoning() -> TestResult {
+    let engine = TranslationEngine::default();
+    let thinking = json!({"type": "thinking", "thinking": [{"type": "text", "text": "private"}]});
+    let body = json!({"choices": [{"index": 0, "finish_reason": "stop", "message": {
+        "role": "assistant",
+        "content": [thinking, {"type": "text", "text": "Visible answer"}]
+    }}]});
+    let output = engine
+        .translate_response(
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+            &body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+    assert_eq!(output["content"][0]["thinking"], "private");
+    assert_eq!(output["content"][1]["text"], "Visible answer");
+    Ok(())
+}
+
 // Verifies Anthropic thinking response blocks become OpenAI reasoning_content.
 #[test]
 fn anthropic_thinking_response_translates_to_openai_reasoning_content() -> TestResult {

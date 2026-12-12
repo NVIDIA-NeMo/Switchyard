@@ -639,6 +639,14 @@ pub(crate) fn decode_openai_content(
                                 .to_string(),
                         });
                     }
+                    // Only Mistral's list form; other thinking shapes pass through unchanged.
+                    Some("thinking") if block.get("thinking").is_some_and(Value::is_array) => {
+                        content.push(ContentBlock::Reasoning {
+                            text: thinking_part_text(block),
+                            signature: None,
+                            details: Vec::new(),
+                        })
+                    }
                     Some("refusal") => {
                         content.push(ContentBlock::Refusal {
                             text: block
@@ -694,6 +702,16 @@ pub(crate) fn decode_openai_content(
             text: string_value(other).unwrap_or_default(),
         }]),
     }
+}
+
+/// Joins the text parts of a Mistral `thinking` content part.
+pub(crate) fn thinking_part_text(block: &Map<String, Value>) -> String {
+    let parts = block.get("thinking").and_then(Value::as_array);
+    parts
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect()
 }
 
 /// Decodes OpenAI image block shapes into normalized image sources.
