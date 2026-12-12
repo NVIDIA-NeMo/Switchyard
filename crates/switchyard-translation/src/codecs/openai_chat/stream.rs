@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::buffered::{decode_openai_usage, encode_openai_usage};
+use super::buffered::{decode_openai_usage, encode_openai_usage, thinking_part_text};
 use crate::LlmResponseChunk;
 use crate::codecs::common::{first_nonempty_string, reasoning_text_from_details};
 use crate::codecs::stream::{
@@ -161,6 +161,23 @@ fn decode_openai_chat_stream(
                     index: 0,
                     text: text.to_string(),
                 });
+            } else if let Some(parts) = delta.get("content").and_then(Value::as_array) {
+                // Mistral reasoning models stream content as typed parts.
+                for part in parts.iter().filter_map(Value::as_object) {
+                    let (text, is_reasoning) = match part.get("type").and_then(Value::as_str) {
+                        Some("thinking") => (thinking_part_text(part), true),
+                        Some("text") => (string_field(part, "text").unwrap_or_default(), false),
+                        _ => continue,
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    out.push(if is_reasoning {
+                        LlmResponseChunk::ReasoningDelta { index: 0, text }
+                    } else {
+                        LlmResponseChunk::TextDelta { index: 0, text }
+                    });
+                }
             }
             if let Some(text) = delta.get("refusal").and_then(Value::as_str) {
                 state.chat_refusal_choices.insert(choice_index);
