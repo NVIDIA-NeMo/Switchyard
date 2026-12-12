@@ -38,24 +38,28 @@ pub struct Entry {
     pub cost: Option<switchyard_costs::RecordedCost>,
 }
 
-/// Outcome-only records describe routing, not additional model calls or usage.
+/// Completed-call history excludes validated provider attempts and routing outcomes.
 pub(crate) fn parse_entry(line: &[u8]) -> serde_json::Result<Option<Entry>> {
-    match serde_json::from_slice(line) {
-        Ok(entry) => Ok(Some(entry)),
-        Err(error) => {
-            let is_outcome =
-                serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| {
-                    record.as_object().is_some_and(|record| {
-                        record
-                            .get("outcome")
-                            .is_some_and(serde_json::Value::is_object)
-                            && record
-                                .keys()
-                                .all(|key| matches!(key.as_str(), "session_id" | "outcome"))
-                    })
-                });
-            if is_outcome { Ok(None) } else { Err(error) }
-        }
+    let record: serde_json::Value = serde_json::from_slice(line)?;
+    if let Some(kind) = record.get("record_type") {
+        return if kind == "provider_attempt" {
+            serde_json::from_value::<switchyard_protocol::AttemptUsage>(record).map(|_| None)
+        } else {
+            Err(serde::de::Error::custom("unknown routing record type"))
+        };
+    }
+    let is_outcome = record.as_object().is_some_and(|record| {
+        record
+            .get("outcome")
+            .is_some_and(serde_json::Value::is_object)
+            && record
+                .keys()
+                .all(|key| matches!(key.as_str(), "session_id" | "request_id" | "outcome"))
+    });
+    if is_outcome {
+        Ok(None)
+    } else {
+        serde_json::from_value(record).map(Some)
     }
 }
 
@@ -163,6 +167,11 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("routing.jsonl");
         let outcome = r#"{"session_id":"s","outcome":{"ts":"2026-10-08T12:00:00Z","route_id":"smart","judgments":[]}}"#;
+        let linked_outcome = r#"{"session_id":"s","request_id":"r","outcome":{}}"#;
+        let attempt = concat!(
+            r#"{"record_type":"provider_attempt","request_id":"r","logical_call_id":"c","attempt_id":"a","purpose":"answer","provider_model":"luna","outcome":"error","#,
+            r#""usage_final":false,"duration_ms":1}"#,
+        );
         let first = r#"{"ts":"2026-10-08T12:00:00Z","model":"luna"}"#;
         let second = r#"{"ts":"2026-10-08T12:00:01Z","model":"astra"}"#;
         let invalid_usage = r#"{"outcome":{},"prompt_tokens":100}"#;
@@ -170,7 +179,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "{outcome}\n{first}\n{outcome}\nnot json\n{invalid_usage}\n{second}\n{invalid_cost}\n{outcome}\n"
+                "{outcome}\n{first}\n{attempt}\n{linked_outcome}\n{outcome}\nnot json\n{invalid_usage}\n{second}\n{invalid_cost}\n{outcome}\n"
             ),
         )
         .expect("write log");
