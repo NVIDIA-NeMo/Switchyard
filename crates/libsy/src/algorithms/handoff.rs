@@ -16,6 +16,7 @@ use switchyard_protocol::{
 };
 
 use super::fall_through::{FallThrough, session_from_prompt_cache_key};
+use super::util::affinity::is_environment_context;
 use super::util::llm_judge::libsy_error_reason;
 use crate::{
     Algorithm, Classification, Classifier, Driver, LibsyError, Result, RoutingOutcome, Score,
@@ -359,6 +360,10 @@ fn observations(messages: &[Message]) -> std::result::Result<(String, Vec<String
             match block {
                 ContentBlock::Text { text } if message.role == Role::User => {
                     if !seen.is_empty() && !text.trim().is_empty() {
+                        // Codex re-sends its environment, e.g. when the date changes.
+                        if is_environment_context(block) {
+                            continue;
+                        }
                         return Err("user_followup");
                     }
                     task.push(text.as_str());

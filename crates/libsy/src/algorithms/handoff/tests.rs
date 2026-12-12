@@ -317,6 +317,23 @@ async fn user_followups_are_not_silently_hidden_from_the_judge() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn codex_environment_updates_keep_the_handoff() -> Result<()> {
+    let router = router();
+    run(router.clone(), request(1), &[Some(0.8)]).await?;
+    let mut dated = request(2);
+    dated.llm_request.messages.insert(
+        3,
+        Message::text(
+            Role::User,
+            "<environment_context>\n  <current_date>2026-12-12</current_date>\n</environment_context>",
+        ),
+    );
+    let (result, _) = run(router, dated, &[]).await?;
+    assert_eq!(result.selected_model_ids[0], "efficient");
+    Ok(())
+}
+
 #[test]
 fn validates_threshold() {
     for threshold in [-0.1, 1.1, f64::NAN] {
