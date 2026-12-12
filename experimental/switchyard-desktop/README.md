@@ -478,8 +478,9 @@ Usage remains readable when the route config is missing or malformed.
 
 ## How costs and savings are computed
 
-The server writes one JSONL record per call, with the model that answered, its
-token counts, and its cost. The server and app use the same
+The server writes completed-call records alongside provider-attempt and outcome
+records. Completed-call records include the model that answered, its token counts,
+and its cost. The server and app use the same
 [bundled rates](../../crates/switchyard-costs/prices.toml) by default. To replace the table,
 pass `--pricing-file PATH` to the server and set `pricing_file` to the same TOML or JSON
 file in app settings. The [Pi cost guide](../../docs/integrations/pi.md#estimate-the-cost)
@@ -489,12 +490,13 @@ the server and app report an error instead of using bundled rates.
 For each answer, the server records the charge that the provider reports, from
 `usage.cost` in the response or, for a buffered LiteLLM response, from the
 `x-litellm-response-cost` header. Otherwise it records an estimate from those
-rates. The server cannot see the headers of classifier and judge calls, so
-those calls use `usage.cost` or the estimate. The app adds up these recorded
-costs and does not price calls itself. The log covers the calls that the server
-observed; a request cancelled before its answer finished may have no record.
+rates. The app adds up costs from completed-call records and does not price calls
+itself. Its spend and savings exclude additional failed, retried, cancelled, or
+auxiliary attempts without a completed-call record. Use
+`GET /v1/routing/session-stats?session_id=...` for the
+server's full attempt-aware session cost.
 
-- **Cost** is every recorded call, including Switchyard's own classifier calls.
+- **Cost** is every recorded completed call, including Switchyard's own classifier calls.
 - **Baseline** is the caller-facing calls only, with their tokens priced at the
   `baseline_model` rates from the selected price table. Classifier calls have no
   baseline counterpart, because without Switchyard they would not happen.
