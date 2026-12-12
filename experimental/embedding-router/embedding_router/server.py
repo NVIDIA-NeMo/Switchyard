@@ -6,7 +6,8 @@
 import argparse
 import json
 import logging
-import threading
+import math
+from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -16,6 +17,11 @@ from switchyard.translation import TranslationEngine
 CHOICES = {"capable", "efficient"}
 
 logger = logging.getLogger(__name__)
+
+
+class Router(Protocol):
+    def score(self, messages: list[dict[str, Any]]) -> float:
+        """P(the efficient model can take the next call), from chat-completions messages."""
 
 
 class Choice(BaseModel):
@@ -34,20 +40,17 @@ class DecisionRequest(BaseModel):
     questions: list[Question]
 
 
-def create_app(router) -> FastAPI:
+def create_app(router: Router) -> FastAPI:
     app = FastAPI(title="Embedding router")
     engine = TranslationEngine()
-    lock = threading.Lock()
-    counts = {"scored": 0, "errors": 0}
 
     @app.get("/health")
-    def health() -> dict:
-        with lock:
-            return {"ok": True, **counts}
+    def health() -> dict[str, Any]:
+        return {"ok": True}
 
-    # A plain def: FastAPI runs it in a worker thread, so scoring does not block the server.
+    # Sync on purpose: FastAPI runs it in a worker thread.
     @app.post("/v1/decisions")
-    def decide(request: DecisionRequest) -> dict:
+    def decide(request: DecisionRequest) -> dict[str, Any]:
         for question in request.questions:
             options = [choice.value for choice in question.choices]
             if set(options) != CHOICES:
@@ -57,19 +60,18 @@ def create_app(router) -> FastAPI:
                 )
         try:
             messages = json.loads(request.input)
-        except json.JSONDecodeError as error:
-            raise HTTPException(400, f"input is not JSON: {error}") from error
-        try:
             chat = engine.encode_request("openai_chat", {"messages": messages})
-            score = router.score(chat["body"]["messages"])
         except Exception as error:
-            # Switchyard's fail_open sends the call to the capable model.
-            with lock:
-                counts["errors"] += 1
-            logger.exception("decision failed")
-            raise HTTPException(500, f"{type(error).__name__}: {error}"[:500]) from error
-        with lock:
-            counts["scored"] += 1
+            raise HTTPException(
+                400, f"input is not a Switchyard message list: {type(error).__name__}"
+            ) from error
+        try:
+            score = router.score(chat["body"]["messages"])
+            if not (math.isfinite(score) and 0.0 <= score <= 1.0):
+                raise ValueError(f"router score {score} is not a probability")
+        except Exception as error:
+            logger.exception("scoring failed")
+            raise HTTPException(500, f"scoring failed: {type(error).__name__}") from error
 
         probabilities = {"efficient": score, "capable": 1.0 - score}
         return {
@@ -78,6 +80,7 @@ def create_app(router) -> FastAPI:
                 {
                     "name": question.name,
                     "type": "choice",
+                    # Capability mode routes on the probabilities; the format also requires a choice.
                     "choice": "efficient" if score >= 0.5 else "capable",
                     "probabilities": [
                         {"value": choice.value, "probability": probabilities[choice.value]}
@@ -112,11 +115,10 @@ def main() -> None:
     import uvicorn
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-    # The model repo carries its own code: how to render a conversation and score it.
+    # Runs code from the model repo.
     router_class = get_class_from_dynamic_module("router.EmbeddingRouter", args.model)
-    router = router_class.from_pretrained(args.model, args.device)
-    app = create_app(router)
-    uvicorn.run(app, host=args.host, port=args.port)
+    router = router_class.from_pretrained(args.model, device=args.device)
+    uvicorn.run(create_app(router), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

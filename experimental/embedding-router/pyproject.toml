@@ -29,3 +29,6 @@ embedding-router = "embedding_router.server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["embedding_router"]
+
+# Keep pytest from reading the repo root's settings.
+[tool.pytest.ini_options]

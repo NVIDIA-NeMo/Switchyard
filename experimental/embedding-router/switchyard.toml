@@ -1,4 +1,7 @@
-# Switchyard config for the embedding router. See README.md.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Example config for the embedding router. See README.md.
 schema_version = 1
 
 [llm_clients.hub]
@@ -32,13 +35,13 @@ strong_target = "opus"
 weak_target = "haiku"
 # Score every call, not once per user turn.
 classify_trigger = "every_request"
-# Send the whole conversation. The service renders and trims it the way the router was trained.
+# Send the whole conversation; the service trims it the way the router was trained.
+# Switchyard has no setting for the whole conversation, so use a window larger than any.
 recent_turn_window = 1000000000
 # A failed or timed-out score sends the call to the capable model.
 fail_open = true
 
 [routes.embedding_router.decision]
-apply_cutoff_to = "capable"
 # The efficient model serves when the router score p >= T. Set cutoff = 1 - T.
 # T = 0.1909 sent about 70% of validation calls to the capable model.
 cutoff = 0.8091

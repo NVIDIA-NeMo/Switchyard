@@ -114,13 +114,20 @@ def test_rejects_other_questions_before_scoring():
     assert router.seen is None
 
 
-def test_scoring_failure_is_a_server_error():
-    service = client(FakeRouter(RuntimeError("GPU lost")))
-    assert post(service, decision_request())[0] == 500
-    assert service.get("/health").json() == {"ok": True, "scored": 0, "errors": 1}
+def test_rejects_input_that_is_not_a_message_list():
+    router = FakeRouter(0.3)
+    request = decision_request() | {"input": json.dumps({"role": "user"})}
+    assert post(client(router), request)[0] == 400
+    assert router.seen is None
+
+
+@pytest.mark.parametrize("score", [RuntimeError("GPU lost"), float("nan"), 1.5])
+def test_scoring_failure_is_a_server_error(score):
+    status, body = post(client(FakeRouter(score)), decision_request())
+    assert status == 500
+    # The error type only: exception text can carry conversation content.
+    assert body["detail"] in {"scoring failed: RuntimeError", "scoring failed: ValueError"}
 
 
 def test_health():
-    service = client(FakeRouter(0.3))
-    post(service, decision_request())
-    assert service.get("/health").json() == {"ok": True, "scored": 1, "errors": 0}
+    assert client(FakeRouter(0.3)).get("/health").json() == {"ok": True}
