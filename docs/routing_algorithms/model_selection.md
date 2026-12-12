@@ -50,6 +50,12 @@ type = "passthrough"
 target = "efficient"
 ```
 
+Routing logs also contain provider-attempt and outcome records. The routing-log
+examples below select completed call records, which have a `model` and no
+`record_type`. For session cost including retries, failed or cancelled attempts,
+and auxiliary calls, use
+`GET /v1/routing/session-stats?session_id=...`.
+
 ### 1. Tool calling
 
 Send a request with one tool and read the call back:
@@ -99,7 +105,8 @@ The efficient model must hold the agent's largest prompt. Find that size after
 a run through the passthrough route:
 
 ```bash
-jq -s 'map(.prompt_tokens) | max' routing.jsonl
+jq -s 'map(select((has("record_type") | not) and .model != null)) |
+  map(.prompt_tokens) | max' routing.jsonl
 ```
 
 Compare it with the context length your provider lists for the model.
@@ -114,7 +121,8 @@ A model that reasons at length on every turn is slow and costly in the
 efficient role. Read the reasoning share from the log:
 
 ```bash
-jq -c '{model, completion_tokens, reasoning_tokens}' routing.jsonl
+jq -c 'select((has("record_type") | not) and .model != null) |
+  {model, completion_tokens, reasoning_tokens}' routing.jsonl
 ```
 
 Providers that do not report reasoning tokens leave the field at `0`. When
@@ -212,13 +220,16 @@ Run your agent against each route ID on the same set of tasks, at least 20.
 Count solved tasks per arm. Read token use per arm from the routing log:
 
 ```bash
-jq -s 'group_by(.route_id) | map({route: .[0].route_id, calls: length,
+jq -s 'map(select((has("record_type") | not) and .model != null)) |
+  group_by(.route_id) | map({route: .[0].route_id, calls: length,
   prompt_tokens: (map(.prompt_tokens) | add),
   completion_tokens: (map(.completion_tokens) | add)})' routing.jsonl
 ```
 
-Multiply the totals by each model's prices to get cost per arm. The pi
-integration page shows [one way to do that](../integrations/pi.md#estimate-the-cost).
+These totals compare completed-call token use. For cost per arm, aggregate the
+session costs above; prompt and completion totals alone miss cache pricing and
+extra attempts. The pi integration page explains
+[recorded costs and pricing](../integrations/pi.md#estimate-the-cost).
 
 Fix: if the efficient-only arm solves at least as many tasks as the capable-only
 arm, swap the two roles, or serve the efficient model alone with `passthrough`.

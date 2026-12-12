@@ -71,9 +71,9 @@ The command `curl -s localhost:4000/v1/stats | jq '.models | map_values({calls, 
 lists each target model with its call count. For a step-by-step check with an
 escalating request, see
 [Verify routing is active](../operations/local_evaluation.md#verify-routing-is-active). Every response carries the header
-`x-model-router-selected-model`. With `--routing-log-file PATH`, the server writes one
-record per call. In the record below, `session_id` is the value of pi's `x-session-id`
-header:
+`x-model-router-selected-model`. With `--routing-log-file PATH`, the server writes
+completed-call records alongside provider-attempt and outcome records. In the
+completed-call record below, `session_id` is the value of pi's `x-session-id` header:
 
 ```json
 {"route_id":"switchyard","algorithm":"stage_router","model":"azure/anthropic/claude-haiku-4-5","session_id":"01a0caac-e421-7328-adaf-79d3440c0406","prompt_tokens":2659,"completion_tokens":97}
@@ -146,7 +146,8 @@ prompt twice. Claude does not cache short prompts, so use a prompt of at least 5
 tokens. Then read the records:
 
 ```bash
-jq -c '{route_id, prompt_tokens, cached_tokens, cache_creation_tokens}' PATH
+jq -c 'select((has("record_type") | not) and .model != null) |
+  {route_id, prompt_tokens, cached_tokens, cache_creation_tokens}' PATH
 ```
 
 When caching works, the first record shows the prompt in `cache_creation_tokens`, and the
@@ -210,10 +211,10 @@ or across groups, invalid IDs or rates, and unknown fields before using the tabl
 
 For your own models, use each exact `model` value from the routing log as a table key
 or an ID in a group. Use the served model ID rather than the routing alias, and replace
-the example's numbers with your provider's rates. List recorded model IDs with:
+the example's numbers with your provider's rates. List completed-call model IDs with:
 
 ```bash
-jq -r '.model' PATH | sort -u
+jq -r 'select((has("record_type") | not) and .model != null) | .model' PATH | sort -u
 ```
 
 Every entry requires `input`, `output`, `cache_read`, and `cache_write`. Set a rate to zero
@@ -230,11 +231,16 @@ To use your file, start the server with `--pricing-file prices.toml` as well as
 `--routing-log-file PATH`.
 The server records the gateway's reported charge when available, even without rates.
 Otherwise it uses bundled rates or your override file to estimate the cost. If usage
-is missing or the model has no rates, the estimate is unknown. Read each request's cost with:
+is missing or the model has no rates, the estimate is unknown. Read each completed call's cost with:
 
 ```bash
-jq -c '{route_id, model, cost}' PATH
+jq -c 'select((has("record_type") | not) and .model != null) |
+  {route_id, model, cost}' PATH
 ```
+
+These log examples exclude provider-attempt and outcome records. For session cost
+including retries, failed or cancelled attempts, and auxiliary calls, use
+`GET /v1/routing/session-stats?session_id=...`.
 
 ### Thinking
 
