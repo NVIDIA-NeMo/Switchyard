@@ -53,7 +53,7 @@ with route id `switchyard`.
 - `sendSessionAffinityHeaders: true` with `sessionAffinityFormat: "openrouter"` makes pi
   send the `x-session-id` header. Switchyard reads that header as the session id. Routes
   with `classify_trigger = "user_turn"` or `"new_session"`, advisor budgets, the stage
-  router's `capable_hold_turns`, and `GET /v1/routing/session-stats` all depend on the
+  router's `hold_turns`, and `GET /v1/routing/session-stats` all depend on the
   session id.
 
 ## Run

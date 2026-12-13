@@ -42,7 +42,7 @@ where
 }
 
 // Case-insensitive substring match of any phrase against the message.
-fn contains_any(message: &str, phrases: &[&str]) -> bool {
+pub(crate) fn contains_any(message: &str, phrases: &[&str]) -> bool {
     let lower = message.to_ascii_lowercase();
     phrases.iter().any(|phrase| lower.contains(phrase))
 }

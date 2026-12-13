@@ -11,6 +11,7 @@ pub(crate) mod prompts;
 pub(crate) mod robustness;
 pub(crate) mod stage;
 pub mod subagent;
+pub(crate) mod target_pool;
 pub(crate) mod target_selector;
 #[cfg(test)]
 pub(crate) mod tier_fixtures;

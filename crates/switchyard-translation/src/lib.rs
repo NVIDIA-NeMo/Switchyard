@@ -16,6 +16,7 @@ mod sse;
 pub mod stream;
 pub mod util;
 
+pub use codecs::common::is_prompt_caching_explicit;
 pub use codecs::responses::is_anthropic_thinking_envelope;
 pub use switchyard_protocol::stream::{
     LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, LlmStreamError,
@@ -36,5 +37,5 @@ pub use policy::*;
 pub use stream::*;
 pub use util::{
     PRESERVATION_METADATA_KEY, normalize_anthropic_tool_use_ids, prepare_request_for_target,
-    sanitize_anthropic_tool_use_id,
+    remap_reasoning_effort, sanitize_anthropic_tool_use_id,
 };

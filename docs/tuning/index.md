@@ -7,6 +7,8 @@ use Examples to see how to evaluate candidates and choose a configuration.
 - [Tuning Foundations](foundations.md): check your current route, then define your objective, candidates, and evaluation splits.
 - [Examples](examples.md): compare routing settings and model pairs with worked examples, and check the efficient model when overrides dominate.
 
+- [SSIM](ssim.md): evaluate recorded task baselines and tune decision-model prompts or cutoffs.
+
 ## Controls by algorithm
 
 Examples walks through the stage router. Each algorithm has its own controls:

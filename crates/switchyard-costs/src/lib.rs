@@ -4,6 +4,7 @@
 //! This module prices observed calls and keeps missing usage or rates unknown.
 
 mod anthropic;
+mod comparison;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,7 +12,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use switchyard_protocol::Usage;
 
+pub use comparison::EstimatedCostComparison;
 pub mod session;
+pub mod trajectory;
 
 /// Pricing maps served model IDs to token rates in USD per million tokens.
 #[derive(Clone, Debug, Default)]

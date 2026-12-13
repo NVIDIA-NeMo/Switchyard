@@ -8,7 +8,8 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    first_nonempty_string, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
+    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, first_nonempty_string,
+    is_known_role_name, provider_extensions, reasoning_text_from_blocks,
     reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
@@ -194,6 +195,11 @@ impl FormatCodec for OpenAiChatCodec {
             ],
         );
 
+        request
+            .extensions
+            .fields
+            .insert(OPENAI_REQUEST_KEY.to_string(), Value::Bool(true));
+
         Ok(DecodedRequest {
             request,
             diagnostics,
@@ -205,9 +211,12 @@ impl FormatCodec for OpenAiChatCodec {
         request: &LlmRequest,
         policy: &TranslationPolicy,
     ) -> Result<EncodedRequest> {
-        if let Some(body) =
+        if let Some(mut body) =
             exact_preserved_request(&request.preservation, WireFormat::OpenAiChat, policy)
         {
+            if let Some(object) = body.as_object_mut() {
+                apply_anthropic_cache_control_if_target(object, request);
+            }
             return Ok(EncodedRequest {
                 body,
                 diagnostics: Vec::new(),
@@ -284,6 +293,7 @@ impl FormatCodec for OpenAiChatCodec {
             body.insert("response_format".to_string(), format);
         }
         copy_openai_chat_request_extensions(&mut body, &request.extensions.fields);
+        apply_anthropic_cache_control_if_target(&mut body, request);
 
         let body = embed_preservation(Value::Object(body), &request.preservation, policy);
         Ok(EncodedRequest { body, diagnostics })
@@ -1234,7 +1244,7 @@ fn openai_text_part(text: &str) -> Value {
 
 fn openai_image_part(source: &ImageSource) -> Option<Value> {
     let ImagePayload { url, detail } = image_payload(source)?;
-    Some(image_part(WireFormat::OpenAiChat, &url, detail.as_deref()))
+    image_part(WireFormat::OpenAiChat, &url, detail.as_deref()).ok()
 }
 
 fn openai_file_part(source: &FileSource) -> Option<Value> {
@@ -1341,10 +1351,7 @@ pub(crate) fn encode_openai_usage(usage: &Usage) -> Value {
     let mut value = json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": usage.output_tokens.unwrap_or(0),
-        "total_tokens": usage
-            .total_tokens
-            .or_else(|| Some(prompt_tokens + usage.output_tokens.unwrap_or(0)))
-            .unwrap_or(0),
+        "total_tokens": crate::codecs::common::total_tokens(usage).unwrap_or(0),
     });
     if usage.cached_input_tokens().is_some() || usage.cache_creation_input_tokens().is_some() {
         value["prompt_tokens_details"] = json!({

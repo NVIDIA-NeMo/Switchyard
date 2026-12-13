@@ -22,7 +22,7 @@ use switchyard_protocol::{
     LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, Metadata,
     ModelId, Request, Response, RoutedLlmClient,
 };
-use switchyard_translation::{TranslationError, WireFormat, decode_stream};
+use switchyard_translation::{TranslationError, WireFormat, decode_stream, remap_reasoning_effort};
 #[cfg(feature = "media")]
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -71,6 +71,7 @@ pub struct ModelConfig {
     default_backend: Backend,
     other_backends: Option<Vec<Backend>>,
     responses_reasoning: crate::ResponsesReasoningPolicy,
+    reasoning_effort_map: BTreeMap<String, String>,
     media: Option<MediaConfig>,
 }
 
@@ -87,6 +88,7 @@ impl ModelConfig {
             default_backend,
             other_backends,
             responses_reasoning: crate::ResponsesReasoningPolicy::default(),
+            reasoning_effort_map: BTreeMap::new(),
             media: None,
         }
     }
@@ -102,6 +104,13 @@ impl ModelConfig {
     #[must_use]
     pub fn with_responses_reasoning(mut self, policy: crate::ResponsesReasoningPolicy) -> Self {
         self.responses_reasoning = policy;
+        self
+    }
+
+    /// Remaps matching caller efforts for this target. A backend's fixed effort takes precedence.
+    #[must_use]
+    pub fn with_reasoning_effort_map(mut self, effort_map: BTreeMap<String, String>) -> Self {
+        self.reasoning_effort_map = effort_map;
         self
     }
 
@@ -140,10 +149,12 @@ impl AuxiliaryOperation {
             Self::ResponsesCompact => "/responses/compact",
         };
         let base_url = backend.url();
-        openai_url(&base_url, suffix).unwrap_or_else(|error| {
-            tracing::error!(%error, "Unable to build OpenAI auxiliary endpoint URL");
-            base_url
-        })
+        openai_url(&base_url, suffix)
+            .map(Into::into)
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Unable to build OpenAI auxiliary endpoint URL");
+                base_url
+            })
     }
 }
 
@@ -200,7 +211,7 @@ impl TranslatingLlmClient {
                 backend.validate_configured_headers(&config.target_name)?;
                 #[cfg(feature = "media")]
                 if let Some(media) = &config.media {
-                    media.validate(backend.wire_format()).map_err(media_error)?;
+                    crate::media::validate(media, backend.wire_format()).map_err(media_error)?;
                 }
             }
             #[cfg(feature = "media")]
@@ -399,7 +410,10 @@ impl TranslatingLlmClient {
         // `encode_request` round-trips a preserved same-format body verbatim,
         // which keeps the caller's original `model`. Set the provider model explicitly.
         let provider_model_id = self.provider_model(target_name);
-        set_json_model(&mut body, provider_model_id);
+        let is_converse = wire_format == WireFormat::AmazonConverse;
+        if !is_converse {
+            set_json_model(&mut body, provider_model_id);
+        }
         if matches!(backend, Backend::OpenAiResponses(_)) {
             switchyard_translation::flatten_codex_namespaces_for_provider(&mut body);
         }
@@ -410,6 +424,17 @@ impl TranslatingLlmClient {
             strip_unsigned_thinking_blocks(&mut body);
         }
         omit_configured_body_fields(&mut body, backend.omit_body_fields());
+        let target_config = self.configs_by_target.get(target_name);
+        if matches!(endpoint, UpstreamEndpoint::Completion)
+            && backend.reasoning_effort().is_none()
+            && let Some(config) = target_config
+        {
+            remap_reasoning_effort(
+                &mut body,
+                wire_format.as_str(),
+                &config.reasoning_effort_map,
+            );
+        }
         merge_extra_body(&mut body, backend.extra_body());
         if matches!(backend, Backend::OpenAiResponses(_)) {
             let outbound_model_id = body
@@ -417,11 +442,15 @@ impl TranslatingLlmClient {
                 .and_then(Value::as_str)
                 .unwrap_or(provider_model_id)
                 .to_owned();
-            self.configs_by_target
-                .get(target_name)
+            let policy = target_config
                 .map(|config| config.responses_reasoning)
-                .unwrap_or_default()
-                .normalize(&mut body, backend.base_url(), &outbound_model_id);
+                .unwrap_or_default();
+            crate::responses_reasoning::normalize(
+                policy,
+                &mut body,
+                backend.base_url(),
+                &outbound_model_id,
+            );
         }
         // After the merge on purpose: the effort override must win over both the caller's
         // value and any `reasoning` default a target set through `extra_body`. Token counting
@@ -436,7 +465,9 @@ impl TranslatingLlmClient {
             if nvidia_inference_api_backend(backend) {
                 strip_anthropic_tool_strict(&mut body);
             }
-            enable_anthropic_prompt_caching(&mut body, llm_request.temporary_note_count);
+            if !switchyard_translation::is_prompt_caching_explicit(&llm_request) {
+                enable_anthropic_guidance_caching(&mut body, llm_request.temporary_note_count);
+            }
         }
         if matches!(
             backend,
@@ -471,9 +502,18 @@ impl TranslatingLlmClient {
                     },
                 })?;
         }
-        let streaming = endpoint.allows_streaming()
-            && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        let url = endpoint.url(backend);
+        let streaming = if is_converse {
+            // Preserved bodies and configured defaults can contain stale transport fields.
+            if let Some(body) = body.as_object_mut() {
+                body.remove("model");
+                body.remove("stream");
+            }
+            llm_request.stream
+        } else {
+            endpoint.allows_streaming()
+                && body.get("stream").and_then(Value::as_bool).unwrap_or(false)
+        };
+        let url = endpoint.url(backend, provider_model_id, streaming)?;
         record_gen_ai_request(&url, provider_model_id, streaming);
 
         let result = self
@@ -862,10 +902,10 @@ enum UpstreamEndpoint {
 }
 
 impl UpstreamEndpoint {
-    fn url(self, backend: &Backend) -> String {
+    fn url(self, backend: &Backend, model: &str, streaming: bool) -> Result<String> {
         match self {
-            UpstreamEndpoint::Completion => backend.url(),
-            UpstreamEndpoint::Auxiliary(operation) => operation.url(backend),
+            Self::Completion => backend.completion_url(model, streaming),
+            Self::Auxiliary(operation) => Ok(operation.url(backend)),
         }
     }
 
@@ -1279,6 +1319,7 @@ fn apply_reasoning_effort(body: &mut Value, backend: &Backend) {
         // Responses nests effort under `reasoning`, Anthropic under `output_config`.
         Backend::OpenAiResponses(_) => set_nested_effort(object, "reasoning", effort),
         Backend::Anthropic(_) => set_nested_effort(object, "output_config", effort),
+        Backend::AmazonConverse(_) => set_nested_effort(object, "outputConfig", effort),
         Backend::OpenAiChat(_) => {
             // Chat Completions takes effort as a top-level field.
             object.insert(
@@ -1339,15 +1380,18 @@ fn count_cache_control_blocks(value: &Value) -> usize {
     }
 }
 
-// This helper marks the final caller content block before any temporary notes, if policy permits.
-fn enable_anthropic_prompt_caching(body: &mut Value, temporary_note_count: usize) {
+// Marks the final caller content block before any temporary guidance notes so
+// the next turn can still reuse the prefix once those notes are gone.
+fn enable_anthropic_guidance_caching(body: &mut Value, temporary_note_count: usize) {
+    if temporary_note_count == 0 {
+        return;
+    }
     // Anthropic rejects a fifth cache marker with HTTP 400.
     // This check preserves the caller's markers when the request has reached that limit.
     if count_cache_control_blocks(body) >= MAX_CACHE_CONTROL_BLOCKS {
         return;
     }
-    // Requests with only a top-level `1h` policy can return HTTP 400.
-    // New block markers match the caller's TTL on turns with or without notes.
+    // New block markers match the caller's top-level TTL policy when present.
     let marker = body
         .get("cache_control")
         .cloned()
@@ -1597,6 +1641,122 @@ mod tests {
             failure_cooldown: Duration::ZERO,
             timeout: None,
         }
+    }
+
+    #[tokio::test]
+    async fn converse_uses_routed_model_and_stream_mode_in_the_url()
+    -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+        use aws_smithy_eventstream::frame::write_message_to;
+        use aws_smithy_types::event_stream::{Header, HeaderValue, Message};
+        use wiremock::matchers::{body_json, header};
+
+        let server = MockServer::start().await;
+        let model = "example/model-v1:0";
+        let messages = json!([{"role":"user","content":[{"text":"Hello"}]}]);
+        let body = json!({"messages":messages,"outputConfig":{"effort":"low"}});
+        let response = json!({
+            "output":{"message":{"role":"assistant","content":[{"text":"Hi"}]}},
+            "stopReason":"end_turn",
+            "usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}
+        });
+
+        let mut frames = Vec::new();
+        for (kind, payload) in [
+            ("messageStart", json!({"role":"assistant"})),
+            (
+                "contentBlockDelta",
+                json!({"contentBlockIndex":0,"delta":{"text":"Hi"}}),
+            ),
+            ("contentBlockStop", json!({"contentBlockIndex":0})),
+            ("messageStop", json!({"stopReason":"end_turn"})),
+            ("metadata", json!({"usage":response["usage"]})),
+        ] {
+            let headers = [
+                (":message-type", "event"),
+                (":event-type", kind),
+                (":content-type", "application/json"),
+            ]
+            .map(|(name, value)| Header::new(name, HeaderValue::String(value.into())));
+            let message = Message::new_from_parts(headers.into(), serde_json::to_vec(&payload)?);
+            write_message_to(&message, &mut frames)?;
+        }
+
+        let base_url = format!("{}/bedrock/v1", server.uri());
+        let mut caller_headers = http::HeaderMap::new();
+        caller_headers.insert("authorization", "Bearer caller".parse()?);
+        caller_headers.insert("chatgpt-account-id", "account".parse()?);
+        caller_headers.insert("x-openai-fedramp", "true".parse()?);
+        for (streaming, operation, backend_config, authorization, template, mut request) in [
+            (
+                false,
+                "converse",
+                config(&base_url),
+                "Bearer secret",
+                ResponseTemplate::new(200).set_body_json(&response),
+                wire_request(
+                    json!({"messages":messages,"model":"stale","stream":true,"outputConfig":{"effort":"low"}}),
+                    None,
+                    WireFormat::AmazonConverse,
+                )?,
+            ),
+            (
+                true,
+                "converse-stream",
+                forwarding_config(&base_url),
+                "Bearer caller",
+                ResponseTemplate::new(200)
+                    .set_body_bytes(frames)
+                    .insert_header("content-type", "application/vnd.amazon.eventstream"),
+                wire_request(
+                    json!({"model":"route","input":"Hello","stream":true,"reasoning":{"effort":"minimal"}}),
+                    Some(caller_headers),
+                    WireFormat::OpenAiResponses,
+                )?,
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/bedrock/model/example%2Fmodel-v1:0/{operation}"
+                )))
+                .and(header("authorization", authorization))
+                .and(|request: &wiremock::Request| {
+                    !request.headers.contains_key("chatgpt-account-id")
+                        && !request.headers.contains_key("x-openai-fedramp")
+                })
+                .and(body_json(&body))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+            request.llm_request.stream = streaming;
+            let client = TranslatingLlmClient::new(&[ModelConfig::new(
+                "route",
+                Backend::AmazonConverse(backend_config),
+                None,
+            )
+            .with_provider_model(model)
+            .with_reasoning_effort_map(BTreeMap::from([("minimal".into(), "low".into())]))])?;
+            let result = client
+                .call_rewrite_model(request, Some(&ModelId::from("route")))
+                .await?;
+            assert_eq!(
+                matches!(result.llm_response, LlmResponse::Stream(_)),
+                streaming
+            );
+            let agg = result.llm_response.into_agg().await?;
+            assert_eq!(completion_text(&agg), "Hi");
+            assert_eq!(agg.usage.total_tokens, Some(3));
+            if !streaming {
+                let encoded = observed_translation::encode_response(
+                    &agg,
+                    WireFormat::AmazonConverse,
+                    Some(model),
+                    &Default::default(),
+                )?;
+                assert_eq!(encoded, response);
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "media")]
@@ -1960,13 +2120,19 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_prompt_caching_marks_final_message() {
+    fn anthropic_guidance_caching_marks_block_before_temporary_notes() {
         let caller_managed = json!({
             "cache_control": {"type": "ephemeral", "ttl": "1h"},
-            "messages": [{"role": "user", "content": "hello"}]
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "user", "content": "temporary guidance"}
+            ]
         });
         let mut body = caller_managed.clone();
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 0);
+        assert_eq!(body, caller_managed);
+
+        enable_anthropic_guidance_caching(&mut body, 1);
         assert_eq!(body["cache_control"], caller_managed["cache_control"]);
         assert_eq!(
             body["messages"][0]["content"],
@@ -1975,12 +2141,16 @@ mod tests {
                 "cache_control": {"type": "ephemeral", "ttl": "1h"}
             }])
         );
+        assert_eq!(body["messages"][1]["content"], "temporary guidance");
 
         let mut body = json!({
-            "messages": [{"role": "user", "content": "hello"}]
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "user", "content": "temporary guidance"}
+            ]
         });
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         assert_eq!(
             body["messages"][0]["content"][0]["cache_control"],
@@ -2010,17 +2180,18 @@ mod tests {
                     {"type": "text", "text": "old", "cache_control": {"type": "ephemeral"}}
                 ]},
                 {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
-                {"role": "user", "content": [{"type": "text", "text": "new"}]}
+                {"role": "user", "content": [{"type": "text", "text": "new"}]},
+                {"role": "user", "content": [{"type": "text", "text": "temporary guidance"}]}
             ]
         })
     }
 
     #[test]
-    fn anthropic_prompt_caching_abstains_at_the_cache_control_limit() {
+    fn anthropic_guidance_caching_abstains_at_the_cache_control_limit() {
         let mut body = body_at_the_cache_control_limit();
         assert_eq!(cache_control_blocks(&body), 4);
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         // Anthropic and Bedrock both reject a fifth marker with HTTP 400, which
         // would fail a request that was valid before it reached us.
@@ -2033,19 +2204,113 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_prompt_caching_still_marks_one_below_the_limit() {
+    fn anthropic_guidance_caching_still_marks_one_below_the_limit() {
         let mut body = body_at_the_cache_control_limit();
         // Free one breakpoint, so there is room for ours.
         body["system"].as_array_mut().unwrap().pop();
         assert_eq!(cache_control_blocks(&body), 3);
 
-        enable_anthropic_prompt_caching(&mut body, 0);
+        enable_anthropic_guidance_caching(&mut body, 1);
 
         assert_eq!(cache_control_blocks(&body), 4);
         assert_eq!(
             body["messages"][2]["content"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_prompt_caching_respects_openai_explicit_opt_out()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = TranslatingLlmClient::new(&anthropic_map(&server.uri()))?;
+        let raw = json!({
+            "model": "client-facing",
+            "prompt_cache_key": "codex-session-1",
+            "prompt_cache_options": {"mode": "explicit"},
+            "input": "hello"
+        });
+        // Include a temporary guidance note so both translation and client opt-out checks run.
+        let mut request = wire_request(raw, None, WireFormat::OpenAiResponses)?;
+        request
+            .llm_request
+            .messages
+            .push(switchyard_protocol::Message::text(
+                switchyard_protocol::Role::User,
+                "temporary guidance",
+            ));
+        request.llm_request.temporary_note_count = 1;
+
+        client
+            .call_rewrite_model(request, Some(&ModelId::from("claude")))
+            .await?;
+
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        let body: Value = serde_json::from_slice(&calls[0].body)?;
+        assert_eq!(cache_control_blocks(&body), 0);
+        assert_eq!(body["messages"][0]["content"], "hello");
+        assert_eq!(body["messages"][1]["content"], "temporary guidance");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn openai_gateway_adds_cache_control_for_rewritten_anthropic_model()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp_1", "object": "response", "status": "completed",
+                "model": "anthropic/claude-sonnet-4.5",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = TranslatingLlmClient::new(&[
+            ModelConfig::new(
+                "claude",
+                Backend::OpenAiResponses(config(&server.uri())),
+                None,
+            )
+            .with_provider_model("anthropic/claude-sonnet-4.5"),
+            ModelConfig::new("gpt", Backend::OpenAiResponses(config(&server.uri())), None)
+                .with_provider_model("openai/gpt-5.4"),
+        ])?;
+        for target in ["claude", "gpt"] {
+            let req = wire_request(
+                json!({"model": "switchyard/route", "input": "hello"}),
+                None,
+                WireFormat::OpenAiResponses,
+            )?;
+            client
+                .call_rewrite_model(req, Some(&ModelId::from(target)))
+                .await?;
+        }
+
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        let claude: Value = serde_json::from_slice(&calls[0].body)?;
+        let gpt: Value = serde_json::from_slice(&calls[1].body)?;
+        assert_eq!(claude["cache_control"], json!({"type": "ephemeral"}));
+        assert!(gpt.get("cache_control").is_none());
+        Ok(())
     }
 
     // A request that pins `format` in its metadata, so the client resolves that
@@ -2453,6 +2718,61 @@ mod tests {
                 Some(&ModelId::from("gpt")),
             )
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_map_only_rewrites_matching_effort_for_the_selected_target()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "1", "model": "gpt",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {}
+            })))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let backend = Backend::OpenAiChat(config(&format!("{}/v1", server.uri())));
+        let models = [
+            ModelConfig::new("mapped", backend.clone(), None)
+                .with_provider_model("gpt")
+                .with_reasoning_effort_map(BTreeMap::from([("minimal".into(), "low".into())])),
+            ModelConfig::new("unmapped", backend, None).with_provider_model("gpt"),
+        ];
+        let client = TranslatingLlmClient::new(&models)?;
+        let cases = [
+            ("mapped", Some("minimal"), Some("low")),
+            ("mapped", Some("high"), Some("high")),
+            ("mapped", None, None),
+            ("unmapped", Some("minimal"), Some("minimal")),
+        ];
+        for (target, effort, _) in cases {
+            let mut body = json!({
+                "model": "client-facing",
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            if let Some(effort) = effort {
+                body["reasoning_effort"] = json!(effort);
+            }
+            client
+                .call_rewrite_model(
+                    wire_request(body, None, WireFormat::OpenAiChat)?,
+                    Some(&ModelId::from(target)),
+                )
+                .await?;
+        }
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        for (call, (_, _, expected)) in calls.iter().zip(cases) {
+            let body: Value = serde_json::from_slice(&call.body)?;
+            assert_eq!(body["model"], "gpt");
+            assert_eq!(
+                body.get("reasoning_effort"),
+                expected.map(Value::from).as_ref()
+            );
+        }
         Ok(())
     }
 

@@ -184,6 +184,46 @@ def candidate_report(
     return report
 
 
+def collect_scores(
+    cohort: list[Task],
+    runner: Runner,
+    targets: dict[str, str],
+    report: dict[str, Any],
+    *,
+    timeout: float = 60.0,
+    progress: Callable[[int], None] | None = None,
+) -> tuple[list[float], float | None]:
+    """Collect validated native probabilities and record routing failures."""
+    rows, signals = collect(
+        cohort,
+        runner,
+        timeout=timeout,
+        progress=progress,
+    )
+    scores: list[float] = []
+    original: float | None = None
+    for row, signal in zip(rows, signals, strict=True):
+        score: Any = signal.get("capable_score")
+        cutoff: Any = signal.get("capable_threshold")
+        if row.error is None:
+            if signal.get("source") != "decision_classifier" or any(
+                type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
+                for value in (score, cutoff)
+            ):
+                row.error = "decision model returned no valid probability/cutoff"
+            elif selections([score], cutoff, targets)[0] != row.selected_target:
+                row.error = "native routing disagrees with the decision cutoff"
+            elif original is not None and original != cutoff:
+                row.error = "decision cutoff changed during score collection"
+            else:
+                scores.append(score)
+                original = cutoff
+        if row.error:
+            report["errors"].append({"task_id": row.task_id, "error": row.error})
+        report["routing_seconds"] += row.routing_seconds
+    return scores, original
+
+
 def tune(
     tasks: list[Task],
     routing_toml: Path,
@@ -216,39 +256,9 @@ def tune(
         "routing_seconds": 0.0,
     }
 
-    def collect_scores(cohort: list[Task], offset: int) -> tuple[list[float], float | None]:
-        rows, signals = collect(
-            cohort,
-            runner,
-            timeout=timeout,
-            progress=(lambda count: progress(offset + count)) if progress else None,
-        )
-        scores: list[float] = []
-        original: float | None = None
-        for row, signal in zip(rows, signals, strict=True):
-            score: Any = signal.get("capable_score")
-            cutoff: Any = signal.get("capable_threshold")
-            if row.error is None:
-                if signal.get("source") != "decision_classifier" or any(
-                    type(value) not in (int, float)
-                    or not math.isfinite(value)
-                    or not 0 <= value <= 1
-                    for value in (score, cutoff)
-                ):
-                    row.error = "decision model returned no valid probability/cutoff"
-                elif selections([score], cutoff, targets)[0] != row.selected_target:
-                    row.error = "native routing disagrees with the decision cutoff"
-                elif original is not None and original != cutoff:
-                    row.error = "decision cutoff changed during score collection"
-                else:
-                    scores.append(score)
-                    original = cutoff
-            if row.error:
-                report["errors"].append({"task_id": row.task_id, "error": row.error})
-            report["routing_seconds"] += row.routing_seconds
-        return scores, original
-
-    scores, original = collect_scores(train, 0)
+    scores, original = collect_scores(
+        train, runner, targets, report, timeout=timeout, progress=progress
+    )
     if report["errors"]:
         return report
     assert original is not None
@@ -261,7 +271,14 @@ def tune(
         return report
     report["selected_cutoff"] = selected
     report["train"]["selected"] = candidate_report(train, scores, selected, targets, objective)
-    scores, _ = collect_scores(heldout, len(train))
+    scores, _ = collect_scores(
+        heldout,
+        runner,
+        targets,
+        report,
+        timeout=timeout,
+        progress=(lambda count: progress(len(train) + count)) if progress else None,
+    )
     if report["errors"]:
         return report
     report["heldout"] = {

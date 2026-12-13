@@ -63,10 +63,11 @@ impl SessionCall {
     /// reuse can check the original optional field to distinguish unknown from zero.
     pub fn prompt_tokens(&self) -> Option<u64> {
         let usage = self
+            .observed
             .outcome
             .usage
             .as_ref()
-            .filter(|_| self.outcome.is_success)?;
+            .filter(|_| self.observed.outcome.is_success)?;
         usage
             .input_tokens?
             .checked_add(usage.cached_input_tokens().unwrap_or(0))?
@@ -83,7 +84,8 @@ impl SessionState {
     ) -> impl DoubleEndedIterator<Item = &'a SessionCall> + use<'a, 'b> {
         self.calls().iter().filter(move |call| {
             let metadata = call.request_metadata.as_ref();
-            call.outcome.is_success && metadata.is_some_and(|m| m.agent_id.as_deref() == agent)
+            call.observed.outcome.is_success
+                && metadata.is_some_and(|m| m.agent_id.as_deref() == agent)
         })
     }
 

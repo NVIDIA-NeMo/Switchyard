@@ -5,16 +5,26 @@
 
 mod cache;
 mod prediction;
-mod prefill;
+mod trajectory;
 
-use std::{fmt, ops::RangeInclusive};
+use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
+
+use serde::Serialize;
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use cache::prompt_bytes;
-pub use prediction::{ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon};
-pub use prefill::UsagePrediction;
-pub use switchyard_observability::ModelCallObservation;
-pub use switchyard_protocol::{InputCacheUsage, Metadata, ModelId, ToolCall, Usage};
+pub use prediction::{
+    ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon, PredictionMethod,
+    PredictionRequest, UsagePrediction,
+};
+pub use switchyard_observability::{ModelCallObservation, ObservedCall};
+pub use switchyard_protocol::{
+    AggLlmResponse, InputCacheUsage, LlmRequest, Metadata, ModelId, ToolCall, Usage,
+};
+pub use trajectory::CallAnnotations;
+
+use crate::trajectory::Category;
+use trajectory::TrajectoryHistory;
 
 /// A completed harness call and the evidence retained for it.
 #[derive(Clone)]
@@ -25,34 +35,97 @@ pub struct SessionCall {
     pub request_metadata: Option<Metadata>,
     /// Metadata from the response, when available.
     pub response_metadata: Option<Metadata>,
-    /// Final outcome, including terminal usage and elapsed time when available.
-    pub outcome: ModelCallObservation,
-    /// Tool calls issued by the response. An empty list means zero observed.
-    pub response_tool_calls: Option<Vec<ToolCall>>,
+    /// Finalized outcome and the request and response IR supplied by the host.
+    pub observed: ObservedCall,
+    annotations: CallAnnotations,
 }
 
 impl SessionCall {
-    /// Build a call record from the outcome at completion.
-    pub fn new(outcome: ModelCallObservation) -> Self {
+    /// Build a record from finalized observed traffic.
+    pub fn new(observed: ObservedCall) -> Self {
         Self {
             call_index: None,
             request_metadata: None,
             response_metadata: None,
-            outcome,
-            response_tool_calls: None,
+            observed,
+            annotations: CallAnnotations::default(),
         }
     }
 
-    /// Read the charge already reported by the provider.
+    /// Events and activity labels computed when this call was appended.
+    pub fn annotations(&self) -> &CallAnnotations {
+        &self.annotations
+    }
+
+    /// Borrow the original IR blocks referenced by this call's event.
+    pub fn event_content(
+        &self,
+        event: &crate::trajectory::Event,
+    ) -> Option<&[switchyard_protocol::ContentBlock]> {
+        event.source.as_ref()?.content(&self.observed)
+    }
+
+    /// Harness turn identity. Several calls may share the same turn.
+    pub fn turn_id(&self) -> Option<&str> {
+        [&self.request_metadata, &self.response_metadata]
+            .into_iter()
+            .flatten()
+            .filter_map(|metadata| metadata.turn_id.as_deref())
+            .find(|id| !id.is_empty())
+    }
+
+    fn agent_id(&self) -> Option<&str> {
+        [&self.request_metadata, &self.response_metadata]
+            .into_iter()
+            .flatten()
+            .filter_map(|metadata| metadata.agent_id.as_deref())
+            .find(|id| !id.is_empty())
+    }
+
+    /// Tool calls borrowed from the observed assistant response.
+    pub fn response_tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
+        self.observed
+            .response
+            .iter()
+            .flat_map(|response| &response.outputs)
+            .filter(|output| output.role == switchyard_protocol::Role::Assistant)
+            .flat_map(|output| &output.content)
+            .filter_map(|block| match block {
+                switchyard_protocol::ContentBlock::ToolCall(call) => Some(call),
+                _ => None,
+            })
+    }
+
+    /// Read the provider charge, preferring outcome usage over response usage.
     pub fn spend(&self) -> CallCost {
         CallCost {
             cost: self
+                .observed
                 .outcome
                 .usage
                 .as_ref()
-                .and_then(RecordedCost::from_provider),
+                .and_then(RecordedCost::from_provider)
+                .or_else(|| {
+                    self.observed
+                        .response
+                        .as_ref()
+                        .and_then(|response| RecordedCost::from_provider(&response.usage))
+                }),
             ..CallCost::default()
         }
+    }
+
+    fn priced_spend(&self, pricing: Option<&Pricing>) -> Option<RecordedCost> {
+        self.spend().cost.or_else(|| {
+            let pricing = pricing?;
+            let model = self.observed.outcome.selected_model.as_str();
+            self.observed
+                .outcome
+                .usage
+                .as_ref()
+                .and_then(|usage| pricing.estimate(model, usage))
+                .or_else(|| pricing.estimate(model, &self.observed.response.as_ref()?.usage))
+        })
     }
 
     /// Zero-based append position, assigned when the session records the call.
@@ -68,8 +141,25 @@ impl SessionCall {
         let served = self.response_metadata.as_ref();
         served
             .and_then(|metadata| metadata.served_model.as_ref())
-            .unwrap_or(&self.outcome.selected_model)
+            .unwrap_or(&self.observed.outcome.selected_model)
     }
+}
+
+/// Spend attributed to one activity category in a session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PhaseSpend {
+    /// The call's highest-priority IR category. `None` covers calls without activity labels.
+    pub phase: Option<Category>,
+    /// Sum of charges supplied by providers, in USD.
+    pub observed_usd: f64,
+    /// Sum priced from recorded token usage when no provider charge was available, in USD.
+    pub estimated_usd: f64,
+    /// Number of calls with a provider charge, including explicit zeroes.
+    pub observed_calls: u64,
+    /// Number of calls priced from the catalog.
+    pub estimated_calls: u64,
+    /// Number of recorded calls with insufficient usage or pricing.
+    pub unknown_calls: u64,
 }
 
 /// The model pool is the ordered list declared by the host at session creation.
@@ -80,6 +170,7 @@ pub struct SessionState {
     /// Models offered to the router.
     pub model_pool: Vec<ModelId>,
     calls: Vec<SessionCall>,
+    trajectory: TrajectoryHistory,
 }
 
 impl SessionState {
@@ -89,6 +180,7 @@ impl SessionState {
             session_id: session_id.into(),
             model_pool,
             calls: Vec::new(),
+            trajectory: TrajectoryHistory::default(),
         }
     }
 
@@ -115,6 +207,7 @@ impl SessionState {
         }
         let call_index = self.calls.len();
         call.call_index = Some(call_index);
+        call.annotations = self.trajectory.annotate(&call, call_index);
         self.calls.push(call);
         Ok(&self.calls[call_index])
     }
@@ -122,6 +215,38 @@ impl SessionState {
     /// Completed calls in append order.
     pub fn calls(&self) -> &[SessionCall] {
         &self.calls
+    }
+
+    /// Group completed calls by their IR activity category, with one charge per call.
+    /// The existing category priority resolves calls with several activity labels.
+    /// Pass a rate table to estimate charges from recorded usage and provider model IDs.
+    pub fn spend_by_phase(&self, pricing: Option<&Pricing>) -> Vec<PhaseSpend> {
+        let mut phases = BTreeMap::new();
+        for call in self.calls() {
+            let phase = call.annotations().states.iter().copied().min();
+            let spend = phases.entry(phase).or_insert_with(|| PhaseSpend {
+                phase,
+                ..PhaseSpend::default()
+            });
+            match call.priced_spend(pricing) {
+                Some(RecordedCost {
+                    usd,
+                    source: CostSource::ProviderReported,
+                }) => {
+                    spend.observed_usd += usd;
+                    spend.observed_calls += 1;
+                }
+                Some(RecordedCost {
+                    usd,
+                    source: CostSource::Estimated,
+                }) => {
+                    spend.estimated_usd += usd;
+                    spend.estimated_calls += 1;
+                }
+                None => spend.unknown_calls += 1,
+            }
+        }
+        phases.into_values().collect()
     }
 
     /// Index of the latest appended call, if any.

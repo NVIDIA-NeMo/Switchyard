@@ -3,7 +3,10 @@
 
 use std::time::Duration;
 
-use crate::session::{Metadata, ModelCallObservation, SessionCall, SessionState, Usage};
+use crate::session::{
+    CostPrediction, Metadata, ModelCallObservation, ObservedCall, PredictionHorizon,
+    PredictionMethod, PredictionRequest, SessionCall, SessionState, Usage,
+};
 
 const K: u64 = 1_000;
 
@@ -46,11 +49,15 @@ fn session(calls: &[Call]) -> SessionState {
             cache: Usage::cache_details(read, Some(fresh - fresh / 2)),
             ..Default::default()
         };
-        let mut record = SessionCall::new(ModelCallObservation {
-            selected_model: "provider-model".into(),
-            is_success: !call.failed,
-            duration: Duration::ZERO,
-            usage: Some(usage),
+        let mut record = SessionCall::new(ObservedCall {
+            outcome: ModelCallObservation {
+                selected_model: "provider-model".into(),
+                is_success: !call.failed,
+                duration: Duration::ZERO,
+                usage: Some(usage),
+            },
+            request: Default::default(),
+            response: None,
         });
         record.request_metadata = Some(Metadata {
             agent_id: call.agent.map(str::to_owned),
@@ -190,12 +197,34 @@ fn sizing_window_and_optional_output_are_independent_of_reuse() {
     let mut calls = [&old[..], &recent[..]].concat();
     calls[0].output = Some(500);
     calls[1].output = Some(500);
-    let predicted = session(&calls)
-        .predict_usage(None, &"weak".into(), 40 * K)
-        .unwrap();
+    let session = session(&calls);
+    let target = "weak".into();
+    let prediction = session.predict_cost(PredictionRequest::NextCall {
+        agent_id: None,
+        target: &target,
+        prompt_bytes: 40 * K,
+        method: PredictionMethod::CalibrationSamples,
+    });
+    assert_eq!(prediction.horizon, PredictionHorizon::NextCall);
+    assert_eq!(
+        prediction.usage,
+        session.predict_usage(None, &target, 40 * K)
+    );
+    let predicted = prediction.usage.unwrap();
     assert_eq!(
         (predicted.input, predicted.uncached, predicted.output),
         (20_000, 2_000, None)
     );
-    assert_eq!((predicted.size_samples, predicted.reuse_samples), (32, 8));
+    assert_eq!(
+        (predicted.size_samples, predicted.reuse_samples),
+        (Some(32), Some(8))
+    );
+
+    let mut serialized = serde_json::to_value(prediction).unwrap();
+    assert_eq!(
+        serde_json::from_value::<CostPrediction>(serialized.clone()).unwrap(),
+        prediction
+    );
+    serialized["usage"]["cache_write"] = 2_001.into();
+    assert!(serde_json::from_value::<CostPrediction>(serialized).is_err());
 }

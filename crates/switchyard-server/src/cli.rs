@@ -21,7 +21,7 @@ const DEFAULT_PORT: u16 = 4000;
 #[command(
     name = "switchyard-server",
     about = "Serve explicitly configured libsy algorithms",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (git ", env!("SWITCHYARD_GIT_SHA"), ")")
+    version = switchyard_server::SERVER_VERSION
 )]
 pub(crate) struct ServerArgs {
     /// TOML file defining LLM clients, targets, and algorithm routes.

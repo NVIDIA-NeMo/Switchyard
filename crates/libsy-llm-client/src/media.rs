@@ -19,32 +19,30 @@ use tokio::sync::Semaphore;
 
 use crate::{MediaConfig, VideoMode};
 
-impl MediaConfig {
-    /// Validate bounds and native video compatibility at client construction time.
-    pub(crate) fn validate(&self, format: WireFormat) -> Result<()> {
-        if self
-            .image_max_edge
-            .is_some_and(|edge| !(1..=4096).contains(&edge))
-            || !(1..=4096).contains(&self.frame_max_edge)
-            || !(1..=64).contains(&self.video_max_frames)
-            || self.max_images.is_some_and(|count| count > 128)
-            || !(1..=256 * 1024 * 1024).contains(&self.max_input_bytes)
-            || !(1..=256 * 1024 * 1024).contains(&self.max_output_bytes)
-            || !(1..=300_000).contains(&self.timeout_ms)
-        {
-            return Err(MediaError::Invalid(
-                "invalid media limits: edges 1..4096, frames 1..64, images 0..128, bytes 1..256MiB, timeout 1..300000ms",
-            ));
-        }
-        if matches!(self.video, VideoMode::VideoUrl | VideoMode::File)
-            && format != WireFormat::OpenAiChat
-        {
-            return Err(MediaError::Invalid(
-                "video_url and file media modes require an openai_chat target",
-            ));
-        }
-        Ok(())
+/// Validate bounds and native video compatibility at client construction time.
+pub(crate) fn validate(config: &MediaConfig, format: WireFormat) -> Result<()> {
+    if config
+        .image_max_edge
+        .is_some_and(|edge| !(1..=4096).contains(&edge))
+        || !(1..=4096).contains(&config.frame_max_edge)
+        || !(1..=64).contains(&config.video_max_frames)
+        || config.max_images.is_some_and(|count| count > 128)
+        || !(1..=256 * 1024 * 1024).contains(&config.max_input_bytes)
+        || !(1..=256 * 1024 * 1024).contains(&config.max_output_bytes)
+        || !(1..=300_000).contains(&config.timeout_ms)
+    {
+        return Err(MediaError::Invalid(
+            "invalid media limits: edges 1..4096, frames 1..64, images 0..128, bytes 1..256MiB, timeout 1..300000ms",
+        ));
     }
+    if matches!(config.video, VideoMode::VideoUrl | VideoMode::File)
+        && format != WireFormat::OpenAiChat
+    {
+        return Err(MediaError::Invalid(
+            "video_url and file media modes require an openai_chat target",
+        ));
+    }
+    Ok(())
 }
 
 /// Media failures contain no input URLs, credentials, or encoded media.
@@ -83,6 +81,11 @@ impl MediaProcessor {
             WireFormat::OpenAiChat => &["messages"],
             WireFormat::OpenAiResponses => &["input"],
             WireFormat::AnthropicMessages => &["messages", "system"],
+            WireFormat::AmazonConverse => {
+                return Err(MediaError::Invalid(
+                    "Converse media preparation is unsupported",
+                ));
+            }
         };
         if let Some(limit) = config.max_images.filter(|limit| *limit > 0) {
             let count: usize = body_keys
@@ -200,11 +203,12 @@ impl MediaProcessor {
                                 budget.consume_bytes(jpeg.len())?;
                                 output
                                     .push(text_part(format, &format!("[video sample {time:.3}s]")));
-                                output.push(image_part(
-                                    format,
-                                    &data_uri("image/jpeg", &jpeg),
-                                    None,
-                                ));
+                                output.push(
+                                    image_part(format, &data_uri("image/jpeg", &jpeg), None)
+                                        .map_err(|_| {
+                                            MediaError::Invalid("unsupported video frame image")
+                                        })?,
+                                );
                             }
                             continue;
                         }
@@ -332,7 +336,9 @@ fn replace_image_source(item: &mut Value, url: &str) -> Result<()> {
         Some("image_url") if item["image_url"].is_object() => item["image_url"]["url"] = url.into(),
         Some("image_url" | "input_image") => item["image_url"] = url.into(),
         Some("image") => {
-            item["source"] = image_part(WireFormat::AnthropicMessages, url, None)["source"].take()
+            item["source"] = image_part(WireFormat::AnthropicMessages, url, None)
+                .map_err(|_| MediaError::Invalid("unsupported image source"))?["source"]
+                .take()
         }
         _ => return Err(MediaError::Invalid("unrecognized image source")),
     }
@@ -365,7 +371,7 @@ mod tests {
             WireFormat::OpenAiResponses,
             WireFormat::AnthropicMessages,
         ] {
-            let image = image_part(format, &still_image(), None);
+            let image = image_part(format, &still_image(), None).unwrap();
             let key = if format == WireFormat::OpenAiResponses {
                 "input"
             } else {
@@ -630,11 +636,11 @@ mod tests {
             slots.clone(),
         )
         .unwrap();
-        let mut body = json!({"input":[{"role":"user","content":[image_part(WireFormat::OpenAiResponses, &still_image(), None)]}]});
+        let mut body = json!({"input":[{"role":"user","content":[image_part(WireFormat::OpenAiResponses, &still_image(), None).unwrap()]}]});
         let mut original = body.clone();
         // Source validation must wait for capacity, for both images and video.
         for block in [
-            image_part(WireFormat::OpenAiResponses, "data:image/png;base64,!", None),
+            image_part(WireFormat::OpenAiResponses, "data:image/png;base64,!", None).unwrap(),
             json!({"type":"input_video","video_url":"data:video/mp4;base64,!"}),
         ] {
             body["input"][0]["content"][0] = block;
