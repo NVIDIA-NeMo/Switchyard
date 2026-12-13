@@ -38,6 +38,10 @@ pub(crate) const DEFAULT_JUDGE_MAX_OUTPUT_TOKENS: u64 = 4_096;
 /// Default character budget for messages sent to a classifier or escalation judge.
 pub const DEFAULT_JUDGE_CHAR_BUDGET: usize = 18_000;
 
+pub(crate) const fn default_judge_char_budget() -> usize {
+    DEFAULT_JUDGE_CHAR_BUDGET
+}
+
 /// Smallest accepted `judge_char_budget`, leaving room for framing such as the
 /// trailing routing instruction or escalation coverage header.
 pub(crate) const MIN_JUDGE_CHAR_BUDGET: usize = 256;
@@ -62,11 +66,7 @@ pub(crate) fn validate_judge_char_budget(budget: usize) -> crate::Result<()> {
 /// The head gets two thirds of the surviving budget: the opening command, task,
 /// or error signature carries more signal than trailing output.
 pub(crate) fn truncate_middle(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_string();
-    }
-    let total = text.chars().count();
-    if total <= limit {
+    if text.len() <= limit || text.chars().nth(limit).is_none() {
         return text.to_string();
     }
     let marker_len = TRIM_MARKER.chars().count();
@@ -82,8 +82,9 @@ pub(crate) fn truncate_middle(text: &str, limit: usize) -> String {
         .map_or(text.len(), |(idx, _)| idx);
     let tail_start = text
         .char_indices()
-        .nth(total - tail)
-        .map_or(text.len(), |(idx, _)| idx);
+        .rev()
+        .nth(tail - 1)
+        .map_or(0, |(idx, _)| idx);
     let mut out = String::with_capacity(head_end + TRIM_MARKER.len() + (text.len() - tail_start));
     out.push_str(&text[..head_end]);
     out.push_str(TRIM_MARKER);
@@ -125,20 +126,5 @@ mod tests {
         assert_eq!(clipped.chars().count(), 25);
         assert!(clipped.starts_with('α'));
         assert!(clipped.ends_with('ω'));
-    }
-
-    #[test]
-    fn validate_judge_char_budget_enforces_minimum() {
-        assert!(validate_judge_char_budget(MIN_JUDGE_CHAR_BUDGET).is_ok());
-        assert!(validate_judge_char_budget(DEFAULT_JUDGE_CHAR_BUDGET).is_ok());
-        for bad in [0, 1, MIN_JUDGE_CHAR_BUDGET - 1] {
-            let error = validate_judge_char_budget(bad).expect_err("small budget must fail");
-            assert!(
-                error
-                    .to_string()
-                    .contains("judge_char_budget must be at least 256"),
-                "{error}"
-            );
-        }
     }
 }

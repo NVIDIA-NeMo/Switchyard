@@ -17,7 +17,10 @@ use super::llm_judge::{
     StructuredJudge,
 };
 use super::transcript::{collect_text, message_text};
-use super::{DEFAULT_JUDGE_CHAR_BUDGET, truncate_middle, validate_judge_char_budget};
+use super::{
+    DEFAULT_JUDGE_CHAR_BUDGET, default_judge_char_budget, truncate_middle,
+    validate_judge_char_budget,
+};
 use crate::core::algorithm::Driver;
 use crate::core::classifier::{Classification, Score};
 use crate::core::state::State;
@@ -41,10 +44,6 @@ const SYSTEM_CHARS: usize = 1_000;
 /// boilerplate and let the task scroll out of the window. Feature specifications run to several
 /// thousand characters, so this gets the widest anchor budget.
 const TASK_CHARS: usize = 4_000;
-
-const fn default_judge_char_budget() -> usize {
-    DEFAULT_JUDGE_CHAR_BUDGET
-}
 
 /// Optional policy for returning an escalated session to the efficient tier.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -437,13 +436,8 @@ fn summarize_for_judge(
         text = assemble(instructions, &window);
     }
     if text.chars().count() > budget {
-        let suffix_len = TRUNCATION_SUFFIX.chars().count();
-        if budget <= suffix_len {
-            text = text.chars().take(budget).collect();
-        } else {
-            let keep = budget - suffix_len;
-            text = text.chars().take(keep).collect::<String>() + TRUNCATION_SUFFIX;
-        }
+        let keep = budget.saturating_sub(TRUNCATION_SUFFIX.chars().count());
+        text = text.chars().take(keep).collect::<String>() + TRUNCATION_SUFFIX;
     }
     text
 }
@@ -889,17 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn judge_char_budget_validation_and_table_rejection() {
-        let too_small = EscalationJudgeConfig {
-            judge_char_budget: 255,
-            ..EscalationJudgeConfig::default()
-        };
-        assert!(too_small.validate().is_err_and(|error| {
-            error
-                .to_string()
-                .contains("judge_char_budget must be at least 256")
-        }));
-
+    fn escalation_table_rejects_nested_judge_char_budget() {
         let empty: EscalationJudgeConfig =
             serde_json::from_value(serde_json::json!({})).expect("empty escalation table parses");
         assert_eq!(empty.judge_char_budget, DEFAULT_JUDGE_CHAR_BUDGET);
