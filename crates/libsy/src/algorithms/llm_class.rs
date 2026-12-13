@@ -92,6 +92,17 @@ impl TaskClassifierVerdict {
     }
 }
 
+/// Which user message a classifier treats as the task.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAnchor {
+    /// Anchor on the conversation's opening ordinary user message.
+    #[default]
+    OpeningTask,
+    /// Anchor on the conversation's newest ordinary user message.
+    LatestUserTurn,
+}
+
 /// Keeps the opening task and the last `recent_turn_window` turns after it. A
 /// window of `0` keeps the task alone.
 ///
@@ -114,6 +125,27 @@ fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<&Messag
         .filter(|m| !is_instruction(m))
         .collect();
     kept.extend(&tail[window_start(&tail, recent_turn_window)..]);
+    kept
+}
+
+/// Keeps inline instructions, up to `recent_turn_window` messages before the latest
+/// ordinary user message, and that message last. A window of `0` keeps inline
+/// instructions and the latest ordinary user message alone.
+fn trim_messages_before_latest(messages: &[Message], recent_turn_window: usize) -> Vec<&Message> {
+    let is_instruction = |message: &Message| matches!(message.role, Role::System | Role::Developer);
+    let mut kept: Vec<&Message> = messages.iter().filter(|m| is_instruction(m)).collect();
+    let Some(task) = latest_task_index(messages) else {
+        return kept;
+    };
+    if recent_turn_window == 0 {
+        kept.push(&messages[task]);
+        return kept;
+    }
+    let candidates: Vec<&Message> = messages[..=task]
+        .iter()
+        .filter(|m| !is_instruction(m))
+        .collect();
+    kept.extend(&candidates[window_start(&candidates, recent_turn_window.saturating_add(1))..]);
     kept
 }
 
@@ -165,11 +197,13 @@ fn is_task_content(block: &ContentBlock) -> bool {
     )
 }
 
+fn is_task_message(message: &Message) -> bool {
+    is_user_turn(message) && message.content.iter().any(is_task_content)
+}
+
 /// Keeps references to the opening task and latest user follow-up when they differ.
 fn task_messages(messages: &[Message]) -> Vec<&Message> {
-    let mut user_messages = messages
-        .iter()
-        .filter(|message| is_user_turn(message) && message.content.iter().any(is_task_content));
+    let mut user_messages = messages.iter().filter(|message| is_task_message(message));
     let Some(opening_task) = user_messages.next() else {
         return Vec::new();
     };
@@ -179,14 +213,17 @@ fn task_messages(messages: &[Message]) -> Vec<&Message> {
         .collect()
 }
 
+fn latest_task_index(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(is_task_message)
+}
+
 fn latest_task_message(messages: &[Message]) -> Option<&Message> {
-    messages
-        .iter()
-        .rfind(|message| is_user_turn(message) && message.content.iter().any(is_task_content))
+    latest_task_index(messages).map(|index| &messages[index])
 }
 
 /// Selects the task messages shown to capability and custom-schema classifiers.
 struct TaskInput {
+    task_anchor: TaskAnchor,
     recent_turn_window: Option<usize>,
     judge_max_images: Option<usize>,
     omit_inline_instructions: bool,
@@ -194,9 +231,19 @@ struct TaskInput {
 
 impl TaskInput {
     fn selected_messages<'a>(&self, request: &'a Request) -> Vec<&'a Message> {
-        let mut messages = match self.recent_turn_window {
-            Some(window) => trim_messages(&request.llm_request.messages, window),
-            None => task_messages(&request.llm_request.messages),
+        let mut messages = match (self.task_anchor, self.recent_turn_window) {
+            (TaskAnchor::OpeningTask, Some(window)) => {
+                trim_messages(&request.llm_request.messages, window)
+            }
+            (TaskAnchor::OpeningTask, None) => task_messages(&request.llm_request.messages),
+            (TaskAnchor::LatestUserTurn, Some(window)) => {
+                trim_messages_before_latest(&request.llm_request.messages, window)
+            }
+            (TaskAnchor::LatestUserTurn, None) => {
+                latest_task_message(&request.llm_request.messages)
+                    .into_iter()
+                    .collect()
+            }
         };
         if self.omit_inline_instructions {
             messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
@@ -204,11 +251,11 @@ impl TaskInput {
         messages
     }
 
-    fn includes(&self, block: &ContentBlock) -> bool {
+    fn includes(block: &ContentBlock, task_only: bool) -> bool {
         match block {
             ContentBlock::Reasoning { .. } => false,
             ContentBlock::Text { text } if text.is_empty() => false,
-            _ => self.recent_turn_window.is_some() || is_task_content(block),
+            _ => !task_only || is_task_content(block),
         }
     }
 
@@ -218,13 +265,20 @@ impl TaskInput {
         self.selected_messages(request)
             .into_iter()
             .filter_map(|message| {
+                let is_latest = latest.is_some_and(|latest| std::ptr::eq(latest, message));
+                // With `latest_user_turn` and window 0 no preceding tool call is kept, so a
+                // mixed user message must drop its tool results here too.
+                let task_only = self.recent_turn_window.is_none()
+                    || (self.task_anchor == TaskAnchor::LatestUserTurn
+                        && self.recent_turn_window == Some(0)
+                        && is_latest);
                 let content: Vec<_> = message
                     .content
                     .iter()
-                    .filter(|block| self.includes(block))
+                    .filter(|block| Self::includes(block, task_only))
                     .map(|block| {
                         if self.judge_max_images == Some(0)
-                            && latest.is_some_and(|latest| std::ptr::eq(latest, message))
+                            && is_latest
                             && matches!(block, ContentBlock::Image { .. })
                         {
                             ContentBlock::Text {
@@ -377,8 +431,11 @@ pub struct TaskClassifierConfig {
     pub classify_trigger: ClassifyTrigger,
     /// Uses the first user message as the SessionKey for sticky routing when session metadata is unavailable.
     pub message_hash_fallback: bool,
-    /// `None` judges the opening task and latest user follow-up. `Some(n)` also
-    /// includes the surrounding conversation using the last `n` turns.
+    /// Which user message anchors the judge's task: the opening user message
+    /// (default) or the latest ordinary user message.
+    pub task_anchor: TaskAnchor,
+    /// `None` judges the anchored task (and latest user follow-up for
+    /// `opening_task`). `Some(n)` also includes `n` surrounding turns.
     pub recent_turn_window: Option<usize>,
     /// Maximum images attached to the latest user instruction message; excess causes an error.
     /// `None` is unlimited; `Some(0)` omits those images from the judge input.
@@ -452,6 +509,8 @@ struct TaskClassifierConfigWire {
     #[serde(default)]
     message_hash_fallback: bool,
     #[serde(default)]
+    task_anchor: TaskAnchor,
+    #[serde(default)]
     recent_turn_window: Option<usize>,
     #[serde(default)]
     judge_max_images: Option<usize>,
@@ -488,6 +547,7 @@ impl<'de> Deserialize<'de> for TaskClassifierConfig {
             fail_open: wire.fail_open,
             classify_trigger: wire.classify_trigger,
             message_hash_fallback: wire.message_hash_fallback,
+            task_anchor: wire.task_anchor,
             recent_turn_window: wire.recent_turn_window,
             judge_max_images: wire.judge_max_images,
         })
@@ -516,6 +576,7 @@ impl Default for TaskClassifierConfig {
             fail_open: default_fail_open(),
             classify_trigger: ClassifyTrigger::default(),
             message_hash_fallback: false,
+            task_anchor: TaskAnchor::default(),
             recent_turn_window: None,
             judge_max_images: None,
         }
@@ -615,6 +676,9 @@ pub struct CustomClassifierConfig {
     pub classify_trigger: ClassifyTrigger,
     /// Uses the first user message when session metadata is unavailable.
     pub message_hash_fallback: bool,
+    /// Which user message anchors the judge's task: the opening user message
+    /// (default) or the latest ordinary user message.
+    pub task_anchor: TaskAnchor,
     /// Trailing conversation turns shown to the classifier judge.
     pub recent_turn_window: Option<usize>,
     /// Maximum images attached to the latest user instruction message; excess causes an error.
@@ -640,6 +704,7 @@ impl CustomClassifierConfig {
             policy,
             classify_trigger: ClassifyTrigger::default(),
             message_hash_fallback: false,
+            task_anchor: TaskAnchor::default(),
             recent_turn_window: None,
             judge_max_images: None,
             max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
@@ -811,6 +876,7 @@ impl LlmTaskClassifier {
         let classify_trigger = config.classify_trigger;
         let message_hash_fallback = config.message_hash_fallback;
         let input = TaskInput {
+            task_anchor: config.task_anchor,
             recent_turn_window: config.recent_turn_window,
             judge_max_images: config.judge_max_images,
             omit_inline_instructions: false,
@@ -888,6 +954,7 @@ impl LlmTaskClassifier {
         let classifier = JudgeClassifier::new(
             StructuredJudge::new(
                 TaskInput {
+                    task_anchor: config.task_anchor,
                     recent_turn_window: config.recent_turn_window,
                     judge_max_images: config.judge_max_images,
                     omit_inline_instructions: false,
@@ -1057,6 +1124,7 @@ mod tests {
         ));
         let original_messages = request.llm_request.messages.clone();
         let mut input = TaskInput {
+            task_anchor: TaskAnchor::default(),
             recent_turn_window: None,
             judge_max_images: Some(1),
             omit_inline_instructions: false,
@@ -2301,6 +2369,7 @@ mod tests {
     fn capability_judge(recent_turn_window: Option<usize>) -> Result<CapabilityJudge> {
         Ok(StructuredJudge::new(
             TaskInput {
+                task_anchor: TaskAnchor::default(),
                 recent_turn_window,
                 judge_max_images: None,
                 omit_inline_instructions: false,
@@ -2399,6 +2468,7 @@ mod tests {
             text: "latest follow-up".to_string(),
         });
         let input = TaskInput {
+            task_anchor: TaskAnchor::default(),
             recent_turn_window: None,
             judge_max_images: None,
             omit_inline_instructions: false,
@@ -2427,6 +2497,381 @@ mod tests {
         );
         request.llm_request.messages = vec![result];
         assert!(input.build_messages(&State::default(), &request).is_empty());
+    }
+
+    #[test]
+    fn latest_user_turn_anchor_sends_the_newest_user_message_alone() {
+        let context = Message::text(
+            Role::User,
+            "<environment_context><current_date>2026-10-31</current_date></environment_context>",
+        );
+        let mut user_tool_result = tool_result("call-2");
+        user_tool_result.role = Role::User;
+        let input = TaskInput {
+            task_anchor: TaskAnchor::LatestUserTurn,
+            recent_turn_window: None,
+            judge_max_images: None,
+            omit_inline_instructions: false,
+        };
+        let mut request = Request {
+            llm_request: LlmRequest {
+                messages: vec![
+                    Message::text(Role::System, "client instructions"),
+                    Message::text(Role::Developer, "developer instructions"),
+                    Message::text(Role::User, "add caching to the fetcher"),
+                    Message::text(Role::Assistant, "Added caching."),
+                    Message::text(Role::User, "now write the migration for the new table"),
+                    tool_call("call-2"),
+                    user_tool_result.clone(),
+                    context,
+                ],
+                ..LlmRequest::default()
+            },
+            ..Request::default()
+        };
+        assert_eq!(
+            input.build_messages(&State::default(), &request),
+            vec![Message::text(
+                Role::User,
+                "now write the migration for the new table",
+            )]
+        );
+
+        let mut mixed = tool_result("call-3");
+        mixed.role = Role::User;
+        mixed.content.push(ContentBlock::Text {
+            text: "migration follow-up".to_string(),
+        });
+        request.llm_request.messages.push(tool_call("call-3"));
+        request.llm_request.messages.push(mixed);
+        assert_eq!(
+            input.build_messages(&State::default(), &request),
+            vec![Message::text(Role::User, "migration follow-up")]
+        );
+
+        request.llm_request.messages = vec![user_tool_result];
+        assert!(input.build_messages(&State::default(), &request).is_empty());
+    }
+
+    #[test]
+    fn latest_user_turn_anchor_window_precedes_the_task_and_keeps_tool_pairs_whole() {
+        let mut trailing_result = tool_result("call-2");
+        trailing_result.role = Role::User;
+        let request = Request {
+            llm_request: LlmRequest {
+                messages: vec![
+                    Message::text(Role::System, "client instructions"),
+                    Message::text(Role::User, "add caching to the fetcher"),
+                    tool_call("call-1"),
+                    tool_result("call-1"),
+                    Message::text(Role::Assistant, "Added caching."),
+                    Message::text(Role::User, "now write the migration"),
+                    tool_call("call-2"),
+                    trailing_result,
+                ],
+                ..LlmRequest::default()
+            },
+            ..Request::default()
+        };
+        let build = |window, omit_inline| {
+            TaskInput {
+                task_anchor: TaskAnchor::LatestUserTurn,
+                recent_turn_window: Some(window),
+                judge_max_images: None,
+                omit_inline_instructions: omit_inline,
+            }
+            .build_messages(&State::default(), &request)
+        };
+
+        assert_eq!(
+            build(0, false),
+            vec![
+                Message::text(Role::System, "client instructions"),
+                Message::text(Role::User, "now write the migration"),
+                Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION),
+            ]
+        );
+        assert_eq!(
+            build(1, true),
+            vec![
+                Message::text(Role::Assistant, "Added caching."),
+                Message::text(Role::User, "now write the migration"),
+                Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION),
+            ]
+        );
+        // Window 2 starts on `tool_result("call-1")` and widens to include `tool_call("call-1")`,
+        // leaving the opening task and trailing tool turns out.
+        assert_eq!(
+            build(2, false),
+            vec![
+                Message::text(Role::System, "client instructions"),
+                tool_call("call-1"),
+                tool_result("call-1"),
+                Message::text(Role::Assistant, "Added caching."),
+                Message::text(Role::User, "now write the migration"),
+                Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION),
+            ]
+        );
+
+        // Mixed latest user message containing both a tool result and ordinary user content:
+        // window 0 strips the tool result (no orphan result), while window 1 keeps the tool pair
+        // whole (no orphan call).
+        let image = ContentBlock::Image {
+            source: ImageSource::Url {
+                url: "https://example.test/screen.png".into(),
+                detail: None,
+            },
+        };
+        let mut mixed = tool_result("call-1");
+        mixed.role = Role::User;
+        mixed.content.push(image.clone());
+        mixed.content.push(ContentBlock::Text {
+            text: "now write the migration".to_string(),
+        });
+        let mixed_request = Request {
+            llm_request: LlmRequest {
+                messages: vec![
+                    Message::new(Role::User, vec![image.clone()]),
+                    tool_call("call-1"),
+                    mixed.clone(),
+                ],
+                ..LlmRequest::default()
+            },
+            ..Request::default()
+        };
+        assert_eq!(
+            TaskInput {
+                task_anchor: TaskAnchor::LatestUserTurn,
+                recent_turn_window: Some(0),
+                judge_max_images: Some(0),
+                omit_inline_instructions: false,
+            }
+            .build_messages(&State::default(), &mixed_request),
+            vec![
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentBlock::Text {
+                            text: "[image omitted]".into(),
+                        },
+                        ContentBlock::Text {
+                            text: "now write the migration".to_string(),
+                        },
+                    ],
+                ),
+                Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION),
+            ]
+        );
+        let kept_pair = TaskInput {
+            task_anchor: TaskAnchor::LatestUserTurn,
+            recent_turn_window: Some(1),
+            judge_max_images: Some(0),
+            omit_inline_instructions: false,
+        }
+        .build_messages(&State::default(), &mixed_request);
+        assert_eq!(kept_pair.len(), 3);
+        assert_eq!(kept_pair[0], tool_call("call-1"));
+        assert_eq!(kept_pair[1].content[0], mixed.content[0]);
+        assert_eq!(
+            kept_pair[1].content[1],
+            ContentBlock::Text {
+                text: "[image omitted]".into(),
+            }
+        );
+        assert_eq!(
+            kept_pair[1].content[2],
+            ContentBlock::Text {
+                text: "now write the migration".to_string(),
+            }
+        );
+        assert_eq!(
+            kept_pair[2],
+            Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION)
+        );
+    }
+
+    #[tokio::test]
+    async fn task_anchor_parses_defaults_and_routes_through_capability_custom_and_decision_classifiers()
+    -> Result<()> {
+        use crate::{Call, RuntimeModels, drive};
+        use std::collections::BTreeMap;
+        use switchyard_protocol::{DecisionAnswer, DecisionResponse, DecisionValue, Probability};
+
+        let default_cfg: TaskClassifierConfig =
+            serde_json::from_value(serde_json::json!({ "base_threshold": 0.5 }))
+                .expect("default task_anchor parses");
+        assert_eq!(default_cfg.task_anchor, TaskAnchor::OpeningTask);
+
+        let latest_cfg: TaskClassifierConfig = serde_json::from_value(serde_json::json!({
+            "base_threshold": 0.5,
+            "task_anchor": "latest_user_turn",
+        }))
+        .expect("latest_user_turn parses");
+        assert_eq!(latest_cfg.task_anchor, TaskAnchor::LatestUserTurn);
+
+        assert!(
+            serde_json::from_value::<TaskClassifierConfig>(serde_json::json!({
+                "base_threshold": 0.5,
+                "task_anchor": "unknown",
+            }))
+            .is_err()
+        );
+
+        let request = Request {
+            llm_request: LlmRequest {
+                model: Some("auto".into()),
+                messages: vec![
+                    Message::text(Role::User, "fix the typo in README.md"),
+                    Message::text(Role::Assistant, "Fixed the typo."),
+                    Message::text(Role::User, "make token refresh safe under concurrency"),
+                ],
+                ..LlmRequest::default()
+            },
+            metadata: Some(Metadata {
+                session_id: Some("session-1".into()),
+                ..Metadata::default()
+            }),
+            ..Request::default()
+        };
+        let models = Arc::new(RuntimeModels::new(runtime_models()));
+
+        // Capability LLM route with user_turn + latest_user_turn.
+        let capability: Arc<dyn Algorithm> =
+            Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                config: TaskClassifierConfig {
+                    judge: CapabilityJudgeConfig::Llm(llm_config(0.5)),
+                    classify_trigger: ClassifyTrigger::UserTurn,
+                    task_anchor: TaskAnchor::LatestUserTurn,
+                    ..TaskClassifierConfig::default()
+                },
+            })?);
+        let seen = Mutex::new(Vec::new());
+        let outcome = drive(capability, request.clone(), models.clone(), |call| {
+            let seen = &seen;
+            async move {
+                let Call::Model(call) = call else {
+                    panic!("expected LLM judge call");
+                };
+                *seen.lock() = call.request.llm_request.messages.clone();
+                let verdict = serde_json::json!({
+                    "crux": "concurrency",
+                    "primary_rule": "LIM-1",
+                    "capability_boundary": "unsupported",
+                    "p_solve": 0.1
+                })
+                .to_string();
+                call.respond(std::future::ready(Ok(Response {
+                    llm_response: LlmResponse::Agg(text_response(None, verdict)),
+                    metadata: None,
+                    upstream_headers: http::HeaderMap::new(),
+                })))
+                .await
+            }
+        })
+        .await?;
+        assert_eq!(outcome.selected_model_id()?, "capable");
+        assert_eq!(
+            *seen.lock(),
+            vec![Message::text(
+                Role::User,
+                "make token refresh safe under concurrency",
+            )]
+        );
+
+        // Custom route with latest_user_turn.
+        let mut custom_cfg = CustomClassifierConfig::new(
+            "Choose a target.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"target": {"type": "string", "enum": ["capable", "efficient"]}},
+                "required": ["target"],
+                "additionalProperties": false
+            }),
+            CustomClassifierPolicy::target_selector("/target"),
+        );
+        custom_cfg.task_anchor = TaskAnchor::LatestUserTurn;
+        let custom: Arc<dyn Algorithm> =
+            Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Custom {
+                default_target: Category::Capable,
+                config: custom_cfg,
+            })?);
+        let seen_custom = Mutex::new(Vec::new());
+        let outcome = drive(custom, request.clone(), models.clone(), |call| {
+            let seen_custom = &seen_custom;
+            async move {
+                let Call::Model(call) = call else {
+                    panic!("expected custom LLM judge call");
+                };
+                *seen_custom.lock() = call.request.llm_request.messages.clone();
+                call.respond(std::future::ready(Ok(Response {
+                    llm_response: LlmResponse::Agg(text_response(None, r#"{"target":"capable"}"#)),
+                    metadata: None,
+                    upstream_headers: http::HeaderMap::new(),
+                })))
+                .await
+            }
+        })
+        .await?;
+        assert_eq!(outcome.selected_model_id()?, "capable");
+        assert_eq!(
+            *seen_custom.lock(),
+            vec![Message::text(
+                Role::User,
+                "make token refresh safe under concurrency",
+            )]
+        );
+
+        // Capability Decision route with latest_user_turn + recent_turn_window = 1.
+        let decision: Arc<dyn Algorithm> =
+            Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                config: TaskClassifierConfig {
+                    judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig::default()),
+                    classify_trigger: ClassifyTrigger::UserTurn,
+                    task_anchor: TaskAnchor::LatestUserTurn,
+                    recent_turn_window: Some(1),
+                    ..TaskClassifierConfig::default()
+                },
+            })?);
+        let seen_input = Mutex::new(Value::Null);
+        let outcome = drive(decision, request, models, |call| {
+            let seen_input = &seen_input;
+            async move {
+                let Call::Decision(call) = call else {
+                    panic!("expected decision judge call");
+                };
+                *seen_input.lock() = call.request.input.clone();
+                call.respond(std::future::ready(Ok(DecisionResponse {
+                    id: None,
+                    model: None,
+                    answers: BTreeMap::from([(
+                        "route".into(),
+                        DecisionAnswer {
+                            value: DecisionValue::Choice {
+                                selected: "capable".into(),
+                                probabilities: Some(BTreeMap::from([
+                                    ("capable".into(), Probability(0.9)),
+                                    ("efficient".into(), Probability(0.1)),
+                                ])),
+                            },
+                            provider_confidence: None,
+                        },
+                    )]),
+                    usage: Default::default(),
+                })))
+                .await
+            }
+        })
+        .await?;
+        assert_eq!(outcome.selected_model_id()?, "capable");
+        assert_eq!(
+            *seen_input.lock(),
+            serde_json::to_value(vec![
+                Message::text(Role::Assistant, "Fixed the typo."),
+                Message::text(Role::User, "make token refresh safe under concurrency"),
+            ])
+            .expect("messages serialize")
+        );
+        Ok(())
     }
 
     /// A count-based window can begin on a tool result, which leaves the call that
@@ -2579,6 +3024,7 @@ mod tests {
         };
 
         let built = TaskInput {
+            task_anchor: TaskAnchor::default(),
             recent_turn_window: Some(10),
             judge_max_images: None,
             omit_inline_instructions: false,
@@ -2629,6 +3075,7 @@ mod tests {
         };
 
         let built = TaskInput {
+            task_anchor: TaskAnchor::default(),
             judge_max_images: None,
             omit_inline_instructions: false,
             recent_turn_window: Some(8),
@@ -2794,6 +3241,7 @@ mod tests {
         let reply = schema_shaped_verdict(schema)?;
         let judge: CapabilityJudge = StructuredJudge::new(
             TaskInput {
+                task_anchor: TaskAnchor::default(),
                 recent_turn_window: None,
                 judge_max_images: None,
                 omit_inline_instructions: false,

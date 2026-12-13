@@ -17,7 +17,7 @@ use libsy::{
     EscalationJudgeConfig, GateTrigger, HandoffNoteConfig, LlmCapabilityConfig,
     LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, Passthrough, PickerMode, Random,
     RuntimeModels, StageRouter, StageRouterConfig, SubagentRouter, SubagentRouterConfig,
-    TargetPool, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
+    TargetPool, TaskAnchor, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
 };
 use serde::Deserialize;
 use strum_macros::IntoStaticStr;
@@ -115,6 +115,7 @@ struct CapabilityClassifierRouteConfig {
     judge: CapabilityJudgeRouteConfig,
     classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
+    task_anchor: TaskAnchor,
     recent_turn_window: Option<usize>,
     judge_max_images: Option<usize>,
 }
@@ -138,6 +139,7 @@ impl CapabilityClassifierRouteConfig {
             fail_open: self.fail_open,
             classify_trigger: self.classify_trigger,
             message_hash_fallback: self.message_hash_fallback,
+            task_anchor: self.task_anchor,
             recent_turn_window: self.recent_turn_window,
             judge_max_images: self.judge_max_images,
         }
@@ -171,6 +173,7 @@ struct CustomClassifierRouteConfig {
     policy: ClassifierPolicyConfig,
     classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
+    task_anchor: TaskAnchor,
     recent_turn_window: Option<usize>,
     judge_max_images: Option<usize>,
     max_output_tokens: u64,
@@ -311,6 +314,10 @@ pub struct LlmClassifierRouteConfig {
     /// Reuses the session's target by hashing the first user message when no
     /// session ID is available. Needs `classify_trigger = "new_session"`.
     pub message_hash_fallback: bool,
+    /// Capability and custom modes: which user message anchors the judge's task.
+    /// Defaults to `opening_task`; `latest_user_turn` anchors on the newest
+    /// ordinary user message.
+    pub task_anchor: Option<TaskAnchor>,
     /// How many trailing turns the judge sees. Unset shows it the opening task
     /// and the latest user follow-up only.
     pub recent_turn_window: Option<usize>,
@@ -1607,6 +1614,7 @@ impl LlmClassifierRouteConfig {
             fail_open,
             classify_trigger,
             message_hash_fallback,
+            task_anchor,
             recent_turn_window,
             judge_max_images,
             prompt,
@@ -1706,6 +1714,7 @@ impl LlmClassifierRouteConfig {
                         judge,
                         classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
+                        task_anchor: task_anchor.unwrap_or_default(),
                         recent_turn_window: *recent_turn_window,
                         judge_max_images: *judge_max_images,
                     },
@@ -1737,10 +1746,14 @@ impl LlmClassifierRouteConfig {
                     || fail_open.is_some()
                     || *message_hash_fallback
                     || recent_turn_window.is_some();
-                // `unmatched_steps` is new, so no existing escalation configuration carries it:
-                // reject it even when the mode is implied by `escalation`. The older capability
-                // keys stay tolerated in that implicit form for compatibility.
-                if unmatched_steps.is_some() || (mode.is_some() && has_capability_settings) {
+                // `unmatched_steps` and `task_anchor` are new, so no existing escalation
+                // configuration carries them: reject them even when the mode is implied by
+                // `escalation`. The older capability keys stay tolerated in that implicit form
+                // for compatibility.
+                if unmatched_steps.is_some()
+                    || task_anchor.is_some()
+                    || (mode.is_some() && has_capability_settings)
+                {
                     return Err(AlgorithmConfigError::new(format!(
                         "llm_classifier route {route_name} mode escalation cannot use capability routing settings"
                     )));
@@ -1802,6 +1815,7 @@ impl LlmClassifierRouteConfig {
                         policy: required_classifier_field(route_name, "policy", policy)?,
                         classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
+                        task_anchor: task_anchor.unwrap_or_default(),
                         recent_turn_window: *recent_turn_window,
                         judge_max_images: *judge_max_images,
                         max_output_tokens: *max_output_tokens,
@@ -1824,6 +1838,7 @@ impl LlmClassifierRouteConfig {
                     || *max_output_tokens != default_classifier_max_output_tokens()
                     || judge_deadline_ms.is_some()
                     || judge_max_images.is_some()
+                    || task_anchor.is_some()
                 {
                     return Err(AlgorithmConfigError::new(format!(
                         "llm_classifier route {route_name} mode direct cannot use capability, escalation, or LLM judge fields"
@@ -1954,6 +1969,7 @@ fn build_subagent_router_config(
                 response_schema,
                 config.policy.into_libsy(),
             );
+            classifier_config.task_anchor = config.task_anchor;
             classifier_config.recent_turn_window = config.recent_turn_window;
             classifier_config.judge_max_images = config.judge_max_images;
             classifier_config.max_output_tokens = config.max_output_tokens;
@@ -2084,6 +2100,7 @@ fn build_algorithm(
                     );
                     classifier_config.classify_trigger = config.classify_trigger;
                     classifier_config.message_hash_fallback = config.message_hash_fallback;
+                    classifier_config.task_anchor = config.task_anchor;
                     classifier_config.recent_turn_window = config.recent_turn_window;
                     classifier_config.judge_max_images = config.judge_max_images;
                     classifier_config.max_output_tokens = config.max_output_tokens;
@@ -2758,5 +2775,38 @@ capable_system_prompt = ""
             efficient_target: "public".into(),
         };
         assert!(stage.restricted_to(&BTreeSet::from(["private"])).is_err());
+    }
+
+    #[test]
+    fn task_anchor_threads_through_capability_and_custom_route_configs() -> AlgorithmResult<()> {
+        let capability: LlmClassifierRouteConfig = toml::from_str(
+            r#"
+classifier_target = "judge"
+strong_target = "strong"
+weak_target = "weak"
+base_threshold = 0.5
+task_anchor = "latest_user_turn"
+"#,
+        )
+        .unwrap();
+        let LlmClassifierModeConfig::Capability(cap_mode) =
+            capability.validated_classifier_mode("auto")?
+        else {
+            panic!("expected capability mode");
+        };
+        assert_eq!(
+            cap_mode.into_task_config().task_anchor,
+            TaskAnchor::LatestUserTurn
+        );
+
+        let mut custom = custom_classifier();
+        custom.task_anchor = Some(TaskAnchor::LatestUserTurn);
+        let LlmClassifierModeConfig::Custom(custom_mode) =
+            custom.validated_classifier_mode("auto")?
+        else {
+            panic!("expected custom mode");
+        };
+        assert_eq!(custom_mode.task_anchor, TaskAnchor::LatestUserTurn);
+        Ok(())
     }
 }

@@ -191,6 +191,7 @@ routes to `weak_target` or `strong_target`. Beyond the three targets it accepts 
 | `threshold_step` | `0.0` | Finite, non-negative amount added once for uncertain verdicts, `unmatched_steps` times for unmatched verdicts, and twice for unsupported verdicts. `base_threshold + 2 * threshold_step` must be at most `1`. |
 | `unmatched_steps` | `1` | Threshold steps for an unmatched verdict. `0`, `1`, or `2`; `2` treats it like unsupported. |
 | `classify_trigger` | `every_request` | When the judge runs. `every_request` judges every request including tool continuations, `user_turn` judges each new user message and holds that target across the tool calls between, `new_session` judges once and reuses that target for the session. |
+| `task_anchor` | `opening_task` | Which user message anchors the judge's task on capability and custom routes: `opening_task` (first ordinary user message) or `latest_user_turn` (newest ordinary user message). |
 | `message_hash_fallback` | `false` | Extends affinity to clients that send no session header, keying on the first user message. Requires `classify_trigger = "new_session"` or `"user_turn"`. |
 
 Session affinity retains a decision for the process lifetime, including a `strong_target`

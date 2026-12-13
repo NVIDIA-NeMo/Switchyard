@@ -3240,6 +3240,58 @@ classify_trigger"#,
     }
 
     #[test]
+    fn task_anchor_is_accepted_on_capability_and_custom_routes_and_rejected_elsewhere()
+    -> RunnerResult<()> {
+        for anchor in ["opening_task", "latest_user_turn"] {
+            runner_from_toml(&VALID_CONFIG.replace(
+                "base_threshold = 0.5",
+                &format!("base_threshold = 0.5\ntask_anchor = \"{anchor}\""),
+            ))?;
+        }
+        assert!(
+            Runner::from_toml(&VALID_CONFIG.replace(
+                "base_threshold = 0.5",
+                "base_threshold = 0.5\ntask_anchor = \"unknown\"",
+            ))
+            .is_err()
+        );
+
+        let custom = VALID_CONFIG.replace(
+            "classifier_target = \"classifier\"\nstrong_target = \"strong\"\nweak_target = \"weak\"\nbase_threshold = 0.5",
+            r#"mode = "custom"
+default_target = "efficient"
+prompt = "Route the request."
+response_schema = '{"type":"object","properties":{"target":{"type":"string","enum":["capable","efficient"]}},"required":["target"],"additionalProperties":false}'
+policy = { type = "target_selector", selector = "/target" }
+task_anchor = "latest_user_turn"
+[routes.classifier.models]
+judge = ["classifier"]
+capable = ["strong"]
+efficient = ["weak"]
+any = ["strong", "weak"]"#,
+        );
+        runner_from_toml(&custom)?;
+
+        runner_from_toml(&with_subagent_llm_classifier(
+            VALID_CONFIG,
+            "passthrough",
+            "\ntask_anchor = \"latest_user_turn\"",
+        ))?;
+
+        for setting in [
+            "escalation = { confirmations = 2 }\ntask_anchor = \"latest_user_turn\"",
+            "mode = \"escalation\"\nescalation = { confirmations = 2 }\ntask_anchor = \"opening_task\"",
+        ] {
+            assert!(
+                error_message(&VALID_CONFIG.replace("base_threshold = 0.5", setting))
+                    .contains("mode escalation cannot use capability routing settings"),
+                "{setting}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_target_reasoning_effort_parses_on_every_client_format() -> RunnerResult<()> {
         let strong = "[targets.strong]\nid = \"strong/model\"\nllm_client = \"responses\"";
         let weak = "[targets.weak]\nid = \"weak/model\"\nllm_client = \"anthropic\"";
