@@ -2775,6 +2775,174 @@ task_typing = false
         assert!(error_message(&escalation).contains("mode escalation cannot use judge_max_images"));
     }
 
+    /// Route-level `judge_char_budget` reaches every classifier mode and rejects values below 256.
+    #[test]
+    fn classifier_judge_char_budget_applies_in_every_mode() -> RunnerResult<()> {
+        let decision_preamble = r#"
+[decision_clients.decider]
+format = "openai_decisions"
+endpoint = "https://decision.example.test/v1/decisions"
+api_key_env = "PATH"
+timeout_ms = 5000
+
+[decision_targets.decider]
+id = "decider/model"
+decision_client = "decider"
+"#;
+        let capability = |budget: usize| {
+            VALID_CONFIG.replace(
+                "base_threshold = 0.5",
+                &format!("base_threshold = 0.5\njudge_char_budget = {budget}"),
+            )
+        };
+        let decision_capability = |budget: usize| {
+            format!(
+                "{VALID_CONFIG}{decision_preamble}
+[routes.decision_cap]
+id = \"switchyard/decision-cap\"
+type = \"llm_classifier\"
+mode = \"capability\"
+classifier_target = \"decider\"
+strong_target = \"strong\"
+weak_target = \"weak\"
+judge_char_budget = {budget}
+"
+            )
+        };
+        let escalation = |budget: usize| {
+            VALID_CONFIG.replace(
+                "base_threshold = 0.5",
+                &format!(
+                    "mode = \"escalation\"\nescalation = {{ confirmations = 1 }}\njudge_char_budget = {budget}"
+                ),
+            )
+        };
+        let custom = |budget: usize| {
+            format!(
+                r#"{VALID_CONFIG}
+[routes.custom_budget]
+id = "switchyard/custom-budget"
+type = "llm_classifier"
+mode = "custom"
+models = {{ judge = ["classifier"], capable = ["strong"], efficient = ["weak"], any = ["strong", "weak"] }}
+default_target = "efficient"
+prompt = "Select a target."
+response_schema = '{{"type":"object","properties":{{"target":{{"type":"string","enum":["capable","efficient"]}}}},"required":["target"],"additionalProperties":false}}'
+policy = {{ type = "target_selector", selector = "/target" }}
+judge_char_budget = {budget}
+"#
+            )
+        };
+        let direct = |budget: usize| {
+            format!(
+                "{VALID_CONFIG}{decision_preamble}
+[routes.direct_budget]
+id = \"switchyard/direct-budget\"
+type = \"llm_classifier\"
+mode = \"direct\"
+models = {{ judge = [\"decider\"], capable = [\"strong\"], efficient = [\"weak\"], any = [\"strong\", \"weak\"] }}
+default_target = \"efficient\"
+judge_char_budget = {budget}
+"
+            )
+        };
+        let subagent = |budget: usize| {
+            with_subagent_llm_classifier(
+                &stage_config(),
+                "stage",
+                &format!("\njudge_char_budget = {budget}\n"),
+            )
+        };
+        let stage = |budget: usize| format!("{}\njudge_char_budget = {budget}\n", stage_config());
+        let stage_pool = |budget: usize| {
+            format!(
+                r#"{VALID_CONFIG}
+[targets.mid]
+id = "mid/model"
+llm_client = "primary"
+
+[routes.stage_pool]
+id = "switchyard/stage-pool"
+type = "stage_router"
+capable_target = "strong"
+efficient_target = "weak"
+picker = "efficient_first"
+confidence_threshold = 0.5
+pool = {{ targets = ["weak", "mid", "strong"] }}
+
+[routes.stage_pool.classifier]
+target = "classifier"
+judge_char_budget = {budget}
+"#
+            )
+        };
+        let composite = |budget: usize| {
+            composite_config().replace(
+                "classify_trigger = \"user_turn\"",
+                &format!("classify_trigger = \"user_turn\"\njudge_char_budget = {budget}"),
+            )
+        };
+        let composite_custom = |budget: usize| {
+            format!(
+                r#"{VALID_CONFIG}
+[routes.composed_custom]
+id = "switchyard/hier-custom"
+type = "composite"
+
+[routes.composed_custom.classifier]
+target = "classifier"
+mode = "custom"
+classify_trigger = "user_turn"
+prompt = "Select efficient or capable."
+response_schema = '{{"type":"object","properties":{{"tier":{{"type":"string","enum":["efficient","capable"]}}}},"required":["tier"],"additionalProperties":false}}'
+policy = {{ type = "target_selector", selector = "/tier" }}
+judge_char_budget = {budget}
+
+[routes.composed_custom.stage]
+capable_target = "strong"
+efficient_target = "weak"
+confidence_threshold = 0.5
+"#
+            )
+        };
+
+        for (label, ok_toml, bad_toml) in [
+            ("capability", capability(1_000), capability(100)),
+            (
+                "decision_capability",
+                decision_capability(1_000),
+                decision_capability(100),
+            ),
+            ("escalation", escalation(1_000), escalation(100)),
+            ("custom", custom(1_000), custom(100)),
+            ("direct", direct(1_000), direct(100)),
+            ("subagent", subagent(1_000), subagent(100)),
+            ("stage", stage(1_000), stage(100)),
+            ("stage_pool", stage_pool(1_000), stage_pool(100)),
+            ("composite", composite(1_000), composite(100)),
+            (
+                "composite_custom",
+                composite_custom(1_000),
+                composite_custom(100),
+            ),
+        ] {
+            runner_from_toml(&ok_toml)
+                .unwrap_or_else(|error| panic!("{label} valid budget failed: {error}"));
+            let error = error_message(&bad_toml);
+            assert!(
+                error.contains("judge_char_budget must be at least 256"),
+                "{label}: {error}"
+            );
+        }
+
+        let nested = VALID_CONFIG.replace(
+            "base_threshold = 0.5",
+            "mode = \"escalation\"\nescalation = { confirmations = 1, judge_char_budget = 1000 }",
+        );
+        assert!(error_message(&nested).contains("unknown field `judge_char_budget`"));
+        Ok(())
+    }
+
     fn with_subagent_llm_classifier(config: &str, route: &str, extra: &str) -> String {
         let mut configured = config.to_string();
         configured.push_str(&format!("\n[routes.{route}.subagents]\n"));

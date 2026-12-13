@@ -13,11 +13,11 @@ use libsy::{
     AdvisorGate, AdvisorGateConfig, Algorithm, BreakerConfig, CapabilityJudgeConfig,
     CategoricalFallback, ClassifierContractConfig, ClassifierResponseFormat, ClassifyTrigger,
     CompositeJudgeConfig, CompositeRouter, CustomClassifierConfig, CustomClassifierPolicy,
-    DEFAULT_UNMATCHED_STEPS, DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig,
-    EscalationJudgeConfig, GateTrigger, HandoffNoteConfig, LlmCapabilityConfig,
-    LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, Passthrough, PickerMode, Random,
-    RuntimeModels, StageRouter, StageRouterConfig, SubagentRouter, SubagentRouterConfig,
-    TargetPool, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
+    DEFAULT_JUDGE_CHAR_BUDGET, DEFAULT_UNMATCHED_STEPS, DecisionChoice, DecisionJudgeConfig,
+    DirectClassifierConfig, EscalationJudgeConfig, GateTrigger, HandoffNoteConfig,
+    LlmCapabilityConfig, LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, Passthrough,
+    PickerMode, Random, RuntimeModels, StageRouter, StageRouterConfig, SubagentRouter,
+    SubagentRouterConfig, TargetPool, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
 };
 use serde::Deserialize;
 use strum_macros::IntoStaticStr;
@@ -117,6 +117,7 @@ struct CapabilityClassifierRouteConfig {
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
     judge_max_images: Option<usize>,
+    judge_char_budget: usize,
 }
 
 impl CapabilityClassifierRouteConfig {
@@ -140,6 +141,7 @@ impl CapabilityClassifierRouteConfig {
             message_hash_fallback: self.message_hash_fallback,
             recent_turn_window: self.recent_turn_window,
             judge_max_images: self.judge_max_images,
+            judge_char_budget: self.judge_char_budget,
         }
     }
 }
@@ -173,6 +175,7 @@ struct CustomClassifierRouteConfig {
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
     judge_max_images: Option<usize>,
+    judge_char_budget: usize,
     max_output_tokens: u64,
     judge_deadline_ms: Option<u64>,
 }
@@ -317,6 +320,9 @@ pub struct LlmClassifierRouteConfig {
     /// Image cap for the latest user instruction message; zero omits its images from the judge.
     #[serde(default)]
     pub judge_max_images: Option<usize>,
+    /// Maximum characters in the messages sent to the judge.
+    #[serde(default = "default_judge_char_budget")]
+    pub judge_char_budget: usize,
     /// Replaces the packaged judge prompt. Required in custom mode.
     pub prompt: Option<String>,
     /// How the judge is asked for structured output. Use `json_object` when the
@@ -641,6 +647,9 @@ pub struct StageClassifierConfig {
     /// Image cap for the latest user instruction message; zero omits its images from the judge.
     #[serde(default)]
     pub judge_max_images: Option<usize>,
+    /// Maximum characters in the messages sent to the judge.
+    #[serde(default = "default_judge_char_budget")]
+    pub judge_char_budget: usize,
     /// Replaces the packaged judge prompt.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -850,6 +859,7 @@ impl StageClassifierConfig {
             message_hash_fallback: self.message_hash_fallback,
             recent_turn_window: self.recent_turn_window,
             judge_max_images: self.judge_max_images,
+            judge_char_budget: self.judge_char_budget,
             prompt: self.prompt.clone(),
             response_format_type: self.response_format_type,
             max_output_tokens: self.max_output_tokens,
@@ -969,6 +979,7 @@ impl StageClassifierConfig {
         config.message_hash_fallback = self.message_hash_fallback;
         config.recent_turn_window = self.recent_turn_window;
         config.judge_max_images = self.judge_max_images;
+        config.judge_char_budget = self.judge_char_budget;
         config.max_output_tokens = self.max_output_tokens;
         config.judge_deadline_ms = self.judge_deadline_ms;
         Ok(CategoricalFallback {
@@ -1013,6 +1024,7 @@ impl StageClassifierConfig {
         config.message_hash_fallback = self.message_hash_fallback;
         config.recent_turn_window = self.recent_turn_window;
         config.judge_max_images = self.judge_max_images;
+        config.judge_char_budget = self.judge_char_budget;
         config.max_output_tokens = self.max_output_tokens;
         config.judge_deadline_ms = self.judge_deadline_ms;
         Ok(config)
@@ -1609,6 +1621,7 @@ impl LlmClassifierRouteConfig {
             message_hash_fallback,
             recent_turn_window,
             judge_max_images,
+            judge_char_budget,
             prompt,
             response_format_type,
             max_output_tokens,
@@ -1708,6 +1721,7 @@ impl LlmClassifierRouteConfig {
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
                         judge_max_images: *judge_max_images,
+                        judge_char_budget: *judge_char_budget,
                     },
                 ))
             }
@@ -1769,7 +1783,10 @@ impl LlmClassifierRouteConfig {
                         response_format_type: *response_format_type,
                         max_output_tokens: *max_output_tokens,
                         judge_deadline_ms: *judge_deadline_ms,
-                        judge: required_classifier_field(route_name, "escalation", escalation)?,
+                        judge: EscalationJudgeConfig {
+                            judge_char_budget: *judge_char_budget,
+                            ..required_classifier_field(route_name, "escalation", escalation)?
+                        },
                     },
                 ))
             }
@@ -1804,6 +1821,7 @@ impl LlmClassifierRouteConfig {
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
                         judge_max_images: *judge_max_images,
+                        judge_char_budget: *judge_char_budget,
                         max_output_tokens: *max_output_tokens,
                         judge_deadline_ms: *judge_deadline_ms,
                     },
@@ -1847,6 +1865,7 @@ impl LlmClassifierRouteConfig {
                         classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
+                        judge_char_budget: *judge_char_budget,
                     },
                 })
             }
@@ -1956,6 +1975,7 @@ fn build_subagent_router_config(
             );
             classifier_config.recent_turn_window = config.recent_turn_window;
             classifier_config.judge_max_images = config.judge_max_images;
+            classifier_config.judge_char_budget = config.judge_char_budget;
             classifier_config.max_output_tokens = config.max_output_tokens;
             classifier_config.judge_deadline_ms = config.judge_deadline_ms;
             let classifier = Arc::new(
@@ -2086,6 +2106,7 @@ fn build_algorithm(
                     classifier_config.message_hash_fallback = config.message_hash_fallback;
                     classifier_config.recent_turn_window = config.recent_turn_window;
                     classifier_config.judge_max_images = config.judge_max_images;
+                    classifier_config.judge_char_budget = config.judge_char_budget;
                     classifier_config.max_output_tokens = config.max_output_tokens;
                     classifier_config.judge_deadline_ms = config.judge_deadline_ms;
                     LlmTaskClassifier::new(LlmClassifierConfig::Custom {
@@ -2435,6 +2456,10 @@ fn default_classifier_max_output_tokens() -> u64 {
     LlmCapabilityConfig::default().max_output_tokens
 }
 
+const fn default_judge_char_budget() -> usize {
+    DEFAULT_JUDGE_CHAR_BUDGET
+}
+
 /// Both tiers on one target leave the route nothing to choose between; every decision
 /// lands on the same model. The file still loads, since a single-model deployment can
 /// be a deliberate overhead measurement.
@@ -2714,6 +2739,7 @@ capable_system_prompt = ""
             prompt: Some("Select an available target.".into()),
             response_schema: Some(r#"{"type":"object"}"#.into()),
             max_output_tokens: default_classifier_max_output_tokens(),
+            judge_char_budget: default_judge_char_budget(),
             policy: Some(ClassifierPolicyConfig::TargetSelector {
                 selector: "/target".into(),
             }),

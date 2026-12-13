@@ -543,6 +543,7 @@ required columns.
 | `classifier.message_hash_fallback` | `false` | Rejected at load. The judge retains no verdict. |
 | `classifier.recent_turn_window` | unset | Trailing messages the judge sees after the opening task. A different unit from the route's `recent_turn_window`, which counts tool results. |
 | `classifier.judge_max_images` | unset | Limits images attached to the latest user instruction message. Unset keeps them; `0` omits them from the judge input; a positive limit rejects excess. Earlier messages, tool screenshots, and the answer request are unchanged. |
+| `classifier.judge_char_budget` | `18000` | Maximum characters in the messages sent to the judge (roughly four characters per token). Must be at least `256`. Drops oldest turns first without splitting tool pairs and middle-trims oversized text with `...[trimmed]`. |
 | `classifier.prompt` | packaged | Replaces the judge prompt. |
 | `classifier.response_format_type` | `json_schema` | `json_object` for providers without JSON Schema. |
 | `classifier.max_output_tokens` | `4096` | Token budget for the verdict. |
@@ -684,9 +685,10 @@ When `pool.targets` has more than two targets and a `[routes.<name>.classifier]`
 table is present, Stage generates an N-choice JSON Schema judge over the pool
 targets. Set `classifier.target` and optionally `classifier.prompt`,
 `classifier.recent_turn_window`, `classifier.judge_max_images`,
-`classifier.max_output_tokens`, `classifier.judge_deadline_ms`, and
-`classifier.fail_open`. Binary settings (`base_threshold`, `threshold_step`,
-`decision`), `response_format_type = "json_object"`, and custom schema fields
+`classifier.judge_char_budget`, `classifier.max_output_tokens`,
+`classifier.judge_deadline_ms`, and `classifier.fail_open`. Binary settings
+(`base_threshold`, `threshold_step`, `decision`),
+`response_format_type = "json_object"`, and custom schema fields
 are rejected at load time.
 
 ### Optional: custom tool semantics

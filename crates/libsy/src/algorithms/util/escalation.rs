@@ -17,6 +17,7 @@ use super::llm_judge::{
     StructuredJudge,
 };
 use super::transcript::{collect_text, message_text};
+use super::{DEFAULT_JUDGE_CHAR_BUDGET, truncate_middle, validate_judge_char_budget};
 use crate::core::algorithm::Driver;
 use crate::core::classifier::{Classification, Score};
 use crate::core::state::State;
@@ -27,10 +28,7 @@ const PROMPT_TEMPLATE: &str = include_str!("../../prompts/escalation/prompt.md")
 const DEESCALATION_PROMPT: &str = include_str!("../../prompts/escalation/deescalation.md");
 const SCHEMA_TEMPLATE: &str = include_str!("../../prompts/escalation/schema.json");
 
-/// Separator marking where [`truncate_middle`] dropped a message's interior.
-const TRIM_MARKER: &str = " ...[trimmed] ";
-
-/// Suffix marking a transcript cut off by [`MAX_REQUEST_CHARS`].
+/// Suffix marking a transcript cut off by `judge_char_budget`.
 const TRUNCATION_SUFFIX: &str = "...<truncated>";
 
 /// Per-message cap for system and developer anchors, which carry no trajectory signal but
@@ -44,8 +42,9 @@ const SYSTEM_CHARS: usize = 1_000;
 /// thousand characters, so this gets the widest anchor budget.
 const TASK_CHARS: usize = 4_000;
 
-/// Backstop on the assembled transcript; the per-message caps normally bind first.
-const MAX_REQUEST_CHARS: usize = 18_000;
+const fn default_judge_char_budget() -> usize {
+    DEFAULT_JUDGE_CHAR_BUDGET
+}
 
 /// Optional policy for returning an escalated session to the efficient tier.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -107,6 +106,11 @@ pub struct EscalationJudgeConfig {
     pub window_message_chars: usize,
     /// De-escalation policy. `None` preserves permanent latching to the capable tier.
     pub deescalation: Option<DeescalationConfig>,
+    /// Maximum characters in the rendered trajectory sent to the escalation judge.
+    ///
+    /// Configured at the route level (`judge_char_budget`), not inside the `[escalation]` table.
+    #[serde(skip, default = "default_judge_char_budget")]
+    pub judge_char_budget: usize,
 }
 
 impl EscalationJudgeConfig {
@@ -125,6 +129,7 @@ impl EscalationJudgeConfig {
                 self.window_message_chars
             ));
         }
+        validate_judge_char_budget(self.judge_char_budget)?;
         if let Some(deescalation) = self.deescalation {
             deescalation.validate()?;
         }
@@ -139,6 +144,7 @@ impl Default for EscalationJudgeConfig {
             recent_turn_window: 28,
             window_message_chars: 500,
             deescalation: None,
+            judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
         }
     }
 }
@@ -338,27 +344,6 @@ pub(crate) fn conversation_turn(request: &Request) -> usize {
         .count()
 }
 
-/// Keeps the head and tail of `text` within `limit` characters.
-///
-/// The head gets two thirds of the surviving budget: for a trajectory judge the command or
-/// error signature that opens a message carries more signal than its trailing output.
-fn truncate_middle(text: &str, limit: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= limit {
-        return text.to_string();
-    }
-    let keep = limit
-        .saturating_sub(TRIM_MARKER.chars().count())
-        .max(20)
-        .min(chars.len());
-    let head = keep * 2 / 3;
-    let tail = keep - head;
-    let mut out: String = chars[..head].iter().collect();
-    out.push_str(TRIM_MARKER);
-    out.extend(chars[chars.len() - tail..].iter());
-    out
-}
-
 /// Renders a compact role-labelled transcript for the judge.
 ///
 /// Task-framing user messages are capped individually. System/developer instructions share
@@ -366,7 +351,7 @@ fn truncate_middle(text: &str, limit: usize) -> String {
 /// The trailing window carries recent activity. A coverage header states how much history is
 /// not shown, so the judge can reason about pace rather than assuming it sees everything.
 ///
-/// When the assembled text still exceeds `max_request_chars`, the oldest window lines go
+/// When the assembled text still exceeds `config.judge_char_budget`, the oldest window lines go
 /// first: for a trajectory judge the newest evidence is strictly the most valuable.
 fn summarize_for_judge(
     instructions: &[InstructionBlock],
@@ -375,6 +360,7 @@ fn summarize_for_judge(
     phase: Option<EvaluationPhase>,
     config: &EscalationJudgeConfig,
 ) -> String {
+    let budget = config.judge_char_budget;
     let mut instruction_anchors: Vec<String> = Vec::new();
     let mut anchors: Vec<String> = Vec::new();
     let mut window: Vec<String> = Vec::new();
@@ -442,21 +428,22 @@ fn summarize_for_judge(
     let reserved = assemble(None, &window[window.len().saturating_sub(1)..])
         .chars()
         .count();
-    let instruction_budget = MAX_REQUEST_CHARS.saturating_sub(reserved + 1);
-    // The remaining budget may be smaller than truncate_middle's minimum retained span.
-    let instruction_text = truncate_middle(&instruction_anchors.join("\n"), instruction_budget)
-        .chars()
-        .take(instruction_budget)
-        .collect::<String>();
+    let instruction_budget = budget.saturating_sub(reserved + 1);
+    let instruction_text = truncate_middle(&instruction_anchors.join("\n"), instruction_budget);
     let instructions = (!instruction_text.is_empty()).then_some(instruction_text.as_str());
     let mut text = assemble(instructions, &window);
-    while text.chars().count() > MAX_REQUEST_CHARS && !window.is_empty() {
+    while text.chars().count() > budget && !window.is_empty() {
         window.remove(0);
         text = assemble(instructions, &window);
     }
-    if text.chars().count() > MAX_REQUEST_CHARS {
-        let keep = MAX_REQUEST_CHARS.saturating_sub(TRUNCATION_SUFFIX.chars().count() + 1);
-        text = text.chars().take(keep).collect::<String>() + TRUNCATION_SUFFIX;
+    if text.chars().count() > budget {
+        let suffix_len = TRUNCATION_SUFFIX.chars().count();
+        if budget <= suffix_len {
+            text = text.chars().take(budget).collect();
+        } else {
+            let keep = budget - suffix_len;
+            text = text.chars().take(keep).collect::<String>() + TRUNCATION_SUFFIX;
+        }
     }
     text
 }
@@ -504,6 +491,7 @@ mod tests {
     use switchyard_protocol::{ContentBlock, Message, Role};
 
     use super::*;
+    use crate::algorithms::util::TRIM_MARKER;
     use crate::algorithms::util::llm_judge::Judge;
 
     fn escalation_judge(
@@ -651,13 +639,13 @@ mod tests {
                 role: Role::Developer,
                 content: Message::text(Role::Developer, "x".repeat(SYSTEM_CHARS)).content,
             };
-            MAX_REQUEST_CHARS / SYSTEM_CHARS + 1
+            DEFAULT_JUDGE_CHAR_BUDGET / SYSTEM_CHARS + 1
         ]);
         let built = judge.build_request(&State::default(), &judged);
         let summary = built.llm_request.messages[0]
             .text_content("")
             .expect("summary");
-        assert!(summary.chars().count() <= MAX_REQUEST_CHARS);
+        assert!(summary.chars().count() <= DEFAULT_JUDGE_CHAR_BUDGET);
         assert!(summary.contains(TRIM_MARKER));
         assert!(summary.contains("[system] system constraint"));
         assert!(summary.contains("[developer] developer constraint"));
@@ -842,9 +830,6 @@ mod tests {
 
     #[test]
     fn summary_drops_oldest_window_lines_under_the_char_cap() {
-        // MAX_REQUEST_CHARS is a backstop, not a dial: at default settings the window caps
-        // bind first (28 x 500 plus anchors sits under it), so reaching it takes an unusually
-        // wide per-message cap. That is the point — it only fires on pathological input.
         let mut messages = vec![
             Message::text(Role::System, "framing"),
             Message::text(Role::User, "task"),
@@ -863,7 +848,7 @@ mod tests {
         let summary = summarize_for_judge(&[], &messages, 21, None, &config);
 
         assert!(
-            summary.chars().count() <= MAX_REQUEST_CHARS,
+            summary.chars().count() <= DEFAULT_JUDGE_CHAR_BUDGET,
             "{}",
             summary.chars().count()
         );
@@ -872,5 +857,60 @@ mod tests {
         assert!(summary.contains("[user (task)] task"), "{summary}");
         assert!(summary.contains("19 xxx"), "{summary}");
         assert!(!summary.contains("0 xxx"), "{summary}");
+    }
+
+    #[test]
+    fn summary_uses_configured_judge_char_budget() {
+        let mut messages = vec![
+            Message::text(Role::System, "framing"),
+            Message::text(Role::User, "task"),
+        ];
+        for i in 0..10 {
+            messages.push(Message::text(
+                Role::Assistant,
+                format!("turn-{i} {}", "y".repeat(200)),
+            ));
+        }
+        let config = EscalationJudgeConfig {
+            judge_char_budget: 450,
+            ..EscalationJudgeConfig::default()
+        };
+
+        let summary = summarize_for_judge(&[], &messages, 11, None, &config);
+
+        assert!(
+            summary.chars().count() <= 450,
+            "{}",
+            summary.chars().count()
+        );
+        assert!(summary.contains("[user (task)] task"), "{summary}");
+        assert!(summary.contains("turn-9"), "{summary}");
+        assert!(!summary.contains("turn-0"), "{summary}");
+    }
+
+    #[test]
+    fn judge_char_budget_validation_and_table_rejection() {
+        let too_small = EscalationJudgeConfig {
+            judge_char_budget: 255,
+            ..EscalationJudgeConfig::default()
+        };
+        assert!(too_small.validate().is_err_and(|error| {
+            error
+                .to_string()
+                .contains("judge_char_budget must be at least 256")
+        }));
+
+        let empty: EscalationJudgeConfig =
+            serde_json::from_value(serde_json::json!({})).expect("empty escalation table parses");
+        assert_eq!(empty.judge_char_budget, DEFAULT_JUDGE_CHAR_BUDGET);
+
+        let nested = serde_json::from_value::<EscalationJudgeConfig>(serde_json::json!({
+            "judge_char_budget": 1000,
+        }));
+        assert!(nested.is_err_and(|error| {
+            error
+                .to_string()
+                .contains("unknown field `judge_char_budget`")
+        }));
     }
 }
