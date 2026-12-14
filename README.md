@@ -18,11 +18,11 @@ Switchyard is an open-source library that chooses a model for each request your 
 Start with the [Rust example](#route-requests-in-rust) or [Python example](#route-requests-in-python). Switchyard also has [TypeScript](bindings/typescript/README.md) and [Go](bindings/go/README.md) bindings.
 
 <p align="center">
-  <a href="https://nvidia-nemo.github.io/Switchyard/">Documentation</a> &emsp;·&emsp;
-  <a href="docs/benchmarks.md">Benchmarks</a> &emsp;·&emsp;
-  <a href="#whats-new">What’s new</a> &emsp;·&emsp;
-  <a href="https://github.com/NVIDIA-NeMo/Switchyard/issues/1457">Roadmap</a> &emsp;·&emsp;
-  <a href="https://github.com/NVIDIA-NeMo/Switchyard/releases">Releases</a> &emsp;·&emsp;
+  <a href="https://nvidia-nemo.github.io/Switchyard/">Documentation</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a> ·
+  <a href="#whats-new">What’s new</a> ·
+  <a href="https://github.com/NVIDIA-NeMo/Switchyard/issues/1457">Roadmap</a> ·
+  <a href="https://github.com/NVIDIA-NeMo/Switchyard/releases">Releases</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
