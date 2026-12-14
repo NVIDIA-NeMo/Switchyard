@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ssim.__main__ import main
 from ssim.dataset import Record, load_baseline, pair_baselines
 from ssim.evaluate import evaluate
 from ssim.oracle import maximum_reward, minimum_cost, reward_then_cost
@@ -285,6 +286,57 @@ decision_client = "test"
     assert report["routing_seconds"] > 0
     assert [c["model"] for c in calls] == ["judge/model"] * 3
     assert "private-provider-body" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "settings,format,rewrite",
+    [
+        ("extra_body = {temperature = 0.2}\n", "openai_chat", False),
+        (
+            'omit_body_fields = ["messages"]\n'
+            'extra_body = {messages = [{role = "user", content = "REPLACED_TASK_NOT_IN_BASELINE"}]}\n',
+            "openai_chat",
+            True,
+        ),
+        (
+            'extra_body = {toolConfig = {tools = [{toolSpec = {name = "lookup", '
+            'inputSchema = {json = {type = "object"}}}}]}}\n',
+            "amazon_converse",
+            True,
+        ),
+    ],
+    ids=["unchanged", "messages", "converse-tools"],
+)
+def test_eval_rejects_target_input_rewrites(judge, tmp_path, capsys, settings, format, rewrite):
+    url, calls = judge
+    path = tmp_path / "route.toml"
+    source = deployment(url).replace(
+        '[targets.a]\nid = "a/model"\nllm_client = "test"',
+        '[targets.a]\nid = "a/model"\nllm_client = "answer"\n' + settings,
+    )
+    source += f'\n[llm_clients.answer]\nformat = "{format}"\nbase_url = "{url}"\n'
+    path.write_text(source)
+    for target, reward, cost in [("a", 1, 0.1), ("b", 0, 0.9)]:
+        records = [
+            asdict(Record(task, "ORIGINAL_TASK_" + task, reward, cost)) for task in ("a", "b")
+        ]
+        (tmp_path / f"{target}.json").write_text(json.dumps(records))
+    args = ["eval", f"a={tmp_path / 'a.json'}", f"b={tmp_path / 'b.json'}", str(path)]
+    if rewrite:
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        assert error.value.code == 2
+        assert (
+            "recorded outcomes cannot score target prompt or tool rewrites"
+            in capsys.readouterr().err
+        )
+        assert not calls
+    else:
+        assert main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["complete"]
+        assert report["counts"]["scored"] == 2
+        assert report["routed"] == {"mean_reward": 1.0, "mean_recorded_cost_usd": 0.1}
 
 
 def test_route_validation_and_rewritten_input(judge, tmp_path):

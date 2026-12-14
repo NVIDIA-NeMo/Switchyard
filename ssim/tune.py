@@ -13,13 +13,8 @@ from typing import Any, Literal, cast
 from switchyard.runner import Runner
 
 from .dataset import Task
-from .evaluate import Result, collect, means, summarize, validate
+from .evaluate import Result, collect, load_runner, means, summarize, validate
 from .oracle import reward_then_cost
-
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
 
 
 @dataclass(frozen=True)
@@ -83,12 +78,7 @@ def split_tasks(tasks: list[Task], seed: int) -> tuple[list[Task], list[Task]]:
 
 def load_route(path: Path, model: str | None) -> tuple[Runner, str, dict[str, str]]:
     """Load a decision-probability route and resolve its two baseline targets."""
-    runner = Runner.load(path, model=model)
-    try:
-        with path.open("rb") as stream:
-            config = tomllib.load(stream)
-    except tomllib.TOMLDecodeError:
-        raise ValueError("could not parse routing TOML") from None
+    runner, config = load_runner(path, model)
     key, route = next(
         (key, route) for key, route in config["routes"].items() if route["id"] == runner.model
     )
@@ -105,15 +95,6 @@ def load_route(path: Path, model: str | None) -> tuple[Runner, str, dict[str, st
     if route.get("classify_trigger") != "new_session":
         raise ValueError('whole-task baselines require classify_trigger = "new_session"')
     targets = {"capable": route["strong_target"], "efficient": route["weak_target"]}
-    input_fields = {"messages", "input", "prompt", "instructions", "system", "tools"}
-    for target in targets.values():
-        settings = config["targets"][target]
-        if (
-            settings.get("system_prompt")
-            or input_fields.intersection(settings.get("extra_body", {}))
-            or input_fields.intersection(settings.get("omit_body_fields", []))
-        ):
-            raise ValueError("recorded outcomes cannot score target prompt or tool rewrites")
     return runner, key, targets
 
 

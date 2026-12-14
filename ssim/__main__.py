@@ -126,13 +126,12 @@ def _run_paired_workflow(args: argparse.Namespace, parser: argparse.ArgumentPars
 
         try:
             if args.command == "eval":
-                from switchyard.runner import Runner
+                from .evaluate import evaluate, load_runner
 
-                from .evaluate import evaluate
-
+                runner, _ = load_runner(args.routing_toml, args.route)
                 report = evaluate(
                     tasks,
-                    Runner.load(args.routing_toml, model=args.route),
+                    runner,
                     oracle=args.oracle,
                     timeout=args.timeout,
                     progress=progress,
