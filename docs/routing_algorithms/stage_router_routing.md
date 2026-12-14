@@ -279,6 +279,93 @@ The check is meant for long sessions with large prompts. It does nothing until
 the session has enough calls on both models to estimate their costs. See
 [How the check estimates cost](#how-the-check-estimates-cost).
 
+### Set up the check
+
+Only a standalone `stage_router` route accepts `cache_aware` and
+`max_cache_penalty`. `composite` and `auto` routes reject both keys when the
+config loads.
+
+The check also needs everything in this list. When an item is missing, the
+check does nothing and Stage's pick stands. Switchyard logs no warning, and
+`--dry-run` still passes.
+
+- **A server that makes the model calls.** `switchyard-server` records each
+  completed call. A program that makes the calls through `run_stream`, such as
+  the Python bindings, records none.
+- **A session ID.** Send the same ID with every request of a session, and a
+  different ID for each session. Codex and Claude Code send a session ID that
+  Switchyard reads. For other clients, set the `x-switchyard-session-id`
+  header.
+- **A price for both models.** Switchyard looks up each price by the exact
+  `id` of the target. The bundled price table has separate entries for
+  `gpt-6-luna` and `openai/gpt-6-luna`, and an `id` that it does not list has
+  no price. To add or change prices, pass `--pricing-file`. That file replaces
+  the whole bundled table, so list both models in it.
+- **Cache-read token counts from the provider.** The check learns each
+  model's cache use from the counts that the provider reports. A call without
+  a cache-read count adds no cache sample.
+
+#### Example route
+
+This route turns the check on for two models that the bundled price table
+lists. Save it as `routes.toml`:
+
+```toml
+schema_version = 1
+
+[llm_clients.openrouter]
+format = "openai_chat"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[targets.capable]
+id = "openai/gpt-6-astra"
+llm_client = "openrouter"
+
+[targets.efficient]
+id = "openai/gpt-6-luna"
+llm_client = "openrouter"
+
+[routes.stage]
+id = "switchyard/stage"
+type = "stage_router"
+capable_target = "capable"
+efficient_target = "efficient"
+picker = "efficient_first"
+confidence_threshold = 0.5
+cache_aware = true
+max_cache_penalty = 2.5         # optional, defaults to 2.5
+```
+
+To use your own rates, or a model that the bundled table does not list, save
+the prices as `prices.toml`. Rates are in USD per million tokens. The rates
+below are examples:
+
+```toml
+[[prices]]
+models = ["openai/gpt-6-astra"]
+input = 10
+output = 50
+cache_read = 1
+cache_write = 12.5
+
+[[prices]]
+models = ["openai/gpt-6-luna"]
+input = 0.1
+output = 0.5
+cache_read = 0.01
+cache_write = 0.125
+```
+
+Validate the config, then start the server:
+
+```bash
+switchyard-server --config routes.toml --pricing-file prices.toml --dry-run
+switchyard-server --config routes.toml --pricing-file prices.toml --port 4000
+```
+
+Leave out `--pricing-file` to use the bundled table.
+
 ### How the check decides
 
 The check runs after Stage picks a model and before Switchyard sends the
@@ -375,17 +462,21 @@ The default `2.5` is a starting value, not tuned for every workload. To tune it
 on your own tasks:
 
 1. Run a sample of long-session tasks with `cache_aware = false`, then again
-   with `cache_aware = true` and `max_cache_penalty = 2.5`.
+   with `cache_aware = true` and `max_cache_penalty = 2.5`. Include tasks that
+   the efficient model fails on its own. Those tasks show whether a blocked
+   switch to the capable model costs a pass.
 2. Compare task success and total cost between the two runs.
 3. Inspect what the check did:
     - `/metrics` counts blocked switches in
-      `switchyard_cache_aware_decisions_total`.
+      `switchyard_cache_aware_decisions_total`. The counter has no entry for
+      an allowed switch, so a count of zero does not show that the check ran.
     - The `cache-aware check` log line prints `cache_penalty` and the decision
       for each priced switch (blocked switches log at `info`; allowed switches
       log at `debug`, visible with `RUST_LOG=debug`).
-    - If debug logs show no `cache-aware check` lines for a session, the
-      session did not accumulate enough history on both models for the check to
-      act.
+    - If debug logs show no `cache-aware check` lines for a session, the check
+      priced no switch in that session. Either the session did not accumulate
+      enough history on both models, or an item under
+      [Set up the check](#set-up-the-check) is missing.
 4. Adjust and re-test:
     - **Raise** `max_cache_penalty` if task success drops; set it at or above
       the `cache_penalty` of the blocked switches you want to allow.
@@ -469,6 +560,10 @@ See [Decision sources](#decision-sources).
 - Send the same session ID with every request of a session, and a different
   ID for each session. The check reads only the calls of the current session,
   so each session starts with no history.
+- On a route with a `pool` of more than two targets, the check reviews a
+  switch only when the agent's current model is the `efficient_target` or the
+  `capable_target`. A switch away from an intermediate target goes through
+  unchecked.
 - Switchyard keeps the history in the memory of one process, with the
   session's other routing state. The history is lost after the session's
   final request, after an hour without a request, after a config reload, and
