@@ -118,7 +118,10 @@ def main() -> None:
     # Runs code from the model repo.
     router_class = get_class_from_dynamic_module("router.EmbeddingRouter", args.model)
     router = router_class.from_pretrained(args.model, device=args.device)
-    uvicorn.run(create_app(router), host=args.host, port=args.port)
+    # Keep idle connections open longer than Switchyard does (90 seconds). With uvicorn's default of
+    # 5 seconds, Switchyard can reuse a connection just as this server closes it; that decision call
+    # then fails and the route falls back to the capable model.
+    uvicorn.run(create_app(router), host=args.host, port=args.port, timeout_keep_alive=120)
 
 
 if __name__ == "__main__":
