@@ -10,6 +10,23 @@ Libsy installs none of these and sends no telemetry itself. Environment variable
 alone do not enable collection. See [OTel Rust setup](https://opentelemetry.io/docs/languages/rust/)
 and [OTLP configuration](https://opentelemetry.io/docs/specs/otel/protocol/exporter/).
 
+## Request mirroring
+
+For a [passthrough route with `mirror_target`](toml_schema.md#passthrough),
+the model-call spans share the inbound request trace. `switchyard.call_role`
+identifies the `primary` and `mirror` calls. `switchyard.mirror.outcome` on the
+primary span records admission or overload; the `switchyard.mirror` span
+records the result of admitted work, including skips, timeouts, and failures.
+
+The Switchyard server records model-call content only when trace export is
+enabled and `SWITCHYARD_OTEL_CAPTURE_CONTENT=true`. For OpenAI Responses calls,
+`input.value` contains the final upstream JSON body and `output.value` contains
+the model's returned output items, including proposed tool names and arguments.
+For a stream, the output comes from the terminal response event. Each field is
+omitted if its JSON exceeds 128 KiB. The server applies its configured provider
+key redaction. Hosts using the client library can enable the same capture for a
+call with `switchyard_llm_client::with_trace_content` and a JSON redactor.
+
 ## Spans and attributes
 
 | Span | Emitted by | Meaning |

@@ -38,6 +38,7 @@ use switchyard_protocol::{
     RoutedLlmClient, RoutingFallbackReason, Usage, WireFormat,
 };
 use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
+use tracing::{Instrument, Span};
 
 use crate::{metrics, observability};
 
@@ -579,25 +580,31 @@ impl CallPhase {
     }
 }
 
-/// Call one candidate model and record its observation and span.
-#[allow(clippy::too_many_arguments)]
-#[tracing::instrument(
-    target = "libsy",
-    name = "libsy.client_call",
-    skip_all,
-    fields(
+pub(crate) fn model_call_span(
+    parent: Option<tracing::Id>,
+    algorithm: &str,
+    model_id: &ModelId,
+    provider_model: &ModelId,
+    phase: &str,
+    index: usize,
+    count: usize,
+) -> Span {
+    tracing::info_span!(
+        target: "libsy",
+        parent: parent,
+        "libsy.client_call",
         algorithm = algorithm,
         switchyard.algorithm = algorithm,
         switchyard.candidate = index + 1,
         switchyard.candidate_count = count,
-        switchyard.call_phase = phase.as_str(),
-        selected_model = %clients.provider_model(model_id),
+        switchyard.call_phase = phase,
+        selected_model = %provider_model,
         selected_target = %model_id,
         otel.kind = "client",
-        otel.name = %format_args!("chat {}", clients.provider_model(model_id)),
+        otel.name = %format_args!("chat {provider_model}"),
         openinference.span.kind = "LLM",
         gen_ai.operation.name = "chat",
-        gen_ai.request.model = %clients.provider_model(model_id),
+        gen_ai.request.model = %provider_model,
         gen_ai.request.stream = tracing::field::Empty,
         gen_ai.request.temperature = tracing::field::Empty,
         gen_ai.request.top_p = tracing::field::Empty,
@@ -621,7 +628,10 @@ impl CallPhase {
         error.type = tracing::field::Empty,
         error = tracing::field::Empty,
     )
-)]
+}
+
+/// Call one candidate model and record its observation and span.
+#[allow(clippy::too_many_arguments)]
 async fn call_one(
     clients: &ClientRouter,
     model_id: &ModelId,
@@ -634,65 +644,78 @@ async fn call_one(
     count: usize,
     phase: CallPhase,
 ) -> Result<Response> {
-    let is_routing = matches!(phase, CallPhase::Routing);
-    let span = tracing::Span::current();
-    observability::record_gen_ai_request(&span, &request.llm_request);
-    if let Some(session_id) = request
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.session_id.as_deref())
-    {
-        span.record("gen_ai.conversation.id", session_id);
-    }
-    // Resolved before the clock starts: picking the client is Switchyard's work, not
-    // the provider's, so it belongs in the routing overhead.
-    let client = clients.route(model_id);
-    let started = Instant::now();
-    let mut routing_usage = None;
-    let result = async {
-        let response = async { client?.call(request).await }
-            .await
-            .map_err(|source| LibsyError::client_call(model_id.clone(), source));
-        // Observe dispatch and live I/O once; buffering must not re-observe replay.
-        let mut response = observability::observe_client_call(response)?;
-        if is_routing && let LlmResponse::Stream(chunks) = response.llm_response {
-            let (chunks, usage) = buffer_routing_stream(chunks, &response.upstream_headers)
-                .await
-                .map_err(|source| LibsyError::client_call(model_id.clone(), source))?;
-            routing_usage = usage;
-            response.llm_response = LlmResponse::Stream(chunks);
-        }
-        Ok(response)
-    }
-    .await;
-    let duration = started.elapsed();
-
-    let result = result.map(|mut response| {
-        response.set_served_model(model_id);
-        response
-    });
-    let result = if is_routing {
-        result
-    } else {
-        metrics::observe_routed_request(
-            algorithm,
-            clients.provider_model(model_id),
-            Some(duration),
-            result,
-        )
-    };
-    observe(ModelCallObservation {
-        selected_model: model_id.clone(),
-        is_success: result.is_ok(),
-        duration,
-        usage: result
+    let span = model_call_span(
+        Span::current().id(),
+        algorithm,
+        model_id,
+        clients.provider_model(model_id),
+        phase.as_str(),
+        index,
+        count,
+    );
+    async {
+        let is_routing = matches!(phase, CallPhase::Routing);
+        let span = tracing::Span::current();
+        observability::record_gen_ai_request(&span, &request.llm_request);
+        if let Some(session_id) = request
+            .metadata
             .as_ref()
-            .ok()
-            .and_then(|response| response.llm_response.as_agg())
-            .map(|response| response.usage.clone())
-            .or(routing_usage),
-    });
-    result
+            .and_then(|metadata| metadata.session_id.as_deref())
+        {
+            span.record("gen_ai.conversation.id", session_id);
+        }
+        // Resolved before the clock starts: picking the client is Switchyard's work, not
+        // the provider's, so it belongs in the routing overhead.
+        let client = clients.route(model_id);
+        let started = Instant::now();
+        let mut routing_usage = None;
+        let result = async {
+            let response = async { client?.call(request).await }
+                .await
+                .map_err(|source| LibsyError::client_call(model_id.clone(), source));
+            // Observe dispatch and live I/O once; buffering must not re-observe replay.
+            let mut response = observability::observe_client_call(response)?;
+            if is_routing && let LlmResponse::Stream(chunks) = response.llm_response {
+                let (chunks, usage) = buffer_routing_stream(chunks, &response.upstream_headers)
+                    .await
+                    .map_err(|source| LibsyError::client_call(model_id.clone(), source))?;
+                routing_usage = usage;
+                response.llm_response = LlmResponse::Stream(chunks);
+            }
+            Ok(response)
+        }
+        .await;
+        let duration = started.elapsed();
+
+        let result = result.map(|mut response| {
+            response.set_served_model(model_id);
+            response
+        });
+        let result = if is_routing {
+            result
+        } else {
+            metrics::observe_routed_request(
+                algorithm,
+                clients.provider_model(model_id),
+                Some(duration),
+                result,
+            )
+        };
+        observe(ModelCallObservation {
+            selected_model: model_id.clone(),
+            is_success: result.is_ok(),
+            duration,
+            usage: result
+                .as_ref()
+                .ok()
+                .and_then(|response| response.llm_response.as_agg())
+                .map(|response| response.usage.clone())
+                .or(routing_usage),
+        });
+        result
+    }
+    .instrument(span)
+    .await
 }
 
 // Routing logs need the final usage, but replay must keep signed provider events intact.

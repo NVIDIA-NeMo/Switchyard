@@ -28,6 +28,14 @@ struct Observability {
 
 static OBSERVABILITY: OnceLock<Result<Observability, String>> = OnceLock::new();
 
+pub(crate) fn capture_trace_content() -> bool {
+    OBSERVABILITY.get().is_some_and(|result| {
+        result
+            .as_ref()
+            .is_ok_and(|config| config.tracer_provider.is_some())
+    }) && env_var_is_true("SWITCHYARD_OTEL_CAPTURE_CONTENT")
+}
+
 /// Installs metrics and tracing once for either the binary or an embedded host.
 pub fn initialize_observability() -> ServerResult<()> {
     match OBSERVABILITY.get_or_init(initialize) {

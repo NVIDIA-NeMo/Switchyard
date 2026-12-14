@@ -35,10 +35,10 @@ pub mod run;
 mod system_one;
 
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
-pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
+pub use client::{AuxiliaryOperation, MirroringClient, ModelConfig, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
 pub use openai_decisions::OpenAiDecisionClient;
-pub use payload_capture::with_payload_capture;
+pub use payload_capture::{with_payload_capture, with_trace_content};
 pub use run::{ClientRouter, SessionCallObserver, decide, run, run_with_session_observer};
 pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
 pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};

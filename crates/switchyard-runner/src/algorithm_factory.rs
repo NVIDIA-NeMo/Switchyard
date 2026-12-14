@@ -43,6 +43,7 @@ impl AlgorithmFactory {
     /// Reuse the returned algorithms across requests to retain algorithm-owned state.
     pub fn build(&self) -> Result<BTreeMap<String, AlgorithmAndModels>, RunnerError> {
         self.config.validate()?;
+        self.config.validate_host_execution()?;
         if self.config.requires_target_admission() {
             return Err(RunnerError::configuration(
                 "target eligibility requires Runner admission; use Runner instead of AlgorithmFactory",
@@ -63,6 +64,7 @@ impl AlgorithmFactory {
     /// provider settings, credentials and transport. No provider clients are built or credentials read.
     pub fn build_configured(&self) -> Result<BTreeMap<String, ConfiguredAlgorithm>, RunnerError> {
         self.config.validate()?;
+        self.config.validate_host_execution()?;
         self.config.validate_target_approvals()?;
         self.config
             .build_algorithms()

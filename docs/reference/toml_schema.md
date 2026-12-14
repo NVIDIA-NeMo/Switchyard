@@ -351,6 +351,26 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 |---|:---:|---|
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
 | `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
+| `mirror_target` | No | A second target that receives eligible Responses requests in the background. The caller always receives the primary target's response. |
+
+```toml
+[routes.agent]
+id = "agent-route"
+type = "passthrough"
+target = "primary"
+mirror_target = "comparison"
+```
+
+Both targets must use OpenAI Responses clients with their own configured transport
+and the same target system prompt. Mirroring is available through `Runner` and the
+server, on routes without sub-agent routing, caller credential forwarding, or
+target eligibility rules. The final upstream bodies must match apart from `model`.
+Switchyard skips requests with provider-side state or hosted tools. It consumes
+mirror streams in the background and never executes proposed tools.
+
+Each route admits up to eight mirror calls at once, with no waiting queue and a
+45-second deadline. See [OpenTelemetry](opentelemetry.md#request-mirroring) for
+paired results, skip reasons, and optional content capture.
 
 ### `random`
 
