@@ -12,7 +12,7 @@ use crate::codecs::stream::{
     target_message_id_or_source_message_id, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
-use crate::util::{desanitize_anthropic_tool_use_id, sanitize_anthropic_tool_use_id};
+use crate::util::sanitize_anthropic_tool_use_id;
 
 /// Stream codec for Anthropic Messages events.
 pub struct AnthropicMessagesStreamCodec;
@@ -421,7 +421,7 @@ fn decode_anthropic_content_block_start(
                 id: block
                     .get("id")
                     .and_then(Value::as_str)
-                    .map(desanitize_anthropic_tool_use_id),
+                    .map(ToOwned::to_owned),
                 name: block
                     .get("name")
                     .and_then(Value::as_str)

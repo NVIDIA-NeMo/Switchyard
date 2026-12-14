@@ -490,6 +490,45 @@ fn anthropic_message_response_translates_to_openai_chat_completion() -> TestResu
         output["usage"],
         json!({"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19})
     );
+
+    let tool_ids = [
+        "call_1",
+        "sy64_Y2FsbF8x",
+        "sy64_ZnVuY3Rpb25zLmxpc3Rfc2tpbGxzOjA",
+    ];
+    let tool_body = json!({
+        "id": "msg_tools",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet",
+        "content": tool_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| json!({
+                "type": "tool_use",
+                "id": id,
+                "name": format!("tool_{index}"),
+                "input": {}
+            }))
+            .collect::<Vec<_>>(),
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 3, "output_tokens": 4}
+    });
+    let tool_output = engine
+        .translate_response(
+            WireFormat::AnthropicMessages,
+            WireFormat::OpenAiChat,
+            &tool_body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+    let translated_ids: Vec<&str> = tool_output["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .ok_or("expected tool_calls array")?
+        .iter()
+        .filter_map(|call| call["id"].as_str())
+        .collect();
+    assert_eq!(translated_ids, tool_ids);
     Ok(())
 }
 

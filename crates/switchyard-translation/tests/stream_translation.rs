@@ -806,35 +806,44 @@ fn refusal_stream_translates_to_anthropic() -> TestResult {
     Ok(())
 }
 
-// Restores Anthropic-safe IDs before emitting OpenAI tool-call deltas.
+// Preserves native Anthropic response tool IDs verbatim when emitting OpenAI tool-call deltas.
 #[test]
-fn anthropic_stream_tool_id_is_restored_for_openai_chat() -> TestResult {
+fn anthropic_stream_tool_ids_are_preserved_for_openai_chat() -> TestResult {
     let engine = TranslationEngine::default();
     let mut state =
         StreamTranslationState::new(WireFormat::AnthropicMessages, WireFormat::OpenAiChat);
-    let raw_id = "functions.list_skills:0";
-    let event = json!({
-        "type": "content_block_start",
-        "index": 0,
-        "content_block": {
-            "type": "tool_use",
-            "id": "sy64_ZnVuY3Rpb25zLmxpc3Rfc2tpbGxzOjA",
-            "name": "list_skills",
-            "input": {}
-        }
-    });
+    let expected_ids = [
+        "call_1",
+        "sy64_Y2FsbF8x",
+        "sy64_ZnVuY3Rpb25zLmxpc3Rfc2tpbGxzOjA",
+    ];
+    let mut emitted_ids = Vec::new();
+    for (index, id) in expected_ids.iter().enumerate() {
+        let event = json!({
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {
+                "type": "tool_use",
+                "id": id,
+                "name": format!("tool_{index}"),
+                "input": {}
+            }
+        });
+        let chunks = engine.translate_event(
+            &mut state,
+            WireFormat::AnthropicMessages,
+            WireFormat::OpenAiChat,
+            &event,
+        )?;
+        emitted_ids.push(
+            chunks[0]["choices"][0]["delta"]["tool_calls"][0]["id"]
+                .as_str()
+                .ok_or("expected tool call id")?
+                .to_string(),
+        );
+    }
 
-    let chunks = engine.translate_event(
-        &mut state,
-        WireFormat::AnthropicMessages,
-        WireFormat::OpenAiChat,
-        &event,
-    )?;
-
-    assert_eq!(
-        chunks[0]["choices"][0]["delta"]["tool_calls"][0]["id"],
-        raw_id
-    );
+    assert_eq!(emitted_ids, expected_ids);
     Ok(())
 }
 
