@@ -118,9 +118,13 @@ pub fn restore_qualified_tool_names(body: &mut Value, origins: &HashMap<String, 
                 && let Some((tool, namespace)) = origins.get(name)
             {
                 object.insert("name".to_string(), Value::String(tool.clone()));
-                object
-                    .entry("namespace".to_string())
-                    .or_insert_with(|| Value::String(namespace.clone()));
+                if object
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    object.insert("namespace".to_string(), Value::String(namespace.clone()));
+                }
             }
             for value in object.values_mut() {
                 restore_qualified_tool_names(value, origins);
@@ -305,6 +309,24 @@ mod tests {
 
         assert_eq!(response["output"][0]["name"], "spawn_agent");
         assert_eq!(response["output"][0]["namespace"], "multi_agent_v1");
+    }
+
+    #[test]
+    fn restores_namespace_when_upstream_sends_null_namespace() {
+        let origins = qualified_tool_origins(&extensions(&[("alpha", "lookup")]));
+        let mut response = json!({
+            "output": [
+                {"type": "function_call", "name": "alpha__lookup", "namespace": null},
+                {"type": "function_call", "name": "alpha__lookup", "namespace": "kept"}
+            ]
+        });
+
+        restore_qualified_tool_names(&mut response, &origins);
+
+        assert_eq!(response["output"][0]["name"], "lookup");
+        assert_eq!(response["output"][0]["namespace"], "alpha");
+        assert_eq!(response["output"][1]["name"], "lookup");
+        assert_eq!(response["output"][1]["namespace"], "kept");
     }
 
     #[test]
