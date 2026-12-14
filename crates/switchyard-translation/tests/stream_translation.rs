@@ -1942,6 +1942,10 @@ fn responses_function_call_stream() -> Vec<Value> {
         "name": "get_weather",
         "arguments": "{\"city\":\"Paris\"}"
     });
+    let clock = json!({"type":"function_call", "id":"fc_2", "call_id":"call_2",
+        "name":"clock", "arguments":"{}", "status":"completed"});
+    let message = json!({"type":"message", "role":"assistant", "status":"completed",
+        "content":[{"type":"output_text", "text":"hello"}]});
     vec![
         json!({
             "type": "response.created",
@@ -1973,9 +1977,12 @@ fn responses_function_call_stream() -> Vec<Value> {
             "arguments": "{\"city\":\"Paris\"}"
         }),
         json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": clock}),
+        json!({"type": "response.output_text.delta", "output_index": 2, "delta": "hello"}),
         json!({
             "type": "response.completed",
-            "response": {"id": "resp_1", "model": "gpt-5.6", "status": "completed", "output": [call]}
+            "response": {"id": "resp_1", "model": "gpt-5.6", "status": "completed",
+                "output": [call, clock, message]}
         }),
     ]
 }
@@ -2213,17 +2220,37 @@ fn responses_function_call_stream_ends_with_tool_use_on_every_wire() -> TestResu
         WireFormat::AnthropicMessages,
         &stream,
     )?;
-    let stop_reasons: Vec<&Value> = anthropic
-        .iter()
-        .filter(|event| event["type"] == "message_delta")
-        .map(|event| &event["delta"]["stop_reason"])
-        .collect();
-    assert_eq!(stop_reasons, vec![&json!("tool_use")]);
-    assert!(anthropic.iter().any(|event| {
-        event["type"] == "content_block_start"
-            && event["content_block"]["type"] == "tool_use"
-            && event["content_block"]["name"] == "get_weather"
-    }));
+    let [start, blocks @ .., delta, stop] = anthropic.as_slice() else {
+        return Err("missing Anthropic message events".into());
+    };
+    assert_eq!(start["type"], "message_start");
+    assert_eq!(delta["type"], "message_delta");
+    assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+    assert_eq!(stop["type"], "message_stop");
+
+    // Both tool blocks must close before the following text starts.
+    let expected = [
+        ("get_weather", r#"{"city":"Paris"}"#),
+        ("clock", "{}"),
+        ("text", "hello"),
+    ];
+    assert_eq!(blocks.len(), 3 * expected.len());
+    for (index, (block, (name, value))) in
+        blocks.as_chunks::<3>().0.iter().zip(expected).enumerate()
+    {
+        assert_eq!(block[0]["type"], "content_block_start");
+        assert_eq!(block[1]["type"], "content_block_delta");
+        assert_eq!(block[2]["type"], "content_block_stop");
+        assert!(block.iter().all(|event| event["index"] == index));
+        if name == "text" {
+            assert_eq!(block[0]["content_block"]["type"], "text");
+            assert_eq!(block[1]["delta"]["text"], value);
+        } else {
+            assert_eq!(block[0]["content_block"]["type"], "tool_use");
+            assert_eq!(block[0]["content_block"]["name"], name);
+            assert_eq!(block[1]["delta"]["partial_json"], value);
+        }
+    }
 
     let chat = translate_stream(
         &engine,
