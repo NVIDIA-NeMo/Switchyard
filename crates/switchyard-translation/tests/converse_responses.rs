@@ -111,6 +111,41 @@ fn web_citations_span_generated_characters_only() -> Result<()> {
         url: url.into(),
     });
     assert_eq!(decoded.response.outputs[0].url_citations, expected);
+    let encoded = TranslationEngine::default().encode_response(
+        WireFormat::OpenAiResponses,
+        &decoded.response,
+        &TranslationPolicy::default(),
+    )?;
+    assert!(encoded.diagnostics.is_empty());
+    let content = &encoded.body["output"][1]["content"];
+    let expected_content: Vec<_> = [
+        ("🦀 ", vec![]),
+        (
+            "café",
+            vec![("A", "https://a.example"), ("", "https://b.example")],
+        ),
+        (
+            "!",
+            vec![("A", "https://a.example"), ("", "https://b.example")],
+        ),
+        (" — ", vec![]),
+        ("月", vec![("C", "https://c.example")]),
+    ]
+    .into_iter()
+    .map(|(text, sources)| {
+        let annotations: Vec<_> = sources
+            .into_iter()
+            .map(|(title, url)| {
+                json!({
+                    "type": "url_citation", "start_index": 0, "end_index": text.chars().count(),
+                    "title": title, "url": url
+                })
+            })
+            .collect();
+        json!({"type": "output_text", "text": text, "annotations": annotations})
+    })
+    .collect();
+    assert_eq!(*content, json!(expected_content));
     Ok(())
 }
 

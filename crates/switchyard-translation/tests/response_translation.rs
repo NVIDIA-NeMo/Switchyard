@@ -236,7 +236,7 @@ fn responses_native_output_is_preserved_or_rejected() -> TestResult {
 }
 
 #[test]
-fn url_citations_survive_chat_responses_translation() -> TestResult {
+fn url_citations_survive_chat_responses_and_converse_translation() -> TestResult {
     let engine = TranslationEngine::default();
     let citation = json!({
         "start_index": 13, "end_index": 20,
@@ -259,31 +259,52 @@ fn url_citations_survive_chat_responses_translation() -> TestResult {
             "annotations": responses_annotations
         }]}]
     });
+    let converse = json!({
+        "output": {"message": {"role": "assistant", "content": [
+            {"text": "According to "},
+            {"citationsContent": {
+                "content": [{"text": "Example"}],
+                "citations": [{"title": "Example", "location": {
+                    "web": {"url": "https://example.test/source"}
+                }}]
+            }},
+            {"text": "."}
+        ]}},
+        "stopReason": "end_turn"
+    });
     for policy in [TranslationPolicy::default(), normalized_policy()] {
-        let output = engine
-            .translate_response(
-                WireFormat::OpenAiChat,
-                WireFormat::OpenAiResponses,
-                &chat,
-                &policy,
-            )?
-            .body;
-        assert_eq!(
-            output["output"][0]["content"][0]["annotations"],
-            responses_annotations
-        );
-        let output = engine
-            .translate_response(
-                WireFormat::OpenAiResponses,
-                WireFormat::OpenAiChat,
-                &responses,
-                &policy,
-            )?
-            .body;
-        assert_eq!(
-            output["choices"][0]["message"]["annotations"],
-            chat_annotations
-        );
+        for other_format in [WireFormat::OpenAiResponses, WireFormat::AmazonConverse] {
+            let other_body = match other_format {
+                WireFormat::OpenAiResponses => &responses,
+                WireFormat::AmazonConverse => &converse,
+                _ => unreachable!(),
+            };
+            let output = engine
+                .translate_response(WireFormat::OpenAiChat, other_format, &chat, &policy)?
+                .body;
+            match other_format {
+                WireFormat::OpenAiResponses => assert_eq!(
+                    output["output"][0]["content"],
+                    other_body["output"][0]["content"]
+                ),
+                WireFormat::AmazonConverse => assert_eq!(
+                    output["output"]["message"]["content"],
+                    other_body["output"]["message"]["content"]
+                ),
+                _ => unreachable!(),
+            }
+            let output = engine
+                .translate_response(other_format, WireFormat::OpenAiChat, other_body, &policy)?
+                .body;
+            assert_eq!(
+                output["choices"][0]["message"]["annotations"],
+                chat_annotations
+            );
+            assert_eq!(
+                output["choices"][0]["message"]["content"],
+                "According to Example."
+            );
+        }
 
         // Responses text parts and messages are concatenated in Chat.
         let mut multipart = responses.clone();
