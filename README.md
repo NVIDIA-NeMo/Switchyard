@@ -13,33 +13,28 @@
   <a href="https://github.com/NVIDIA-NeMo/Switchyard/graphs/contributors"><img src="https://img.shields.io/github/contributors/NVIDIA-NeMo/Switchyard" alt="GitHub contributors"></a>
 </p>
 
-Switchyard is an open-source library that helps an AI agent choose which model handles each request. It combines efficient models with more capable models so you can balance task success, cost, and latency on your workload.
+Switchyard is an open-source library that chooses a model for each request your AI agent makes. Combine efficient and more capable models to balance task success, cost, and latency.
 
-Adopt Switchyard by embedding its Rust core, **libsy**, in your gateway or agent harness. You own the model clients, credentials, and service. Switchyard supplies the routing decision.
+Start with the [Rust example](#route-requests-in-rust) or [Python example](#route-requests-in-python). Switchyard also has [TypeScript](bindings/typescript/README.md) and [Go](bindings/go/README.md) bindings.
 
 <p align="center">
-  <a href="docs/getting_started.md">Quickstart</a> &emsp;·&emsp;
-  <a href="https://nvidia-nemo.github.io/Switchyard/">Documentation</a> &emsp;·&emsp;
-  <a href="docs/benchmarks.md">Benchmarks</a> &emsp;·&emsp;
-  <a href="#whats-new">What’s new</a> &emsp;·&emsp;
-  <a href="https://github.com/NVIDIA-NeMo/Switchyard/issues/1457">Roadmap</a> &emsp;·&emsp;
-  <a href="https://github.com/NVIDIA-NeMo/Switchyard/releases">Releases</a> &emsp;·&emsp;
+  <a href="https://nvidia-nemo.github.io/Switchyard/">Documentation</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a> ·
+  <a href="#whats-new">What’s new</a> ·
+  <a href="https://github.com/NVIDIA-NeMo/Switchyard/issues/1457">Roadmap</a> ·
+  <a href="https://github.com/NVIDIA-NeMo/Switchyard/releases">Releases</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 ## How it works
 
-1. Configure the models an agent can use and choose a routing algorithm.
-2. The algorithm examines the request or the agent's recent tool activity. Some algorithms call a model to judge the task.
-3. A gateway or agent sends the request to the selected model. Routing can change as the agent continues its work.
-
-Evaluate the complete agent, model pool, and routing configuration against your single-model baseline. A cheaper model call does not guarantee a cheaper successfully completed task. The [tuning loop](docs/tuning/index.md) gives the steps for that evaluation, and [Troubleshooting](docs/operations/troubleshooting.md) lists the settings that disable routing without an error.
+1. Choose a routing algorithm and the models your agent can use.
+2. Switchyard selects a model based on the request or recent tool activity. Some algorithms call a model to judge the task.
+3. Your gateway or agent sends the request to the selected model. Switchyard can choose a different model on the next turn.
 
 ## How to use it
 
-- **[Through an existing gateway](#through-an-existing-gateway):** Use an available gateway integration.
-- **[Embed libsy in your harness](#embed-libsy-in-your-harness):** Add libsy to a service you operate.
-- **[Evaluate Switchyard locally](#evaluate-switchyard-locally):** Compare routing configurations with your own model pool using the demo server.
+[Use an existing gateway](#through-an-existing-gateway), [embed libsy in your harness](#embed-libsy-in-your-harness), or [evaluate Switchyard locally](#evaluate-switchyard-locally).
 
 ### Through an existing gateway
 
@@ -61,7 +56,11 @@ LiteLLM and NeMo Relay run in your own deployment. Follow each gateway's guidanc
 
 ### Embed libsy in your harness
 
-`Algorithm::run_stream` hands model calls and the final routing outcome back to your application. In this development-API outline, comments mark the work your code supplies:
+Run **libsy**, Switchyard's Rust core, inside your agent or gateway. You keep your existing model clients and credentials.
+
+#### Route requests in Rust
+
+Pass your request, model pool, and state to `Algorithm::run_stream`. In this outline of the development API, your client handles model calls. Switchyard can return a model choice or a complete answer.
 
 ```rust
 let mut steps = algorithm.run_stream(request, models, state);
@@ -90,9 +89,35 @@ while let Some(step) = steps.next().await {
 }
 ```
 
-- **Inputs:** supply an algorithm, model pool, request, and state.
-- **Calls:** your clients handle model calls. Stage returns a selection; other algorithms may return an answer.
-- **Start here:** [Rust quickstart](docs/getting_started.md) · [Python bindings](docs/reference/host_integration.md#python-bindings).
+Run the [Rust quickstart](docs/getting_started.md) to see how a tool failure changes the selected model.
+
+#### Route requests in Python
+
+Run `pip install nemo-switchyard==0.4.0`. Replace `fast` and `strong` with model IDs your async OpenAI-compatible client supports.
+
+```python
+from switchyard.libsy import Step, algorithms
+from switchyard.translation import TranslationEngine, WireFormat
+
+engine = TranslationEngine()
+router = algorithms.stage_router(
+    picker="efficient_first", confidence_threshold=0.5
+)
+models = {"efficient": ["fast"], "capable": ["strong"]}
+models["any"] = models["efficient"] + models["capable"]
+
+
+async def complete(client, **body):
+    decoded = engine.decode_request(WireFormat.OPENAI_CHAT, body)
+    async for step in router.run_stream(decoded["request"], models):
+        if isinstance(step, Step.Done):
+            body["model"] = step.outcome.selected_model_ids[0]
+            return await client.chat.completions.create(**body)
+```
+
+In your agent loop, call `await complete(client, messages=messages, tools=tools)` with the full message history. The [Stage router](docs/routing_algorithms/stage_router_routing.md) starts with `fast` and can switch to `strong` after a tool failure.
+
+See the [Python bindings guide](docs/reference/host_integration.md#python-bindings) for a local example that runs without an API key.
 
 ### Evaluate Switchyard locally
 
@@ -124,6 +149,8 @@ The [routing overview](docs/routing_algorithms/overview.md) lists all strategies
 [Prefill routing](docs/routing_algorithms/prefill_routing.md) is designed for fast, efficient model selection using a model's prefill activations and a classifier trained on your own evaluation data.
 
 ## Evaluation and reference
+
+Compare your agent's cost per successful task against a single-model baseline. The [tuning loop](docs/tuning/index.md) walks through the comparison. See [Troubleshooting](docs/operations/troubleshooting.md) for settings that can silently disable routing.
 
 [Compare benchmark results and configs](docs/benchmarks.md) for Terminal-Bench 2.1 and DeepSWE.
 For latency and routing overhead testing, see [Soak Testing](docs/operations/soak_test.md).
