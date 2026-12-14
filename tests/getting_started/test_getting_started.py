@@ -33,7 +33,8 @@ def test_getting_started_documents_current_paths() -> None:
     assert "You do not have to use Switchyard's HTTP client." in guide
     assert "cargo add switchyard-llm-client" not in guide
     assert "client.call(outcome.request).await?" in guide
-    assert "```python" not in guide + readme
+    assert "```python" not in guide
+    assert readme.index("```python") < readme.index("```rust")
     assert "Selected: Efficient" in guide
     assert "Selected: Capable" in guide
     assert "## See routing change" not in guide

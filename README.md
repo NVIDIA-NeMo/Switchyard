@@ -13,12 +13,11 @@
   <a href="https://github.com/NVIDIA-NeMo/Switchyard/graphs/contributors"><img src="https://img.shields.io/github/contributors/NVIDIA-NeMo/Switchyard" alt="GitHub contributors"></a>
 </p>
 
-Switchyard is an open-source library that helps an AI agent choose which model handles each request. It combines efficient models with more capable models so you can balance task success, cost, and latency on your workload.
+Switchyard is an open-source library that chooses a model for each request your AI agent makes. Combine efficient and more capable models to balance task success, cost, and latency.
 
-Adopt Switchyard by embedding its Rust core, **libsy**, in your gateway or agent harness. You own the model clients, credentials, and service. Switchyard supplies the routing decision.
+Use [Python](#route-requests-in-python), [Rust](#route-requests-in-rust), [TypeScript](bindings/typescript/README.md), or [Go](bindings/go/README.md) with your existing model client and credentials.
 
 <p align="center">
-  <a href="docs/getting_started.md">Quickstart</a> &emsp;·&emsp;
   <a href="https://nvidia-nemo.github.io/Switchyard/">Documentation</a> &emsp;·&emsp;
   <a href="docs/benchmarks.md">Benchmarks</a> &emsp;·&emsp;
   <a href="#whats-new">What’s new</a> &emsp;·&emsp;
@@ -29,39 +28,48 @@ Adopt Switchyard by embedding its Rust core, **libsy**, in your gateway or agent
 
 ## How it works
 
-1. Configure the models an agent can use and choose a routing algorithm.
-2. The algorithm examines the request or the agent's recent tool activity. Some algorithms call a model to judge the task.
-3. A gateway or agent sends the request to the selected model. Routing can change as the agent continues its work.
+1. Choose a routing algorithm and the models your agent can use.
+2. Switchyard selects a model based on the request or recent tool activity. Some algorithms call a model to judge the task.
+3. Your agent sends the request to the selected model. Switchyard can choose a different model on the next turn.
 
-Evaluate the complete agent, model pool, and routing configuration against your single-model baseline. A cheaper model call does not guarantee a cheaper successfully completed task. The [tuning loop](docs/tuning/index.md) gives the steps for that evaluation, and [Troubleshooting](docs/operations/troubleshooting.md) lists the settings that disable routing without an error.
+<a id="start-with-libsy"></a>
+<a id="embed-libsy-in-your-harness"></a>
 
 ## How to use it
 
-- **[Through an existing gateway](#through-an-existing-gateway):** Use an available gateway integration.
-- **[Embed libsy in your harness](#embed-libsy-in-your-harness):** Add libsy to a service you operate.
-- **[Evaluate Switchyard locally](#evaluate-switchyard-locally):** Compare routing configurations with your own model pool using the demo server.
+Embed **libsy**, Switchyard's Rust core, in your agent or gateway. You can also [use an existing gateway](#through-an-existing-gateway) or [try the demo server locally](#evaluate-switchyard-locally).
 
-### Through an existing gateway
+### Route requests in Python
 
-| Gateway | Start here | Deployment and limits |
-| --- | --- | --- |
-| **Agent Router** | [Agent Router](https://github.com/tetratelabs/built-on-envoy/blob/main/extensions/switchyard/README.md) | Open-source and self-hosted. It provides an OpenAI-compatible API and runs on Envoy. |
-| **LiteLLM** | [Run the Switchyard routing-plugin example](examples/litellm/README.md#quick-start-with-the-local-proxy) | Experimental and checkout-only. The example pins LiteLLM 1.102.0 and supports Stage routing based on request history, plus Random routing. It cannot service intermediate model calls required by classifier or escalation algorithms. |
-| **NeMo Relay** | [Build and configure the native plugin](crates/switchyard-nemo-relay-plugin/README.md#build-from-source) | Requires Relay `>=0.10.1, <1.0.0`. The source-build path requires a Rust toolchain and Python 3. |
-| **OpenRouter** | [Use Switchyard through OpenRouter](https://openrouter.ai/docs/guides/routing/routers/switchyard-router) | Hosted by OpenRouter. Set `model` to `nvidia/switchyard` in API requests. |
+Run `pip install nemo-switchyard==0.4.0`. Replace `fast` and `strong` with model IDs your async OpenAI-compatible client supports.
 
-Relay 0.8.x and 0.9.0 can lose upstream error status and details when the plugin
-is enabled, even for models outside its routes. Review the
-[upstream error compatibility note](docs/integrations/nemo_relay.md#upstream-error-compatibility)
-before enabling the plugin.
+```python
+from switchyard.libsy import Step, algorithms
+from switchyard.translation import TranslationEngine, WireFormat
 
-LiteLLM and NeMo Relay run in your own deployment. Follow each gateway's guidance for credentials and service operation.
+engine = TranslationEngine()
+router = algorithms.stage_router(
+    picker="efficient_first", confidence_threshold=0.5
+)
+models = {"efficient": ["fast"], "capable": ["strong"]}
+models["any"] = models["efficient"] + models["capable"]
 
-<a id="start-with-libsy"></a>
 
-### Embed libsy in your harness
+async def complete(client, **body):
+    decoded = engine.decode_request(WireFormat.OPENAI_CHAT, body)
+    async for step in router.run_stream(decoded["request"], models):
+        if isinstance(step, Step.Done):
+            body["model"] = step.outcome.selected_model_ids[0]
+            return await client.chat.completions.create(**body)
+```
 
-`Algorithm::run_stream` hands model calls and the final routing outcome back to your application. In this development-API outline, comments mark the work your code supplies:
+In your agent loop, call `await complete(client, messages=messages, tools=tools)` with the full message history. The [Stage router](docs/routing_algorithms/stage_router_routing.md) starts with `fast` and can switch to `strong` after a tool failure.
+
+See the [Python bindings guide](docs/reference/host_integration.md#python-bindings) for a local example that runs without an API key.
+
+### Route requests in Rust
+
+Pass your request, model pool, and state to `Algorithm::run_stream`. In this outline of the development API, your client handles model calls. Switchyard can return a model choice or a complete answer.
 
 ```rust
 let mut steps = algorithm.run_stream(request, models, state);
@@ -90,9 +98,23 @@ while let Some(step) = steps.next().await {
 }
 ```
 
-- **Inputs:** supply an algorithm, model pool, request, and state.
-- **Calls:** your clients handle model calls. Stage returns a selection; other algorithms may return an answer.
-- **Start here:** [Rust quickstart](docs/getting_started.md) · [Python bindings](docs/reference/host_integration.md#python-bindings).
+Run the [Rust quickstart](docs/getting_started.md) to see how a tool failure changes the selected model.
+
+### Through an existing gateway
+
+| Gateway | Start here | Deployment and limits |
+| --- | --- | --- |
+| **Agent Router** | [Agent Router](https://github.com/tetratelabs/built-on-envoy/blob/main/extensions/switchyard/README.md) | Open-source and self-hosted. It provides an OpenAI-compatible API and runs on Envoy. |
+| **LiteLLM** | [Run the Switchyard routing-plugin example](examples/litellm/README.md#quick-start-with-the-local-proxy) | Experimental and checkout-only. The example pins LiteLLM 1.102.0 and supports Stage routing based on request history, plus Random routing. It cannot service intermediate model calls required by classifier or escalation algorithms. |
+| **NeMo Relay** | [Build and configure the native plugin](crates/switchyard-nemo-relay-plugin/README.md#build-from-source) | Requires Relay `>=0.10.1, <1.0.0`. The source-build path requires a Rust toolchain and Python 3. |
+| **OpenRouter** | [Use Switchyard through OpenRouter](https://openrouter.ai/docs/guides/routing/routers/switchyard-router) | Hosted by OpenRouter. Set `model` to `nvidia/switchyard` in API requests. |
+
+Relay 0.8.x and 0.9.0 can lose upstream error status and details when the plugin
+is enabled, even for models outside its routes. Review the
+[upstream error compatibility note](docs/integrations/nemo_relay.md#upstream-error-compatibility)
+before enabling the plugin.
+
+LiteLLM and NeMo Relay run in your own deployment. Follow each gateway's guidance for credentials and service operation.
 
 ### Evaluate Switchyard locally
 
@@ -124,6 +146,8 @@ The [routing overview](docs/routing_algorithms/overview.md) lists all strategies
 [Prefill routing](docs/routing_algorithms/prefill_routing.md) is designed for fast, efficient model selection using a model's prefill activations and a classifier trained on your own evaluation data.
 
 ## Evaluation and reference
+
+Compare your agent's cost per successful task against a single-model baseline. The [tuning loop](docs/tuning/index.md) walks through the comparison. See [Troubleshooting](docs/operations/troubleshooting.md) for settings that can silently disable routing.
 
 [Compare benchmark results and configs](docs/benchmarks.md) for Terminal-Bench 2.1 and DeepSWE.
 For latency and routing overhead testing, see [Soak Testing](docs/operations/soak_test.md).
