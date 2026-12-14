@@ -53,6 +53,8 @@ pub struct StreamTranslationState {
     pub(crate) tool_states: BTreeMap<usize, StreamToolState>,
     #[serde(default)]
     pub(crate) pending_chat_tool_names: BTreeMap<usize, String>,
+    #[serde(default)]
+    pub(crate) replayed_source: bool,
     /// Choices that decoded a refusal, including an empty refusal string.
     #[serde(default)]
     pub(crate) chat_refusal_choices: std::collections::BTreeSet<usize>,
@@ -195,6 +197,11 @@ pub trait StreamCodec: Send + Sync {
         event: &Value,
     ) -> Vec<LlmResponseChunk>;
 
+    /// Flushes buffered source chunks after the caller establishes stream completion.
+    fn finish_decoding(&self, _state: &mut StreamTranslationState) -> Vec<LlmResponseChunk> {
+        Vec::new()
+    }
+
     /// Encodes one neutral event into zero or more provider events.
     fn encode_event(
         &self,
@@ -321,6 +328,7 @@ pub(crate) fn encode_response_stream_event(
             // still observe every normalized chunk. Otherwise `finish` starts from empty state:
             // a clean EOF after a nonterminal provider event can omit or synthesize malformed
             // terminal events, while a replayed terminal can be emitted twice.
+            state.replayed_source = true;
             target_codec.observe_replayed_event(state, &raw, normalized);
             return vec![raw];
         }

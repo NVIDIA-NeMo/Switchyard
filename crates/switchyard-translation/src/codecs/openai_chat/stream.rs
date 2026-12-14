@@ -54,6 +54,22 @@ impl StreamCodec for OpenAiChatStreamCodec {
         decode_openai_chat_stream(state, event)
     }
 
+    fn finish_decoding(&self, state: &mut StreamTranslationState) -> Vec<LlmResponseChunk> {
+        let names = std::mem::take(&mut state.pending_chat_tool_names);
+        if !names.is_empty() && state.stop_reason.is_none() {
+            state.stop_reason = Some("tool_calls".to_string());
+        }
+        names
+            .into_iter()
+            .map(|(index, name)| LlmResponseChunk::ToolCallDelta {
+                index,
+                id: None,
+                name: Some(name),
+                arguments_delta: None,
+            })
+            .collect()
+    }
+
     fn encode_event(
         &self,
         state: &mut StreamTranslationState,
@@ -196,7 +212,7 @@ fn decode_openai_chat_stream(
                                 .get("id")
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned),
-                            // Names may continue after arguments begin; emit them at finish_reason.
+                            // Names may continue after arguments begin; emit them at completion.
                             name: None,
                             arguments_delta,
                         });
@@ -205,14 +221,7 @@ fn decode_openai_chat_stream(
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            for (index, name) in std::mem::take(&mut state.pending_chat_tool_names) {
-                out.push(LlmResponseChunk::ToolCallDelta {
-                    index,
-                    id: None,
-                    name: Some(name),
-                    arguments_delta: None,
-                });
-            }
+            out.extend(OpenAiChatStreamCodec.finish_decoding(state));
             let saw_refusal = state.chat_refusal_choices.remove(&choice_index);
             let reason = if saw_refusal && reason == "stop" {
                 "refusal"

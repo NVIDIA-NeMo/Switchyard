@@ -377,15 +377,32 @@ impl TranslationEngine {
         ))
     }
 
-    /// Finishes target-provider stream emission after the source stream closes.
+    /// Flushes buffered source chunks and finishes target emission after stream completion.
     pub fn finish_stream(
         &self,
         state: &mut StreamTranslationState,
         target: impl Into<FormatId>,
     ) -> Result<Vec<Value>> {
         let target = target.into();
+        let is_replaying = state.replayed_source && state.source.as_ref() == Some(&target);
         let target_codec = self.stream_registry.codec(target)?;
-        Ok(target_codec.finish(state))
+        let mut events = Vec::new();
+        // Already-normalized events can come from a separately registered source codec.
+        if !state.finished
+            && !state.errored
+            && let Some(source) = state.source.as_ref()
+            && let Ok(source_codec) = self.stream_registry.codec(source.clone())
+        {
+            for chunk in source_codec.finish_decoding(state) {
+                let encoded = target_codec.encode_event(state, chunk);
+                // Same-format replay already emitted the raw source deltas.
+                if !is_replaying {
+                    events.extend(encoded);
+                }
+            }
+        }
+        events.extend(target_codec.finish(state));
+        Ok(events)
     }
 
     /// Encodes a stream of IR chunks into a stream of target-format wire events.

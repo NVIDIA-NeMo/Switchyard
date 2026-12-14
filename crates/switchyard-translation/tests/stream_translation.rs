@@ -18,6 +18,131 @@ use common::{REASONING_MODEL, text_and_encrypted_reasoning_details};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+// Finishing flushes buffered Chat tool names without repeating same-format deltas.
+#[test]
+fn chat_tool_names_survive_source_finalization() -> TestResult {
+    let engine = TranslationEngine::default();
+    let source = [
+        json!({"id": "chatcmpl-tool", "model": "m", "choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": 0, "id": "call_weather", "type": "function",
+                "function": {"name": "lookup_", "arguments": "{"}}],
+        }}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0,
+            "function": {"name": "weather", "arguments": "}"},
+        }]}}]}),
+    ];
+    for (target, preserve) in [
+        (WireFormat::AnthropicMessages, false),
+        (WireFormat::AnthropicMessages, true),
+        (WireFormat::OpenAiChat, false),
+        (WireFormat::OpenAiChat, true),
+    ] {
+        let mut state = StreamTranslationState::new(WireFormat::OpenAiChat, target);
+        let mut events = Vec::new();
+        for event in &source {
+            if preserve {
+                let decoded = engine.decode_stream_event(
+                    &mut state,
+                    WireFormat::OpenAiChat,
+                    event.clone(),
+                )?;
+                events.extend(engine.encode_stream_event(&mut state, target, decoded)?);
+            } else {
+                events.extend(engine.translate_event(
+                    &mut state,
+                    WireFormat::OpenAiChat,
+                    target,
+                    event,
+                )?);
+            }
+        }
+        events.extend(engine.finish_stream(&mut state, target)?);
+        assert!(engine.finish_stream(&mut state, target)?.is_empty());
+        if target == WireFormat::OpenAiChat {
+            if preserve {
+                assert_eq!(&events[..source.len()], &source);
+                assert_eq!(events.len(), source.len() + 1);
+            } else {
+                let tools: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array())
+                    .flatten()
+                    .collect();
+                let names: Vec<_> = tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .collect();
+                assert_eq!(names, ["lookup_weather"]);
+                let arguments: String = tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["arguments"].as_str())
+                    .collect();
+                assert_eq!(arguments, "{}");
+            }
+            assert_eq!(
+                events.last().unwrap()["choices"][0]["finish_reason"],
+                "tool_calls"
+            );
+        } else {
+            let tools: Vec<_> = events
+                .iter()
+                .filter(|event| event["content_block"]["type"] == "tool_use")
+                .collect();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["content_block"]["id"], "call_weather");
+            assert_eq!(tools[0]["content_block"]["name"], "lookup_weather");
+            let arguments: String = events
+                .iter()
+                .filter_map(|event| event["delta"]["partial_json"].as_str())
+                .collect();
+            assert_eq!(arguments, "{}");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["delta"]["stop_reason"] == "tool_use")
+            );
+            assert_eq!(events.last().unwrap()["type"], "message_stop");
+        }
+    }
+    Ok(())
+}
+
+// Already-normalized events need only the target codec, even with source preservation.
+#[test]
+fn normalized_custom_source_finishes_without_source_codec() -> TestResult {
+    let engine = TranslationEngine::default();
+    let target = WireFormat::AnthropicMessages;
+    let mut state = StreamTranslationState::default();
+    let event = LlmResponseStreamEvent::preserved(
+        "external_provider",
+        json!({"provider_specific": true}),
+        vec![
+            LlmResponseChunk::MessageStart {
+                id: None,
+                model: None,
+            },
+            LlmResponseChunk::TextDelta {
+                index: 0,
+                text: "hello".to_string(),
+            },
+            LlmResponseChunk::MessageStop {
+                reason: Some("end_turn".to_string()),
+            },
+        ],
+    );
+    let mut events = engine.encode_stream_event(&mut state, target, event)?;
+    assert!(events.iter().any(|event| event["delta"]["text"] == "hello"));
+    events.extend(engine.finish_stream(&mut state, target)?);
+    assert_eq!(events.last().unwrap()["type"], "message_stop");
+    assert!(engine.finish_stream(&mut state, target)?.is_empty());
+    assert!(
+        engine
+            .finish_stream(&mut state, "unregistered_target")
+            .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn chat_refusal_tracks_each_choice_and_preserves_finish_reasons() {
     for finish_reason in ["stop", "length", "content_filter"] {
