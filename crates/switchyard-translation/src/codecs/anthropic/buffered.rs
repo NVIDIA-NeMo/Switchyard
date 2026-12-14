@@ -437,6 +437,7 @@ impl FormatCodec for AnthropicMessagesCodec {
                         index + 1,
                         &mut Vec::new(),
                         &TranslationPolicy::default(),
+                        false,
                     )?);
                 }
             }
@@ -756,6 +757,7 @@ fn decode_anthropic_content(
                     generated_counter + index,
                     diagnostics,
                     policy,
+                    true,
                 )?);
             }
             if content.is_empty() {
@@ -778,7 +780,15 @@ fn decode_anthropic_content_block(
     generated_counter: usize,
     _diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
+    is_request: bool,
 ) -> Result<Vec<ContentBlock>> {
+    let decode_tool_id = |id: &str| {
+        if is_request {
+            desanitize_anthropic_tool_use_id(id)
+        } else {
+            id.to_string()
+        }
+    };
     Ok(match block.get("type").and_then(Value::as_str) {
         Some("text") => vec![ContentBlock::Text {
             text: block
@@ -805,7 +815,7 @@ fn decode_anthropic_content_block(
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
-                .map(desanitize_anthropic_tool_use_id)
+                .map(decode_tool_id)
                 .unwrap_or_else(|| match &policy.deterministic_ids {
                     DeterministicIdPolicy::GenerateStable { prefix } => {
                         stable_id(prefix, generated_counter)
@@ -823,7 +833,7 @@ fn decode_anthropic_content_block(
             tool_call_id: block
                 .get("tool_use_id")
                 .and_then(Value::as_str)
-                .map(desanitize_anthropic_tool_use_id)
+                .map(decode_tool_id)
                 .unwrap_or_default(),
             content: decode_tool_result_content(block.get("content").unwrap_or(&Value::Null)),
             is_error: block.get("is_error").and_then(Value::as_bool),
