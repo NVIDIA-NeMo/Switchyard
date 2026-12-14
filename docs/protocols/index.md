@@ -15,6 +15,7 @@ provider boundary.
 Provider APIs describe the same interactions in different ways. An Anthropic
 tool call is a `tool_use` content block. OpenAI Responses uses a `function_call`
 item. Chat Completions puts it in an assistant message's `tool_calls` array.
+While Amazon Bedrock Converse uses a `toolUse` content block.
 
 An algorithm needs to know that the model called a tool, its name, and its
 arguments. A shared <a href="../rust/switchyard_protocol/llm/struct.ToolCall.html"><code>ToolCall</code></a> gives it those facts without tying the algorithm

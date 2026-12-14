@@ -12,8 +12,8 @@ an HTTP stack.
 [dependencies]
 async-trait = "0.1"
 futures = "0.3"
-switchyard-libsy = { git = "https://github.com/NVIDIA-NeMo/Switchyard.git", tag = "v0.3.0" }
-switchyard-protocol = { git = "https://github.com/NVIDIA-NeMo/Switchyard.git", tag = "v0.3.0" }
+switchyard-libsy = { git = "https://github.com/NVIDIA-NeMo/Switchyard.git", tag = "v0.4.0" }
+switchyard-protocol = { git = "https://github.com/NVIDIA-NeMo/Switchyard.git", tag = "v0.4.0" }
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
@@ -43,6 +43,32 @@ contracts come from `switchyard-protocol`.
 
 The [Dynamo PreProc example](https://github.com/NVIDIA-NeMo/Switchyard/blob/main/examples/dynamo-preproc/README.md)
 adds an optional queue-depth check after task classification.
+
+## Route from observed activity
+
+The [trajectory routing example](examples/trajectory_routing.rs) implements an
+`Algorithm` that reads activity labels collected by `SessionState::append_call`.
+Exploration and verification use the efficient model. Planning tools (labeled
+`Orchestration`), editing, mixed exploration/planning, and unknown activity use
+the capable model. New turns and failed calls also default to capable.
+
+```sh
+cargo run -p switchyard-libsy --example trajectory_routing
+```
+
+The example uses scripted responses and makes no provider calls. The host records
+finalized request and response IR before routing the next request. These labels
+describe the latest completed call; they do not predict the next activity. Each
+router instance serves one session and agent.
+
+For phase spend, pass a session call observer to
+`Route::execute_with_session_observer` in `switchyard-runner`, or to
+`run_with_session_observer` in `switchyard-llm-client`. Append each callback's
+completed call to the host's `SessionState`. For a streamed answer, the callback
+runs as the host drains it. Read `SessionState::spend_by_phase` with the host's
+pricing catalog to see provider charges, estimates from recorded token usage,
+and counts of unpriced calls. Each call uses the highest-priority category in
+its trajectory annotation. Calls without activity labels have no phase.
 
 ## Concurrent calls and cancellation
 

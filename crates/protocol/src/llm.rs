@@ -596,6 +596,9 @@ pub struct Usage {
     /// The upstream provider reports this monetary charge in USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_cost: Option<f64>,
+    /// Optional provider-reported cost breakdown in USD, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_details: Option<CostDetails>,
     /// Non-cached input tokens. Provider codecs normalize aggregate OpenAI
     /// input counts by subtracting the cache detail fields.
     pub input_tokens: Option<u64>,
@@ -613,6 +616,14 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
 }
 
+/// Optional provider-reported cost breakdown in USD.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostDetails {
+    /// Underlying model inference cost in USD when billed separately from `provider_cost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_inference_cost: Option<f64>,
+}
+
 /// Optional cache-token detail kept out of the common, cache-free usage allocation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputCacheUsage {
@@ -626,6 +637,20 @@ pub struct InputCacheUsage {
 }
 
 impl Usage {
+    /// Returns the upstream inference cost in USD, when reported.
+    pub fn upstream_inference_cost(&self) -> Option<f64> {
+        self.cost_details
+            .as_ref()
+            .and_then(|details| details.upstream_inference_cost)
+    }
+
+    /// Sets the upstream inference cost in USD.
+    pub fn set_upstream_inference_cost(&mut self, value: f64) {
+        self.cost_details
+            .get_or_insert_with(CostDetails::default)
+            .upstream_inference_cost = Some(value);
+    }
+
     /// Builds cache detail when at least one count is present.
     pub fn cache_details(
         cached_input_tokens: Option<u64>,

@@ -42,6 +42,8 @@ aws-config = { version = "1", default-features = false, features = ["rustls", "r
 aws-credential-types = "1"
 aws-sigv4 = { version = "1", default-features = false, features = ["http1", "sign-http"] }
 aws-smithy-async = "1"
+aws-smithy-eventstream = "0.61.6"
+aws-smithy-types = "1.9.5"
 axum = "0.8"
 base64 = "0.22"
 clap = "4"

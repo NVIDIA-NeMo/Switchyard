@@ -28,8 +28,6 @@ nav:
       - Embed in Your Gateway or Harness: reference/host_integration.md
       - Gateways:
           - NeMo Relay: integrations/nemo_relay.md
-      - Model Providers:
-          - OCI Generative AI: recipes/oci_generative_ai.md
   - Routing:
       - Algorithms:
           - Overview: routing_algorithms/overview.md
@@ -48,6 +46,7 @@ nav:
           - tuning/index.md
           - Foundations: tuning/foundations.md
           - Examples: tuning/examples.md
+          - SSIM: tuning/ssim.md
   - Local Demo:
       - Run the Reference Server: operations/local_evaluation.md
       - Local Agents:

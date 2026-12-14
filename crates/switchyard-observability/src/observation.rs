@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use switchyard_protocol::{ModelId, Usage};
+use switchyard_protocol::{AggLlmResponse, LlmRequest, ModelId, Usage};
 
 use crate::OutcomeMetadata;
 
@@ -22,6 +22,20 @@ pub struct ModelCallObservation {
     pub duration: Duration,
     /// Normalized usage available at the observation point.
     pub usage: Option<Usage>,
+}
+
+/// A finalized model call with the normalized traffic retained by the host.
+/// Construct this after retries and any response stream have settled. Clones share
+/// the request and response rather than copying conversation history.
+#[derive(Clone, Debug)]
+pub struct ObservedCall {
+    /// Final success, elapsed time, selected model, and usage.
+    pub outcome: ModelCallObservation,
+    /// The normalized request sent for this call.
+    pub request: Arc<LlmRequest>,
+    /// The aggregate response, when one was received. A failed call may retain a
+    /// partial response; `outcome.is_success` remains authoritative.
+    pub response: Option<Arc<AggLlmResponse>>,
 }
 
 /// Events emitted inline while the client serves a routing request.

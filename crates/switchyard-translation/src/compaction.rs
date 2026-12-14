@@ -116,14 +116,22 @@ mod tests {
             WireFormat::OpenAiChat,
             WireFormat::OpenAiResponses,
             WireFormat::AnthropicMessages,
+            WireFormat::AmazonConverse,
         ] {
             let field = if format == WireFormat::OpenAiResponses {
                 "input"
             } else {
                 "messages"
             };
-            let mut body = json!({"model": "model", "max_tokens": 32});
-            body[field] = json!([{"role": "user", "content": summary}]);
+            let user_message = |text: &str| match format {
+                WireFormat::AmazonConverse => json!({"role":"user","content":[{"text":text}]}),
+                _ => json!({"role":"user","content":text}),
+            };
+            let mut body = match format {
+                WireFormat::AmazonConverse => json!({}),
+                _ => json!({"model": "model", "max_tokens": 32}),
+            };
+            body[field] = json!([user_message(summary)]);
             let request = decode_request(format, &body).unwrap();
             assert!(
                 request.is_compaction && request.has_compaction,
@@ -132,7 +140,7 @@ mod tests {
             body[field]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"role": "user", "content": "Now fix the parser"}));
+                .push(user_message("Now fix the parser"));
             let request = decode_request(format, &body).unwrap();
             assert!(
                 !request.is_compaction && request.has_compaction,

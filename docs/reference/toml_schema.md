@@ -48,7 +48,7 @@ route reaches no upstream. A file without a `[targets]` table is rejected with
 
 | Key | Required | Default | Meaning |
 |---|:---:|---|---|
-| `format` | Yes | — | `openai_chat`, `openai_responses`, or `anthropic_messages`. |
+| `format` | Yes | — | `openai_chat`, `openai_responses`, `anthropic_messages`, or `amazon_converse`. |
 | `base_url` | Yes | — | Upstream base URL. |
 | `context_discovery` | No | unset | Set to `"llama_cpp"` to enable `/props` context discovery for VGR efficient targets. Disabled when unset. An explicit route `context_window` takes precedence. |
 | `api_key_env` | No | unset | Name of the environment variable holding the key. Omit to send no authentication. |
@@ -143,7 +143,7 @@ forward_auth = true
 `authorization`, `chatgpt-account-id`, and `x-openai-fedramp`. Anthropic clients
 forward `authorization` or `x-api-key`; for Claude subscription OAuth, they also
 forward `oauth-*` values from `anthropic-beta` and remove all other inbound beta
-values.
+values. Converse clients forward the caller's `Authorization: Bearer <token>`.
 
 This setting gives `base_url` the caller's login. Enable it only when that
 upstream should receive the credential, and use HTTPS unless the upstream runs
@@ -152,14 +152,13 @@ provider-specific credentials. Forwarding clients do not follow HTTP redirects.
 
 A forwarded credential belongs to the service that issued it. A ChatGPT login,
 for example, must never reach Anthropic. So all forwarding clients in a route,
-including classifier and judge targets, must use one credential family: OpenAI
-(`openai_chat` and `openai_responses` clients, which serve Chat Completions and
-Responses callers) or Anthropic (`anthropic_messages` clients, which serve
-Messages callers).
+including classifier and judge targets, must use one credential family. OpenAI
+clients serve Chat Completions and Responses callers, Anthropic clients serve
+Messages callers, and Amazon Bedrock clients serve Converse callers.
 
-The exception is one host that serves both formats, such as an LLM gateway that
-accepts each caller's gateway key on its OpenAI and Anthropic endpoints. A route
-may mix the two families when all of its forwarding clients use the same scheme,
+The exception is one host that serves multiple formats, such as an LLM gateway that
+accepts each caller's gateway key on every endpoint. A route
+may mix families when all of its forwarding clients use the same scheme,
 host, and port in `base_url`; the path may differ:
 
 ```toml
@@ -182,6 +181,39 @@ These limits apply only to forwarded credentials. A client with `api_key_env`
 sends the server's own key, so a route can mix formats and providers through
 such clients.
 
+### Amazon Bedrock Converse
+
+Set `base_url` to the Bedrock Runtime endpoint for your region, or to your
+gateway's path prefix. Set the target's `id` to a model you can invoke there.
+
+```toml
+schema_version = 1
+
+[llm_clients.bedrock]
+format = "amazon_converse"
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
+api_key_env = "AWS_BEARER_TOKEN_BEDROCK"
+
+[targets.answer]
+id = "amazon.nova-lite-v1:0"
+llm_client = "bedrock"
+
+[routes.general]
+id = "general"
+type = "passthrough"
+target = "answer"
+```
+
+A caller sends `POST /model/general/converse` to Switchyard. With this
+configuration, Switchyard calls `/model/amazon.nova-lite-v1:0/converse` on the
+upstream. For streaming, use `converse-stream` as the final path segment.
+The client accepts a base URL ending in `/model` and replaces a trailing `/v1`
+with `/model`.
+
+The client sends the token from `api_key_env` as `Authorization: Bearer <token>`.
+To use the caller's bearer token, replace `api_key_env` with `forward_auth = true`.
+The client does not sign requests with AWS Signature Version 4 (SigV4).
+
 ## `[targets.<name>]`
 
 | Key | Required | Default | Meaning |
@@ -191,11 +223,12 @@ such clients.
 | `system_prompt` | No | unset | System prompt prepended when this target serves a completion. |
 | `extra_body` | No | `{}` | Values merged into the upstream request when the request does not already set that key. |
 | `omit_body_fields` | No | `[]` | Top-level fields removed from every request body that Switchyard sends to this target. Switchyard removes them after it translates the request to the LLM client's `format`, so use that format's field names, for example `reasoning_effort` on `openai_chat` or `reasoning` on `openai_responses`. Switchyard applies `extra_body` and `reasoning_effort` after the removal, so either can set a removed field again. |
-| `reasoning_effort` | No | unset | Reasoning effort forced on every request to this target, replacing the value the caller sent (`reasoning.effort` on `openai_responses`, `reasoning_effort` on `openai_chat`, `output_config.effort` on `anthropic_messages`, which accepts `low`, `medium`, `high`, `xhigh`, or `max`). Use it to run one target at a different effort than the client asked for, for example a strong tier at `max` behind a client that sends `high`. |
+| `reasoning_effort` | No | unset | Replaces the caller's effort on every request to this target. The field is `reasoning.effort` on `openai_responses`, `reasoning_effort` on `openai_chat`, `output_config.effort` on `anthropic_messages`, and `outputConfig.effort` on `amazon_converse`. For Anthropic and Converse targets, configure `low`, `medium`, `high`, `xhigh`, or `max`. Use it to run one target at a different effort than the client asked for, for example a strong tier at `max` behind a client that sends `high`. |
+| `reasoning_effort_map` | No | `{}` | Maps exact effort strings when Switchyard forwards a request to this target. For example, `{ minimal = "low" }` changes `minimal` to `low`. On Anthropic and Converse targets, each map value must be one of the levels listed above. Other caller values pass through. A missing effort remains unset unless a default supplies one. Use either a nonempty map or `reasoning_effort` on a target. |
 | `media` | No | unset | Requires the `media` Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the [media settings](../../crates/libsy-llm-client/MEDIA.md). |
 
 Switchyard routes on target names, so several targets may share one `id`. Each target keeps its
-own `llm_client`, `system_prompt`, `extra_body`, `omit_body_fields`, `reasoning_effort`, and `media`. For
+own `llm_client`, `system_prompt`, `extra_body`, `omit_body_fields`, reasoning settings, and `media`. For
 example, one route can run the same model at two efforts:
 
 ```toml
@@ -270,9 +303,9 @@ Every route takes the common keys below, plus the keys for its type.
 | `id` | Yes | — | Public model ID that callers send in requests. |
 | `type` | Yes | — | Routing algorithm for this route. |
 | `context_window` | No | unset | Positive token count that `GET /v1/models` advertises for this route as `data[].context_length`. Unset values appear as `null`. This does not enforce a request limit. |
-| `tool_calling` | No | unset | Tool-calling support advertised by `GET /v1/models`. When `false`, the server rejects tool definitions, enabled tool controls, and tool history with HTTP 400 before dispatch. Text requests can explicitly disable tools with `tool_choice: "none"` or parallel calls with `parallel_tool_calls: false`. Unset values appear as `null`. Explicit `true` and unset values do not restrict requests. |
-| `reasoning` | No | unset | When `false`, the server rejects reasoning controls with HTTP 400 before dispatch. Explicit `true` and unset values do not restrict requests. The server does not include this declaration in `GET /v1/models`. |
-| `vision` | No | unset | Image-input support advertised in `GET /v1/models` under `data[].capabilities.vision`. When `false`, the server rejects images with HTTP 400 before dispatch, including images in tool results. Unset values appear as `null`. Explicit `true` and unset values do not restrict requests. Declare `true` only when every target the route can select accepts images. |
+| `tool_calling` | No | `true` | Tool-calling support advertised by `GET /v1/models`. When `false`, the server rejects tool definitions, enabled tool controls, and tool history with HTTP 400 before dispatch. Text requests can explicitly disable tools with `tool_choice: "none"` or parallel calls with `parallel_tool_calls: false`. Explicit `true` and unset values appear as `true` and do not restrict requests. |
+| `reasoning_levels` | No | unset | Reasoning efforts advertised in `GET /v1/models` as `data[].supported_reasoning_efforts`. Unset values appear as `null` and do not restrict requests. When `[]`, the server rejects reasoning controls with HTTP 400 before dispatch. When non-empty, the server rejects a reasoning effort outside the list with HTTP 400. Declare only efforts that every target the route can select accepts. This key replaces `reasoning`. |
+| `vision` | No | unset | Image-input support advertised in `GET /v1/models` under `data[].capabilities.vision`. When `false`, the server rejects images with HTTP 400 before dispatch, including images in tool results. Unset values appear as `false` in `GET /v1/models`. Explicit `true` and unset values do not restrict requests. Declare `true` only when every target the route can select accepts images. |
 
 ### Optional infrastructure check
 
@@ -336,7 +369,7 @@ Splits traffic across targets. See
 
 This route type has been removed. Use `stage_router` with
 `picker = "capable_first"`, `confidence_threshold = 0.0`,
-`capable_hold_turns = 0`, `efficient_hold_turns = -1`, and a
+`hold_turns = 0`, `efficient_sticky = true`, and a
 `capable_system_prompt`. See the recipe in
 [Plan/Execute with Stage](../routing_algorithms/stage_router_routing.md#plan-and-execute).
 
@@ -478,14 +511,18 @@ the signals work and for tuning.
 | `capable_target` | Yes | — | Capable tier. |
 | `efficient_target` | Yes | — | Efficient tier. |
 | `picker` | Yes | — | `efficient_first`, or `capable_first` (experimental, unbenchmarked). Tier used when the signals are not confident. |
+| `pool` | No | unset | Optional ordered score pool for routing across two or more completion targets. Keys below. |
 | `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. `efficient_first_threshold` is accepted as an alias. |
 | `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
+| `cache_aware` | No | `false` | Checks the estimated cost of proposed switches. Holds and hard overrides take precedence. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches). |
+| `max_cache_penalty` | No | `2.5` | Maximum cold-cache cost multiplier allowed on a switch to a pricier model (used with `cache_aware = true`). For example, `2.5` blocks a switch when losing cache makes the destination call cost more than 2.5× its warm-cache bill at the destination's rates. Switches that cost no more than staying, or whose penalty equals the limit, always go through. Finite number, `1` or greater. See [Choosing a limit](../routing_algorithms/stage_router_routing.md#choosing-a-limit). |
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `compaction_override` | No | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
-| `capable_hold_turns` | No | `2` | Requests kept on capable after a switch. Signal-driven capable decisions also start finite holds. Active holds skip signal processing and classification; `0` disables; `-1` pins after a switch. |
-| `efficient_hold_turns` | No | `0` | Requests kept on efficient after a switch, even when errors appear. `0` disables; `-1` pins after a switch. |
+| `hold_turns` | No | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after a switch. Signal-driven capable decisions also start finite holds. Active endpoint holds skip signal processing and classification; intermediate pool holds allow hard overrides to escalate. `0` disables. |
+| `capable_sticky` | No | `false` | When `true`, pins to capable after a switch until the session resets. |
+| `efficient_sticky` | No | `false` | When `true`, pins to efficient after a switch until the session resets. |
 | `tool_semantics.observe` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as read-only investigation. |
 | `tool_semantics.mutate` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as state-changing production. |
 | `tool_semantics.plan` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as planning or task decomposition. |
@@ -493,6 +530,13 @@ the signals work and for tuning.
 | `handoff_notes` | No | unset | Table of notes appended to the forwarded request when the signals pick a tier. Keys below. |
 | `classifier` | No | unset | Table for the optional capability judge consulted on ambiguous turns. Keys below. |
 | `subagents` | No | unset | Nested `passthrough` or custom `llm_classifier` policy used only for delegated sub-agent work. See [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md). |
+
+#### `pool` keys
+
+| Key | Required | Default | Meaning |
+|---|:---:|---|---|
+| `pool.targets` | Yes, when the table is present | — | Ordered list of at least two unique completion target names, starting with `efficient_target` and ending with `capable_target`. |
+| `pool.positions` | No | evenly spaced | Optional anchor positions in `[0, 1]`, matching `pool.targets`, starting at `0.0`, ending at `1.0`, and strictly increasing with distinct midpoints. |
 
 #### `handoff_notes` keys
 
@@ -511,7 +555,7 @@ so it is consulted on every ambiguous turn and never retains a verdict.
 | Key | Required | Default | Meaning |
 |---|:---:|---|---|
 | `classifier.target` | Yes, when the table is present | — | Target the judge is called through. Not a routing destination. |
-| `classifier.base_threshold` | For LLM judges | — | Lowest `p_solve` that still routes to the efficient tier. In `[0, 1]`. Omit with `classifier.decision`. |
+| `classifier.base_threshold` | For two-target LLM judges | — | Lowest `p_solve` that still routes to the efficient tier. In `[0, 1]`. Omit with `classifier.decision` or when `pool.targets` has more than two targets. |
 | `classifier.threshold_step` | No | `0.0` | Finite, non-negative amount added once for uncertain or unmatched verdicts and twice for unsupported verdicts. `base_threshold + 2 * threshold_step` must be at most `1`. |
 | `classifier.fail_open` | No | `true` | When `true`, judge client failures and deadlines let the turn fall open to the picker default and record fail-open evidence. When `false`, they stop the request. |
 | `classifier.decision` | No | defaults for a decision target | Decision model settings. A classifier target in `decision_targets` uses the defaults when this table is absent. It cannot be combined with `base_threshold`, `threshold_step`, `prompt`, `response_format_type`, or `max_output_tokens`; the load error is `decision cannot use LLM judge settings`. See [Decision model classifier](../routing_algorithms/composite_routing.md#decision-model-classifier). |
@@ -561,7 +605,7 @@ efficient_target = "weak"
 picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 3
-capable_hold_turns = 2
+hold_turns = 2
 ```
 
 To tune the preset, replace the `auto` route with this block and edit the keys.
@@ -598,12 +642,14 @@ confidence threshold. Tool signals still drive escalation and recovery. See
 | `classifier.judge_deadline_ms` | No | unset | Bounds the whole judge consultation in milliseconds, the model call and the response drain included. On expiry, error handling follows `classifier.fail_open`. Must be at least `1`. Unset leaves the consultation unbounded. |
 | `stage.capable_target` | Yes | — | Capable tier. |
 | `stage.efficient_target` | Yes | — | Efficient tier. |
+| `stage.pool` | No | unset | Optional ordered target pool (`targets` and optional `positions`) shared by both profiles. Cannot be combined with profile `capable_target` or `efficient_target` overrides. |
 | `stage.efficient_first_threshold` | No | `0.4` | Signal confidence required after an Efficient classification. In `[0, 1]`. Also accepts `confidence_threshold`. |
 | `stage.capable_first_threshold` | No | `0.0` | Signal confidence required after a Capable classification. In `[0, 1]`. |
 | `stage.recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
 | `stage.compaction_override` | No | `true` | Same compaction override as `stage_router`. Can also be set per `efficient` or `capable` profile. |
-| `stage.capable_hold_turns` | No | CF: `0`, EF: `2` | Same capable hold as `stage_router`: `0` disables; `-1` pins after a switch. |
-| `stage.efficient_hold_turns` | No | CF: `-1`; EF: `0` | Defaults to pinning efficient after a switch when the classifier selected capable-first. Explicit `0` disables; positive values hold that many requests. |
+| `stage.hold_turns` | No | CF: `0`, EF: `2` | Same `hold_turns` as `stage_router`: `0` disables. |
+| `stage.capable_sticky` | No | `false` | When `true`, pins to capable after a switch until the next user-turn or session reset. |
+| `stage.efficient_sticky` | No | CF: `true`; EF: `false` | Defaults to pinning efficient after a switch when the classifier selected capable-first. Set `false` to disable. |
 | `stage.tool_semantics.observe` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as observation. |
 | `stage.tool_semantics.mutate` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as mutation. |
 | `stage.tool_semantics.plan` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as planning. |

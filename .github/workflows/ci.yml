@@ -207,9 +207,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --locked
+      - run: uv sync --locked --group ssim-prompt
       - name: pytest
-        run: uv run pytest tests/ -v -m "not integration"
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: uv run --no-sync pytest tests/ -v -m "not integration"
 
   litellm:
     name: LiteLLM tests (no live providers)

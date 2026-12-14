@@ -25,7 +25,7 @@ switchyard-server --config <deployment.toml> [options]
 | `--tls-cert PATH` | None | PEM certificate path; requires `--tls-key`. |
 | `--tls-key PATH` | None | PEM private-key path; requires `--tls-cert`. |
 | `-h, --help` | — | Print command help. |
-| `-V, --version` | — | Print the server version. |
+| `-V, --version` | — | Print the server version and build Git SHA. |
 
 Saved routing records use bundled model prices by default. `--pricing-file` replaces
 the entire bundled table, so include every model you want to price.

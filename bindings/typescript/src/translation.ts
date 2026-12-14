@@ -8,6 +8,7 @@ export enum WireFormat {
   OPENAI_CHAT = "openai_chat",
   OPENAI_RESPONSES = "openai_responses",
   ANTHROPIC_MESSAGES = "anthropic_messages",
+  AMAZON_CONVERSE = "amazon_converse",
 }
 
 /** Translation failure with a stable kind and variant-specific details. */

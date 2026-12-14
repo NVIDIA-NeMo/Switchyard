@@ -10,9 +10,10 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
-    is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    scale_temperature, text_from_blocks,
+    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, collect_responses_reasoning_text,
+    encrypted_reasoning_data, encrypted_reasoning_item_id, is_anthropic_request,
+    is_known_role_name, provider_extensions, reasoning_text_from_blocks, scale_temperature,
+    text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -159,6 +160,10 @@ impl FormatCodec for OpenAiResponsesCodec {
                 "stream",
             ],
         );
+        request
+            .extensions
+            .fields
+            .insert(OPENAI_REQUEST_KEY.to_string(), Value::Bool(true));
         crate::codex_namespaces::attach_tool_namespaces(&mut request.extensions, tool_namespaces);
         crate::codex_custom_tools::attach_custom_tools(&mut request.extensions, custom_tools);
         crate::codex_custom_tools::attach_custom_call_outputs(
@@ -180,9 +185,12 @@ impl FormatCodec for OpenAiResponsesCodec {
         request: &LlmRequest,
         policy: &TranslationPolicy,
     ) -> Result<EncodedRequest> {
-        if let Some(body) =
+        if let Some(mut body) =
             exact_preserved_request(&request.preservation, WireFormat::OpenAiResponses, policy)
         {
+            if let Some(object) = body.as_object_mut() {
+                apply_anthropic_cache_control_if_target(object, request);
+            }
             return Ok(EncodedRequest {
                 body,
                 diagnostics: Vec::new(),
@@ -303,6 +311,7 @@ impl FormatCodec for OpenAiResponsesCodec {
             body.insert("stream".to_string(), Value::Bool(true));
         }
         copy_responses_request_extensions(&mut body, &request.extensions.fields);
+        apply_anthropic_cache_control_if_target(&mut body, request);
 
         let body = embed_preservation(Value::Object(body), &request.preservation, policy);
         Ok(EncodedRequest { body, diagnostics })
@@ -1686,11 +1695,7 @@ fn responses_image_part(source: &ImageSource) -> Option<Value> {
         return Some(raw.clone());
     }
     let ImagePayload { url, detail } = image_payload(source)?;
-    Some(image_part(
-        WireFormat::OpenAiResponses,
-        &url,
-        detail.as_deref(),
-    ))
+    image_part(WireFormat::OpenAiResponses, &url, detail.as_deref()).ok()
 }
 
 fn responses_file_part(source: &FileSource) -> Option<Value> {
@@ -2155,6 +2160,7 @@ fn decode_responses_usage(value: Option<&Value>) -> Usage {
         .and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens,
         cache: crate::codecs::common::cache_usage_details(
             value,
@@ -2195,10 +2201,7 @@ pub(super) fn encode_responses_usage(usage: &Usage) -> Value {
         json!({
             "input_tokens": input_tokens,
             "output_tokens": usage.output_tokens.unwrap_or(0),
-            "total_tokens": usage
-                .total_tokens
-                .or_else(|| Some(input_tokens + usage.output_tokens.unwrap_or(0)))
-                .unwrap_or(0),
+            "total_tokens": crate::codecs::common::total_tokens(usage).unwrap_or(0),
             "input_tokens_details": {
                 "cached_tokens": usage.cached_input_tokens().unwrap_or(0),
                 "cache_write_tokens": usage.cache_creation_input_tokens().unwrap_or(0),

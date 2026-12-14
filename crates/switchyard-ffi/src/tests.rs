@@ -101,6 +101,88 @@ fn run(router: &SyRouter, input: Value) -> Box<SyRun> {
     unsafe { Box::from_raw(run) }
 }
 
+fn configured_config(route_id: &str) -> Value {
+    json!({"configured": {
+        "toml": include_str!("../../../bindings/go/testdata/eligibility.toml"),
+        "route_id": route_id,
+    }})
+}
+
+fn configured_router(route_id: &str) -> Box<SyRouter> {
+    let config = CString::new(configured_config(route_id).to_string()).unwrap();
+    let mut router = std::ptr::null_mut();
+    check(unsafe { sy_router_new(config.as_ptr(), &mut router) });
+    unsafe { Box::from_raw(router) }
+}
+
+#[test]
+fn configured_construction_rejects_mixed_modes_and_unknown_routes() {
+    let mut mixed = configured_config("switchyard/coding");
+    mixed["algorithm"] = json!({"type": "noop"});
+    for (config, expected) in [
+        (mixed, "raw algorithm settings"),
+        (configured_config("missing"), "unknown configured route ID"),
+    ] {
+        let config = CString::new(config.to_string()).unwrap();
+        let mut router = std::ptr::dangling_mut::<SyRouter>();
+        let error = unsafe { sy_router_new(config.as_ptr(), &mut router) };
+        assert!(error_message(error).contains(expected));
+        assert!(router.is_null());
+    }
+}
+
+#[test]
+fn requirements_reject_raw_routes_and_configured_model_overrides() {
+    let raw = router(json!({"type": "passthrough", "target": "capable"}));
+    for labels in [json!([]), json!(["private"])] {
+        let input = CString::new(
+            json!({"request": {}, "models": {"any": ["capable"]}, "required_labels": labels})
+                .to_string(),
+        )
+        .unwrap();
+        let mut run = std::ptr::dangling_mut::<SyRun>();
+        let error = unsafe { sy_run_new(&*raw, input.as_ptr(), &mut run) };
+        assert!(error_message(error).contains("configured router"));
+        assert!(run.is_null());
+    }
+    let router = configured_router("switchyard/coding");
+    for field in ["models", "subagent_models"] {
+        let mut input = json!({
+            "request": {}, "required_labels": [], "metadata": {"task_id": "task"},
+        });
+        input[field] = json!({});
+        let input = CString::new(input.to_string()).unwrap();
+        let mut run = std::ptr::dangling_mut::<SyRun>();
+        let error = unsafe { sy_run_new(&*router, input.as_ptr(), &mut run) };
+        assert!(error_message(error).contains("host model groups"));
+        assert!(run.is_null());
+    }
+}
+
+#[test]
+fn configured_target_models_are_owned_and_raw_routers_reject_discovery() {
+    let raw = router(json!({"type": "noop"}));
+    let mut output = std::ptr::dangling_mut::<c_char>();
+    let error = unsafe { sy_router_target_models(&*raw, &mut output) };
+    assert!(error_message(error).contains("configured router"));
+    assert!(output.is_null());
+
+    let configured = configured_router("switchyard/judged");
+    check(unsafe { sy_router_target_models(&*configured, &mut output) });
+    drop(configured);
+    let models: Value =
+        serde_json::from_slice(unsafe { CStr::from_ptr(output) }.to_bytes()).unwrap();
+    unsafe { sy_string_free(output) };
+    assert_eq!(
+        models["private_fast"],
+        json!({"client": "provider", "id": "provider/private-fast"})
+    );
+    assert_eq!(
+        models["decision/private"],
+        json!({"client": "scoring", "id": "decision/private"})
+    );
+}
+
 fn next(run: &SyRun) -> Value {
     let (sender, receiver) = mpsc::channel();
     next_async(run, &sender).unwrap();
@@ -112,8 +194,12 @@ fn translated(
     input: Value,
 ) -> Value {
     let input = CString::new(input.to_string()).unwrap();
+    json_output(|output| unsafe { call(input.as_ptr(), output) })
+}
+
+fn json_output(call: impl FnOnce(*mut *mut c_char) -> *mut c_char) -> Value {
     let mut output = std::ptr::null_mut();
-    check(unsafe { call(input.as_ptr(), &mut output) });
+    check(call(&mut output));
     assert!(!output.is_null());
     let result = serde_json::from_slice(unsafe { CStr::from_ptr(output) }.to_bytes());
     unsafe { sy_string_free(output) };
@@ -439,6 +525,109 @@ fn translation_exports_return_owned_json() {
         }),
     );
     assert_eq!(response["outputs"][0]["content"][0]["text"], "hello");
+    let encoded = translated(
+        sy_encode_response,
+        json!({"format": "anthropic_messages", "response": response}),
+    );
+    assert_eq!(encoded["type"], "message");
+    assert_eq!(encoded["content"][0]["text"], "hello");
+}
+
+// A stream keeps its state across calls and closes the target stream on finish.
+#[test]
+fn stream_translation_keeps_state_until_finish() {
+    let input = CString::new(r#"{"source":"openai_chat","target":"anthropic_messages"}"#).unwrap();
+    let mut stream = std::ptr::null_mut();
+    check(unsafe { sy_stream_new(input.as_ptr(), &mut stream) });
+    let mut events = Vec::new();
+    for event in [
+        json!({"id": "1", "model": "m", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hel"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "lo"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ] {
+        let event = CString::new(event.to_string()).unwrap();
+        events.push(json_output(|out| unsafe {
+            sy_stream_translate(stream, event.as_ptr(), out)
+        }));
+    }
+    events.push(json_output(|out| unsafe {
+        sy_stream_finish(stream, 0, out)
+    }));
+    unsafe { sy_stream_free(stream) };
+
+    let events: Vec<_> = events
+        .iter()
+        .flat_map(|batch| batch.as_array().unwrap())
+        .collect();
+    let types: Vec<_> = events
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert_eq!(types.first(), Some(&"message_start"));
+    assert_eq!(types.last(), Some(&"message_stop"));
+    let text: String = events
+        .iter()
+        .filter_map(|event| event["delta"]["text"].as_str())
+        .collect();
+    assert_eq!(text, "hello");
+
+    let input = CString::new(r#"{"source":"unknown","target":"openai_chat"}"#).unwrap();
+    assert!(
+        error_message(unsafe { sy_stream_new(input.as_ptr(), &mut stream) }).contains("unknown")
+    );
+    assert!(stream.is_null());
+}
+
+// Finish reports a cut-off source unless the source sent an error event or a `[DONE]`
+// marker its format accepts as final.
+#[test]
+fn stream_finish_reports_a_cut_off_source() {
+    let finish_after = |formats: &str, event: Value, saw_done: u32| {
+        let input = CString::new(formats).unwrap();
+        let mut stream = std::ptr::null_mut();
+        check(unsafe { sy_stream_new(input.as_ptr(), &mut stream) });
+        let event = CString::new(event.to_string()).unwrap();
+        json_output(|out| unsafe { sy_stream_translate(stream, event.as_ptr(), out) });
+        let mut output = std::ptr::null_mut();
+        let error = unsafe { sy_stream_finish(stream, saw_done, &mut output) };
+        unsafe { sy_stream_free(stream) };
+        if error.is_null() {
+            unsafe { sy_string_free(output) };
+            None
+        } else {
+            Some(error_message(error))
+        }
+    };
+    let chat = r#"{"source":"openai_chat","target":"anthropic_messages"}"#;
+    let chat_text =
+        json!({"choices": [{"index": 0, "delta": {"content": "hel"}, "finish_reason": null}]});
+    assert_eq!(
+        finish_after(chat, chat_text.clone(), 0).as_deref(),
+        Some("openai_chat stream ended before a terminal event")
+    );
+    assert_eq!(finish_after(chat, chat_text.clone(), 1), None);
+    assert_eq!(
+        finish_after(chat, chat_text, 2).as_deref(),
+        Some("saw_done must be 0 or 1")
+    );
+
+    let anthropic = r#"{"source":"anthropic_messages","target":"openai_chat"}"#;
+    let failed = finish_after(
+        anthropic,
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+        0,
+    );
+    assert_eq!(failed, None);
+    // Anthropic streams end with message_stop; a `[DONE]` marker does not complete them.
+    assert_eq!(
+        finish_after(
+            anthropic,
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hel"}}),
+            1,
+        )
+        .as_deref(),
+        Some("anthropic_messages stream ended before a terminal event")
+    );
 }
 
 // Pending reads must yield the runtime worker, not consume blocking threads.
@@ -501,7 +690,7 @@ unsafe extern "C" fn complete_after_release(
 #[test]
 fn free_waits_for_cancelled_callback_to_return() {
     let engine = Arc::new(Engine {
-        algorithm: Arc::new(switchyard_libsy::Noop {}),
+        algorithm: EngineAlgorithm::Bare(Arc::new(switchyard_libsy::Noop {})),
         runtime: tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -614,7 +803,7 @@ fn advisor_attributes_host_fallback() {
 fn stage_holds_are_isolated_per_agent_and_cleared_with_the_session() {
     let router = router(json!({
         "type": "stage_router", "capable_target": "capable", "efficient_target": "efficient",
-        "picker": "capable_first", "confidence_threshold": 0.0, "efficient_hold_turns": -1,
+        "picker": "capable_first", "confidence_threshold": 0.0, "efficient_sticky": true,
     }));
     for (agent, is_subagent, is_final, edited, expected) in [
         ("a", true, false, false, "capable"),
@@ -695,7 +884,7 @@ fn panics_return_owned_errors() {
     let run = SyRun::new(
         Box::pin(futures::stream::poll_fn(|_| panic!("test panic"))),
         Arc::new(Engine {
-            algorithm: Arc::new(switchyard_libsy::Noop {}),
+            algorithm: EngineAlgorithm::Bare(Arc::new(switchyard_libsy::Noop {})),
             runtime: Runtime::new().unwrap(),
         }),
     );

@@ -29,7 +29,7 @@ pub use algorithms::llm_class::{
 pub use algorithms::noop::Noop;
 pub use algorithms::passthrough::Passthrough;
 pub use algorithms::rand::{Random, RandomClassifier};
-pub use algorithms::stage::{LlmFallback, StageRouter, StageRouterConfig};
+pub use algorithms::stage::{CategoricalFallback, LlmFallback, StageRouter, StageRouterConfig};
 pub use algorithms::subagent::{SubagentRouter, SubagentRouterConfig};
 pub use algorithms::util::affinity::{AffinityRouter, ClassifyTrigger};
 pub use algorithms::util::classifier_contract::{
@@ -38,6 +38,7 @@ pub use algorithms::util::classifier_contract::{
 pub use algorithms::util::escalation::{DeescalationConfig, EscalationJudgeConfig};
 pub use algorithms::util::prompts::prepend_system_prompt;
 pub use algorithms::util::subagent::{SubagentGate, SubagentOverride};
+pub use algorithms::util::target_pool::TargetPool;
 pub use algorithms::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignals};
 pub use algorithms::vgr::{
     ACTIVE_APPROVAL, BreakerConfig, KillSwitch, ServingMode, Targets as VgrTargets, Vgr, VgrConfig,

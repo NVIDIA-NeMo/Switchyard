@@ -116,6 +116,20 @@ impl Algorithm for SubagentRouter {
         self.parent.name()
     }
 
+    /// Only the parent lane contributes observations to the parent's history.
+    fn tracks_calls(&self, request: &Request) -> bool {
+        !request
+            .metadata
+            .as_ref()
+            .is_some_and(Metadata::is_subagent_work)
+            && self.parent.tracks_calls(request)
+    }
+
+    /// Forwards feedback for the parent calls admitted by `tracks_calls`.
+    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
+        self.parent.observe_call(session_id, call).await;
+    }
+
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         if request
             .metadata
@@ -167,6 +181,7 @@ mod tests {
                     confidence: 1.0,
                     target: driver.first_model_for(&category)?.clone(),
                     category: Some(category),
+                    target_locked: false,
                 }],
                 None => Vec::new(),
             };

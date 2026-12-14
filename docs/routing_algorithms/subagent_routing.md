@@ -35,7 +35,7 @@ type = "passthrough"
 target = "parent"
 context_window = 400000
 tool_calling = true
-reasoning = true
+reasoning_levels = ["low", "medium", "high", "max"]
 
 [routes.agent.subagents]
 type = "llm_classifier"
@@ -100,7 +100,7 @@ picker = "efficient_first"
 confidence_threshold = 0.7
 context_window = 400000
 tool_calling = true
-reasoning = true
+reasoning_levels = ["low", "high", "max"]
 ```
 
 The parent stage route may also declare `[routes.agent.tool_semantics]` to map

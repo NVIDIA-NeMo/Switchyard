@@ -1296,6 +1296,7 @@ fn responses_usage(usage: &serde_json::Map<String, Value>) -> Usage {
     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(usage),
+        cost_details: crate::codecs::common::cost_details(usage),
         input_tokens,
         cache: crate::codecs::common::cache_usage_details(
             usage,

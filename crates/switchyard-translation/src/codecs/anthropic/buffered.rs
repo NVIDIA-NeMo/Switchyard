@@ -6,10 +6,10 @@
 use serde_json::{Map, Value, json};
 use switchyard_protocol::MAX_IR_TEMPERATURE;
 
-use super::{DEFAULT_TEMPERATURE, MAX_TEMPERATURE};
+use super::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, MAX_TEMPERATURE};
 use crate::codecs::common::{
-    is_anthropic_request, is_known_role_name, provider_extensions, scale_temperature,
-    text_from_blocks,
+    anthropic_cache_control, is_anthropic_request, is_known_role_name, provider_extensions,
+    scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
@@ -324,6 +324,12 @@ impl FormatCodec for AnthropicMessagesCodec {
                 }
             }
         }
+        // Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
+        // despite older Anthropic docs claiming Bedrock rejects it.
+        if let Some(cache_control) = anthropic_cache_control(request) {
+            body.entry("cache_control".to_string())
+                .or_insert(cache_control);
+        }
         if let Some(stop_sequences) =
             anthropic_stop_sequences_from_extensions(&request.extensions.fields)
         {
@@ -348,11 +354,25 @@ impl FormatCodec for AnthropicMessagesCodec {
                 ),
             )?;
         }
-        if let Some(value) = request.sampling.top_p {
-            body.insert("top_p".to_string(), json!(value));
+        if let Some(value) = request.sampling.top_p
+            && value != DEFAULT_TOP_P
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                format!(
+                    "deprecated top_p parameter with non-default value {value} is omitted from Anthropic Messages requests"
+                ),
+            )?;
         }
         if let Some(value) = request.sampling.top_k {
-            body.insert("top_k".to_string(), json!(value));
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                format!(
+                    "deprecated top_k parameter with value {value} is omitted from Anthropic Messages requests"
+                ),
+            )?;
         }
         if request.stream {
             body.insert("stream".to_string(), Value::Bool(true));
@@ -1129,6 +1149,14 @@ fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Opt
 
 // Encodes response content, where synthetic reasoning may be shown to clients.
 fn encode_one_anthropic_response_block(block: &ContentBlock) -> Result<Vec<Value>> {
+    if let ContentBlock::Unknown { provider, raw } = block
+        && provider.as_str() == WireFormat::AmazonConverse.as_str()
+        && let Some(data) = raw
+            .pointer("/reasoningContent/redactedContent")
+            .and_then(Value::as_str)
+    {
+        return Ok(vec![json!({"type": "redacted_thinking", "data": data})]);
+    }
     match block {
         ContentBlock::Reasoning {
             text,
@@ -1191,7 +1219,7 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
             vec![item]
         }
         ContentBlock::Image { source } => vec![match source {
-            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None),
+            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None)?,
             ImageSource::Base64 { media_type, data } => json!({
                 "type": "image",
                 "source": {
@@ -1363,6 +1391,7 @@ fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
     let output_tokens = value.get("output_tokens").and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens,
         cache: crate::codecs::common::cache_usage_details(
             value,

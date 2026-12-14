@@ -6,17 +6,20 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use futures::{FutureExt, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use switchyard_libsy::{Algorithm, Call, LibsyError, RuntimeModels, State, Step, StepStream};
 use switchyard_protocol::{
-    AggLlmResponse, Category, DecisionRequest, LlmRequest, LlmResponse, Metadata, ModelId, Request,
-    Response, WireFormat,
+    AggLlmResponse, Category, DecisionRequest, LlmRequest, LlmResponse, Metadata, ModelId,
+    ProviderExtensions, Request, Response, WireFormat,
 };
-use switchyard_runner::AlgorithmSpec;
+use switchyard_runner::{
+    AlgorithmFactory, AlgorithmSpec, ConfiguredAlgorithm, require_target_labels,
+};
+use switchyard_translation::{StreamToolRestorer, StreamTranslationState, TranslationEngine};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -29,11 +32,6 @@ type ModelGroups = HashMap<String, Option<Vec<ModelId>>>;
 pub extern "C" fn sy_abi_version() -> u32 {
     1
 }
-
-/// WASI reactor initialization hook; Rust initializes static data during instantiation.
-#[cfg(target_arch = "wasm32")]
-#[unsafe(no_mangle)]
-pub extern "C" fn _initialize() {}
 
 /// Allocates guest memory for a host-provided buffer.
 #[cfg(target_arch = "wasm32")]
@@ -60,11 +58,25 @@ struct RouterConfig {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfiguredRouterConfig {
+    configured: ConfiguredSource,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfiguredSource {
+    toml: String,
+    route_id: String,
+}
+
+#[derive(Deserialize)]
 struct RunInput {
     request: LlmRequest,
-    models: ModelGroups,
+    models: Option<ModelGroups>,
     subagent_models: Option<ModelGroups>,
     metadata: Option<RequestMetadata>,
+    required_labels: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +88,7 @@ struct RequestMetadata {
     #[serde(default)]
     is_delegated_work: bool,
     session_final: Option<bool>,
+    task_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +102,22 @@ struct EncodeInput {
     format: WireFormat,
     request: LlmRequest,
     model: ModelId,
+}
+
+#[derive(Deserialize)]
+struct EncodeResponseInput {
+    format: WireFormat,
+    response: AggLlmResponse,
+    #[serde(default)]
+    request_extensions: ProviderExtensions,
+}
+
+#[derive(Deserialize)]
+struct StreamInput {
+    source: WireFormat,
+    target: WireFormat,
+    #[serde(default)]
+    request_extensions: ProviderExtensions,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +143,12 @@ struct OutcomeMetadataRef<'a> {
 }
 
 #[derive(Serialize)]
+struct TargetModelRef<'a> {
+    client: &'a str,
+    id: &'a ModelId,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum RunStep<'a> {
     CallModel {
@@ -136,14 +171,32 @@ enum RunStep<'a> {
     },
 }
 
+enum EngineAlgorithm {
+    Bare(Arc<dyn Algorithm>),
+    Configured(ConfiguredAlgorithm),
+}
+
 struct Engine {
-    algorithm: Arc<dyn Algorithm>,
+    algorithm: EngineAlgorithm,
     runtime: Runtime,
 }
 
 /// Algorithm handle; routing runs retain its engine.
 pub struct SyRouter {
     engine: Arc<Engine>,
+}
+
+static STREAM_ENGINE: LazyLock<TranslationEngine> = LazyLock::new(TranslationEngine::default);
+
+/// Translation state for one streamed response.
+pub struct SyStream {
+    source: WireFormat,
+    target: WireFormat,
+    state: StreamTranslationState,
+    /// Restores the client's tool details from the request extensions.
+    tools: StreamToolRestorer,
+    /// Set once the source sent its final event.
+    ended: bool,
 }
 
 struct Reader {
@@ -443,6 +496,113 @@ pub unsafe extern "C" fn sy_decode_response(
     })
 }
 
+/// Encodes a buffered normalized response for the client's wire format.
+/// # Safety
+/// JSON must be NUL-terminated and `out_json` writable. Free the output with `sy_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sy_encode_response(
+    input_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_call(|| {
+        let out = unsafe { out_json.as_mut() }.ok_or("missing response output")?;
+        *out = std::ptr::null_mut();
+        let input: EncodeResponseInput = unsafe { parse_json_input(input_json) }?;
+        *out = encode_json(&switchyard_translation::encode_aggregated_response(
+            &input.response,
+            input.format,
+            &input.request_extensions,
+        )?)?
+        .into_raw();
+        Ok(())
+    })
+}
+
+/// Starts translating one streamed response from `{source, target, request_extensions?}`.
+/// # Safety
+/// JSON must be NUL-terminated and `out` writable. Free the stream with `sy_stream_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sy_stream_new(
+    input_json: *const c_char,
+    out: *mut *mut SyStream,
+) -> *mut c_char {
+    ffi_call(|| {
+        let out = unsafe { out.as_mut() }.ok_or("missing stream output")?;
+        *out = std::ptr::null_mut();
+        let input: StreamInput = unsafe { parse_json_input(input_json) }?;
+        *out = Box::into_raw(Box::new(SyStream {
+            source: input.source,
+            target: input.target,
+            state: StreamTranslationState::new(input.source, input.target),
+            tools: StreamToolRestorer::new(&input.request_extensions),
+            ended: false,
+        }));
+        Ok(())
+    })
+}
+
+/// Translates one source event into a JSON array of target events.
+/// # Safety
+/// `stream` must be live and not used concurrently. JSON must be NUL-terminated and
+/// `out_json` writable. Free the output with `sy_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sy_stream_translate(
+    stream: *mut SyStream,
+    event_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_call(|| {
+        let out = unsafe { out_json.as_mut() }.ok_or("missing events output")?;
+        *out = std::ptr::null_mut();
+        let stream = unsafe { stream.as_mut() }.ok_or("missing stream")?;
+        let event: serde_json::Value = unsafe { parse_json_input(event_json) }?;
+        stream.ended |= STREAM_ENGINE.is_terminal_stream_event(stream.source, &event)?;
+        // Keeping the source event lets a same-format stream replay it exactly.
+        let event = STREAM_ENGINE.decode_stream_event(&mut stream.state, stream.source, event)?;
+        let mut events =
+            STREAM_ENGINE.encode_stream_event(&mut stream.state, stream.target, event)?;
+        events.retain_mut(|event| stream.tools.restore(event));
+        *out = encode_json(&events)?.into_raw();
+        Ok(())
+    })
+}
+
+/// Writes the closing target events, as a JSON array, after the source stream ends.
+/// `saw_done` is 1 when the host read the SSE `[DONE]` marker, which ends the stream for
+/// formats whose codec treats it as final, and 0 otherwise. It is an integer, not `bool`,
+/// so no value a caller passes is undefined behavior; values other than 0 and 1 fail.
+/// Fails when the source ended before its final event and sent no error event.
+/// # Safety
+/// `stream` must be live and not used concurrently, and `out_json` writable.
+/// Free the output with `sy_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sy_stream_finish(
+    stream: *mut SyStream,
+    saw_done: u32,
+    out_json: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_call(|| {
+        let out = unsafe { out_json.as_mut() }.ok_or("missing events output")?;
+        *out = std::ptr::null_mut();
+        let stream = unsafe { stream.as_mut() }.ok_or("missing stream")?;
+        let saw_done = match saw_done {
+            0 => false,
+            1 => true,
+            _ => return Err("saw_done must be 0 or 1".into()),
+        };
+        let ended =
+            stream.ended || (saw_done && STREAM_ENGINE.done_marker_is_terminal(stream.source)?);
+        // Closing a cut-off source normally would pass a partial answer off as complete.
+        if !ended && !stream.state.errored {
+            return Err(format!("{} stream ended before a terminal event", stream.source).into());
+        }
+        let mut events = STREAM_ENGINE.finish_stream(&mut stream.state, stream.target)?;
+        events.retain_mut(|event| stream.tools.restore(event));
+        *out = encode_json(&events)?.into_raw();
+        Ok(())
+    })
+}
+
 fn parse_model_groups(groups: ModelGroups) -> Result<HashMap<Category, Vec<ModelId>>> {
     groups
         .into_iter()
@@ -461,13 +621,61 @@ pub unsafe extern "C" fn sy_router_new(
     ffi_call(|| {
         let out = unsafe { out.as_mut() }.ok_or("missing router output")?;
         *out = std::ptr::null_mut();
-        let config: RouterConfig = unsafe { parse_json_input(config_json) }?;
-        let algorithm = config.algorithm.build("embedded", &config.targets)?;
+        let config: serde_json::Value = unsafe { parse_json_input(config_json) }?;
+        let algorithm = if config.get("configured").is_some() {
+            if config.get("algorithm").is_some() || config.get("targets").is_some() {
+                return Err("configured routers cannot include raw algorithm settings".into());
+            }
+            let config: ConfiguredRouterConfig = serde_json::from_value(config)?;
+            let route = AlgorithmFactory::from_toml(&config.configured.toml)?
+                .build_configured()?
+                .remove(&config.configured.route_id)
+                .ok_or("unknown configured route ID")?;
+            EngineAlgorithm::Configured(route)
+        } else {
+            let config: RouterConfig = serde_json::from_value(config)?;
+            EngineAlgorithm::Bare(config.algorithm.build("embedded", &config.targets)?)
+        };
         let runtime = new_runtime()?;
         *out = Box::into_raw(Box::new(SyRouter {
             engine: Arc::new(Engine { algorithm, runtime }),
         }));
         Ok(())
+    })
+}
+
+/// Returns owned JSON mapping emitted model IDs to their host client and provider model ID.
+/// # Safety
+/// The router must be live and `out_json` writable. Free the output with `sy_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sy_router_target_models(
+    router: *const SyRouter,
+    out_json: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_call(|| {
+        let out = unsafe { out_json.as_mut() }.ok_or("missing target models output")?;
+        *out = std::ptr::null_mut();
+        let router = unsafe { router.as_ref() }.ok_or("missing router")?;
+        match &router.engine.algorithm {
+            EngineAlgorithm::Bare(_) => Err("target discovery needs a configured router".into()),
+            EngineAlgorithm::Configured(route) => {
+                let models: BTreeMap<_, _> = route
+                    .target_models()
+                    .iter()
+                    .map(|(name, model)| {
+                        (
+                            name,
+                            TargetModelRef {
+                                client: &model.client,
+                                id: &model.id,
+                            },
+                        )
+                    })
+                    .collect();
+                *out = encode_json(&models)?.into_raw();
+                Ok(())
+            }
+        }
     })
 }
 
@@ -547,10 +755,6 @@ pub unsafe extern "C" fn sy_run_new(
         let out = unsafe { out.as_mut() }.ok_or("missing run output")?;
         *out = std::ptr::null_mut();
         let input: RunInput = unsafe { parse_json_input(input_json) }?;
-        let mut models = RuntimeModels::new(parse_model_groups(input.models)?);
-        if let Some(subagent_models) = input.subagent_models {
-            models = models.with_subagent(parse_model_groups(subagent_models)?);
-        }
         let mut request = Request {
             llm_request: input.request,
             metadata: input.metadata.map(|metadata| Metadata {
@@ -559,17 +763,36 @@ pub unsafe extern "C" fn sy_run_new(
                 is_subagent: metadata.is_subagent,
                 is_delegated_work: metadata.is_delegated_work,
                 session_final: metadata.session_final,
+                task_id: metadata.task_id,
                 ..Default::default()
             }),
             ..Default::default()
         };
         switchyard_translation::normalize_compaction(&mut request.llm_request, None);
         let _entered = router.engine.runtime.enter();
-        let stream = Arc::clone(&router.engine.algorithm).run_stream(
-            request,
-            Arc::new(models),
-            State::default(),
-        );
+        let stream = match &router.engine.algorithm {
+            EngineAlgorithm::Bare(algorithm) => {
+                if input.required_labels.is_some() {
+                    return Err("target requirements need a configured router".into());
+                }
+                let mut models = RuntimeModels::new(parse_model_groups(
+                    input.models.ok_or("missing model groups")?,
+                )?);
+                if let Some(subagent_models) = input.subagent_models {
+                    models = models.with_subagent(parse_model_groups(subagent_models)?);
+                }
+                Arc::clone(algorithm).run_stream(request, Arc::new(models), State::default())
+            }
+            EngineAlgorithm::Configured(route) => {
+                if input.models.is_some() || input.subagent_models.is_some() {
+                    return Err("configured routers do not accept host model groups".into());
+                }
+                if let Some(labels) = input.required_labels {
+                    require_target_labels(&mut request, labels)?;
+                }
+                route.run_stream(request, State::default())?
+            }
+        };
         *out = Box::into_raw(Box::new(SyRun::new(stream, Arc::clone(&router.engine))));
         Ok(())
     })
@@ -766,6 +989,16 @@ pub unsafe extern "C" fn sy_run_free(run: *mut SyRun) {
 pub unsafe extern "C" fn sy_router_free(router: *mut SyRouter) {
     if !router.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(router) })));
+    }
+}
+
+/// Frees a stream once.
+/// # Safety
+/// Pass a stream from `sy_stream_new` once, with no other calls using it, or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sy_stream_free(stream: *mut SyStream) {
+    if !stream.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(stream) })));
     }
 }
 

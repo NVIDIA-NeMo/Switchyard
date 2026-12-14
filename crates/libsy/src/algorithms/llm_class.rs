@@ -338,6 +338,7 @@ impl JudgePolicy for TaskClassifierPolicy {
             target,
             confidence: 1.0,
             category: Some(category),
+            target_locked: false,
         }]))
     }
 }
@@ -732,6 +733,7 @@ impl Classifier for DefaultCategoryClassifier {
                 target: target.clone(),
                 confidence: 0.0,
                 category: Some(self.0.clone()),
+                target_locked: false,
             }]),
             None,
         ))
@@ -1370,6 +1372,40 @@ mod tests {
             response.llm_response.as_agg().map(completion_text),
             Some("answer from capable".to_string())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strict_judge_failure_leaves_the_session_unassigned() -> Result<()> {
+        use crate::Step;
+        use futures::StreamExt;
+
+        let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+            config: TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::NewSession,
+                fail_open: false,
+                ..test_config(TEST_THRESHOLD)
+            },
+        })?);
+        let request = classify_session_request();
+        let mut steps = router.clone().run_stream(
+            request.clone(),
+            Arc::new(runtime_models().into()),
+            State::default(),
+        );
+        let Some(Ok(Step::CallModel(call))) = steps.next().await else {
+            panic!("expected judge call");
+        };
+        let error = LibsyError::client_call("judge", LlmClientError::General("unavailable".into()));
+        assert!(call.respond(std::future::ready(Err(error))).await.is_err());
+        let terminal = steps.next().await;
+
+        let recorder = Arc::new(Recorder::default());
+        let (target, _) =
+            test_drive_with_models(router, request, runtime_models(), recorder.serve()).await?;
+        assert_eq!(target, "efficient");
+        assert_eq!(recorder.calls(), ["judge", "efficient"]);
+        assert!(matches!(terminal, Some(Err(_))));
         Ok(())
     }
 

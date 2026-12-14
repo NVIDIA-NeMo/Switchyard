@@ -43,6 +43,9 @@ pub(crate) fn into_http_response(
                 served_model,
                 &request_extensions,
             )?;
+            if target_format == WireFormat::AmazonConverse {
+                return Ok(crate::converse::stream_response(events, redactor));
+            }
             Ok(frame_stream(events, target_format, redactor).into_response())
         }
     }

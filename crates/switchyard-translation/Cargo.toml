@@ -7,7 +7,6 @@ version.workspace = true
 description = "Pure Rust request, response, and stream translation for Switchyard"
 authors.workspace = true
 edition.workspace = true
-homepage = "https://github.com/NVIDIA-NeMo/Switchyard"
 license.workspace = true
 readme = "README.md"
 repository.workspace = true
@@ -17,6 +16,8 @@ keywords = ["llm", "translation", "openai", "anthropic"]
 publish = ["crates-io"]
 
 [dependencies]
+aws-smithy-eventstream.workspace = true
+aws-smithy-types.workspace = true
 http.workspace = true
 base64.workspace = true
 serde.workspace = true
@@ -26,6 +27,7 @@ thiserror.workspace = true
 futures.workspace = true
 async-stream.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 pretty_assertions = "1"

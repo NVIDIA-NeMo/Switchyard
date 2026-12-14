@@ -212,6 +212,12 @@ fn preserved_same_format_events_replay_unknown_fields_exactly() -> TestResult {
                 "provider_extension": {"exact": true}
             }),
         ),
+        (
+            WireFormat::AmazonConverse,
+            json!({"contentBlockDelta": {
+                "contentBlockIndex": 0, "delta": {"text": "Hi"}, "provider_extension": {"exact": true}
+            }}),
+        ),
     ];
 
     for (format, event) in cases {
@@ -408,6 +414,14 @@ fn replayed_terminal_event_suppresses_synthesized_finish() -> TestResult {
             vec![
                 json!({"type": "response.created", "response": {"id": "resp_1", "model": "gpt-4o"}}),
                 json!({"type": "response.completed", "response": {"id": "resp_1", "model": "gpt-4o"}}),
+            ],
+        ),
+        (
+            WireFormat::AmazonConverse,
+            vec![
+                json!({"messageStart": {"role": "assistant"}}),
+                json!({"messageStop": {"stopReason": "end_turn"}}),
+                json!({"metadata": {"usage": {"inputTokens": 2, "outputTokens": 1, "totalTokens": 3}}}),
             ],
         ),
     ];
@@ -2070,8 +2084,121 @@ fn translate_stream(
     Ok(out)
 }
 
+#[test]
+fn converse_thinking_signature_streams_to_anthropic_before_tool_use() -> TestResult {
+    let engine = TranslationEngine::default();
+    let source = WireFormat::AmazonConverse;
+    let target = WireFormat::AnthropicMessages;
+    let mut state = StreamTranslationState::new(source, target);
+    let mut translate = |event: Value| engine.translate_event(&mut state, source, target, &event);
+
+    translate(json!({"messageStart":{"role":"assistant"}}))?;
+    translate(json!({"contentBlockDelta":{"contentBlockIndex":0,
+        "delta":{"reasoningContent":{"text":"Checking."}}}}))?;
+    for fragment in ["sig-", "demo"] {
+        assert_eq!(
+            translate(json!({"contentBlockDelta":{"contentBlockIndex":0,
+                "delta":{"reasoningContent":{"signature":fragment}}}}))?,
+            [json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"signature_delta","signature":fragment}})]
+        );
+    }
+    translate(json!({"contentBlockStop":{"contentBlockIndex":0}}))?;
+    assert_eq!(
+        translate(json!({"contentBlockStart":{"contentBlockIndex":1,
+            "start":{"toolUse":{"toolUseId":"tool_1","name":"get_weather"}}}}))?,
+        [
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{
+                "type":"tool_use","id":"tool_1","name":"get_weather","input":{}}}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn encode_converse_interleaves_blocks_and_emits_trailing_usage() -> TestResult {
+    let chat = [
+        json!({"choices":[{"delta":{"content":"Checking"}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"a","function":{"name":"get_","arguments":"{"}},
+            {"index":1,"id":"b","function":{"name":"ping","arguments":"{}"}}
+        ]}}]}),
+        json!({"choices":[{"delta":{"reasoning_content":"think"}}]}),
+        json!({"choices":[{"delta":{"content":" now"}}]}),
+        json!({"choices":[{"delta":{"reasoning_content":" more"}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"}"}}]},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}),
+    ];
+    let events = translate_stream(
+        &TranslationEngine::default(),
+        WireFormat::OpenAiChat,
+        WireFormat::AmazonConverse,
+        &chat,
+    )?;
+    assert_eq!(
+        events,
+        [
+            json!({"messageStart":{"role":"assistant"}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"Checking"}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":1,"delta":{"reasoningContent":{"text":"think"}}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":" now"}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":1,"delta":{"reasoningContent":{"text":" more"}}}}),
+            json!({"contentBlockStart":{"contentBlockIndex":2,"start":{"toolUse":{"toolUseId":"a","name":"get_weather"}}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":2,"delta":{"toolUse":{"input":"{}"}}}}),
+            json!({"contentBlockStart":{"contentBlockIndex":3,"start":{"toolUse":{"toolUseId":"b","name":"ping"}}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":3,"delta":{"toolUse":{"input":"{}"}}}}),
+            json!({"contentBlockStop":{"contentBlockIndex":0}}),
+            json!({"contentBlockStop":{"contentBlockIndex":1}}),
+            json!({"contentBlockStop":{"contentBlockIndex":2}}),
+            json!({"contentBlockStop":{"contentBlockIndex":3}}),
+            json!({"messageStop":{"stopReason":"tool_use"}}),
+            json!({"metadata":{"usage":{"inputTokens":4,"outputTokens":2,"totalTokens":6}}}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn responses_parallel_tools_stream_immediately_to_converse() -> TestResult {
+    let engine = TranslationEngine::default();
+    let source = WireFormat::OpenAiResponses;
+    let target = WireFormat::AmazonConverse;
+    let mut state = StreamTranslationState::new(source, target);
+    for (source_index, block_index, name) in [(1, 0, "ping_host"), (2, 1, "lookup_dns")] {
+        let event = json!({"type":"response.output_item.added", "output_index":source_index,
+            "item":{"type":"function_call", "call_id":name, "name":name}});
+        let emitted = engine.translate_event(&mut state, source, target, &event)?;
+        assert_eq!(
+            emitted.last(),
+            Some(
+                &json!({"contentBlockStart":{"contentBlockIndex":block_index,
+            "start":{"toolUse":{"toolUseId":name,"name":name}}}})
+            )
+        );
+    }
+    for (index, fragment) in [(1, "{"), (2, "{}"), (1, "}")] {
+        let event = json!({"type":"response.function_call_arguments.delta", "output_index":index,
+            "delta":fragment});
+        assert_eq!(
+            engine.translate_event(&mut state, source, target, &event)?,
+            [json!({"contentBlockDelta":{"contentBlockIndex":index - 1,
+                "delta":{"toolUse":{"input":fragment}}}})]
+        );
+    }
+    assert_eq!(
+        engine.finish_stream(&mut state, target)?,
+        [
+            json!({"contentBlockStop":{"contentBlockIndex":0}}),
+            json!({"contentBlockStop":{"contentBlockIndex":1}}),
+            json!({"messageStop":{"stopReason":"end_turn"}}),
+        ]
+    );
+    Ok(())
+}
+
 // A streamed Responses function call must end with the tool-use stop reason the buffered decoder
-// reports: Anthropic `tool_use`, Chat `tool_calls`. Anthropic's tool runners dispatch on it;
+// reports: Anthropic and Converse `tool_use`, Chat `tool_calls`. Anthropic's tool runners dispatch on it;
 // `end_turn` makes them return the unfinished tool-use turn without running the tool. A bare
 // `response.completed` with no output array falls back to the argument deltas already decoded,
 // while a text-only stream still reports no reason.
@@ -2113,6 +2240,23 @@ fn responses_function_call_stream_ends_with_tool_use_on_every_wire() -> TestResu
     assert!(chat.iter().any(|event| {
         event["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "get_weather"
     }));
+
+    let converse = translate_stream(
+        &engine,
+        WireFormat::OpenAiResponses,
+        WireFormat::AmazonConverse,
+        &stream,
+    )?;
+    let stops: Vec<_> = converse
+        .iter()
+        .filter_map(|event| event.get("messageStop"))
+        .collect();
+    assert_eq!(stops, [&json!({"stopReason": "tool_use"})]);
+    assert!(
+        converse.iter().any(|event| {
+            event["contentBlockStart"]["start"]["toolUse"]["name"] == "get_weather"
+        })
+    );
 
     // Delta-only fallback: `response.created`, one argument delta, then a bare completion with
     // no output-item events at all.
@@ -2230,9 +2374,13 @@ fn anthropic_empty_tool_input_survives_stream_translation() -> TestResult {
             json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
             json!({"type": "message_stop"}),
         ]);
-        let mut observed = Vec::new();
         for separate_states in [false, true] {
-            for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses, source] {
+            for target in [
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                WireFormat::AmazonConverse,
+                source,
+            ] {
                 let mut decoder = StreamTranslationState::new(source, target);
                 let mut encoder = StreamTranslationState::new(source, target);
                 let mut events = Vec::new();
@@ -2284,6 +2432,14 @@ fn anthropic_empty_tool_input_survives_stream_translation() -> TestResult {
                             as usize;
                         arguments[index]
                             .push_str(event["delta"].as_str().ok_or("missing argument delta")?);
+                    } else if let Some(input) =
+                        event["contentBlockDelta"]["delta"]["toolUse"]["input"].as_str()
+                    {
+                        let index = event["contentBlockDelta"]["contentBlockIndex"]
+                            .as_u64()
+                            .ok_or("missing content block index")?
+                            as usize;
+                        arguments[index].push_str(input);
                     }
                 }
                 if target == WireFormat::OpenAiResponses {
@@ -2312,19 +2468,8 @@ fn anthropic_empty_tool_input_survives_stream_translation() -> TestResult {
                         assert_eq!(done["arguments"], *argument);
                     }
                 }
-                observed.push(arguments);
+                assert_eq!(arguments, ["{}", r#"{"q":"rust"}"#], "{target}");
             }
-        }
-        assert_eq!(
-            observed,
-            vec![["{}".to_string(), r#"{"q":"rust"}"#.to_string()]; 4]
-        );
-        for arguments in observed {
-            assert_eq!(serde_json::from_str::<Value>(&arguments[0])?, json!({}));
-            assert_eq!(
-                serde_json::from_str::<Value>(&arguments[1])?,
-                json!({"q": "rust"})
-            );
         }
     }
     // Initial values and partial inputs must not be replaced or completed with {}.
@@ -2716,6 +2861,44 @@ fn responses_incomplete_event_translates_to_chat_length_finish() -> TestResult {
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 4000);
     assert_eq!(usage["prompt_tokens_details"]["cache_write_tokens"], 7000);
     assert_eq!(usage["cost"], 0.01515);
+    Ok(())
+}
+
+#[test]
+fn responses_stream_preserves_upstream_inference_cost_and_zero_provider_cost_for_chat() -> TestResult
+{
+    let engine = TranslationEngine::default();
+    let mut state =
+        StreamTranslationState::new(WireFormat::OpenAiResponses, WireFormat::OpenAiChat);
+    let completed = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_luna", "model": "openai/gpt-6-luna", "status": "completed",
+            "usage": {
+                "input_tokens": 9, "output_tokens": 16, "total_tokens": 25,
+                "cost": 0, "is_byok": true,
+                "cost_details": {"upstream_inference_cost": 0.0000089}
+            }
+        }
+    });
+
+    let mut events = engine.translate_event(
+        &mut state,
+        WireFormat::OpenAiResponses,
+        WireFormat::OpenAiChat,
+        &completed,
+    )?;
+    events.extend(engine.finish_stream(&mut state, WireFormat::OpenAiChat)?);
+
+    let usage = events
+        .iter()
+        .find_map(|event| event.get("usage"))
+        .ok_or("missing translated chat usage chunk")?;
+    assert_eq!(usage["prompt_tokens"], 9);
+    assert_eq!(usage["completion_tokens"], 16);
+    assert_eq!(usage["total_tokens"], 25);
+    assert_eq!(usage["cost"], 0.0);
+    assert_eq!(usage["cost_details"]["upstream_inference_cost"], 0.0000089);
     Ok(())
 }
 
@@ -3920,6 +4103,46 @@ fn responses_custom_tool_calls_decode_from_the_finished_item() -> TestResult {
             })
             .collect();
         assert_eq!(arguments, r#"{"input":"ls"}"#, "{shape}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_end_rules_follow_each_format() -> TestResult {
+    let engine = TranslationEngine::default();
+    for (format, terminal, other, done_is_terminal) in [
+        (
+            WireFormat::OpenAiChat,
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]}),
+            true,
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            json!({"type": "message_stop"}),
+            json!({"type": "content_block_delta"}),
+            false,
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({"type": "response.completed", "response": {}}),
+            json!({"type": "response.output_text.delta", "delta": "hi"}),
+            true,
+        ),
+    ] {
+        assert!(
+            engine.is_terminal_stream_event(format, &terminal)?,
+            "{format}"
+        );
+        assert!(
+            !engine.is_terminal_stream_event(format, &other)?,
+            "{format}"
+        );
+        assert_eq!(
+            engine.done_marker_is_terminal(format)?,
+            done_is_terminal,
+            "{format}"
+        );
     }
     Ok(())
 }

@@ -32,7 +32,7 @@ pub fn decode_request(body: &Value, format: WireFormat) -> Result<LlmRequest> {
     Ok(decoded.request)
 }
 
-/// Encodes a response and sets `model` to `served_model` when one is given.
+/// Encodes a response and sets the served model in formats with a `model` field.
 pub fn encode_response(
     response: &AggLlmResponse,
     format: WireFormat,
@@ -42,7 +42,9 @@ pub fn encode_response(
     let mut encoded =
         ENGINE.encode_response_with_extensions(format, response, request_extensions, &POLICY)?;
     metrics::record_translation_diagnostics(&encoded.diagnostics, "response_encode", format);
-    if let (Some(model), Value::Object(body)) = (served_model, &mut encoded.body) {
+    if format != WireFormat::AmazonConverse
+        && let (Some(model), Value::Object(body)) = (served_model, &mut encoded.body)
+    {
         body.insert("model".to_string(), Value::String(model.to_string()));
     }
     Ok(encoded.body)
