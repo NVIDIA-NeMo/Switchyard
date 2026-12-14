@@ -54,9 +54,11 @@ It has no authentication and listens on 127.0.0.1:8765. Change this with
 `--host` and `--port`, and the GPU with `--device` (default `cuda`).
 `GET /health` answers once the model is loaded.
 
-Then start Switchyard with [`switchyard.toml`](switchyard.toml):
+Then install `switchyard-server` from this repo and start it with
+[`switchyard.toml`](switchyard.toml):
 
 ```bash
+cargo install --locked --path ../../crates/switchyard-server
 NVIDIA_API_KEY=... switchyard-server --config switchyard.toml
 ```
 
