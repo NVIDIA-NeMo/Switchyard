@@ -767,7 +767,7 @@ impl Processor for StageClassifier {
 
     fn revise_pick(&self, state: &State, request: &Request, driver: &Driver, pick: &mut Score) {
         if let (Some(cache), Some(session)) = (&self.cache_aware, &state.session) {
-            cache.revise_pick(session, request, driver, pick);
+            cache.revise_pick(session, request, driver, self.pool.as_ref(), pick);
         }
     }
 

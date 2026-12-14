@@ -11,6 +11,7 @@ use switchyard_costs::Pricing;
 use switchyard_costs::session::{PredictionMethod, PredictionRequest, SessionState, prompt_bytes};
 use switchyard_protocol::{Category, Request};
 
+use super::target_pool::TargetPool;
 use crate::core::algorithm::Driver;
 use crate::core::classifier::Score;
 use crate::observability::meter;
@@ -44,6 +45,7 @@ impl CacheAware {
         session: &SessionState,
         request: &Request,
         driver: &Driver,
+        pool: Option<&TargetPool>,
         pick: &mut Score,
     ) {
         let metadata = request.metadata.as_ref();
@@ -56,12 +58,17 @@ impl CacheAware {
             return;
         }
 
-        let Some(category) = [Category::Capable, Category::Efficient]
-            .into_iter()
-            .find(|category| driver.models_for(category).contains(current))
-        else {
-            return;
+        let (allowed, category) = if let Some(pool) = pool {
+            (pool.contains(current), pool.category_for(current))
+        } else {
+            let category = [Category::Capable, Category::Efficient]
+                .into_iter()
+                .find(|category| driver.models_for(category).contains(current));
+            (category.is_some(), category)
         };
+        if !allowed {
+            return;
+        }
         let destination = &pick.target;
         // Use the original prompt for both estimates. We assume the tier and target
         // instructions and handoff note added later are small relative to the prompt.
@@ -151,7 +158,7 @@ impl CacheAware {
             ],
         );
         pick.target = current.clone();
-        pick.category = Some(category);
+        pick.category = category;
     }
 }
 
@@ -300,6 +307,7 @@ mod tests {
                 &session(prompt, reads, hour, output, calls),
                 &request,
                 &driver(rate)?,
+                None,
                 &mut decided,
             );
             assert_eq!(
