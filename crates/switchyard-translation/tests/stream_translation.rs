@@ -2092,6 +2092,26 @@ fn translate_stream(
 }
 
 #[test]
+fn responses_partial_tool_arguments_stay_in_one_anthropic_block() -> TestResult {
+    let call = |arguments: &str| json!({"type":"function_call", "call_id":"call_1", "name":"lookup", "arguments":arguments});
+    let anthropic = translate_stream(
+        &TranslationEngine::default(),
+        WireFormat::OpenAiResponses,
+        WireFormat::AnthropicMessages,
+        &[
+            json!({"type":"response.output_item.added", "output_index":0, "item":call("{\"x\":")}),
+            json!({"type":"response.output_text.delta", "output_index":1, "delta":"hello"}),
+            json!({"type":"response.completed", "response":{"output":[call("{\"x\":1}")]}}),
+        ],
+    )?;
+    let tool_starts = anthropic
+        .iter()
+        .filter(|event| event["content_block"]["type"] == "tool_use");
+    assert_eq!(tool_starts.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn converse_thinking_signature_streams_to_anthropic_before_tool_use() -> TestResult {
     let engine = TranslationEngine::default();
     let source = WireFormat::AmazonConverse;

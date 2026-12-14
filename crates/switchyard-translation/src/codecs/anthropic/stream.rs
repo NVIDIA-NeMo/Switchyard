@@ -582,6 +582,11 @@ fn close_preceding_responses_tools(
             .deferred_anthropic_tools
             .iter()
             .all(|&index| index < output_index)
+        // A tool with partial arguments stays open so a later suffix lands in the same block.
+        && state
+            .tool_states
+            .values()
+            .all(|tool| serde_json::from_str::<Map<String, Value>>(&tool.arguments).is_ok())
     {
         return close_anthropic_tool_blocks(state);
     }
