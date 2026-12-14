@@ -156,10 +156,20 @@ pub fn flatten_codex_namespaces_for_provider(body: &mut Value) {
         }
         *tools = flat;
     }
-    if let Some(Value::Object(choice)) = object.get_mut("tool_choice")
-        && choice.get("type").and_then(Value::as_str) == Some("function")
-    {
-        move_namespace_into_name(choice);
+    if let Some(Value::Object(choice)) = object.get_mut("tool_choice") {
+        match choice.get("type").and_then(Value::as_str) {
+            Some("function") => move_namespace_into_name(choice),
+            Some("allowed_tools") => {
+                if let Some(Value::Array(tools)) = choice.get_mut("tools") {
+                    for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
+                        if tool.get("type").and_then(Value::as_str) == Some("function") {
+                            move_namespace_into_name(tool);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -201,7 +211,6 @@ fn move_namespace_into_name(object: &mut Map<String, Value>) {
     }
 }
 
-// Leaves a name that already carries the namespace prefix unchanged.
 fn qualify_name(object: &mut Map<String, Value>, namespace: &str) {
     if namespace.is_empty() {
         return;
@@ -209,12 +218,6 @@ fn qualify_name(object: &mut Map<String, Value>, namespace: &str) {
     let Some(name) = object.get("name").and_then(Value::as_str) else {
         return;
     };
-    if name
-        .strip_prefix(namespace)
-        .is_some_and(|rest| rest.starts_with(NAMESPACE_SEPARATOR))
-    {
-        return;
-    }
     let qualified = qualified_tool_name(namespace, name);
     object.insert("name".to_string(), Value::String(qualified));
 }
@@ -233,8 +236,9 @@ mod tests {
     use switchyard_protocol::ProviderExtensions;
 
     use super::{
-        attach_tool_namespaces, qualified_tool_name, qualified_tool_origins, record_tool_namespace,
-        restore_qualified_tool_names, split_qualified_name, tool_namespaces,
+        attach_tool_namespaces, flatten_codex_namespaces_for_provider, qualified_tool_name,
+        qualified_tool_origins, record_tool_namespace, restore_qualified_tool_names,
+        split_qualified_name, tool_namespaces,
     };
 
     fn extensions(pairs: &[(&str, &str)]) -> ProviderExtensions {
@@ -301,5 +305,51 @@ mod tests {
 
         assert_eq!(response["output"][0]["name"], "spawn_agent");
         assert_eq!(response["output"][0]["namespace"], "multi_agent_v1");
+    }
+
+    #[test]
+    fn flattens_allowed_tools_function_namespaces_for_provider() {
+        let mut body = json!({
+            "tools": [{
+                "type": "namespace",
+                "name": "alpha",
+                "tools": [{
+                    "type": "function",
+                    "name": "lookup",
+                    "description": "Read one record.",
+                    "parameters": {"type": "object"}
+                }]
+            }, {
+                "type": "function",
+                "name": "plain",
+                "description": "Plain tool.",
+                "parameters": {"type": "object"}
+            }],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "lookup", "namespace": "alpha"},
+                    {"type": "function", "name": "plain"},
+                    {"type": "image_generation"}
+                ]
+            }
+        });
+
+        flatten_codex_namespaces_for_provider(&mut body);
+
+        assert_eq!(body["tools"][0]["name"], "alpha__lookup");
+        assert_eq!(
+            body["tool_choice"],
+            json!({
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "alpha__lookup"},
+                    {"type": "function", "name": "plain"},
+                    {"type": "image_generation"}
+                ]
+            })
+        );
     }
 }
