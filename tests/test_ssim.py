@@ -288,17 +288,34 @@ decision_client = "test"
     assert "private-provider-body" not in result.stdout
 
 
-@pytest.mark.parametrize("rewrite", [False, True])
-def test_eval_rejects_target_message_replacement(judge, tmp_path, capsys, rewrite):
+@pytest.mark.parametrize(
+    "settings,format,rewrite",
+    [
+        ("extra_body = {temperature = 0.2}\n", "openai_chat", False),
+        (
+            'omit_body_fields = ["messages"]\n'
+            'extra_body = {messages = [{role = "user", content = "REPLACED_TASK_NOT_IN_BASELINE"}]}\n',
+            "openai_chat",
+            True,
+        ),
+        (
+            'extra_body = {toolConfig = {tools = [{toolSpec = {name = "lookup", '
+            'inputSchema = {json = {type = "object"}}}}]}}\n',
+            "amazon_converse",
+            True,
+        ),
+    ],
+    ids=["unchanged", "messages", "converse-tools"],
+)
+def test_eval_rejects_target_input_rewrites(judge, tmp_path, capsys, settings, format, rewrite):
     url, calls = judge
     path = tmp_path / "route.toml"
-    settings = (
-        'omit_body_fields = ["messages"]\n'
-        'extra_body = {messages = [{role = "user", content = "REPLACED_TASK_NOT_IN_BASELINE"}]}\n'
-        if rewrite
-        else "extra_body = {temperature = 0.2}\n"
+    source = deployment(url).replace(
+        '[targets.a]\nid = "a/model"\nllm_client = "test"',
+        '[targets.a]\nid = "a/model"\nllm_client = "answer"\n' + settings,
     )
-    path.write_text(deployment(url).replace("[targets.a]\n", "[targets.a]\n" + settings))
+    source += f'\n[llm_clients.answer]\nformat = "{format}"\nbase_url = "{url}"\n'
+    path.write_text(source)
     for target, reward, cost in [("a", 1, 0.1), ("b", 0, 0.9)]:
         records = [
             asdict(Record(task, "ORIGINAL_TASK_" + task, reward, cost)) for task in ("a", "b")

@@ -31,7 +31,7 @@ def load_runner(path: Path, model: str | None = None) -> tuple[Runner, dict[str,
     except tomllib.TOMLDecodeError:
         raise ValueError("could not parse routing TOML") from None
     # Transport overrides are applied after decide(), so its request cannot reveal them.
-    input_fields = {"messages", "input", "prompt", "instructions", "system", "tools"}
+    input_fields = {"messages", "input", "prompt", "instructions", "system", "tools", "toolConfig"}
     for target in runner.targets:
         settings = config["targets"][target]
         if (
