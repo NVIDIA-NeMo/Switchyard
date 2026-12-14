@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ssim.__main__ import main
 from ssim.dataset import Record, load_baseline, pair_baselines
 from ssim.evaluate import evaluate
 from ssim.oracle import maximum_reward, minimum_cost, reward_then_cost
@@ -285,6 +286,40 @@ decision_client = "test"
     assert report["routing_seconds"] > 0
     assert [c["model"] for c in calls] == ["judge/model"] * 3
     assert "private-provider-body" not in result.stdout
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_eval_rejects_target_message_replacement(judge, tmp_path, capsys, rewrite):
+    url, calls = judge
+    path = tmp_path / "route.toml"
+    settings = (
+        'omit_body_fields = ["messages"]\n'
+        'extra_body = {messages = [{role = "user", content = "REPLACED_TASK_NOT_IN_BASELINE"}]}\n'
+        if rewrite
+        else "extra_body = {temperature = 0.2}\n"
+    )
+    path.write_text(deployment(url).replace("[targets.a]\n", "[targets.a]\n" + settings))
+    for target, reward, cost in [("a", 1, 0.1), ("b", 0, 0.9)]:
+        records = [
+            asdict(Record(task, "ORIGINAL_TASK_" + task, reward, cost)) for task in ("a", "b")
+        ]
+        (tmp_path / f"{target}.json").write_text(json.dumps(records))
+    args = ["eval", f"a={tmp_path / 'a.json'}", f"b={tmp_path / 'b.json'}", str(path)]
+    if rewrite:
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        assert error.value.code == 2
+        assert (
+            "recorded outcomes cannot score target prompt or tool rewrites"
+            in capsys.readouterr().err
+        )
+        assert not calls
+    else:
+        assert main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["complete"]
+        assert report["counts"]["scored"] == 2
+        assert report["routed"] == {"mean_reward": 1.0, "mean_recorded_cost_usd": 0.1}
 
 
 def test_route_validation_and_rewritten_input(judge, tmp_path):
