@@ -387,7 +387,13 @@ async fn serve_decision(
     let request = call.request.clone();
     call.respond(async {
         let started = Instant::now();
-        let result = async { client?.call(request).await }.await;
+        let mut error_usage = None;
+        let result = async {
+            client?
+                .call_with_error_usage(request, &mut error_usage)
+                .await
+        }
+        .await;
         tracing::Span::current().record("outcome", if result.is_ok() { "ok" } else { "error" });
         if let Some(observations) = observations {
             observations
@@ -396,7 +402,11 @@ async fn serve_decision(
                     selected_model: model.clone(),
                     is_success: result.is_ok(),
                     duration: started.elapsed(),
-                    usage: result.as_ref().ok().map(|response| response.usage.clone()),
+                    usage: result
+                        .as_ref()
+                        .ok()
+                        .map(|response| response.usage.clone())
+                        .or(error_usage),
                 }));
         }
         result.map_err(|error| LibsyError::client_call(model, error))
