@@ -439,18 +439,15 @@ impl FormatCodec for OpenAiResponsesCodec {
                 diagnostics: Vec::new(),
             });
         }
-        let is_truncated = matches!(
-            response
-                .first_output()
-                .and_then(|output| output.stop_reason),
-            Some(StopReason::MaxTokens)
-        );
-        let status = if is_truncated {
+        let incomplete_reason = response
+            .first_output()
+            .and_then(responses_incomplete_reason);
+        let status = if incomplete_reason.is_some() {
             "incomplete"
         } else {
             "completed"
         };
-        let incomplete_details = is_truncated.then(|| json!({ "reason": "max_output_tokens" }));
+        let incomplete_details = incomplete_reason.map(|reason| json!({ "reason": reason }));
         Ok(EncodedResponse {
             body: embed_preservation(
                 json!({
@@ -1920,6 +1917,23 @@ fn decode_responses_url_citations(content: Option<&Value>) -> Vec<crate::UrlCita
     citations
 }
 
+// Returns the `incomplete_details.reason` for an output that stopped early. A refusal block
+// means the model declined in its own words, which Responses reports as `completed`.
+fn responses_incomplete_reason(output: &ResponseOutput) -> Option<&'static str> {
+    match output.stop_reason {
+        Some(StopReason::MaxTokens) => Some("max_output_tokens"),
+        Some(StopReason::ContentFilter)
+            if !output
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Refusal { .. })) =>
+        {
+            Some("content_filter")
+        }
+        _ => None,
+    }
+}
+
 // Encodes normalized response outputs into Responses output items.
 fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
     Value::Array(
@@ -1974,7 +1988,7 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                     }
                 }
                 let reasoning = reasoning_text_from_blocks(&output.content, "\n");
-                let status = if matches!(output.stop_reason, Some(StopReason::MaxTokens)) {
+                let status = if responses_incomplete_reason(output).is_some() {
                     "incomplete"
                 } else {
                     "completed"
