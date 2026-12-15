@@ -33,6 +33,7 @@ impl RoutedLlmClient for StubClient {
 fn plugin_route(client: Arc<dyn RoutedLlmClient>) -> Route {
     let spec = AlgorithmSpec::Passthrough {
         target: "semantic-target".to_string(),
+        fallbacks: Vec::new(),
         subagents: None,
     };
     let targets = BTreeMap::from([(
@@ -64,6 +65,7 @@ fn runtime_model_builder_rejects_an_unknown_target() {
     // Embedding hosts do not get DeploymentConfig's target prevalidation.
     let spec = AlgorithmSpec::Passthrough {
         target: "missing".to_string(),
+        fallbacks: Vec::new(),
         subagents: None,
     };
     let error = match spec.build_with_runtime_models("embedded", &BTreeMap::new()) {

@@ -408,6 +408,9 @@ pub enum AlgorithmSpec {
     Passthrough {
         /// Target that serves the request.
         target: String,
+        /// Extra targets tried in list order when `target` fails.
+        #[serde(default)]
+        fallbacks: Vec<String>,
         /// Separate policy for delegated sub-agent work.
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
@@ -1197,9 +1200,13 @@ impl AlgorithmSpec {
             Self::Noop { .. } => Vec::new(),
             Self::Random { targets, .. } => targets.iter().map(String::as_str).collect(),
             Self::Passthrough {
-                target, subagents, ..
+                target,
+                fallbacks,
+                subagents,
+                ..
             } => {
                 let mut names = vec![target.as_str()];
+                names.extend(fallbacks.iter().map(String::as_str));
                 if let Some(subagents) = subagents {
                     names.extend(subagents.routing_target_names());
                 }
@@ -1346,8 +1353,12 @@ impl AlgorithmSpec {
             Self::Random { targets, .. } | Self::PrefillRouter { targets, .. } => {
                 category_models([(Category::Any, targets.clone())])
             }
-            Self::Passthrough { target, .. } => {
-                category_models([(Category::Any, vec![target.clone()])])
+            Self::Passthrough {
+                target, fallbacks, ..
+            } => {
+                let mut names = vec![target.clone()];
+                names.extend(fallbacks.iter().cloned());
+                category_models([(Category::Any, names)])
             }
             Self::LlmClassifier { config } => {
                 classifier_runtime_model_names(config.validated_classifier_mode(route_name)?)
@@ -2733,6 +2744,7 @@ capable_system_prompt = ""
         };
         let child = AlgorithmSpec::Passthrough {
             target: "private".into(),
+            fallbacks: Vec::new(),
             subagents: Some(SubagentRouteConfig::LlmClassifier(Box::new(
                 custom_classifier(),
             ))),
