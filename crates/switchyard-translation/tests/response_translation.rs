@@ -465,7 +465,11 @@ fn buffered_refusals_survive_translation() -> TestResult {
             json!([{"type": "refusal", "refusal": refusal}]),
             "{source:?} to Responses"
         );
-        assert_eq!(responses["status"], "completed");
+        assert_eq!(responses["status"], "incomplete");
+        assert_eq!(
+            responses["incomplete_details"],
+            json!({"reason": "content_filter"})
+        );
 
         let anthropic = engine
             .encode_response(WireFormat::AnthropicMessages, &decoded, &policy)?
@@ -1489,34 +1493,39 @@ fn openai_chat_cache_only_usage_still_emits_reasoning_details() -> TestResult {
 
 // Verifies a token-limit stop is reported as an incomplete Responses result.
 #[test]
-fn openai_chat_length_finish_translates_to_incomplete_responses_status() -> TestResult {
+fn openai_chat_incomplete_finish_reasons_translate_to_responses_status() -> TestResult {
     let engine = TranslationEngine::default();
-    let body = json!({
-        "id": "chatcmpl-test",
-        "model": "gpt-4o",
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": "Half an ans"},
-            "finish_reason": "length"
-        }],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-    });
+    for (reason, expected_reason, item_status) in [
+        ("length", "max_output_tokens", "incomplete"),
+        ("content_filter", "content_filter", "completed"),
+    ] {
+        let body = json!({
+            "id": "chatcmpl-test",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Half an ans"},
+                "finish_reason": reason
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
 
-    let output = engine
-        .translate_response(
-            WireFormat::OpenAiChat,
-            WireFormat::OpenAiResponses,
-            &body,
-            &TranslationPolicy::default(),
-        )?
-        .body;
+        let output = engine
+            .translate_response(
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                &body,
+                &TranslationPolicy::default(),
+            )?
+            .body;
 
-    assert_eq!(output["status"], "incomplete");
-    assert_eq!(
-        output["incomplete_details"],
-        json!({"reason": "max_output_tokens"})
-    );
-    assert_eq!(output["output"][0]["status"], "incomplete");
+        assert_eq!(output["status"], "incomplete");
+        assert_eq!(
+            output["incomplete_details"],
+            json!({"reason": expected_reason})
+        );
+        assert_eq!(output["output"][0]["status"], item_status);
+    }
     Ok(())
 }
 

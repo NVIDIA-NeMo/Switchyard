@@ -439,18 +439,20 @@ impl FormatCodec for OpenAiResponsesCodec {
                 diagnostics: Vec::new(),
             });
         }
-        let is_truncated = matches!(
-            response
-                .first_output()
-                .and_then(|output| output.stop_reason),
-            Some(StopReason::MaxTokens)
-        );
-        let status = if is_truncated {
+        let incomplete_reason = match response
+            .first_output()
+            .and_then(|output| output.stop_reason)
+        {
+            Some(StopReason::MaxTokens) => Some("max_output_tokens"),
+            Some(StopReason::ContentFilter) => Some("content_filter"),
+            _ => None,
+        };
+        let status = if incomplete_reason.is_some() {
             "incomplete"
         } else {
             "completed"
         };
-        let incomplete_details = is_truncated.then(|| json!({ "reason": "max_output_tokens" }));
+        let incomplete_details = incomplete_reason.map(|reason| json!({ "reason": reason }));
         Ok(EncodedResponse {
             body: embed_preservation(
                 json!({

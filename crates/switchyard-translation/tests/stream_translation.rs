@@ -2839,41 +2839,46 @@ fn responses_stream_reuses_provider_id_for_encrypted_reasoning() -> TestResult {
     Ok(())
 }
 
-// Verifies a streamed token-limit stop terminates with response.incomplete.
+// Verifies token-limit and content-filter stops terminate with response.incomplete.
 #[test]
-fn openai_chat_length_finish_translates_to_responses_incomplete_event() -> TestResult {
+fn openai_chat_incomplete_finish_reasons_translate_to_responses_incomplete_event() -> TestResult {
     let engine = TranslationEngine::default();
-    let mut state =
-        StreamTranslationState::new(WireFormat::OpenAiChat, WireFormat::OpenAiResponses);
-    let chunk = json!({
-        "id": "chatcmpl-test",
-        "object": "chat.completion.chunk",
-        "model": "gpt-4o",
-        "choices": [{
-            "index": 0,
-            "delta": {"content": "Half an ans"},
-            "finish_reason": "length"
-        }]
-    });
+    for (reason, expected_reason) in [
+        ("length", "max_output_tokens"),
+        ("content_filter", "content_filter"),
+    ] {
+        let mut state =
+            StreamTranslationState::new(WireFormat::OpenAiChat, WireFormat::OpenAiResponses);
+        let chunk = json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "Half an ans"},
+                "finish_reason": reason
+            }]
+        });
 
-    let mut events = engine.translate_event(
-        &mut state,
-        WireFormat::OpenAiChat,
-        WireFormat::OpenAiResponses,
-        &chunk,
-    )?;
-    events.extend(engine.finish_stream(&mut state, WireFormat::OpenAiResponses)?);
+        let mut events = engine.translate_event(
+            &mut state,
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            &chunk,
+        )?;
+        events.extend(engine.finish_stream(&mut state, WireFormat::OpenAiResponses)?);
 
-    let Some(terminal) = events.last() else {
-        return Err("finish should emit a terminal Responses event".into());
-    };
-    assert_eq!(terminal["type"], "response.incomplete");
-    assert_eq!(terminal["response"]["status"], "incomplete");
-    assert_eq!(
-        terminal["response"]["incomplete_details"],
-        json!({"reason": "max_output_tokens"})
-    );
-    assert_eq!(terminal["response"]["output"][0]["status"], "incomplete");
+        let Some(terminal) = events.last() else {
+            return Err("finish should emit a terminal Responses event".into());
+        };
+        assert_eq!(terminal["type"], "response.incomplete");
+        assert_eq!(terminal["response"]["status"], "incomplete");
+        assert_eq!(
+            terminal["response"]["incomplete_details"],
+            json!({"reason": expected_reason})
+        );
+        assert_eq!(terminal["response"]["output"][0]["status"], "incomplete");
+    }
     Ok(())
 }
 
