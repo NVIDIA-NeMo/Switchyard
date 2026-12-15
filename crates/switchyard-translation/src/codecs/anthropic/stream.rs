@@ -531,12 +531,16 @@ fn ensure_anthropic_reasoning_block(
         state.text_block_started = false;
     }
     if state.reasoning_block_started {
-        return out;
+        if state.anthropic_reasoning_source_index == Some(output_index) {
+            return out;
+        }
+        out.extend(close_anthropic_reasoning_block(state));
     }
     out.extend(close_preceding_responses_tools(state, output_index));
     let index = state.next_content_index;
     state.next_content_index += 1;
     state.reasoning_block_index = Some(index);
+    state.anthropic_reasoning_source_index = Some(output_index);
     state.reasoning_block_started = true;
     state.anthropic_signature_emitted = false;
     state.emitted_content_block = true;
@@ -565,6 +569,7 @@ fn close_anthropic_reasoning_block(state: &mut StreamTranslationState) -> Vec<Va
         out.push(json!({"type": "content_block_stop", "index": index}));
     }
     state.reasoning_block_started = false;
+    state.anthropic_reasoning_source_index = None;
     out
 }
 
