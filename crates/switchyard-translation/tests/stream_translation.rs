@@ -3162,6 +3162,57 @@ fn openai_chat_length_finish_translates_to_responses_incomplete_event() -> TestR
     Ok(())
 }
 
+// Verifies a streamed filter stop terminates with response.incomplete, not response.completed.
+#[test]
+fn openai_chat_content_filter_finish_translates_to_responses_incomplete_event() -> TestResult {
+    let engine = TranslationEngine::default();
+    let mut state =
+        StreamTranslationState::new(WireFormat::OpenAiChat, WireFormat::OpenAiResponses);
+    let mut events = Vec::new();
+    for (delta, finish_reason) in [
+        (json!({"content": "Partial answer"}), Value::Null),
+        (json!({}), json!("content_filter")),
+    ] {
+        events.extend(engine.translate_event(
+            &mut state,
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            &json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+            }),
+        )?);
+    }
+    events.extend(engine.finish_stream(&mut state, WireFormat::OpenAiResponses)?);
+
+    let terminals: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            )
+        })
+        .collect();
+    let [terminal] = terminals.as_slice() else {
+        return Err(format!("expected one terminal Responses event, got {terminals:?}").into());
+    };
+    assert_eq!(terminal["type"], "response.incomplete");
+    assert_eq!(terminal["response"]["status"], "incomplete");
+    assert_eq!(
+        terminal["response"]["incomplete_details"],
+        json!({"reason": "content_filter"})
+    );
+    assert_eq!(terminal["response"]["output"][0]["status"], "incomplete");
+    assert_eq!(
+        terminal["response"]["output"][0]["content"][0]["text"],
+        "Partial answer"
+    );
+    Ok(())
+}
+
 // Verifies an Anthropic-vocabulary token-limit stop also terminates with response.incomplete.
 #[test]
 fn anthropic_max_tokens_stop_translates_to_responses_incomplete_event() -> TestResult {

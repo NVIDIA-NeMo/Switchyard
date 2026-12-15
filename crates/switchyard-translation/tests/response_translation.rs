@@ -1520,6 +1520,52 @@ fn openai_chat_length_finish_translates_to_incomplete_responses_status() -> Test
     Ok(())
 }
 
+// Verifies a filter stop is reported as an incomplete Responses result, not a completed one.
+#[test]
+fn openai_chat_content_filter_finish_translates_to_incomplete_responses_status() -> TestResult {
+    let engine = TranslationEngine::default();
+    for (finish_reason, status, incomplete_details) in [
+        ("stop", "completed", Value::Null),
+        (
+            "content_filter",
+            "incomplete",
+            json!({"reason": "content_filter"}),
+        ),
+    ] {
+        let body = json!({
+            "id": "chatcmpl-test",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Partial answer"},
+                "finish_reason": finish_reason
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
+
+        let output = engine
+            .translate_response(
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                &body,
+                &TranslationPolicy::default(),
+            )?
+            .body;
+
+        assert_eq!(output["status"], status, "{finish_reason}");
+        assert_eq!(
+            output["incomplete_details"], incomplete_details,
+            "{finish_reason}"
+        );
+        assert_eq!(output["output"][0]["status"], status, "{finish_reason}");
+        assert_eq!(
+            output["output"][0]["content"][0]["text"], "Partial answer",
+            "{finish_reason}"
+        );
+    }
+    Ok(())
+}
+
 // Verifies a truncated Responses source keeps its stop reason when re-encoded.
 #[test]
 fn incomplete_responses_source_survives_translation() -> TestResult {
