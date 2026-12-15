@@ -39,7 +39,9 @@ pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
 pub use openai_decisions::OpenAiDecisionClient;
 pub use payload_capture::with_payload_capture;
-pub use run::{ClientRouter, SessionCallObserver, decide, run, run_with_session_observer};
+pub use run::{
+    ClientRouter, SessionCallObserver, decide, decide_with_observer, run, run_with_session_observer,
+};
 pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
 pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};
 pub use switchyard_translation::RawEventStream;

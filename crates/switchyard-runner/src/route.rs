@@ -325,13 +325,23 @@ impl Route {
 
     /// Completes routing-time calls without serving a post-routing completion.
     pub async fn decide(&self, request: Request) -> Result<RoutingOutcome, RunnerError> {
+        self.decide_with_observer(request, None).await
+    }
+
+    /// Completes routing and reports its completed model calls to the observer.
+    pub async fn decide_with_observer(
+        &self,
+        request: Request,
+        observer: Option<RunObserver>,
+    ) -> Result<RoutingOutcome, RunnerError> {
         let lane = self.select_lane(&request)?;
         let models = self.routing_models(&lane, &request);
-        switchyard_llm_client::decide(
+        switchyard_llm_client::decide_with_observer(
             Arc::clone(&lane.algorithm),
             lane.clients.clone(),
             request,
             models,
+            observer,
         )
         .await
         .map_err(RunnerError::from)
