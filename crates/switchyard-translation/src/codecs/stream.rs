@@ -90,6 +90,9 @@ pub struct StreamTranslationState {
     pub(crate) next_chat_tool_index: usize,
 
     pub(crate) reasoning_block_index: Option<usize>,
+    /// Source content index associated with the open Anthropic thinking block.
+    #[serde(default)]
+    pub(crate) anthropic_reasoning_source_index: Option<usize>,
     pub(crate) reasoning_block_started: bool,
     #[serde(default)]
     pub(crate) anthropic_signature_emitted: bool,

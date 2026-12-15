@@ -2129,23 +2129,50 @@ fn converse_thinking_signature_streams_to_anthropic_before_tool_use() -> TestRes
     let mut translate = |event: Value| engine.translate_event(&mut state, source, target, &event);
 
     translate(json!({"messageStart":{"role":"assistant"}}))?;
-    translate(json!({"contentBlockDelta":{"contentBlockIndex":0,
-        "delta":{"reasoningContent":{"text":"Checking."}}}}))?;
-    for fragment in ["sig-", "demo"] {
+    for (target_index, source_index) in [2, 5].into_iter().enumerate() {
+        let mut expected = Vec::new();
+        if target_index > 0 {
+            expected.push(json!({"type":"content_block_stop","index":target_index - 1}));
+        }
+        expected.extend([
+            json!({"type":"content_block_start","index":target_index,
+                "content_block":{"type":"thinking","thinking":"","signature":""}}),
+            json!({"type":"content_block_delta","index":target_index,
+                "delta":{"type":"thinking_delta","thinking":"Checking."}}),
+        ]);
         assert_eq!(
-            translate(json!({"contentBlockDelta":{"contentBlockIndex":0,
-                "delta":{"reasoningContent":{"signature":fragment}}}}))?,
-            [json!({"type":"content_block_delta","index":0,
-                "delta":{"type":"signature_delta","signature":fragment}})]
+            translate(
+                json!({"contentBlockDelta":{"contentBlockIndex":source_index,
+                "delta":{"reasoningContent":{"text":"Checking."}}}})
+            )?,
+            expected
         );
+        assert_eq!(
+            translate(
+                json!({"contentBlockDelta":{"contentBlockIndex":source_index,
+                "delta":{"reasoningContent":{"text":" More."}}}})
+            )?,
+            [json!({"type":"content_block_delta","index":target_index,
+                "delta":{"type":"thinking_delta","thinking":" More."}})]
+        );
+        for fragment in ["sig-".to_owned(), source_index.to_string()] {
+            assert_eq!(
+                translate(
+                    json!({"contentBlockDelta":{"contentBlockIndex":source_index,
+                    "delta":{"reasoningContent":{"signature":fragment}}}})
+                )?,
+                [json!({"type":"content_block_delta","index":target_index,
+                    "delta":{"type":"signature_delta","signature":fragment}})]
+            );
+        }
+        translate(json!({"contentBlockStop":{"contentBlockIndex":source_index}}))?;
     }
-    translate(json!({"contentBlockStop":{"contentBlockIndex":0}}))?;
     assert_eq!(
-        translate(json!({"contentBlockStart":{"contentBlockIndex":1,
+        translate(json!({"contentBlockStart":{"contentBlockIndex":6,
             "start":{"toolUse":{"toolUseId":"tool_1","name":"get_weather"}}}}))?,
         [
-            json!({"type":"content_block_stop","index":0}),
-            json!({"type":"content_block_start","index":1,"content_block":{
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{
                 "type":"tool_use","id":"tool_1","name":"get_weather","input":{}}}),
         ]
     );
