@@ -18,8 +18,8 @@ a configured Switchyard route. For example, if the route is `switchyard/core`
 and its target is `azure/openai/gpt-5.5`, requesting the target name directly
 still delegates the request to Relay.
 
-This plugin build uses `nemo-relay-plugin` `1.0.0-rc.1` and requires Relay
-`>=1.0.0-rc.1, <2.0.0`. Relay 1.0 uses native plugin API `v1.0`.
+This plugin build uses `nemo-relay-plugin` `1.0.0` and requires Relay
+`>=1.0.0, <2.0.0`. Relay 1.0 uses native plugin API `v1.0`.
 Rebuild older plugin libraries before loading them into Relay 1.0.
 Upgrading Switchyard alone does not upgrade the Relay host.
 
@@ -179,7 +179,7 @@ and how it
 
 !!! note "Relay compatibility"
 
-    The plugin requires `relay = ">=1.0.0-rc.1, <2.0.0"` and native plugin API `v1.0`.
+    The plugin requires `relay = ">=1.0.0, <2.0.0"` and native plugin API `v1.0`.
     The packaged
     [`relay-plugin.toml`](../../crates/switchyard-nemo-relay-plugin/relay-plugin.toml)
     is the source of truth.

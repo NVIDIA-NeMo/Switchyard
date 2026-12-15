@@ -10,8 +10,8 @@ algorithm construction, retry policy, and route validation.
 
 ## Install
 
-Plugin version `0.4.1-rc.1` uses `nemo-relay-plugin` `1.0.0-rc.1` and
-requires NeMo Relay `>=1.0.0-rc.1, <2.0.0`. Its native plugin API is `v1.0`.
+Plugin version `0.4.1-rc.1` uses `nemo-relay-plugin` `1.0.0` and
+requires NeMo Relay `>=1.0.0, <2.0.0`. Its native plugin API is `v1.0`.
 Rebuild older plugin libraries before loading them into Relay 1.0.
 
 See the [upstream error compatibility note](../../docs/integrations/nemo_relay.md#upstream-error-compatibility).

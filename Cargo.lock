@@ -1479,9 +1479,9 @@ dependencies = [
 
 [[package]]
 name = "nemo-relay-plugin"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4afce1cab4c0c819e8fc2ff80edd8d20de9e4b044bca5401e48da37b312f2900"
+checksum = "9b411193fbad2e71667cd5988dbdf68ea8a082b0a99fb46d11fcb4f31859adcc"
 dependencies = [
  "futures",
  "nemo-relay-plugin-abi",
@@ -1495,9 +1495,9 @@ dependencies = [
 
 [[package]]
 name = "nemo-relay-plugin-abi"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82e02c86d7ee7c4e1f239284064090d86858751e10c1b2b32fce09fcf9647f1e"
+checksum = "94e629dc282514e0845c3676445c0629308f6c28dac053fd036c877e5f7d5593"
 dependencies = [
  "async-ffi",
  "quote",
@@ -1507,9 +1507,9 @@ dependencies = [
 
 [[package]]
 name = "nemo-relay-types"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9a08469c62c25b8ee81d579f86b0bb4505221f8a466eaaa4dd37dc1761ec5db"
+checksum = "800b6c5db7cf99e02a48bdc3f3d786238808f333e44f0e9bca8ccd18a6afe8de"
 dependencies = [
  "bitflags",
  "chrono",
@@ -2548,10 +2548,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
