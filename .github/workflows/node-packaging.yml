@@ -1,0 +1,170 @@
+name: Node distributions
+
+on:
+  pull_request:
+    paths:
+      - "bindings/typescript/**"
+      - "crates/switchyard-node/**"
+      - "scripts/release/package_node_bindings.mjs"
+      - ".github/workflows/node-packaging.yml"
+      - ".github/workflows/publish.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/config.toml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NODE_VERSION: "24.24.0"
+
+jobs:
+  package:
+    name: Package (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64-gnu
+            runner: ubuntu-latest
+            image: node:24.24.0-bookworm-slim
+            runtime: node:24.24.0-bookworm-slim
+            rustflags: "-C target-cpu=generic"
+          - platform: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+            image: node:24.24.0-bookworm-slim
+            runtime: node:24.24.0-bookworm-slim
+            rustflags: "-C target-cpu=generic"
+          - platform: linux-x64-musl
+            runner: ubuntu-latest
+            image: node:24.24.0-alpine
+            runtime: node:24.24.0-alpine
+            rustflags: "-C target-cpu=generic -C target-feature=-crt-static"
+          - platform: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            image: node:24.24.0-alpine
+            runtime: node:24.24.0-alpine
+            rustflags: "-C target-cpu=generic -C target-feature=-crt-static"
+          - platform: darwin-x64
+            runner: macos-15-intel
+            rustflags: "-C target-cpu=generic"
+          - platform: darwin-arm64
+            runner: macos-15
+            rustflags: "-C target-cpu=generic"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: runner.os == 'macOS'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Check stable release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_REF: ${{ github.ref_name }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from "node:fs";
+          const tag = process.env.RELEASE_REF;
+          const { version } = JSON.parse(readFileSync("bindings/typescript/package.json"));
+          if (!/^v\d+\.\d+\.\d+$/.test(tag) || tag !== `v${version}`) {
+            throw new Error(`Node package version ${version} does not match stable release ${tag}`);
+          }
+          JS
+      - name: Build and package on Linux
+        if: runner.os == 'Linux'
+        env:
+          BUILD_IMAGE: ${{ matrix.image }}
+          PLATFORM: ${{ matrix.platform }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace \
+            --env PLATFORM --env RUSTFLAGS "$BUILD_IMAGE" sh -eu -c '
+              if command -v apk >/dev/null; then
+                apk add --no-cache build-base cmake perl curl git
+              else
+                apt-get update
+                apt-get install -y --no-install-recommends build-essential cmake perl curl ca-certificates git
+              fi
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+              export PATH="/root/.cargo/bin:$PATH"
+              npm --prefix bindings/typescript ci
+              npm --prefix bindings/typescript run build:release
+              npm --prefix bindings/typescript run typecheck
+              npm --prefix bindings/typescript test
+              node scripts/release/package_node_bindings.mjs "$PLATFORM" dist/node
+            '
+      - name: Build and package on macOS
+        if: runner.os == 'macOS'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          npm --prefix bindings/typescript ci
+          npm --prefix bindings/typescript run build:release
+          npm --prefix bindings/typescript run typecheck
+          npm --prefix bindings/typescript test
+          node scripts/release/package_node_bindings.mjs "$PLATFORM" dist/node
+      - name: Test clean Linux consumer
+        if: runner.os == 'Linux'
+        env:
+          RUNTIME_IMAGE: ${{ matrix.runtime }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker run --rm \
+            --network none \
+            --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace \
+            --env PLATFORM "$RUNTIME_IMAGE" \
+            sh -eu -c '
+              if command -v cargo >/dev/null; then
+                echo "Consumer image must not contain Rust" >&2
+                exit 1
+              fi
+              node bindings/typescript/test/package.mjs "dist/node/$PLATFORM"
+            '
+      - name: Test clean macOS consumer
+        if: runner.os == 'macOS'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: node bindings/typescript/test/package.mjs "dist/node/$PLATFORM"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: switchyard-node-${{ matrix.platform }}
+          path: dist/node/${{ matrix.platform }}/*.tgz
+          if-no-files-found: error
+
+  compatibility:
+    name: Node 22.19 compatibility
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm --prefix bindings/typescript ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: switchyard-node-linux-x64-gnu
+          path: dist/node/linux-x64-gnu
+      - name: Test release package on the minimum Node version
+        run: |
+          docker run --rm \
+            --network none \
+            --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace \
+            node:22.19.0-bookworm-slim \
+            node bindings/typescript/test/package.mjs dist/node/linux-x64-gnu
