@@ -1941,18 +1941,22 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                             let annotations = output
                                 .url_citations
                                 .iter()
-                                .filter(|citation| {
-                                    citation.start_index >= text_offset
-                                        && citation.end_index <= text_end
-                                })
-                                .map(|citation| {
-                                    json!({
-                                        "type": "url_citation",
-                                        "start_index": citation.start_index - text_offset,
-                                        "end_index": citation.end_index - text_offset,
-                                        "url": citation.url,
-                                        "title": citation.title,
-                                    })
+                                .filter_map(|citation| {
+                                    let start = citation.start_index.max(text_offset);
+                                    let end = citation.end_index.min(text_end);
+                                    // Keep point citations; split spans only where they cover text.
+                                    (start < end
+                                        || (start == end
+                                            && citation.start_index == citation.end_index))
+                                        .then(|| {
+                                            json!({
+                                                "type": "url_citation",
+                                                "start_index": start - text_offset,
+                                                "end_index": end - text_offset,
+                                                "url": citation.url,
+                                                "title": citation.title,
+                                            })
+                                        })
                                 })
                                 .collect::<Vec<_>>();
                             content.push(json!({
