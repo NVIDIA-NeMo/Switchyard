@@ -463,7 +463,11 @@ pub(crate) fn build_stage_route(
         }));
     } else if let Some(fallback) = config.categorical_fallback {
         router = router.with_classifier(Arc::new(SourceStamp {
-            inner: LlmTaskClassifier::custom_classifier(&fallback.config, fallback.fail_open)?,
+            inner: LlmTaskClassifier::custom_classifier(
+                &fallback.config,
+                fallback.fail_open,
+                !fallback.fail_open,
+            )?,
             source: DecisionSource::LlmClassifier,
             judge: fallback.target,
             skip_user_turn: reset_on_user_turn,
