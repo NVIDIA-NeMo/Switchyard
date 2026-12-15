@@ -263,6 +263,7 @@ where
     judge: J,
     policy: P,
     recover_errors: bool,
+    strict_verdicts: bool,
     evidence: Option<EvidenceFn<J::Verdict, P>>,
 }
 
@@ -277,6 +278,7 @@ where
             judge,
             policy,
             recover_errors: false,
+            strict_verdicts: false,
             evidence: None,
         }
     }
@@ -284,6 +286,12 @@ where
     /// Lets the judge policy recover from client failures, including deadlines.
     pub(crate) fn with_error_recovery(mut self, enabled: bool) -> Self {
         self.recover_errors = enabled;
+        self
+    }
+
+    /// Rejects invalid or unreadable judge replies instead of falling back to the policy default.
+    pub(crate) fn with_strict_verdicts(mut self, enabled: bool) -> Self {
+        self.strict_verdicts = enabled;
         self
     }
 
@@ -348,9 +356,26 @@ where
                 }
             };
             let verdict = match response.llm_response.into_agg().await {
-                Ok(aggregate) => self.judge.parse(&aggregate).map_err(|error| {
-                    self.report_fail_open(driver, safe_error_summary(&error), "parse_error")
-                }),
+                Ok(aggregate) => match self.judge.parse(&aggregate) {
+                    Ok(verdict) => Ok(verdict),
+                    Err(_) if self.strict_verdicts => {
+                        return Err(LibsyError::invalid_decision(
+                            judge_models[0].clone(),
+                            "classifier verdict did not match the expected schema",
+                        ));
+                    }
+                    Err(error) => Err(self.report_fail_open(
+                        driver,
+                        safe_error_summary(&error),
+                        "parse_error",
+                    )),
+                },
+                Err(error) if self.strict_verdicts => {
+                    return Err(LibsyError::invalid_decision(
+                        judge_models[0].clone(),
+                        safe_client_error(&error),
+                    ));
+                }
                 Err(error) => Err(self.report_fail_open(
                     driver,
                     safe_client_error(&error),
