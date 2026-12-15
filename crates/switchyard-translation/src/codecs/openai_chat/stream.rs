@@ -471,7 +471,14 @@ fn openai_finish_reason(reason: Option<&str>) -> String {
         Some("end_turn") | Some("stop_sequence") | None => "stop".to_string(),
         Some("max_tokens") => "length".to_string(),
         Some("tool_use") => "tool_calls".to_string(),
-        Some("refusal") => "stop".to_string(),
+        Some("guardrail_intervened" | "content_filtered") => "content_filter".to_string(),
+        // Chat has no model-error finish reason; match the buffered conversion's fallback.
+        Some(
+            "refusal"
+            | "malformed_model_output"
+            | "malformed_tool_use"
+            | "model_context_window_exceeded",
+        ) => "stop".to_string(),
         Some(other) => other.to_string(),
     }
 }
@@ -479,6 +486,34 @@ fn openai_finish_reason(reason: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_converse_stop_reasons_to_chat_finish_reasons() {
+        for (reason, expected) in [
+            ("end_turn", "stop"),
+            ("tool_use", "tool_calls"),
+            ("max_tokens", "length"),
+            ("stop_sequence", "stop"),
+            ("guardrail_intervened", "content_filter"),
+            ("content_filtered", "content_filter"),
+            ("malformed_model_output", "stop"),
+            ("malformed_tool_use", "stop"),
+            ("model_context_window_exceeded", "stop"),
+        ] {
+            let emitted = OpenAiChatStreamCodec.encode_event(
+                &mut StreamTranslationState::default(),
+                LlmResponseChunk::MessageStop {
+                    reason: Some(reason.to_owned()),
+                },
+            );
+            let terminal: Vec<_> = emitted
+                .iter()
+                .flat_map(|event| event["choices"].as_array().unwrap())
+                .filter_map(|choice| choice["finish_reason"].as_str())
+                .collect();
+            assert_eq!(terminal, [expected], "{reason}");
+        }
+    }
 
     #[test]
     fn recognizes_stream_completion() {
