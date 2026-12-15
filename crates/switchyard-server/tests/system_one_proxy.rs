@@ -1,0 +1,218 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! System One passthrough proxy: the first upstream refusal tries the next target.
+
+use std::error::Error;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use switchyard_runner::Runner;
+use switchyard_server::{ServerState, build_switchyard_router};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tower::ServiceExt;
+
+type TestError = Box<dyn Error + Send + Sync>;
+
+#[derive(Clone)]
+struct Hits {
+    calls: Arc<Mutex<Vec<Call>>>,
+    first_status: StatusCode,
+}
+
+struct Call {
+    model: String,
+    authorization: Option<String>,
+}
+
+async fn record(
+    State(hits): State<Hits>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    hits.calls.lock().await.push(Call {
+        model: model.clone(),
+        authorization,
+    });
+    if model == "perplexity/pplx-decider" {
+        return (hits.first_status, Json(json!({"error": "refused"})));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "model": model,
+            "answers": {"billing": {"type": "noul", "noul": 0.9}},
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })),
+    )
+}
+
+async fn listen(hits: Hits) -> Result<String, TestError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let app = Router::new()
+        .route("/v1/systemone", post(record))
+        .with_state(hits);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://{address}/v1"))
+}
+
+#[tokio::test]
+async fn system_one_route_tries_the_next_target_after_429() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::TOO_MANY_REQUESTS,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    // SAFETY: this process is the only writer of this test-only variable.
+    unsafe {
+        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
+    }
+    let source = format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "openai_chat"
+base_url = "{first}"
+api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    );
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "router/deciders",
+                        "state": "refund",
+                        "questions": {"billing": {"type": "noul", "instructions": "billing?"}}
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(payload["model"], "typesafe/jev");
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].model, "perplexity/pplx-decider");
+    assert_eq!(calls[1].model, "typesafe/jev");
+    assert_eq!(calls[0].authorization.as_deref(), Some("Bearer test-key"));
+    assert_eq!(calls[1].authorization.as_deref(), Some("Bearer test-key"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_returns_a_client_error_without_the_next_target() -> Result<(), TestError>
+{
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::BAD_REQUEST,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    unsafe {
+        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
+    }
+    let source = format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "openai_chat"
+base_url = "{first}"
+api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    );
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "router/deciders",
+                        "state": "refund",
+                        "questions": {"billing": {"type": "noul", "instructions": "billing?"}}
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(hits.calls.lock().await.len(), 1);
+    Ok(())
+}

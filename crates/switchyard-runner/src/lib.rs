@@ -34,7 +34,7 @@ pub use failure::{RouteErrorKind, RouteErrorPhase, RouteErrorSummary, stream_err
 pub use libsy::{RoutingOutcome, RuntimeModels};
 pub use provider_key_redactor::ProviderKeyRedactor;
 #[cfg(not(target_os = "wasi"))]
-pub use route::{AuxiliaryTarget, ModelCapabilities, Route, RunOutput};
+pub use route::{AuxiliaryTarget, ModelCapabilities, Route, RunOutput, SystemOneHop};
 #[cfg(not(target_os = "wasi"))]
 pub use runner::{DecisionDescription, DecisionTarget, ModelInfo, Runner};
 pub use runner_error::{CallerAuthKind, RunnerError};

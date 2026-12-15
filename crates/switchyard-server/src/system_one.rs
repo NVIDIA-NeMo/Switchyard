@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Forwards a System One body through a passthrough route's targets, in order.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use reqwest::Url;
+use serde_json::{Value, json};
+
+use crate::{ServerState, error_response};
+
+/// Posts `body` to each passthrough target until one accepts it.
+pub(super) async fn proxy(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: std::result::Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(mut body) = match body {
+        Ok(body) if body.0.is_object() => body,
+        Ok(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "request body must be a JSON object",
+                "invalid_request_error",
+                "invalid_body",
+            );
+        }
+        Err(error) => {
+            return error_response(
+                error.status(),
+                format!("Request body must be valid JSON: {error}"),
+                "invalid_request_error",
+                "invalid_body",
+            );
+        }
+    };
+    if body.get("state").is_none() || body.get("questions").is_none() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "request body must include state and questions",
+            "invalid_request_error",
+            "invalid_body",
+        );
+    }
+    let Some(route_model) = body.get("model").and_then(Value::as_str).map(str::trim) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "request body must include a non-empty string model",
+            "invalid_request_error",
+            "invalid_body",
+        );
+    };
+    if route_model.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "request body must include a non-empty string model",
+            "invalid_request_error",
+            "invalid_body",
+        );
+    }
+    let Some(route) = state.runner.route(route_model) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("No route registered for model {route_model}"),
+            "model_not_found",
+            "model_not_found",
+        );
+    };
+    let hops = match route.system_one_hops() {
+        Ok(hops) => hops,
+        Err(message) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                "invalid_request_error",
+            );
+        }
+    };
+    let caller_authorization = headers.get(AUTHORIZATION).cloned();
+    let mut last_failure: Option<Response> = None;
+    for hop in &hops {
+        let Some(url) = system_one_endpoint(&hop.base_url) else {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "target {} has a base_url that is not an absolute HTTP URL",
+                    hop.model
+                ),
+                "api_error",
+                "api_error",
+            );
+        };
+        body["model"] = json!(hop.model.as_str());
+        let mut request = state.fallback_http.post(url).json(&body);
+        if let Some(bearer) = &hop.bearer {
+            request = request.bearer_auth(bearer);
+        } else if let Some(authorization) = &caller_authorization {
+            request = request.header(AUTHORIZATION, authorization);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                last_failure = Some(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("system one upstream {} is unreachable", hop.model),
+                    "api_error",
+                    "api_error",
+                ));
+                continue;
+            }
+        };
+        let status = response.status();
+        let content_type = response.headers().get(CONTENT_TYPE).cloned();
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                last_failure = Some(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("system one upstream {} closed before the body", hop.model),
+                    "api_error",
+                    "api_error",
+                ));
+                continue;
+            }
+        };
+        let http_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        if status.is_success() {
+            return upstream_response(http_status, content_type, bytes.to_vec());
+        }
+        let failure = upstream_response(http_status, content_type, bytes.to_vec());
+        if failover(status) {
+            last_failure = Some(failure);
+            continue;
+        }
+        return failure;
+    }
+    last_failure.unwrap_or_else(|| {
+        error_response(
+            StatusCode::BAD_GATEWAY,
+            "system one route produced no upstream response",
+            "api_error",
+            "api_error",
+        )
+    })
+}
+
+/// Same statuses the chat fallback treats as a reason to try the next model, without the
+/// content-policy exception. A connection failure is handled by the caller.
+fn failover(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::REQUEST_TIMEOUT
+            | reqwest::StatusCode::TOO_MANY_REQUESTS
+    ) || status.is_server_error()
+}
+
+fn system_one_endpoint(base_url: &str) -> Option<Url> {
+    let mut url = Url::parse(base_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let mut path = url.path().trim_end_matches('/').to_string();
+    if path.ends_with("/v1") {
+        path.push_str("/systemone");
+    } else {
+        path.push_str("/v1/systemone");
+    }
+    url.set_path(&path);
+    Some(url)
+}
+
+fn upstream_response(
+    status: StatusCode,
+    content_type: Option<HeaderValue>,
+    body: Vec<u8>,
+) -> Response {
+    let mut response = Response::new(axum::body::Body::from(body));
+    *response.status_mut() = status;
+    if let Some(content_type) = content_type {
+        response.headers_mut().insert(CONTENT_TYPE, content_type);
+    }
+    response
+}

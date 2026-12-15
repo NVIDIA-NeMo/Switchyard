@@ -13,7 +13,7 @@ use switchyard_llm_client::{
     AuxiliaryOperation, ClientRouter, RunObserver, SessionCallObserver, TranslatingLlmClient,
 };
 use switchyard_protocol::{
-    LlmClientError, ModelId, Request, Response, RoutedLlmClient, WireFormat,
+    Category, LlmClientError, ModelId, Request, Response, RoutedLlmClient, WireFormat,
 };
 
 use crate::config::EligibleLanes;
@@ -92,12 +92,27 @@ struct EligibilityExecution {
     lanes: EligibleLanes,
 }
 
+/// One System One post in passthrough order.
+///
+/// `bearer` is the target client's configured key. `None` means the server forwards the
+/// caller's `Authorization` header.
+pub struct SystemOneHop {
+    /// Provider model id written into the outbound `model` field.
+    pub model: ModelId,
+    /// Configured API root, usually ending in `/v1`.
+    pub base_url: String,
+    /// Configured bearer token, when the llm client sets `api_key_env`.
+    pub bearer: Option<String>,
+}
+
 /// A configured route with optional target eligibility checks.
 #[derive(Clone)]
 pub struct Route {
     standard: Arc<ExecutionLane>,
     eligibility: Option<Arc<EligibilityExecution>>,
     targets: Arc<HashMap<ModelId, DecisionTarget>>,
+    /// Bearer tokens for target names, loaded from each llm client's `api_key_env`.
+    bearers: Arc<HashMap<ModelId, String>>,
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
@@ -161,6 +176,7 @@ impl Route {
             standard: Arc::new(lane),
             eligibility: None,
             targets: Arc::new(targets),
+            bearers: Arc::new(HashMap::new()),
             caller_auth,
             capabilities,
             infra: None,
@@ -168,6 +184,13 @@ impl Route {
             pricing: None,
             config_toml: None,
         }
+    }
+
+    /// Stores bearer tokens keyed by target name. A target with no entry forwards the caller header.
+    #[must_use]
+    pub fn with_upstream_bearers(mut self, bearers: HashMap<ModelId, String>) -> Self {
+        self.bearers = Arc::new(bearers);
+        self
     }
 
     pub(crate) fn with_eligibility(
@@ -209,6 +232,31 @@ impl Route {
     /// Returns the configured libsy algorithm name.
     pub fn algorithm_name(&self) -> &str {
         self.standard.algorithm.name()
+    }
+
+    /// Ordered System One calls for a passthrough route: the primary target, then `fallbacks`.
+    ///
+    /// Other algorithms cannot serve this path because their model order is not a fixed list.
+    pub fn system_one_hops(&self) -> Result<Vec<SystemOneHop>, &'static str> {
+        if self.algorithm_name() != "passthrough" {
+            return Err("system one proxy requires a passthrough route");
+        }
+        let names = self.models().models_for(&Category::Any);
+        let mut hops = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(target) = self.targets.get(name) else {
+                return Err("passthrough route is missing a target");
+            };
+            hops.push(SystemOneHop {
+                model: target.model.clone(),
+                base_url: target.base_url.clone(),
+                bearer: self.bearers.get(name).cloned(),
+            });
+        }
+        if hops.is_empty() {
+            return Err("passthrough route has no targets");
+        }
+        Ok(hops)
     }
 
     /// Returns model-list capability metadata.

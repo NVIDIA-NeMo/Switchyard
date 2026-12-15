@@ -332,6 +332,7 @@ hand, then restart the server.
 | `POST` | `/model/{modelId}/converse` | Amazon Bedrock Converse |
 | `POST` | `/model/{modelId}/converse-stream` | ConverseStream with binary AWS EventStream framing |
 | `POST` | `/v1/decision` | Resolve selected and fallback targets without a post-routing answer call |
+| `POST` | `/v1/systemone` | Forward a System One body through a passthrough route, trying each target in order |
 | `POST` | `/v1/messages/count_tokens` | Token count from a route's Anthropic target |
 | `POST` | `/v1/responses/input_tokens` | Token count from a route's OpenAI Responses target |
 | `POST` | `/v1/responses/compact` | Compaction through a route's OpenAI Responses target |
@@ -359,6 +360,14 @@ are not applied. Without `fallback_client`, unmatched paths return `404`.
 
 The three model-bearing auxiliary endpoints above remain routed operations: they resolve the route
 name to a compatible target, rewrite the upstream model ID, and use that target's configured client.
+
+`POST /v1/systemone` accepts a System One body (`model`, `state`, `questions`). `model` names a
+passthrough route. The server posts that body to each target's base URL at `/v1/systemone`,
+replacing `model` with the target's provider model id, primary target first and then `fallbacks`.
+A configured API key is sent. A target with no key forwards the caller's `Authorization` header.
+HTTP 403, 408, 429, and 5xx, and a connection failure, try the next target. Any other status is
+returned as-is. The first success body is returned unchanged. The upstream is expected to speak
+System One, including when it hides a provider-specific HTTP shape behind that path.
 
 `POST /v1/decision` accepts `{"input_format": "openai_chat", "request": {...}}`, where the
 nested request names the route in `model`. It executes required classifier or judge calls, then
