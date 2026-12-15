@@ -17,6 +17,7 @@ import pytest
 CLI = Path(__file__).resolve().parents[1] / "examples/mirror-review/mirror_review.py"
 TRACE = "example-trace"
 PROJECT = "example-project"
+TERMINAL_STATUS = "switchyard.response.terminal_status"
 
 
 def run(*args, env=None):
@@ -32,6 +33,7 @@ def run(*args, env=None):
 def span(id, *, name="chat", parent=None, role=None, outcome=None, **fields):
     attrs = fields.pop("attributes", {})
     if role:
+        attrs.setdefault(TERMINAL_STATUS, "completed")
         attrs.update({"switchyard.call_role": role, "gen_ai.request.model": f"model-{role}"})
     if outcome:
         attrs["switchyard.mirror.outcome"] = outcome
@@ -179,6 +181,40 @@ def test_parallel_alternatives_scan_content_and_ledger(tmp_path, parallel_pair):
     assert summary["overall"]["verdicts"] == {"both_reasonable": 1, "mirror_preferred": 1}
     assert summary["overall"]["primary_cost_total"] == 0.03
     assert {row["mirror_model"] for row in summary["by_model_pair"]} == {"qwen-model", "luna-model"}
+
+
+@pytest.mark.parametrize("side,status", [(0, "incomplete"), (2, "incomplete"), (2, None)])
+def test_terminal_status_is_required_for_comparison(tmp_path, pair, side, status):
+    if status is None:
+        pair[side]["attributes"].pop(TERMINAL_STATUS)
+    else:
+        pair[side]["attributes"][TERMINAL_STATUS] = status
+    pair[2]["output"][0]["arguments"] = '{"a":5}'
+    source = ["--json-file", fixture(tmp_path, pair)]
+    overview = report(*source)
+    assert overview["coverage"] == {"paired": 1}
+    assert overview["turns"][0]["comparison_status"] == (status or "unknown")
+
+    scanned = report(*source, "--scan")
+    assert scanned["evidence_coverage"]["comparable"] == 0
+    assert not scanned["shortlist"] and not scanned["bucket_summary"]
+    assert "agreement" not in scanned["turns"][0]
+
+    selected = report(*source, "--content-turn", "p1")["turns"][0]["content"]
+    assert "tool_proposals" not in selected and "visible_text" not in selected
+    timeline = report(*source, "--timeline", f"{TRACE}:p1", "--scan")
+    assert "incomplete_comparison_evidence" in timeline["gaps"]
+    assert not timeline["first_observed_divergence"]
+
+
+def test_incomplete_mirror_does_not_disqualify_sibling(tmp_path, parallel_pair):
+    parallel_pair[4]["attributes"][TERMINAL_STATUS] = "incomplete"
+    result = report("--json-file", fixture(tmp_path, parallel_pair), "--scan")
+    alts = {row["mirror_attempt_id"]: row for row in result["turns"][0]["mirror_alternatives"]}
+    assert alts["a1"]["agreement"] == "same"
+    assert alts["a2"]["comparison_status"] == "incomplete" and "agreement" not in alts["a2"]
+    assert result["evidence_coverage"]["comparable"] == 1
+    assert not result["shortlist"]
 
 
 @pytest.mark.parametrize("target", [None, "qwen"])
@@ -815,12 +851,21 @@ def test_recent_pairs_snapshot_ties_failures_and_filtered_io(langfuse):
         ("timeout", 5, 6, "timeout"),
         ("pending", 7, 10, "ok"),
         ("skip", 8, 8, "overloaded"),
+        ("partial", 8, 9, "ok"),
+        ("legacy", 8, 9, "ok"),
     ]:
         group = [
             dict(r, startTime=time(start), endTime=time(end), traceId=trace)
             for r in server.rows[:3]
         ]
         group[1]["metadata"] = json.dumps({"attributes.switchyard.mirror.outcome": outcome})
+        if trace in {"partial", "legacy"}:
+            attrs = json.loads(group[2]["metadata"])
+            if trace == "partial":
+                attrs[f"attributes.{TERMINAL_STATUS}"] = "incomplete"
+            else:
+                attrs.pop(f"attributes.{TERMINAL_STATUS}")
+            group[2]["metadata"] = json.dumps(attrs)
         if trace == "skip":
             group = group[2:]
             attrs = json.loads(group[0]["metadata"])
@@ -845,7 +890,12 @@ def test_recent_pairs_snapshot_ties_failures_and_filtered_io(langfuse):
     selection = meta["selection"]
     assert [r["trace_id"] for r in selection["pairs"]] == ["c", "b"]
     assert selection["distinct_traces"] == 2
-    assert selection["non_selected_statuses"] == {"timeout": 1, "not_completed_as_of": 1}
+    assert selection["non_selected_statuses"] == {
+        "timeout": 1,
+        "not_completed_as_of": 1,
+        "generation_incomplete": 1,
+        "generation_unknown": 1,
+    }
     assert selection["unattributed_mirror_statuses"] == {"overloaded": 1}
     assert all("io" not in q["fields"] for _, q, _ in requests)
     requests.clear()

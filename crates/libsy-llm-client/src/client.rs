@@ -896,32 +896,40 @@ fn decode_completion(
     metadata: Option<Metadata>,
     redact_json: Option<TraceContentRedactor>,
 ) -> Result<Response> {
-    let redact_json = redact_json.filter(|_| wire_format == WireFormat::OpenAiResponses);
+    let native_responses = wire_format == WireFormat::OpenAiResponses;
     let (llm_response, upstream_headers) = match http_response {
         EncodedResponse::Streaming {
             chunks,
             upstream_headers,
             ..
         } => {
-            let chunks = if let Some(redact_json) = redact_json {
+            let chunks = if native_responses {
                 let span = Span::current();
-                chunks
-                    .inspect(move |item| {
-                        if let Some(raw) = item
-                            .as_ref()
-                            .ok()
-                            .and_then(LlmResponseStreamEvent::preservation)
-                            .map(|event| event.raw())
-                            && matches!(
-                                raw["type"].as_str(),
-                                Some("response.completed" | "response.incomplete")
-                            )
-                            && let Some(output) = raw["response"].get("output")
-                        {
-                            record_trace_json(&span, "output.value", output, &redact_json);
+                let mut chunks = chunks;
+                Box::pin(async_stream::stream! {
+                    let mut observe = Some(span);
+                    while let Some(item) = chunks.next().await {
+                        if let Some(span) = &observe {
+                            if let Ok(event) = &item
+                                && let Some((status, raw)) = responses_stream_terminal(event)
+                            {
+                                span.record("switchyard.response.terminal_status", status);
+                                if status != "failed"
+                                    && let Some(redact_json) = &redact_json
+                                    && let Some(output) = raw["response"].get("output")
+                                {
+                                    record_trace_json(span, "output.value", output, redact_json);
+                                }
+                                observe = None;
+                            } else if item.as_ref().map_or(true, |event| {
+                                event.normalized().iter().any(is_stream_error)
+                            }) {
+                                observe = None;
+                            }
                         }
-                    })
-                    .boxed()
+                        yield item;
+                    }
+                })
             } else {
                 chunks
             };
@@ -941,6 +949,10 @@ fn decode_completion(
                 observed_translation::decode_response(&body, wire_format).map_err(|error| {
                     match error {
                         TranslationError::UpstreamFailure { error } => {
+                            if native_responses && body["status"] == "failed" {
+                                Span::current()
+                                    .record("switchyard.response.terminal_status", "failed");
+                            }
                             LlmClientError::UpstreamHttp {
                                 status: StatusCode::BAD_GATEWAY,
                                 body: redact_forwarded_headers(
@@ -954,6 +966,11 @@ fn decode_completion(
                         error => LlmClientError::ResponseTranslation(error.to_string()),
                     }
                 })?;
+            if native_responses
+                && let Some(status @ ("completed" | "incomplete")) = body["status"].as_str()
+            {
+                Span::current().record("switchyard.response.terminal_status", status);
+            }
             // The gateway may report a buffered charge only in its response header.
             if agg.usage.provider_cost.is_none() {
                 agg.usage.provider_cost = upstream_headers
@@ -962,7 +979,8 @@ fn decode_completion(
                     .and_then(|value| value.trim().parse::<f64>().ok())
                     .filter(|usd| usd.is_finite() && *usd >= 0.0);
             }
-            if let Some(redact_json) = redact_json
+            if native_responses
+                && let Some(redact_json) = redact_json
                 && let Some(output) = body.get("output")
             {
                 record_trace_json(&Span::current(), "output.value", output, &redact_json);
@@ -976,6 +994,41 @@ fn decode_completion(
         metadata,
         upstream_headers,
     })
+}
+
+fn is_stream_error(chunk: &LlmResponseChunk) -> bool {
+    matches!(
+        chunk,
+        LlmResponseChunk::DecodeError { .. } | LlmResponseChunk::StreamError { .. }
+    )
+}
+
+fn responses_stream_terminal(event: &LlmResponseStreamEvent) -> Option<(&'static str, &Value)> {
+    let frame = event.preservation()?;
+    if frame.source().as_str() != WireFormat::OpenAiResponses.as_str() {
+        return None;
+    }
+    let raw = frame.raw();
+    let kind = raw.get("type").or_else(|| raw.get("event"))?.as_str()?;
+    let chunks = event.normalized();
+    let status = match kind {
+        // The codec represents an explicit provider failure as an in-band error.
+        "response.failed" if matches!(chunks, [LlmResponseChunk::StreamError { .. }]) => "failed",
+        "response.completed" | "response.incomplete"
+            if chunks
+                .iter()
+                .any(|chunk| matches!(chunk, LlmResponseChunk::MessageStop { .. }))
+                && !chunks.iter().any(is_stream_error) =>
+        {
+            if kind == "response.completed" {
+                "completed"
+            } else {
+                "incomplete"
+            }
+        }
+        _ => return None,
+    };
+    Some((status, raw))
 }
 
 #[async_trait]

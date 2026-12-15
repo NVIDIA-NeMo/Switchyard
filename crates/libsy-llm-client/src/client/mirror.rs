@@ -252,26 +252,21 @@ async fn run_mirror(
             return failure;
         };
         if let LlmResponse::Stream(mut stream) = response.llm_response {
-            let mut completed = false;
             loop {
                 match stream.try_next().await {
                     Ok(Some(event)) => {
-                        for chunk in event.normalized() {
-                            match chunk {
-                                LlmResponseChunk::MessageStop { .. } => completed = true,
-                                LlmResponseChunk::DecodeError { .. }
-                                | LlmResponseChunk::StreamError { .. } => return "error",
-                                _ => {}
-                            }
+                        if event.normalized().iter().any(is_stream_error) {
+                            return "error";
+                        }
+                        // A native terminal event ends the attempt, even if generation was incomplete.
+                        if responses_stream_terminal(&event).is_some() {
+                            return "ok";
                         }
                     }
-                    Ok(None) => break,
+                    Ok(None) => return "incomplete_stream",
                     Err(LlmClientError::Timeout { .. }) => return "timeout",
                     Err(_) => return "error",
                 }
-            }
-            if !completed {
-                return "incomplete_stream";
             }
         }
         "ok"

@@ -32,8 +32,9 @@ python3 examples/mirror-review/mirror_review.py --project "$PROJECT_ID" \
 The model filters are optional. The selector fixes `as_of` once and orders
 completed pairs by primary start time, newest first. Trace, primary, and mirror
 attempt IDs break ties in descending order. More than one pair can share a
-primary. The primary, attempt, and mirror must have
-finished by the cutoff. The report lists the exact pairs, time window, trace
+primary. The primary, attempt, and mirror must have finished by the cutoff, and
+both model calls must report an explicit `completed` generation. The report
+lists the exact pairs, time window, trace
 count and unsuccessful or incomplete attempts in that window. With a mirror
 model filter, attempts without a recorded mirror model are counted separately.
 Fewer than N matches are returned if the available history is exhausted; a
@@ -169,7 +170,13 @@ median, total) and recorded cost per role; unrecorded cost is omitted rather
 than reported as zero. An omission can include its size in bytes on newer
 Switchyard builds. A field marked `not_checked` is not known to be missing.
 
-Use `--scan` to check paired inputs and outputs locally and shortlist up to ten
+`comparison_coverage` groups paired calls by generation completion, separately
+from attempt outcomes. A valid incomplete generation can have an `ok` attempt.
+A missing terminal status is `unknown`, including on older traces. You can
+inspect recorded output from those pairs, but comparisons require explicit
+`completed` status on both sides.
+
+Use `--scan` to check completed pairs' inputs and outputs locally and shortlist up to ten
 turns worth inspecting. The shortlist prints span IDs and categories, not tool
 names, arguments, prompts, or replies. It prioritizes turns where only one side
 proposed a recognized file-changing tool, then cases where only one side called
@@ -182,7 +189,7 @@ python3 examples/mirror-review/mirror_review.py \
 ```
 
 The report counts pairs, verified inputs, and pairs with both outputs separately.
-`comparable` counts paired calls that meet both evidence checks; an individual
+`comparable` counts completed pairs that meet both evidence checks; an individual
 comparison can still be unverified, for example if tool arguments are malformed.
 Input parity is checked from captured inputs, excluding only `model`. A mirror
 success or matching span IDs alone do not count as verified parity.

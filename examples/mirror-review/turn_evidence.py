@@ -67,6 +67,8 @@ def argument_comparisons(primary: list[dict[str, Any]], mirror: list[dict[str, A
 
 
 def review_question(content: dict[str, Any]) -> str:
+    if content["comparison_status"] != "completed":
+        return "Need explicit generation completion on both sides before judging this turn."
     if content.get("input_parity") != "match_except_model":
         return "Need matching captured requests before judging this turn."
     if "tool_proposals" not in content:

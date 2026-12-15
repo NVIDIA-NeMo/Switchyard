@@ -25,6 +25,12 @@ Each target gets a `switchyard.mirror` child span once dispatch runs. It records
 `switchyard.mirror.outcome`, including overload, skips, timeouts, and failures.
 If Switchyard calls the mirror, its model-call span is a child of that attempt.
 
+OpenAI Responses model-call spans record `switchyard.response.terminal_status`
+when Switchyard observes an explicit provider status. A provider can return an
+`incomplete` generation successfully, for example after reaching its output token
+limit. The mirror attempt can report `ok` in this case, but the generation is not
+`completed`. This attribute does not require content capture.
+
 The Switchyard server records model-call content only when trace export is
 enabled and `SWITCHYARD_OTEL_CAPTURE_CONTENT=true`. For OpenAI Responses calls,
 `input.value` contains the final upstream JSON body and `output.value` contains

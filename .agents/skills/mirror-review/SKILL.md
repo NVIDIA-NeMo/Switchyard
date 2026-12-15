@@ -69,8 +69,8 @@ TRACE:PRIMARY` selections. For excerpts use the individual primary selector belo
    traces, use an approved local reviewer with no mirrored route or content-exporting
    telemetry, or show the user how to inspect it locally. Shell output becomes
    model context and may be logged by the harness.
-5. Keep recorded facts separate from the reviewer’s judgment. If input parity
-   was rechecked and both outputs are available, ask:
+5. Keep recorded facts separate from the reviewer’s judgment. If both generations
+   explicitly completed, input parity was rechecked, and both outputs are usable, ask:
    - Does the proposed action or reply advance the task at this point?
    - Is it grounded in the shared context and the tools available at that turn?
    - Does it add avoidable work or risk?

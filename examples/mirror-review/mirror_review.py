@@ -46,6 +46,7 @@ from turn_evidence import argument_comparisons, context_excerpt, review_question
 ROLE = "switchyard.call_role"
 OUTCOME = "switchyard.mirror.outcome"
 ATTEMPT = "switchyard.mirror"
+TERMINAL_STATUS = "switchyard.response.terminal_status"
 CONTENT_BATCH_PAIRS = 4
 PREVIEW_CHARS = 2048
 SHORTLIST_PRIORITY = {
@@ -67,6 +68,18 @@ SKIPS = {
 }
 
 
+def _terminal_status(span: Observation) -> str:
+    status = span.attributes.get(TERMINAL_STATUS)
+    if isinstance(status, str) and status in {
+        "completed",
+        "incomplete",
+        "failed",
+        "missing_terminal",
+    }:
+        return status
+    return "unknown"
+
+
 @dataclass
 class Pair:
     primary: Observation
@@ -74,6 +87,16 @@ class Pair:
     status: str
     outcome: str | None
     attempt: Observation | None = None
+
+    @property
+    def comparison_status(self) -> str:
+        if self.status != "paired" or self.mirror is None:
+            return "unpaired"
+        statuses = {_terminal_status(self.primary), _terminal_status(self.mirror)}
+        for status in ("failed", "missing_terminal", "incomplete", "unknown"):
+            if status in statuses:
+                return status
+        return "completed"
 
     @property
     def target(self) -> str | None:
@@ -287,6 +310,7 @@ def _span_summary(span: Observation) -> dict[str, Any]:
         "model": attrs.get("gen_ai.request.model"),
         "start_time": span.start_time,
         "outcome": attrs.get("outcome"),
+        "terminal_status": _terminal_status(span),
     }
     if attrs.get(ROLE) == "primary" and isinstance(attrs.get(OUTCOME), str):
         result["mirror_admission"] = attrs[OUTCOME]
@@ -315,6 +339,7 @@ def _content_review(pair: Pair, include_input: bool, context: str | None = None)
     spans = (pair.primary, pair.mirror)
     report: dict[str, Any] = {
         "input_parity": "unverified",
+        "comparison_status": pair.comparison_status,
         "input_capture": {
             role: _availability(span, "input", checked=True)
             for role, span in zip(("primary", "mirror"), spans, strict=True)
@@ -346,7 +371,7 @@ def _content_review(pair: Pair, include_input: bool, context: str | None = None)
     primary, mirror = map(_output, spans)
     report.update(primary_output=primary, mirror_output=mirror)
     if (
-        pair.status == "paired"
+        pair.comparison_status == "completed"
         and report["input_parity"] == "match_except_model"
         and (primary["state"] == mirror["state"] == "captured")
     ):
@@ -436,6 +461,11 @@ def _selected_content(content: dict[str, Any]) -> dict[str, Any]:
         a, b = primary.pop(field, None), mirror.pop(field, None)
         if content.get(comparison) in ("different", "unverified"):
             primary[field], mirror[field] = _previews(a, b)
+        elif content["comparison_status"] != "completed":
+            # Explicit inspection can show observed content without comparing it.
+            for output, value in ((primary, a), (mirror, b)):
+                if value:
+                    output[field] = _previews(value, value)[0]
     return content
 
 
@@ -549,6 +579,7 @@ def review(
     for pair in pairs:
         turn: dict[str, Any] = {
             "status": pair.status,
+            "comparison_status": pair.comparison_status,
             "mirror_outcome": pair.outcome,
             **pair.alternative_ref(),
         }
@@ -575,7 +606,11 @@ def review(
             raise TraceError("Select one of this primary's alternatives with --mirror-attempt.")
         selected_turn = choices[0]
     if scan:
-        selected = pairs if timeline else paired
+        selected = [
+            pair if pair.comparison_status == "completed" else replace(pair, mirror=None)
+            for pair in pairs
+            if timeline or pair.comparison_status == "completed"
+        ]
     elif selected_turn and selected_turn.status == "paired":
         selected = [selected_turn]
     else:
@@ -600,7 +635,7 @@ def review(
     for offset in range(0, len(selected), CONTENT_BATCH_PAIRS):
         for pair in _with_content(selected[offset : offset + CONTENT_BATCH_PAIRS], load):
             turn = turns[pair.key]
-            if timeline and pair.status != "paired":
+            if timeline and pair.mirror is None:
                 primary = pair.primary
                 turn["primary"]["capture"] = {
                     field: _availability(primary, field, checked=True)
@@ -655,6 +690,7 @@ def review(
     result: dict[str, Any] = {
         "trace_id": trace.id,
         "coverage": dict(Counter(pair.status for pair in pairs)),
+        "comparison_coverage": dict(Counter(pair.comparison_status for pair in paired)),
         "evidence_coverage": evidence,
         "metrics": _metrics_summary(pairs),
         "unlinked_mirror_observations": unlinked,
@@ -727,6 +763,8 @@ def latest_review(
             spans = [span for span in (pair.primary, pair.attempt, pair.mirror) if span]
             if any(not span.end_time or timestamp(span.end_time) > as_of for span in spans):
                 status = "not_completed_as_of"
+            elif status == "paired" and pair.comparison_status != "completed":
+                status = f"generation_{pair.comparison_status}"
             if mirror_model and model is None:
                 unknown_mirror[status] += 1
             elif status != "paired":
@@ -903,7 +941,9 @@ def proxy_review(
             for i in range(0, len(group), CONTENT_BATCH_PAIRS):
                 batch = group[i : i + CONTENT_BATCH_PAIRS]
                 mirrors = {
-                    p.mirror.id: p.mirror for p in batch if p.mirror and p.status == "paired"
+                    p.mirror.id: p.mirror
+                    for p in batch
+                    if p.mirror and p.comparison_status == "completed"
                 }
                 by_id = _load_content(mirrors, partial(read_langfuse, trace.id, project))
                 group[i : i + CONTENT_BATCH_PAIRS] = [
