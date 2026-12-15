@@ -353,16 +353,46 @@ pub async fn decide(
     request: Request,
     models: Arc<RuntimeModels>,
 ) -> Result<RoutingOutcome> {
+    decide_with_observer(algorithm, clients, request, models, None).await
+}
+
+/// Like [`decide`], with opt-in observation of completed routing calls.
+///
+/// Calls are reported before a routing error is returned. A routing call whose response becomes
+/// the answer is reported as [`RunObservation::AnswerCall`].
+pub async fn decide_with_observer(
+    algorithm: Arc<dyn Algorithm>,
+    clients: ClientRouter,
+    request: Request,
+    models: Arc<RuntimeModels>,
+    observer: Option<RunObserver>,
+) -> Result<RoutingOutcome> {
     let routing_clients = clients.clone();
-    let mut outcome = match clients.stored_state_owner(&request) {
-        Some(owner) => continue_on(owner, algorithm.name(), request),
+    let routing_observations = observer.as_ref().map(|_| Arc::new(Mutex::new(Vec::new())));
+    let outcome = match clients.stored_state_owner(&request) {
+        Some(owner) => Ok(continue_on(owner, algorithm.name(), request)),
         None => {
-            drive(algorithm, request, models, move |call| {
-                serve(routing_clients.clone(), call, None, None)
+            drive(algorithm, request, models, {
+                let routing_observations = routing_observations.clone();
+                move |call| {
+                    serve(
+                        routing_clients.clone(),
+                        call,
+                        routing_observations.clone(),
+                        None,
+                    )
+                }
             })
-            .await?
+            .await
         }
     };
+    let answered_model = outcome
+        .as_ref()
+        .ok()
+        .and_then(|outcome| outcome.response.as_ref())
+        .and_then(Response::served_model);
+    emit_routing_observations(&observer, &routing_observations, answered_model);
+    let mut outcome = outcome?;
     let selected_model_id = outcome.selected_model_id()?.clone();
     outcome.request = clients.prepare_completion_request(outcome.request, &selected_model_id);
     outcome.response = outcome
@@ -1737,22 +1767,47 @@ mod tests {
                     client.clone() as Arc<dyn RoutedDecisionClient>,
                 )]),
             );
+            let routing_events = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&routing_events);
+            let observer: RunObserver = Arc::new(move |event| captured.lock().push(event));
             if let Some(reason) = strict_error {
-                let result = decide(
+                let result = decide_with_observer(
                     algorithm(false)?,
                     clients.clone(),
                     request(),
                     models.clone(),
+                    Some(Arc::clone(&observer)),
                 )
                 .await;
                 assert!(
                     matches!(result, Err(LibsyError::InvalidDecision { message, .. }) if message == reason)
                 );
+                // A rejected decision still retains the completed provider call and its usage.
+                assert!(matches!(
+                    &routing_events.lock()[..],
+                    [RunObservation::DecisionCall(call)]
+                        if call.selected_model == "judge" && call.is_success
+                            && call.usage.as_ref().and_then(|usage| usage.input_tokens) == Some(42)
+                ));
+                routing_events.lock().clear();
             }
-            let outcome =
-                decide(algorithm(true)?, clients.clone(), request(), models.clone()).await?;
+            let outcome = decide_with_observer(
+                algorithm(true)?,
+                clients.clone(),
+                request(),
+                models.clone(),
+                Some(observer),
+            )
+            .await?;
             assert_eq!(outcome.selected_model_id()?, expected);
             assert!(llm.calls.lock().is_empty());
+            assert!(matches!(
+                &routing_events.lock()[..],
+                [RunObservation::DecisionCall(call)]
+                    if call.selected_model == "judge" && call.is_success == is_success
+                        && call.usage.as_ref().and_then(|usage| usage.input_tokens)
+                            == is_success.then_some(42)
+            ));
             let events = Arc::new(Mutex::new(Vec::new()));
             let captured = events.clone();
             let (selected, _) = run(
@@ -3071,17 +3126,26 @@ mod tests {
             HashMap::from([("answer".into(), "answer prompt".to_string())]),
             Some("answer".into()),
         );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
 
-        decide(
+        decide_with_observer(
             Arc::new(AnsweredAlgorithm {
                 model: "answer".into(),
             }),
             clients,
             request(),
             Arc::new(RuntimeModels::default()),
+            Some(Arc::new(move |event| captured.lock().push(event))),
         )
         .await?;
 
+        // An answer produced during routing must keep its answer role.
+        assert!(matches!(
+            &events.lock()[..],
+            [RunObservation::AnswerCall(call)]
+                if call.selected_model == "answer" && call.is_success
+        ));
         let calls = client.requests.lock();
         assert_eq!(calls.len(), 1);
         assert_eq!(instruction_text(&calls[0]), ["answer prompt"]);
