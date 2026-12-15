@@ -1530,13 +1530,13 @@ mod tests {
         let server = MockServer::start().await;
         let client = Arc::new(crate::SystemOneClient::new(
             format!("{}/v1/systemone", server.uri()).parse()?,
-            "test-key".into(),
+            Some("test-key".into()),
             Duration::from_secs(2),
         )?);
         assert!(matches!(
             crate::SystemOneClient::new(
                 format!("{}/v1/systemone", server.uri()).parse()?,
-                "invalid\nkey".into(),
+                Some("invalid\nkey".into()),
                 Duration::from_secs(2),
             ),
             Err(LlmClientError::Configuration { .. })

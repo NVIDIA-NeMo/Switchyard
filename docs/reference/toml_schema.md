@@ -271,7 +271,7 @@ Decision clients serve typed judgments for routing classifiers.
 |---|:---:|---|
 | `format` | Yes | `system_one` or `openai_decisions`. |
 | `endpoint` | Yes | Full API URL, including the endpoint path. |
-| `api_key_env` | Yes | Environment variable holding a non-empty API key. |
+| `api_key_env` | No | Environment variable holding a non-empty API key. Omit to send no authentication. |
 | `timeout_ms` | Yes | Request and response deadline in milliseconds; must be at least `1`. |
 
 For [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions):
