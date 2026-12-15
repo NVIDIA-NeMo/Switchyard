@@ -7,30 +7,190 @@ pub mod common;
 
 use std::collections::HashMap;
 
+use futures::{StreamExt, executor::block_on, stream};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use switchyard_protocol::{LlmResponseStreamEvent, ResponseAccumulator, StopReason};
 use switchyard_translation::{
-    LlmResponseChunk, StreamTranslationState, TranslationEngine, WireFormat, decode_stream_event,
+    LlmResponseChunk, LlmStreamError, StreamTranslationState, TranslationEngine, WireFormat,
+    decode_stream_event,
 };
 
 use common::{REASONING_MODEL, text_and_encrypted_reasoning_details};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+fn chat_tool_events() -> [Value; 2] {
+    [
+        json!({"id": "chatcmpl-tool", "model": "m", "choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": 0, "id": "call_weather", "type": "function",
+                "function": {"name": "lookup_", "arguments": "{\"city\":"}}],
+        }}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0,
+            "function": {"name": "weather", "arguments": "\"Paris\"}"},
+        }]}}]}),
+    ]
+}
+
+// Drives the byte decoder and encoder with their separate production stream states.
+fn translate_chat_sse(
+    events: &[Value],
+    ending: &str,
+    target: WireFormat,
+) -> Result<Vec<Result<Value, LlmStreamError>>, Box<dyn std::error::Error + Send + Sync>> {
+    let engine = TranslationEngine::default();
+    let mut bytes: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    bytes.push_str(ending);
+    let decoded = engine.decode_stream(
+        WireFormat::OpenAiChat,
+        stream::iter([Ok(bytes.into_bytes())]),
+    )?;
+    Ok(block_on(
+        engine.encode_stream(target, decoded, None)?.collect(),
+    ))
+}
+
+// Both accepted Chat endings must preserve buffered tools through the async pipeline.
+#[test]
+fn async_chat_stream_preserves_tools_at_either_terminal_signal() -> TestResult {
+    for finish_reason in [Some("tool_calls"), Some("length"), None] {
+        let mut source = chat_tool_events().to_vec();
+        if let Some(reason) = finish_reason {
+            source.push(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}));
+        }
+        let events: Vec<_> =
+            translate_chat_sse(&source, "data: [DONE]\n\n", WireFormat::OpenAiResponses)?
+                .into_iter()
+                .collect::<Result<_, _>>()?;
+        let terminal_type = if finish_reason == Some("length") {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == terminal_type)
+            .collect();
+        assert_eq!(completed.len(), 1);
+        let output = completed[0]["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["type"], "function_call");
+        assert_eq!(output[0]["call_id"], "call_weather");
+        assert_eq!(output[0]["name"], "lookup_weather");
+        assert_eq!(output[0]["arguments"], "{\"city\":\"Paris\"}");
+        let arguments: String = events
+            .iter()
+            .filter(|event| event["type"] == "response.function_call_arguments.delta")
+            .filter_map(|event| event["delta"].as_str())
+            .collect();
+        assert_eq!(arguments, "{\"city\":\"Paris\"}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "response.output_item.added")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "response.output_item.done")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+// Decoder finalization must not replay a full name after its raw fragments were sent.
+#[test]
+fn async_chat_stream_preserves_same_format_fragments() -> TestResult {
+    for explicit_finish in [true, false] {
+        let mut source = chat_tool_events().to_vec();
+        if explicit_finish {
+            source.push(
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            );
+        }
+        let events: Vec<_> =
+            translate_chat_sse(&source, "data: [DONE]\n\n", WireFormat::OpenAiChat)?
+                .into_iter()
+                .collect::<Result<_, _>>()?;
+        assert_eq!(&events[..source.len()], &source);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events.last().unwrap()["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
+        let tools = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array())
+            .flatten()
+            .collect::<Vec<_>>();
+        let name: String = tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        let arguments: String = tools
+            .iter()
+            .filter_map(|tool| tool["function"]["arguments"].as_str())
+            .collect();
+        assert_eq!(name, "lookup_weather");
+        assert_eq!(arguments, "{\"city\":\"Paris\"}");
+    }
+    Ok(())
+}
+
+// Pending tools do not turn transport cutoff or upstream error into successful completion.
+#[test]
+fn async_chat_finalization_keeps_failures_unsuccessful() -> TestResult {
+    for failed in [false, true] {
+        let mut source = chat_tool_events().to_vec();
+        if failed {
+            source.push(json!({"error": {"message": "upstream failed"}}));
+        }
+        let ending = if failed { "data: [DONE]\n\n" } else { "" };
+        let events = translate_chat_sse(&source, ending, WireFormat::OpenAiResponses)?;
+        assert!(events.iter().any(Result::is_err));
+        assert!(
+            !events
+                .iter()
+                .filter_map(|event| event.as_ref().ok())
+                .any(|event| event["type"] == "response.completed"
+                    || event["item"]["type"] == "function_call")
+        );
+    }
+    let text = json!({"choices": [{"index": 0, "delta": {"content": "hello"}}]});
+    let events: Vec<_> =
+        translate_chat_sse(&[text], "data: [DONE]\n\n", WireFormat::OpenAiResponses)?
+            .into_iter()
+            .collect::<Result<_, _>>()?;
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "response.completed")
+        .unwrap();
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "hello"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "response.completed")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 // Finishing flushes buffered Chat tool names without repeating same-format deltas.
 #[test]
 fn chat_tool_names_survive_source_finalization() -> TestResult {
     let engine = TranslationEngine::default();
-    let source = [
-        json!({"id": "chatcmpl-tool", "model": "m", "choices": [{"index": 0, "delta": {
-            "tool_calls": [{"index": 0, "id": "call_weather", "type": "function",
-                "function": {"name": "lookup_", "arguments": "{"}}],
-        }}]}),
-        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0,
-            "function": {"name": "weather", "arguments": "}"},
-        }]}}]}),
-    ];
+    let source = chat_tool_events();
     for (target, preserve) in [
         (WireFormat::AnthropicMessages, false),
         (WireFormat::AnthropicMessages, true),
@@ -77,7 +237,7 @@ fn chat_tool_names_survive_source_finalization() -> TestResult {
                     .iter()
                     .filter_map(|tool| tool["function"]["arguments"].as_str())
                     .collect();
-                assert_eq!(arguments, "{}");
+                assert_eq!(arguments, r#"{"city":"Paris"}"#);
             }
             assert_eq!(
                 events.last().unwrap()["choices"][0]["finish_reason"],
@@ -95,7 +255,7 @@ fn chat_tool_names_survive_source_finalization() -> TestResult {
                 .iter()
                 .filter_map(|event| event["delta"]["partial_json"].as_str())
                 .collect();
-            assert_eq!(arguments, "{}");
+            assert_eq!(arguments, r#"{"city":"Paris"}"#);
             assert!(
                 events
                     .iter()

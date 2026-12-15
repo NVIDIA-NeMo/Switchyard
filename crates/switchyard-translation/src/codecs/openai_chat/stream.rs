@@ -9,8 +9,8 @@ use super::buffered::{decode_openai_usage, encode_openai_usage};
 use crate::LlmResponseChunk;
 use crate::codecs::common::{first_nonempty_string, reasoning_text_from_details};
 use crate::codecs::stream::{
-    StreamCodec, StreamTranslationState, record_source_identity, state_source_is, string_field,
-    target_model_or_source_model,
+    StreamCodec, StreamTranslationState, observe_replayed_chunks, record_source_identity,
+    state_source_is, string_field, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
 
@@ -55,19 +55,49 @@ impl StreamCodec for OpenAiChatStreamCodec {
     }
 
     fn finish_decoding(&self, state: &mut StreamTranslationState) -> Vec<LlmResponseChunk> {
-        let names = std::mem::take(&mut state.pending_chat_tool_names);
-        if !names.is_empty() && state.stop_reason.is_none() {
-            state.stop_reason = Some("tool_calls".to_string());
+        let mut chunks = flush_chat_tool_names(state);
+        if !chunks.is_empty() {
+            chunks.push(LlmResponseChunk::MessageStop {
+                reason: Some(
+                    state
+                        .stop_reason
+                        .clone()
+                        .unwrap_or_else(|| "tool_calls".to_string()),
+                ),
+            });
         }
-        names
-            .into_iter()
-            .map(|(index, name)| LlmResponseChunk::ToolCallDelta {
-                index,
-                id: None,
-                name: Some(name),
-                arguments_delta: None,
-            })
-            .collect()
+        chunks
+    }
+
+    fn observe_replayed_event(
+        &self,
+        state: &mut StreamTranslationState,
+        raw: &Value,
+        normalized: Vec<LlmResponseChunk>,
+    ) {
+        // Replayed fragments already reached the client; the final name must not repeat them.
+        for choice in raw["choices"].as_array().into_iter().flatten() {
+            for tool in choice["delta"]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = tool["function"]["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                {
+                    let index = tool["index"].as_u64().unwrap_or(0) as usize;
+                    state
+                        .tool_states
+                        .entry(index)
+                        .or_default()
+                        .name
+                        .get_or_insert_default()
+                        .push_str(name);
+                }
+            }
+        }
+        observe_replayed_chunks(self, state, normalized);
     }
 
     fn encode_event(
@@ -221,7 +251,7 @@ fn decode_openai_chat_stream(
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            out.extend(OpenAiChatStreamCodec.finish_decoding(state));
+            out.extend(flush_chat_tool_names(state));
             let saw_refusal = state.chat_refusal_choices.remove(&choice_index);
             let reason = if saw_refusal && reason == "stop" {
                 "refusal"
@@ -235,6 +265,19 @@ fn decode_openai_chat_stream(
         }
     }
     out
+}
+
+// Emits complete names without repeating the IDs and arguments already decoded.
+fn flush_chat_tool_names(state: &mut StreamTranslationState) -> Vec<LlmResponseChunk> {
+    std::mem::take(&mut state.pending_chat_tool_names)
+        .into_iter()
+        .map(|(index, name)| LlmResponseChunk::ToolCallDelta {
+            index,
+            id: None,
+            name: Some(name),
+            arguments_delta: None,
+        })
+        .collect()
 }
 
 // Encodes neutral streaming events into OpenAI Chat chunks.
@@ -314,6 +357,9 @@ fn encode_openai_chat_stream(
             let tool = state.tool_states.entry(index).or_default();
             // Repeated full names would be concatenated by Chat clients as new fragments.
             let name = name.filter(|name| tool.name.as_ref() != Some(name));
+            if id.is_none() && name.is_none() && arguments_delta.is_none() {
+                return Vec::new();
+            }
             if name.is_some() {
                 tool.name = name.clone();
             }

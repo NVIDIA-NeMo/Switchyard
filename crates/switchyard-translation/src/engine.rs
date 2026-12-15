@@ -384,7 +384,6 @@ impl TranslationEngine {
         target: impl Into<FormatId>,
     ) -> Result<Vec<Value>> {
         let target = target.into();
-        let is_replaying = state.replayed_source && state.source.as_ref() == Some(&target);
         let target_codec = self.stream_registry.codec(target)?;
         let mut events = Vec::new();
         // Already-normalized events can come from a separately registered source codec.
@@ -394,11 +393,7 @@ impl TranslationEngine {
             && let Ok(source_codec) = self.stream_registry.codec(source.clone())
         {
             for chunk in source_codec.finish_decoding(state) {
-                let encoded = target_codec.encode_event(state, chunk);
-                // Same-format replay already emitted the raw source deltas.
-                if !is_replaying {
-                    events.extend(encoded);
-                }
+                events.extend(target_codec.encode_event(state, chunk));
             }
         }
         events.extend(target_codec.finish(state));
@@ -522,6 +517,7 @@ impl TranslationEngine {
     /// Other codecs keep reading to include trailing events before `[DONE]` or EOF.
     /// If EOF arrives without a required terminal event, the stream yields a deferred
     /// [`LlmClientError::ResponseTranslation`] error after any valid decoded events.
+    /// Successful completion can yield a final normalized-only event for buffered chunks.
     pub fn decode_stream<S>(
         &self,
         source: impl Into<FormatId>,
@@ -573,6 +569,12 @@ impl TranslationEngine {
                 Err(LlmClientError::ResponseTranslation(format!(
                     "{source_format} stream ended before a terminal event"
                 )))?;
+            }
+            if !saw_error {
+                let normalized = codec.finish_decoding(&mut state);
+                if !normalized.is_empty() {
+                    yield LlmResponseStreamEvent::new(normalized);
+                }
             }
         });
         Ok(stream)

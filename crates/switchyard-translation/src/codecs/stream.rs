@@ -53,8 +53,6 @@ pub struct StreamTranslationState {
     pub(crate) tool_states: BTreeMap<usize, StreamToolState>,
     #[serde(default)]
     pub(crate) pending_chat_tool_names: BTreeMap<usize, String>,
-    #[serde(default)]
-    pub(crate) replayed_source: bool,
     /// Choices that decoded a refusal, including an empty refusal string.
     #[serde(default)]
     pub(crate) chat_refusal_choices: std::collections::BTreeSet<usize>,
@@ -197,7 +195,7 @@ pub trait StreamCodec: Send + Sync {
         event: &Value,
     ) -> Vec<LlmResponseChunk>;
 
-    /// Flushes buffered source chunks after the caller establishes stream completion.
+    /// Emits buffered source chunks and any missing stop event after confirmed completion.
     fn finish_decoding(&self, _state: &mut StreamTranslationState) -> Vec<LlmResponseChunk> {
         Vec::new()
     }
@@ -222,15 +220,7 @@ pub trait StreamCodec: Send + Sync {
         _raw: &Value,
         normalized: Vec<LlmResponseChunk>,
     ) {
-        let replayed_terminal = normalized
-            .iter()
-            .any(|chunk| matches!(chunk, LlmResponseChunk::MessageStop { .. }));
-        for chunk in normalized {
-            drop(self.encode_event(state, chunk));
-        }
-        if replayed_terminal {
-            state.finished = true;
-        }
+        observe_replayed_chunks(self, state, normalized);
     }
 
     /// Emits any terminal provider events needed after the source stream ends.
@@ -242,6 +232,23 @@ pub trait StreamCodec: Send + Sync {
     /// return an empty vector explicitly so the no-op behavior is a conscious
     /// codec-level choice.
     fn finish(&self, state: &mut StreamTranslationState) -> Vec<Value>;
+}
+
+// Advances normalized state without emitting a second copy of replayed provider events.
+pub(crate) fn observe_replayed_chunks<C: StreamCodec + ?Sized>(
+    codec: &C,
+    state: &mut StreamTranslationState,
+    normalized: Vec<LlmResponseChunk>,
+) {
+    let replayed_terminal = normalized
+        .iter()
+        .any(|chunk| matches!(chunk, LlmResponseChunk::MessageStop { .. }));
+    for chunk in normalized {
+        drop(codec.encode_event(state, chunk));
+    }
+    if replayed_terminal {
+        state.finished = true;
+    }
 }
 
 /// Registry mapping stream wire formats to stream codecs.
@@ -328,7 +335,6 @@ pub(crate) fn encode_response_stream_event(
             // still observe every normalized chunk. Otherwise `finish` starts from empty state:
             // a clean EOF after a nonterminal provider event can omit or synthesize malformed
             // terminal events, while a replayed terminal can be emitted twice.
-            state.replayed_source = true;
             target_codec.observe_replayed_event(state, &raw, normalized);
             return vec![raw];
         }
