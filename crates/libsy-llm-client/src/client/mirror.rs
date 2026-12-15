@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::OnceLock;
+
 use futures_util::TryStreamExt;
 use switchyard_libsy::LibsyError;
 use tokio::sync::Semaphore;
@@ -13,12 +15,11 @@ use crate::{observability, run::model_call_span};
 const MAX_IN_FLIGHT: usize = 8;
 const DEADLINE: Duration = Duration::from_secs(45);
 
-/// A route-local Responses client that mirrors eligible completions to another target.
+/// A route-local Responses client that mirrors eligible completions to other targets.
 /// The response and errors from the primary client are returned as usual.
 pub struct MirroringClient {
     primary: Arc<TranslatingLlmClient>,
-    mirror: Arc<TranslatingLlmClient>,
-    target: ModelId,
+    mirrors: Vec<(ModelId, Arc<TranslatingLlmClient>)>,
     slots: Arc<Semaphore>,
 }
 
@@ -28,73 +29,104 @@ impl MirroringClient {
         mirror: Arc<TranslatingLlmClient>,
         target: ModelId,
     ) -> Self {
+        Self::with_targets(primary, vec![(target, mirror)])
+    }
+
+    /// Mirror to each target with one shared, route-local concurrency limit.
+    pub fn with_targets(
+        primary: Arc<TranslatingLlmClient>,
+        mirrors: Vec<(ModelId, Arc<TranslatingLlmClient>)>,
+    ) -> Self {
         Self {
             primary,
-            mirror,
-            target,
+            mirrors,
             slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         }
     }
 
-    pub(super) fn dispatch(
+    fn dispatch(
         &self,
         format: WireFormat,
         request: LlmRequest,
         primary_body: Arc<Value>,
         streaming: bool,
-    ) {
+    ) -> &'static str {
         let primary = Span::current();
-        // There is no local queue: an unavailable slot never delays the primary.
-        if format != WireFormat::OpenAiResponses {
-            primary.set_attribute("switchyard.mirror.outcome", "unsupported_format");
-            return;
+        if self.mirrors.is_empty() {
+            return "disabled";
         }
-        if primary_body["model"].as_str() != request.model.as_deref() {
-            primary.set_attribute("switchyard.mirror.outcome", "model_override");
-            return;
-        }
-        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
-            primary.set_attribute("switchyard.mirror.outcome", "overloaded");
-            return;
+        let skip = if format != WireFormat::OpenAiResponses {
+            Some("unsupported_format")
+        } else if primary_body["model"].as_str() != request.model.as_deref() {
+            Some("model_override")
+        } else {
+            None
         };
-        let mirror = Arc::clone(&self.mirror);
-        let target = self.target.clone();
+        let context = primary.context();
+        let request = Arc::new(request);
         let redact_json = trace_content_redactor();
-        let attempt = tracing::info_span!(
-            target: "libsy",
-            parent: None,
-            "switchyard.mirror",
-            selected_target = %target,
-            openinference.span.kind = "CHAIN",
-            outcome = tracing::field::Empty,
-        );
-        // Keep the primary's trace context without holding its span open during mirror I/O.
-        let _ = attempt.set_parent(primary.context());
-        primary.set_attribute("switchyard.mirror.outcome", "admitted");
-        let deadline = tokio::time::Instant::now() + DEADLINE;
-        tokio::spawn(
-            async move {
-                let _slot = slot;
-                let outcome = tokio::time::timeout_at(
-                    deadline,
-                    run_mirror(
-                        &mirror,
-                        &target,
-                        request,
-                        &primary_body,
-                        streaming,
-                        redact_json,
-                    )
-                    .instrument(attempt.clone()),
-                )
-                .await
-                .unwrap_or("timeout");
-                attempt.record("outcome", outcome);
-                attempt.set_attribute("switchyard.mirror.outcome", outcome);
+        let mut admitted = 0;
+        for (target, mirror) in &self.mirrors {
+            let attempt = tracing::info_span!(
+                target: "libsy",
+                parent: None,
+                "switchyard.mirror",
+                selected_target = %target,
+                gen_ai.request.model = %mirror.provider_model(target),
+                openinference.span.kind = "CHAIN",
+                outcome = tracing::field::Empty,
+            );
+            // Preserve the trace link without holding the primary span open during mirror I/O.
+            let _ = attempt.set_parent(context.clone());
+            if let Some(reason) = skip {
+                record_outcome(&attempt, reason);
+                continue;
             }
-            .with_current_subscriber(),
-        );
+            // No queue: an unavailable slot never delays the primary or other targets.
+            let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+                record_outcome(&attempt, "overloaded");
+                continue;
+            };
+            admitted += 1;
+            let mirror = Arc::clone(mirror);
+            let target = target.clone();
+            let request = Arc::clone(&request);
+            let primary_body = Arc::clone(&primary_body);
+            let redact_json = redact_json.clone();
+            let deadline = tokio::time::Instant::now() + DEADLINE;
+            tokio::spawn(
+                async move {
+                    let _slot = slot;
+                    let outcome = tokio::time::timeout_at(
+                        deadline,
+                        run_mirror(
+                            &mirror,
+                            &target,
+                            request,
+                            &primary_body,
+                            streaming,
+                            redact_json,
+                        )
+                        .instrument(attempt.clone()),
+                    )
+                    .await
+                    .unwrap_or("timeout");
+                    record_outcome(&attempt, outcome);
+                }
+                .with_current_subscriber(),
+            );
+        }
+        skip.unwrap_or(match admitted {
+            0 => "overloaded",
+            count if count == self.mirrors.len() => "admitted",
+            _ => "partially_admitted",
+        })
     }
+}
+
+fn record_outcome(attempt: &Span, outcome: &'static str) {
+    attempt.record("outcome", outcome);
+    attempt.set_attribute("switchyard.mirror.outcome", outcome);
 }
 
 #[async_trait]
@@ -106,17 +138,52 @@ impl RoutedLlmClient for MirroringClient {
     async fn call(&self, request: Request) -> Result<Response> {
         let span = Span::current();
         span.set_attribute("switchyard.call_role", "primary");
-        span.set_attribute("switchyard.mirror.outcome", "primary_not_sent");
+        // OTel appends attributes, so record the aggregate only once, even on cancellation.
+        let dispatch = PrimaryDispatch {
+            client: self,
+            span,
+            outcome: OnceLock::new(),
+        };
         self.primary
-            .call_completion(request, None, Some(self))
+            .call_completion(request, None, Some(&dispatch))
             .await
+    }
+}
+
+pub(super) struct PrimaryDispatch<'a> {
+    client: &'a MirroringClient,
+    span: Span,
+    outcome: OnceLock<&'static str>,
+}
+
+impl PrimaryDispatch<'_> {
+    pub(super) fn send(
+        &self,
+        format: WireFormat,
+        request: LlmRequest,
+        primary_body: Arc<Value>,
+        streaming: bool,
+    ) {
+        self.outcome.get_or_init(|| {
+            self.client
+                .dispatch(format, request, primary_body, streaming)
+        });
+    }
+}
+
+impl Drop for PrimaryDispatch<'_> {
+    fn drop(&mut self) {
+        self.span.set_attribute(
+            "switchyard.mirror.outcome",
+            self.outcome.get().copied().unwrap_or("primary_not_sent"),
+        );
     }
 }
 
 async fn run_mirror(
     client: &TranslatingLlmClient,
     target: &ModelId,
-    mut request: LlmRequest,
+    request: Arc<LlmRequest>,
     primary_body: &Value,
     streaming: bool,
     redact_json: Option<TraceContentRedactor>,
@@ -133,6 +200,7 @@ async fn run_mirror(
     }
     let provider_model = client.provider_model(target);
     let endpoint = UpstreamEndpoint::Completion(None);
+    let mut request = Arc::unwrap_or_clone(request);
     request.model = Some(provider_model.to_string());
     let Ok(body) = client
         .prepare_body(backend, format, &request, target, endpoint)

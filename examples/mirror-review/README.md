@@ -30,8 +30,9 @@ python3 examples/mirror-review/mirror_review.py --project "$PROJECT_ID" \
 ```
 
 The model filters are optional. The selector fixes `as_of` once and orders
-completed pairs by primary start time, newest first. Trace and primary IDs
-break ties in descending order. The primary, attempt, and mirror must have
+completed pairs by primary start time, newest first. Trace, primary, and mirror
+attempt IDs break ties in descending order. More than one pair can share a
+primary. The primary, attempt, and mirror must have
 finished by the cutoff. The report lists the exact pairs, time window, trace
 count and unsuccessful or incomplete attempts in that window. With a mirror
 model filter, attempts without a recorded mirror model are counted separately.
@@ -40,8 +41,9 @@ pagination or ordering failure produces an error instead of a partial sample.
 
 Pass the returned cutoff with `--as-of "$AS_OF" --scan` to compare just those
 recent pairs. A cutoff reproduces the selection on unchanged trace data;
-late exports or retention can change historical results. Use the listed trace
-and primary IDs to inspect a specific turn. Selection alone is metadata-only.
+late exports or retention can change historical results. Use the listed trace,
+primary, and mirror attempt IDs to inspect a specific pair. Selection alone is
+metadata-only.
 
 ## Follow the proxy-observed timeline
 
@@ -71,8 +73,10 @@ IDs can prevent a link. Timestamps bound the search and order the observations;
 being nearby in time or having the same session does not establish a link.
 
 The output includes model decisions, `tool_result_links`, and the first observed
-comparable divergence. It does not print prompts, arguments, replies, or tool
-result bodies. The timeline is always **partial**: the proxy cannot verify the
+comparable divergence. A primary decision appears once even when it has several
+`mirror_alternatives`. Tool-result links still follow only the primary history.
+The output does not print prompts, arguments, replies, or tool result bodies.
+The timeline is always **partial**: the proxy cannot verify the
 user-turn boundaries, when tools actually ran, or why the host stopped. Missing
 captures and calls outside the search window can break a chain. Each mirror
 response is an alternative on the primary’s history. Mirror tools never run.
@@ -154,8 +158,11 @@ request. Never use one shared “current turn” for overlapping messages.
 
 ### Inspect individual calls
 
-The default report is metadata-only. It counts calls by mirror status and lists
-primary span IDs. It reports model, usage, wall-clock span latency
+The default report is metadata-only. It counts attempts by status and lists
+primary span IDs. If a primary has several attempts, its `mirror_alternatives`
+list shows each target, attempt ID, and outcome, including attempts without a
+model call. Single-attempt reports retain their existing flat layout. The
+report includes model, usage, wall-clock span latency
 (`latency_ms`), recorded cost (`cost`, when the backend provides pricing), and
 capture omissions where recorded. `metrics` summarizes paired latency (count,
 median, total) and recorded cost per role; unrecorded cost is omitted rather
@@ -214,8 +221,9 @@ replies, and tool arguments are never written. Roll up trends with:
 python3 examples/mirror-review/mirror_review.py --summarize-ledger reviews.jsonl
 ```
 
-The summary deduplicates re-judged turns (keeping the latest verdict for each
-`(trace_id, primary_id)`) and reports acceptable rate, median latency saved, and
+The summary keeps the latest verdict per primary and mirror pair. Different
+alternatives for the same primary keep separate verdicts. The summary reports
+unique primary turns and pairs, plus acceptable rate, median latency saved, and
 recorded cost overall, by model pair, and by bucket.
 
 ## Inspect one turn
@@ -227,6 +235,10 @@ python3 examples/mirror-review/mirror_review.py \
   --langfuse "$TRACE_ID_OR_URL" --project "$PROJECT_ID" \
   --content-turn "$PRIMARY_SPAN_ID"
 ```
+
+For a primary with more than one alternative, add `--mirror-attempt SPAN_ID`
+using its `mirror_attempt_id` from the overview or shortlist. Use the same
+selection when recording a verdict for that alternative.
 
 The selected report shows previews of differing text or tool proposals when
 inputs match and both outputs are available. Long previews show an excerpt

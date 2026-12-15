@@ -38,6 +38,7 @@ use crate::payload_capture::{TraceContentRedactor, record_trace_json, trace_cont
 
 mod mirror;
 pub use mirror::MirroringClient;
+use mirror::PrimaryDispatch;
 
 // Caller headers safe to send when caller auth forwarding is disabled.
 const ALLOWED_METADATA_HEADERS: &[&str] = &["x-request-id", "x-session-id"];
@@ -426,9 +427,9 @@ impl TranslatingLlmClient {
         }
 
         let shared_body;
-        let body = if let UpstreamEndpoint::Completion(Some(mirror)) = endpoint {
+        let body = if let UpstreamEndpoint::Completion(Some(dispatch)) = endpoint {
             shared_body = Arc::new(body);
-            mirror.dispatch(
+            dispatch.send(
                 wire_format,
                 llm_request,
                 Arc::clone(&shared_body),
@@ -834,7 +835,7 @@ impl TranslatingLlmClient {
         &self,
         request: Request,
         target_name: Option<&ModelId>,
-        mirror: Option<&MirroringClient>,
+        mirror: Option<&PrimaryDispatch<'_>>,
     ) -> Result<Response> {
         let Request {
             mut llm_request,
@@ -990,7 +991,7 @@ impl RoutedLlmClient for TranslatingLlmClient {
 
 #[derive(Clone, Copy)]
 enum UpstreamEndpoint<'a> {
-    Completion(Option<&'a MirroringClient>),
+    Completion(Option<&'a PrimaryDispatch<'a>>),
     Auxiliary(AuxiliaryOperation),
 }
 

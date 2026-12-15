@@ -12,11 +12,18 @@ and [OTLP configuration](https://opentelemetry.io/docs/specs/otel/protocol/expor
 
 ## Request mirroring
 
-For a [passthrough route with `mirror_target`](toml_schema.md#passthrough),
+For a [passthrough route with `mirror_targets`](toml_schema.md#passthrough),
 the model-call spans share the inbound request trace. `switchyard.call_role`
 identifies the `primary` and `mirror` calls. `switchyard.mirror.outcome` on the
-primary span records admission or overload; the `switchyard.mirror` span
-records the result of admitted work, including skips, timeouts, and failures.
+primary span records aggregate admission: `admitted` (all targets),
+`partially_admitted` (some targets), or `overloaded` (no slots were available).
+It can also record a request-wide skip or `primary_not_sent` if the primary
+never reached dispatch.
+
+Each target gets a `switchyard.mirror` child span once dispatch runs. It records
+`selected_target`, `gen_ai.request.model`, and that target's
+`switchyard.mirror.outcome`, including overload, skips, timeouts, and failures.
+If Switchyard calls the mirror, its model-call span is a child of that attempt.
 
 The Switchyard server records model-call content only when trace export is
 enabled and `SWITCHYARD_OTEL_CAPTURE_CONTENT=true`. For OpenAI Responses calls,

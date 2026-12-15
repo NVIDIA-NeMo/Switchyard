@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from host_turn import TOOL_SPAN, TURN_SPAN
-from timeline import SpanKey, assemble_timeline, call_evidence, proxy_links
+from timeline import SpanKey, alternatives, assemble_timeline, call_evidence, proxy_links
 from trace_sources import (
     SESSION_ID,
     TURN_ID,
@@ -75,6 +75,34 @@ class Pair:
     outcome: str | None
     attempt: Observation | None = None
 
+    @property
+    def target(self) -> str | None:
+        target = self.attempt.attributes.get("selected_target") if self.attempt else None
+        return target if isinstance(target, str) and target else None
+
+    @property
+    def model(self) -> str | None:
+        return next(
+            (
+                model
+                for span in (self.mirror, self.attempt)
+                if span and isinstance(model := span.attributes.get("gen_ai.request.model"), str)
+            ),
+            None,
+        )
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.primary.id, self.attempt.id if self.attempt else ""
+
+    def alternative_ref(self) -> dict[str, str]:
+        result = {"mirror_attempt_id": self.attempt.id} if self.attempt else {}
+        if self.target:
+            result["mirror_target"] = self.target
+        if self.model:
+            result["mirror_model"] = self.model
+        return result
+
 
 def pair_calls(trace: Trace) -> tuple[list[Pair], list[str]]:
     ids = {span.id for span in trace.observations}
@@ -87,30 +115,40 @@ def pair_calls(trace: Trace) -> tuple[list[Pair], list[str]]:
     pairs = []
     linked: set[str] = set()
     for primary in sorted(primaries, key=lambda span: (span.start_time, span.id)):
-        attempts = [span for span in children[primary.id] if span.name == ATTEMPT]
+        attempts = sorted(
+            (span for span in children[primary.id] if span.name == ATTEMPT),
+            key=lambda span: span.id,
+        )
         mirrors_by_attempt = [
             [span for span in children[attempt.id] if span.attributes.get(ROLE) == "mirror"]
             for attempt in attempts
         ]
         linked.update(attempt.id for attempt in attempts)
         linked.update(span.id for mirrors in mirrors_by_attempt for span in mirrors)
-        if len(attempts) > 1 or any(len(mirrors) > 1 for mirrors in mirrors_by_attempt):
+        choices = [
+            Pair(primary, mirrors[0] if len(mirrors) == 1 else None, "ambiguous", None, attempt)
+            for attempt, mirrors in zip(attempts, mirrors_by_attempt, strict=True)
+        ] or [Pair(primary, None, "missing_telemetry", None)]
+        targets = {pair.target for pair in choices}
+        if len(choices) > 1 and (None in targets or len(targets) != len(choices)):
             pairs.append(Pair(primary, None, "ambiguous", None))
             continue
-        outcome = (attempts[0] if attempts else primary).attributes.get(OUTCOME)
-        outcome = outcome if isinstance(outcome, str) else None
-        mirror = mirrors_by_attempt[0][0] if mirrors_by_attempt and mirrors_by_attempt[0] else None
-        if outcome == "ok" and mirror:
-            status = "paired"
-        elif outcome in SKIPS:
-            status = "skipped"
-        elif outcome in {"timeout", "overloaded", "primary_not_sent"}:
-            status = outcome
-        elif outcome in {"error", "incomplete_stream"}:
-            status = "failed"
-        else:
-            status = "missing_telemetry"
-        pairs.append(Pair(primary, mirror, status, outcome, attempts[0] if attempts else None))
+        for pair, mirrors in zip(choices, mirrors_by_attempt or [[]], strict=True):
+            outcome = (pair.attempt or primary).attributes.get(OUTCOME)
+            pair.outcome = outcome if isinstance(outcome, str) else None
+            if len(mirrors) > 1:
+                pair.status = "ambiguous"
+            elif pair.outcome == "ok" and pair.mirror:
+                pair.status = "paired"
+            elif pair.outcome in SKIPS:
+                pair.status = "skipped"
+            elif pair.outcome in {"timeout", "overloaded", "primary_not_sent"}:
+                pair.status = pair.outcome
+            elif pair.outcome in {"error", "incomplete_stream"}:
+                pair.status = "failed"
+            else:
+                pair.status = "missing_telemetry"
+            pairs.append(pair)
     unlinked = sorted(
         span.id
         for span in trace.observations
@@ -213,9 +251,12 @@ def _metrics_summary(pairs: list[Pair]) -> dict[str, Any]:
     paired = [pair for pair in pairs if pair.status == "paired"]
     summary: dict[str, Any] = {"paired": len(paired)}
     for role in ("primary", "mirror"):
-        spans = [
-            span for pair in paired if (span := pair.primary if role == "primary" else pair.mirror)
-        ]
+        # Alternatives reuse the primary observation. Span IDs alone can repeat across traces.
+        spans = {
+            id(span): span
+            for pair in paired
+            if (span := pair.primary if role == "primary" else pair.mirror)
+        }.values()
         latencies = [ms for span in spans if (ms := _latency_ms(span)) is not None]
         costs = [
             span.cost["total"]
@@ -247,6 +288,8 @@ def _span_summary(span: Observation) -> dict[str, Any]:
         "start_time": span.start_time,
         "outcome": attrs.get("outcome"),
     }
+    if attrs.get(ROLE) == "primary" and isinstance(attrs.get(OUTCOME), str):
+        result["mirror_admission"] = attrs[OUTCOME]
     for key, attr in (("turn_id", TURN_ID), ("session_id", SESSION_ID)):
         if isinstance(attrs.get(attr), str):
             result[key] = attrs[attr]
@@ -399,6 +442,8 @@ def _selected_content(content: dict[str, Any]) -> dict[str, Any]:
 def _load_content(
     spans: dict[str, Observation], load: Callable[[set[str]], Trace]
 ) -> dict[str, Observation]:
+    if not spans:
+        return {}
     fetched = load(set(spans)).observations
     by_id = {span.id: span for span in fetched}
     if len(by_id) != len(fetched):
@@ -429,10 +474,12 @@ def _with_content(pairs: list[Pair], load: Callable[[set[str]], Trace] | None) -
     ]
 
 
-def _bucket_row(turn: dict[str, Any]) -> dict[str, Any]:
+def _bucket_row(trace_id: str, turn: dict[str, Any]) -> dict[str, Any]:
     primary = turn["primary"]
     mirror = turn.get("mirror") or {}
     return {
+        "trace_id": trace_id,
+        "primary_id": primary["id"],
         "buckets": turn["buckets"],
         "agreement": turn.get("agreement", "unverified"),
         "primary_latency_ms": primary.get("latency_ms"),
@@ -452,6 +499,39 @@ def _agreement(content: dict[str, Any]) -> str:
     return "same"
 
 
+def _group_turns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        groups[row["primary"]["id"]].append(row)
+    turns = []
+    for group in groups.values():
+        if len(group) == 1:
+            turns.append(group[0])
+            continue
+        primary_fields = ("primary", "primary_proposal", "primary_call_ids", "_history_ids")
+        common = next(
+            (
+                row
+                for row in group
+                if any(
+                    capture["state"] not in {"not_checked", "size_limit"}
+                    for capture in row["primary"]["capture"].values()
+                )
+            ),
+            group[0],
+        )
+        turns.append(
+            {
+                **{key: common[key] for key in primary_fields if key in common},
+                "mirror_alternatives": [
+                    {key: value for key, value in row.items() if key not in primary_fields}
+                    for row in group
+                ],
+            }
+        )
+    return turns
+
+
 def review(
     trace: Trace,
     pairs: list[Pair],
@@ -463,10 +543,15 @@ def review(
     context: str | None = None,
     load: Callable[[set[str]], Trace] | None = None,
     timeline: bool = False,
+    mirror_attempt: str | None = None,
 ) -> dict[str, Any]:
-    turns: dict[str, dict[str, Any]] = {}
+    turns: dict[tuple[str, str], dict[str, Any]] = {}
     for pair in pairs:
-        turn: dict[str, Any] = {"status": pair.status, "mirror_outcome": pair.outcome}
+        turn: dict[str, Any] = {
+            "status": pair.status,
+            "mirror_outcome": pair.outcome,
+            **pair.alternative_ref(),
+        }
         for role, span in (("primary", pair.primary), ("mirror", pair.mirror)):
             if span is not None:
                 turn[role] = _span_summary(span)
@@ -474,17 +559,29 @@ def review(
                     field: _availability(span, field, checked=False)
                     for field in ("input", "output")
                 }
-        turns[pair.primary.id] = turn
+        turns[pair.key] = turn
 
     paired = [pair for pair in pairs if pair.status == "paired"]
-    if content_turn and content_turn not in turns:
-        raise TraceError("--content-turn must match a primary span ID in this trace.")
+    selected_turn = None
+    if content_turn:
+        choices = [pair for pair in pairs if pair.primary.id == content_turn]
+        if not choices:
+            raise TraceError("--content-turn must match a primary span ID in this trace.")
+        if mirror_attempt:
+            choices = [pair for pair in choices if pair.key[1] == mirror_attempt]
+            if not choices:
+                raise TraceError("--mirror-attempt must match an attempt for the selected primary.")
+        if len(choices) > 1:
+            raise TraceError("Select one of this primary's alternatives with --mirror-attempt.")
+        selected_turn = choices[0]
     if scan:
         selected = pairs if timeline else paired
+    elif selected_turn and selected_turn.status == "paired":
+        selected = [selected_turn]
     else:
-        selected = [pair for pair in paired if pair.primary.id == content_turn]
-    if content_turn and not selected:
-        turns[content_turn]["content"] = {
+        selected = []
+    if selected_turn and not selected:
+        turns[selected_turn.key]["content"] = {
             "input_parity": "unverified",
             "review_question": "Need an unambiguous completed pair.",
         }
@@ -502,7 +599,7 @@ def review(
     bucket_rows: list[dict[str, Any]] = []
     for offset in range(0, len(selected), CONTENT_BATCH_PAIRS):
         for pair in _with_content(selected[offset : offset + CONTENT_BATCH_PAIRS], load):
-            turn = turns[pair.primary.id]
+            turn = turns[pair.key]
             if timeline and pair.status != "paired":
                 primary = pair.primary
                 turn["primary"]["capture"] = {
@@ -547,10 +644,10 @@ def review(
                 turn["argument_comparisons"] = content["argument_comparisons"]
                 turn["agreement"] = _agreement(content)
                 argument_counts.update(content["argument_comparisons"])
-                bucket_rows.append(_bucket_row(turn))
+                bucket_rows.append(_bucket_row(trace.id, turn))
             if scan:
                 if entry := _shortlist_entry(pair.primary.id, content):
-                    shortlist.append(entry)
+                    shortlist.append({**entry, **pair.alternative_ref()})
             else:
                 content["review_question"] = review_question(content)
                 turn["content"] = _selected_content(content)
@@ -561,7 +658,7 @@ def review(
         "evidence_coverage": evidence,
         "metrics": _metrics_summary(pairs),
         "unlinked_mirror_observations": unlinked,
-        "turns": list(turns.values()),
+        "turns": _group_turns(list(turns.values())),
     }
     if scan:
         shortlist.sort(
@@ -590,8 +687,8 @@ def latest_review(
     primary_model: str | None,
     mirror_model: str | None,
 ) -> dict[str, Any]:
-    traces: dict[str, dict[str, Pair]] = {}
-    selected: list[tuple[datetime, str, str]] = []
+    traces: dict[str, dict[str, list[Pair]]] = {}
+    selected: list[tuple[datetime, str, str, str, Pair]] = []
     excluded: Counter[str] = Counter()
     unknown_mirror: Counter[str] = Counter()
     seen: set[tuple[str, str]] = set()
@@ -609,33 +706,40 @@ def latest_review(
             trace = read_langfuse(trace_id, project)
             trace.observations = [s for s in trace.observations if timestamp(s.start_time) <= as_of]
             pairs, _ = pair_calls(trace)
-            traces[trace_id] = {p.primary.id: p for p in pairs}
-        pair = traces[trace_id].get(primary_id)
-        if pair is None or timestamp(pair.primary.start_time) != start:
+            by_primary: dict[str, list[Pair]] = defaultdict(list)
+            for pair in pairs:
+                by_primary[pair.primary.id].append(pair)
+            traces[trace_id] = by_primary
+        choices = traces[trace_id].get(primary_id)
+        if not choices or timestamp(choices[0].primary.start_time) != start:
             raise TraceError("Primary changed during discovery; retry with the same cutoff.")
-        if primary_model and pair.primary.attributes.get("gen_ai.request.model") != primary_model:
+        if (
+            primary_model
+            and choices[0].primary.attributes.get("gen_ai.request.model") != primary_model
+        ):
             continue
-        model = pair.mirror.attributes.get("gen_ai.request.model") if pair.mirror else None
-        if mirror_model and model is not None and model != mirror_model:
-            continue
-        oldest = start
-        status = pair.status
-        spans = [span for span in (pair.primary, pair.attempt, pair.mirror) if span]
-        if any(not span.end_time or timestamp(span.end_time) > as_of for span in spans):
-            status = "not_completed_as_of"
-        if mirror_model and model is None:
-            unknown_mirror[status] += 1
-        elif status != "paired":
-            excluded[status] += 1
-        else:
-            selected.append((start, trace_id, primary_id))
-            if len(selected) == count:
-                boundary = start
+        for pair in choices:
+            model = pair.model
+            if mirror_model and model is not None and model != mirror_model:
+                continue
+            oldest = start
+            status = pair.status
+            spans = [span for span in (pair.primary, pair.attempt, pair.mirror) if span]
+            if any(not span.end_time or timestamp(span.end_time) > as_of for span in spans):
+                status = "not_completed_as_of"
+            if mirror_model and model is None:
+                unknown_mirror[status] += 1
+            elif status != "paired":
+                excluded[status] += 1
+            else:
+                selected.append((start, trace_id, primary_id, pair.key[1], pair))
+                if len(selected) == count:
+                    boundary = start
 
-    selected = sorted(selected, reverse=True)[:count]
+    selected = sorted(selected, key=lambda row: row[:4], reverse=True)[:count]
     groups: dict[str, list[Pair]] = defaultdict(list)
-    for _, trace_id, span_id in selected:
-        groups[trace_id].append(traces[trace_id][span_id])
+    for _, trace_id, _, _, pair in selected:
+        groups[trace_id].append(pair)
     reports = []
     argument_counts: Counter[str] = Counter()
     checked: Counter[str] = Counter()
@@ -652,7 +756,7 @@ def latest_review(
         argument_counts.update(report.get("argument_counts", {}))
         if scan:
             checked.update({k: v for k, v in report["evidence_coverage"].items() if type(v) is int})
-    selected_pairs = [traces[trace_id][span_id] for _, trace_id, span_id in selected]
+    selected_pairs = [row[-1] for row in selected]
     result: dict[str, Any] = {
         "selection": {
             "as_of": as_of.isoformat(),
@@ -665,8 +769,13 @@ def latest_review(
             "non_selected_statuses": dict(excluded),
             "unattributed_mirror_statuses": dict(unknown_mirror),
             "pairs": [
-                {"trace_id": t, "primary_id": p, "start_time": s.isoformat()}
-                for s, t, p in selected
+                {
+                    "trace_id": t,
+                    "primary_id": p,
+                    "start_time": s.isoformat(),
+                    **pair.alternative_ref(),
+                }
+                for s, t, p, _, pair in selected
             ],
         },
         "metrics": _metrics_summary(selected_pairs),
@@ -674,10 +783,11 @@ def latest_review(
     }
     if scan:
         all_bucket_rows = [
-            _bucket_row(turn)
+            _bucket_row(report["trace_id"], {**alt, "primary": turn["primary"]})
             for report in reports
             for turn in report["turns"]
-            if "agreement" in turn and "buckets" in turn
+            for alt in alternatives(turn)
+            if "agreement" in alt and "buckets" in alt
         ]
         result.update(
             argument_counts=dict(argument_counts),
@@ -701,15 +811,22 @@ def _span_key(reference: str) -> SpanKey:
     return identifier(trace), identifier(primary)
 
 
-def _decision(trace: Trace, pair: Pair, row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "kind": "model_decision",
-        "trace_id": trace.id,
-        "id": pair.primary.id,
-        "start_time": pair.primary.start_time,
-        "request_id": pair.primary.attributes.get("switchyard.request.id"),
-        **row,
-    }
+def _decisions(trace: Trace, pairs: list[Pair], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    primaries = {pair.primary.id: pair.primary for pair in pairs}
+    decisions = []
+    for row in rows:
+        primary = primaries[row["primary"]["id"]]
+        decisions.append(
+            {
+                "kind": "model_decision",
+                "trace_id": trace.id,
+                "id": primary.id,
+                "start_time": primary.start_time,
+                "request_id": primary.attributes.get("switchyard.request.id"),
+                **row,
+            }
+        )
+    return decisions
 
 
 def proxy_review(
@@ -760,16 +877,13 @@ def proxy_review(
     # connected decisions have been selected, and reuse the primary snapshots.
     candidates: dict[SpanKey, Observation] = {}
     for trace, pairs in groups.values():
-        chosen = [replace(p, mirror=None) for p in pairs if (trace.id, p.primary.id) in allowed]
+        chosen = {p.primary.id: p.primary for p in pairs if (trace.id, p.primary.id) in allowed}
         if scan and project is not None:
             load = partial(read_langfuse, trace.id, project)
-            chosen = [
-                pair
-                for i in range(0, len(chosen), CONTENT_BATCH_PAIRS)
-                for pair in _with_content(chosen[i : i + CONTENT_BATCH_PAIRS], load)
-            ]
-        for pair in chosen:
-            candidates[trace.id, pair.primary.id] = pair.primary
+            spans = list(chosen.items())
+            for i in range(0, len(spans), CONTENT_BATCH_PAIRS):
+                chosen.update(_load_content(dict(spans[i : i + CONTENT_BATCH_PAIRS]), load))
+        candidates.update({(trace.id, span_id): span for span_id, span in chosen.items()})
     if candidates.keys() != allowed:
         raise TraceError("Primary observations changed during discovery; retry the timeline scan.")
 
@@ -797,7 +911,7 @@ def proxy_review(
                     for p in batch
                 ]
         rows = review(trace, group, [], scan=scan, timeline=True)["turns"]
-        decisions.extend(_decision(trace, p, r) for p, r in zip(group, rows, strict=True))
+        decisions.extend(_decisions(trace, group, rows))
     result = assemble_timeline(decisions, [], [], session=None, turn_id=None, scan=scan, proxy=True)
     selection = {"primary_candidates": len(candidates), **window}
     if scan:
@@ -894,7 +1008,7 @@ def whole_turn_review(
     for trace, group in groups:
         load = partial(read_langfuse, trace.id, project) if project else None
         turns = review(trace, group, [], load=load, scan=scan, timeline=True)["turns"]
-        steps.extend(_decision(trace, pair, row) for pair, row in zip(group, turns, strict=True))
+        steps.extend(_decisions(trace, group, turns))
     return assemble_timeline(steps, host, unlinked, session=session, turn_id=turn_id, scan=scan)
 
 
@@ -957,6 +1071,9 @@ def main() -> int:
         "--content-turn",
         metavar="PRIMARY_SPAN_ID",
         help="preview differences for one selected turn",
+    )
+    parser.add_argument(
+        "--mirror-attempt", metavar="SPAN_ID", help="select an alternative for --content-turn"
     )
     detail = parser.add_mutually_exclusive_group()
     detail.add_argument(
@@ -1029,6 +1146,8 @@ def main() -> int:
             ]
         ):
             parser.error("--summarize-ledger cannot be combined with trace or verdict flags")
+    if args.mirror_attempt and not args.content_turn:
+        parser.error("--mirror-attempt requires --content-turn")
     if (args.include_input or args.context) and not args.content_turn:
         parser.error("--include-input and --context require --content-turn")
     if args.record_verdict and (not args.content_turn or not args.ledger):
@@ -1106,13 +1225,18 @@ def main() -> int:
             scan=args.scan,
             load=load,
             context=args.context,
+            mirror_attempt=args.mirror_attempt,
         )
         if args.record_verdict and args.ledger is not None:
-            selected_turn = next(
+            turn = next(
                 turn for turn in result["turns"] if turn["primary"]["id"] == args.content_turn
             )
+            alternative = next(alt for alt in alternatives(turn) if "content" in alt)
             entry = build_ledger_entry(
-                trace.id, selected_turn, args.record_verdict, args.reason_tag
+                trace.id,
+                {**alternative, "primary": turn["primary"]},
+                args.record_verdict,
+                args.reason_tag,
             )
             append_ledger_entry(args.ledger, entry)
             result["ledger_recorded"] = {

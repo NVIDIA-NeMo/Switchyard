@@ -217,6 +217,10 @@ def _ref(row: Row) -> Row:
     return {"trace_id": row["trace_id"], "id": row["id"]}
 
 
+def alternatives(row: Row) -> list[Row]:
+    return row.get("mirror_alternatives", [row])
+
+
 def assemble_timeline(
     steps: list[Row],
     host: list[tuple[str, Observation]],
@@ -265,9 +269,10 @@ def assemble_timeline(
             gaps.append("tool_coverage_unverified")
         elif tool_count != sum(s.name == TOOL_SPAN for _, s in host):
             gaps.append("tool_count_mismatch")
-    if any(row["status"] != "paired" for row in steps) or unlinked:
+    comparisons = [alternative for row in steps for alternative in alternatives(row)]
+    if any(row["status"] != "paired" for row in comparisons) or unlinked:
         gaps.append("unpaired_observations")
-    if scan and any(row.get("agreement", "unverified") == "unverified" for row in steps):
+    if scan and any(row.get("agreement", "unverified") == "unverified" for row in comparisons):
         gaps.append("incomplete_comparison_evidence")
 
     events = steps.copy()
@@ -343,7 +348,10 @@ def assemble_timeline(
         differences = [
             r
             for r in events
-            if r.get("tool_proposals") == "different" or r.get("visible_text") == "different"
+            if any(
+                alt.get("tool_proposals") == "different" or alt.get("visible_text") == "different"
+                for alt in alternatives(r)
+            )
         ]
         # Several observed differences may tie for first. Don't pick one by ID or
         # give an undated difference an invented place in the timeline.

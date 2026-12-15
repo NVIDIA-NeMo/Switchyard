@@ -58,8 +58,10 @@ TRACE:PRIMARY` selections. For excerpts use the individual primary selector belo
    action shape (`text_only`, `read_only_tools`, `file_edit`, `shell_or_exec`,
    `other_tools`).
 4. For each turn the user selects, use `--langfuse TRACE --project PROJECT_ID
-   --content-turn PRIMARY_SPAN_ID` (or the JSON source). It previews differences
-   without printing shared history. If the turn's `review_question` needs task
+   --content-turn PRIMARY_SPAN_ID` (or the JSON source). If the primary has
+   multiple alternatives, add `--mirror-attempt SPAN_ID` from the selected
+   alternative's `mirror_attempt_id`. It previews differences without printing
+   shared history. If the turn's `review_question` needs task
    context, ask permission to show the latest user instruction (`--context
    instruction`) or preceding tool result (`--context tool-result`) for that
    turn. These are excerpts; verify relevance before drawing conclusions. Use `--include-input`
@@ -73,8 +75,9 @@ TRACE:PRIMARY` selections. For excerpts use the individual primary selector belo
    - Is it grounded in the shared context and the tools available at that turn?
    - Does it add avoidable work or risk?
 
-   Give a separate result for each selected turn, including the trace and span
-   ID, observed difference, judgment, and reason. For a category-only scan,
+   Give a separate result for each selected alternative, including the trace,
+   primary span, mirror attempt (when known), observed difference, judgment,
+   and reason. For a category-only scan,
    say that quality has not been judged. Give one next-turn judgment: **Mirror preferred**, **Primary preferred**,
    **Both reasonable**, or **Insufficient evidence**. Use the model names when
    known (for example, **Qwen preferred** or **Sol preferred**). Give a short

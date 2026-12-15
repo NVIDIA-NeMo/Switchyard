@@ -109,6 +109,86 @@ def test_pairs_by_parent_and_reports_coverage(tmp_path, pair):
     assert all("content" not in turn for turn in result["turns"])
 
 
+@pytest.fixture
+def parallel_pair(pair):
+    primary, attempt, mirror = pair
+    attempt["attributes"].update(selected_target="qwen")
+    mirror["attributes"]["gen_ai.request.model"] = "qwen-model"
+    primary.update(
+        start_time="2026-12-14T00:00:00Z",
+        end_time="2026-12-14T00:00:02Z",
+        cost={"total": 0.03},
+    )
+    for index, model, target, status in [
+        (2, "luna-model", "luna", "ok"),
+        (3, "other-model", "other", "overloaded"),
+    ]:
+        pair.append(
+            span(
+                f"a{index}",
+                name="switchyard.mirror",
+                parent="p1",
+                outcome=status,
+                attributes={"selected_target": target, "gen_ai.request.model": model},
+            )
+        )
+        if status == "ok":
+            alternate = deepcopy(mirror)
+            alternate.update(id=f"m{index}", parent_id=f"a{index}")
+            alternate["attributes"]["gen_ai.request.model"] = model
+            alternate["output"][0]["arguments"] = '{"a": 5}'
+            pair.append(alternate)
+    for row in pair[1:]:
+        row.update(start_time=primary["start_time"], end_time=primary["end_time"])
+    return pair
+
+
+def test_parallel_alternatives_scan_content_and_ledger(tmp_path, parallel_pair):
+    path = fixture(tmp_path, parallel_pair)
+    source = ["--json-file", path]
+    result = report(*source, "--scan")
+    assert result["coverage"] == {"paired": 2, "overloaded": 1}
+    (turn,) = result["turns"]
+    assert turn["primary"]["id"] == "p1"
+    alts = {row["mirror_target"]: row for row in turn["mirror_alternatives"]}
+    assert alts["qwen"]["agreement"] == "same"
+    assert alts["luna"]["agreement"] == "different"
+    assert alts["other"]["mirror_model"] == "other-model" and "mirror" not in alts["other"]
+    assert [row["mirror_attempt_id"] for row in result["shortlist"]] == ["a2"]
+    assert "private-history" not in json.dumps(result)
+    assert result["metrics"]["primary"]["cost"] == {"count": 1, "total": 0.03}
+    assert result["bucket_summary"][0]["primary_cost_total"] == 0.03
+
+    ledger = tmp_path / "reviews.jsonl"
+    select = [*source, "--content-turn", "p1"]
+    missing = run(*select, "--ledger", ledger, "--record-verdict", "both_reasonable")
+    assert missing.returncode == 1 and "--mirror-attempt" in missing.stderr and not ledger.exists()
+    for attempt, verdict in [
+        ("a1", "primary_preferred"),
+        ("a2", "mirror_preferred"),
+        ("a1", "both_reasonable"),
+    ]:
+        result = report(
+            *select, "--mirror-attempt", attempt, "--ledger", ledger, "--record-verdict", verdict
+        )
+        alts = result["turns"][0]["mirror_alternatives"]
+        assert [row["mirror_attempt_id"] for row in alts if "content" in row] == [attempt]
+    summary = report("--summarize-ledger", ledger)
+    assert summary["unique_turns"] == 1 and summary["unique_pairs"] == 2
+    assert summary["overall"]["turns"] == 1 and summary["overall"]["pairs"] == 2
+    assert summary["overall"]["verdicts"] == {"both_reasonable": 1, "mirror_preferred": 1}
+    assert summary["overall"]["primary_cost_total"] == 0.03
+    assert {row["mirror_model"] for row in summary["by_model_pair"]} == {"qwen-model", "luna-model"}
+
+
+@pytest.mark.parametrize("target", [None, "qwen"])
+def test_parallel_attempts_require_distinct_target_identity(tmp_path, parallel_pair, target):
+    parallel_pair[3]["attributes"]["selected_target"] = target
+    result = report("--json-file", fixture(tmp_path, parallel_pair), "--scan")
+    assert result["coverage"] == {"ambiguous": 1}
+    assert result["evidence_coverage"]["checked_pairs"] == 0
+
+
 def test_arguments_compared_as_json_and_history_is_opt_in(tmp_path, pair):
     file = fixture(tmp_path, pair)
     result = report("--json-file", file, "--content-turn", "p1")
@@ -864,6 +944,7 @@ def langfuse_rows(groups):
             "parentObservationId": s["parent_id"],
             "startTime": s.get("start_time", ""),
             "endTime": s.get("end_time"),
+            "totalCost": s.get("cost", {}).get("total"),
             "metadata": json.dumps({f"attributes.{k}": v for k, v in s["attributes"].items()}),
             "input": s.get("input"),
             "output": s.get("output"),
@@ -871,6 +952,79 @@ def langfuse_rows(groups):
         for t in groups
         for s in t["observations"]
     ]
+
+
+def test_recent_pairs_can_select_two_alternatives_from_one_primary(parallel_pair, langfuse):
+    server, requests = langfuse
+    server.rows = langfuse_rows([{"trace_id": TRACE, "observations": parallel_pair}])
+    opts = ["--project", PROJECT, "--latest", "2", "--as-of", "2026-12-14T00:00:03Z"]
+    env = langfuse_env(server)
+    result = report(*opts, "--scan", env=env)
+    assert result["selection"]["non_selected_statuses"] == {"overloaded": 1}
+    assert {row["mirror_attempt_id"] for row in result["selection"]["pairs"]} == {"a1", "a2"}
+    assert len(result["reports"][0]["turns"]) == 1
+    assert result["evidence_coverage"]["comparable"] == 2
+    assert result["metrics"]["primary"]["latency_ms"]["count"] == 1
+    assert result["bucket_summary"][0]["primary_cost_total"] == 0.03
+    assert [
+        set(json.loads(q["filter"])[0]["value"]) for _, q, _ in requests if "io" in q["fields"]
+    ] == [{"p1", "m1", "m2"}]
+    filtered = report(*opts, "--mirror-model", "other-model", env=env)["selection"]
+    assert filtered["pairs"] == [] and filtered["non_selected_statuses"] == {"overloaded": 1}
+    assert filtered["unattributed_mirror_statuses"] == {}
+
+
+def test_timeline_links_primary_once_with_multiple_alternatives(rc_bundle, langfuse):
+    path, groups, ids = rc_bundle
+    mirror, _, attempt = groups[0]["observations"][:3]
+    attempt["attributes"]["selected_target"] = "qwen"
+    also = deepcopy(mirror)
+    also.update(id="m2", parent_id="a2")
+    groups[0]["observations"].extend(
+        [
+            span(
+                "a2",
+                name="switchyard.mirror",
+                parent=ids[0],
+                outcome="ok",
+                attributes={"selected_target": "luna"},
+            ),
+            also,
+        ]
+    )
+    for group in groups:
+        for row in group["observations"]:
+            row.setdefault("start_time", group["observations"][1]["start_time"])
+    path.write_text(json.dumps({"traces": groups}))
+    server, requests = langfuse
+    server.rows = sorted(langfuse_rows(groups), key=lambda row: row["startTime"], reverse=True)
+    for opts in [("--whole-turn", "s", "rc"), ("--timeline", f"t0:{ids[0]}")]:
+        result = report("--json-file", path, *opts, "--scan")
+        remote = report("--project", PROJECT, *opts, "--scan", env=langfuse_env(server))
+        if opts[0] == "--whole-turn":
+            assert remote == result
+            assert result["coverage"] == "complete"
+            assert result["timeline"][1]["executions"][0]["primary_proposal"] == {
+                "trace_id": "t0",
+                "id": ids[0],
+            }
+        else:
+            assert {k: v for k, v in remote.items() if k != "selection"} == {
+                k: v for k, v in result.items() if k != "selection"
+            }
+            assert len(result["tool_result_links"]) == 1
+            primary_reads = [
+                json.loads(q["filter"])[0]["value"]
+                for _, q, _ in requests
+                if q.get("traceId") == "t0" and "io" in q["fields"]
+            ]
+            assert sum(ids[0] in batch for batch in primary_reads) == 1
+        step = [row for row in result["timeline"] if row.get("id") == ids[0]]
+        assert len(step) == 1
+        assert step[0]["primary_proposal"]["tool_count"] == 1
+        assert len(step[0]["mirror_alternatives"]) == 2
+        assert result["first_observed_divergence"] == [{"trace_id": "t0", "id": ids[0]}]
+        requests.clear()
 
 
 def test_whole_turn_rc_and_langfuse_parity(rc_bundle, langfuse):

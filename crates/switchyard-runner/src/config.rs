@@ -180,7 +180,7 @@ pub(crate) struct RouteConfig {
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
-    mirror_target: Option<String>,
+    mirror_targets: Vec<String>,
 }
 
 /// A route's algorithm and model groups with their source configuration.
@@ -400,7 +400,12 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let vision = take_optional(&mut table, "vision")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
-        let mirror_target = take_optional(&mut table, "mirror_target")?;
+        if table.contains_key("mirror_target") {
+            return Err(serde::de::Error::custom(
+                "`mirror_target` was replaced by `mirror_targets`; use a list like mirror_targets = [\"qwen\"]",
+            ));
+        }
+        let mirror_targets = take_optional(&mut table, "mirror_targets")?.unwrap_or_default();
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
@@ -412,7 +417,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
             algorithm,
             infra,
             eligibility,
-            mirror_target,
+            mirror_targets,
         })
     }
 }
@@ -479,10 +484,10 @@ impl DeploymentConfig {
         if self
             .routes
             .values()
-            .any(|route| route.mirror_target.is_some())
+            .any(|route| !route.mirror_targets.is_empty())
         {
             return Err(RunnerError::configuration(
-                "mirror_target requires Runner-owned provider calls; use Runner instead of AlgorithmFactory",
+                "mirror_targets requires Runner-owned provider calls; use Runner instead of AlgorithmFactory",
             ));
         }
         Ok(())
@@ -812,54 +817,84 @@ impl DeploymentConfig {
             if let Some(eligibility) = &config.eligibility {
                 self.validate_eligibility(route_name, &config.algorithm, eligibility)?;
             }
-            if let Some(mirror) = &config.mirror_target {
-                self.validate_mirror(route_name, config, mirror)?;
+            if !config.mirror_targets.is_empty() {
+                self.validate_mirrors(route_name, config)?;
             }
         }
         Ok(())
     }
 
-    fn validate_mirror(&self, name: &str, route: &RouteConfig, mirror: &str) -> RunnerResult<()> {
-        let invalid = |message| RunnerError::configuration(format!("route {name}: {message}"));
+    fn validate_mirrors(&self, name: &str, route: &RouteConfig) -> RunnerResult<()> {
+        let invalid =
+            |message: &str| RunnerError::configuration(format!("route {name}: {message}"));
         let AlgorithmSpec::Passthrough {
             target,
             subagents: None,
         } = &route.algorithm
         else {
             return Err(invalid(
-                "mirror_target requires passthrough without subagent routing",
+                "mirror_targets requires passthrough without subagent routing",
             ));
         };
         if route.eligibility.is_some() {
             return Err(invalid(
-                "mirror_target cannot bypass target eligibility requirements",
+                "mirror_targets cannot bypass target eligibility requirements",
             ));
         }
         let primary = self
             .targets
             .get(target)
             .ok_or_else(|| invalid("unknown primary target"))?;
-        let mirror = self
-            .targets
-            .get(mirror)
-            .ok_or_else(|| invalid("unknown mirror_target"))?;
-        if primary.id == mirror.id {
-            return Err(invalid(
-                "mirror_target must identify a different provider model",
-            ));
-        }
-        for target in [primary, mirror] {
+        let validate_client = |target: &TargetConfig| {
             let client = &self.llm_clients[&target.llm_client];
             if !matches!(client.format, ClientFormat::OpenAiResponses) || client.forward_auth {
                 return Err(invalid(
-                    "mirror_target requires OpenAI Responses clients without caller credential forwarding",
+                    "mirror_targets requires OpenAI Responses clients without caller credential forwarding",
                 ));
             }
-        }
-        if primary.system_prompt != mirror.system_prompt {
-            return Err(invalid(
-                "mirror_target and primary must use the same configured system_prompt",
-            ));
+            Ok(client)
+        };
+        validate_client(primary)?;
+        let mut names = BTreeSet::new();
+        #[cfg(not(target_os = "wasi"))]
+        let mut upstreams = HashMap::new();
+        for mirror_name in &route.mirror_targets {
+            if !names.insert(mirror_name) {
+                return Err(invalid(&format!("duplicate mirror target {mirror_name:?}")));
+            }
+            let mirror = self
+                .targets
+                .get(mirror_name)
+                .ok_or_else(|| invalid(&format!("unknown mirror target {mirror_name:?}")))?;
+            if primary.id == mirror.id {
+                return Err(invalid(&format!(
+                    "mirror target {mirror_name:?} must use a different provider model from the primary"
+                )));
+            }
+            if primary.system_prompt != mirror.system_prompt {
+                return Err(invalid(&format!(
+                    "mirror target {mirror_name:?} and primary must use the same configured system_prompt"
+                )));
+            }
+            let _client = validate_client(mirror)?;
+            #[cfg(not(target_os = "wasi"))]
+            {
+                let mut endpoint = Backend::openai_responses_url(_client.base_url.as_str())
+                    .map_err(|_| {
+                        invalid(&format!(
+                            "invalid endpoint for mirror target {mirror_name:?}"
+                        ))
+                    })?;
+                // URL credentials and fragments do not identify a different HTTP endpoint.
+                let _ = endpoint.set_username("");
+                let _ = endpoint.set_password(None);
+                endpoint.set_fragment(None);
+                if let Some(alias) = upstreams.insert((endpoint, &mirror.id), mirror_name) {
+                    return Err(invalid(&format!(
+                        "mirror targets {alias:?} and {mirror_name:?} use the same endpoint and provider model"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -1002,7 +1037,7 @@ impl DeploymentConfig {
                 .iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
-            target_names.extend(config.mirror_target.as_deref());
+            target_names.extend(config.mirror_targets.iter().map(String::as_str));
             let config_toml = self.route_config_toml(route_name, &target_names);
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_infra(config.infra.clone())
@@ -1454,15 +1489,21 @@ impl DeploymentConfig {
                 caller_auth = Some(target_auth);
                 forwarding_origins.insert(client_config.base_url.0.origin().ascii_serialization());
             }
-            let client: Arc<dyn RoutedLlmClient> =
-                match self.routes[route_name].mirror_target.as_deref() {
-                    Some(mirror) => Arc::new(MirroringClient::new(
-                        client.clone(),
-                        clients[&self.targets[mirror].llm_client].clone(),
-                        ModelId::from(mirror),
-                    )),
-                    None => client.clone(),
-                };
+            let mirror_targets = &self.routes[route_name].mirror_targets;
+            let client: Arc<dyn RoutedLlmClient> = if mirror_targets.is_empty() {
+                client.clone()
+            } else {
+                let mirrors = mirror_targets
+                    .iter()
+                    .map(|name| {
+                        (
+                            ModelId::from(name.as_str()),
+                            clients[&self.targets[name].llm_client].clone(),
+                        )
+                    })
+                    .collect();
+                Arc::new(MirroringClient::with_targets(client.clone(), mirrors))
+            };
             by_model.insert(ModelId::from(target.name), client);
         }
         // Only forwarding clients count: an api_key_env client sends the server's own key.
@@ -2060,6 +2101,122 @@ confidence_threshold = 0.0
 efficient_sticky = true
 capable_system_prompt = "Inspect the task and plan before modifying files."
 "#;
+
+    const MIRROR_CONFIG: &str = r#"
+schema_version = 1
+[llm_clients.responses]
+format = "openai_responses"
+base_url = "https://example.test/v1"
+[llm_clients.same_endpoint]
+format = "openai_responses"
+base_url = "https://example.test:443/v1/responses/#fragment"
+[targets.primary]
+id = "sol"
+llm_client = "responses"
+[targets.qwen]
+id = "qwen"
+llm_client = "responses"
+[targets.qwen_alias]
+id = "qwen"
+llm_client = "same_endpoint"
+[targets.luna]
+id = "luna"
+llm_client = "responses"
+[routes.agent]
+id = "agent"
+type = "passthrough"
+target = "primary"
+"#;
+
+    #[test]
+    fn passthrough_mirror_targets_configuration() -> RunnerResult<()> {
+        for list in [
+            "",
+            "mirror_targets = []",
+            "mirror_targets = ['qwen']",
+            "mirror_targets = ['qwen', 'luna']",
+        ] {
+            let source = format!("{MIRROR_CONFIG}{list}");
+            runner_from_toml(&source)?;
+            let host = AlgorithmFactory::from_toml(&source)?.build_configured();
+            if list.contains("qwen") {
+                let Err(error) = host else {
+                    panic!("host execution must reject mirrors")
+                };
+                assert!(
+                    error.to_string().contains("Runner-owned provider calls"),
+                    "{error}"
+                );
+            } else {
+                host?;
+            }
+        }
+        for (list, expected) in [
+            ("mirror_target = 'qwen'", "mirror_targets = [\"qwen\"]"),
+            (
+                "mirror_target = 'qwen'\nmirror_targets = ['luna']",
+                "mirror_targets = [\"qwen\"]",
+            ),
+            ("mirror_targets = 'qwen'", "expected a sequence"),
+            (
+                "mirror_targets = ['qwen', 'qwen']",
+                "duplicate mirror target",
+            ),
+            (
+                "mirror_targets = ['qwen', 'qwen_alias']",
+                "same endpoint and provider model",
+            ),
+            (
+                "mirror_targets = ['qwen', 'missing']",
+                "unknown mirror target",
+            ),
+            (
+                "mirror_targets = ['qwen', 'primary']",
+                "different provider model from the primary",
+            ),
+            (
+                "mirror_targets = ['qwen']\n[routes.agent.subagents]\ntype = 'passthrough'\ntarget = 'qwen'",
+                "without subagent routing",
+            ),
+            (
+                "mirror_targets = ['qwen']\n[routes.agent.eligibility]",
+                "eligibility requirements",
+            ),
+        ] {
+            let Err(error) = runner_from_toml(&format!("{MIRROR_CONFIG}{list}")) else {
+                panic!("accepted invalid setting {list}");
+            };
+            assert!(error.to_string().contains(expected), "{list}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn passthrough_mirror_validates_each_target_policy() {
+        let base = format!("{MIRROR_CONFIG}mirror_targets = ['qwen', 'qwen_alias']");
+        for (old, new, expected) in [
+            (
+                "[llm_clients.same_endpoint]\nformat = \"openai_responses\"",
+                "[llm_clients.same_endpoint]\nformat = \"openai_chat\"",
+                "requires OpenAI Responses",
+            ),
+            (
+                "[llm_clients.same_endpoint]",
+                "[llm_clients.same_endpoint]\nforward_auth = true",
+                "without caller credential forwarding",
+            ),
+            (
+                "[targets.qwen_alias]",
+                "[targets.qwen_alias]\nsystem_prompt = 'different'",
+                "same configured system_prompt",
+            ),
+        ] {
+            let Err(error) = runner_from_toml(&base.replace(old, new)) else {
+                panic!("accepted invalid mirror setting {new}");
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 
     fn decision_eligibility_config() -> String {
         let config = VALID_CONFIG

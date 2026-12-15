@@ -788,6 +788,15 @@ fn responses_body(id: &str, model: &str, text: &str) -> Value {
 
 #[tokio::test]
 async fn responses_passthrough_mirror_preserves_primary_stream_and_history() -> TestResult {
+    check_responses_passthrough_mirrors(&["mirror"]).await
+}
+
+#[tokio::test]
+async fn responses_passthrough_mirrors_share_slots_but_finish_independently() -> TestResult {
+    check_responses_passthrough_mirrors(&["mirror", "clean"]).await
+}
+
+async fn check_responses_passthrough_mirrors(targets: &[&str]) -> TestResult {
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
     use std::time::Duration;
@@ -835,6 +844,8 @@ async fn responses_passthrough_mirror_preserves_primary_stream_and_history() -> 
                         yield event("response.created", json!({"type":"response.created", "response":created}));
                         if target == "mirror" {
                             release.acquire().await.unwrap().forget();
+                        } else if target == "primary" && body["input"] == "cancel primary" {
+                            std::future::pending::<()>().await;
                         }
                         let delta = "response.function_call_arguments.delta";
                         yield event(delta, json!({"type":delta, "output_index":0, "item_id":format!("fc_{target}"), "delta":"{\"location\":"}));
@@ -852,6 +863,13 @@ async fn responses_passthrough_mirror_preserves_primary_stream_and_history() -> 
     let deployment = format!(
         r#"
 schema_version = 1
+[llm_clients.clean]
+format = 'openai_responses'
+base_url = 'http://{address}/clean'
+max_retries = 0
+[targets.clean]
+id = 'model-clean'
+llm_client = 'clean'
 [llm_clients.primary]
 format = 'openai_responses'
 base_url = 'http://{address}/primary'
@@ -871,7 +889,7 @@ reasoning_effort_map = {{ high = 'low' }}
 id = 'agent'
 type = 'passthrough'
 target = 'primary'
-mirror_target = 'mirror'
+mirror_targets = {targets:?}
 "#
     );
     let proxy = build_llm_router(ServerState::from_runner(Runner::from_toml(&deployment)?)?);
@@ -887,7 +905,8 @@ mirror_target = 'mirror'
     };
     let tools = json!([
         {"type":"function", "name":"primary_tool", "parameters":{"type":"object"}},
-        {"type":"function", "name":"mirror_tool", "parameters":{"type":"object"}}
+        {"type":"function", "name":"mirror_tool", "parameters":{"type":"object"}},
+        {"type":"function", "name":"clean_tool", "parameters":{"type":"object"}}
     ]);
     let first_trace = "a1111111111111111111111111111111";
     let second_trace = "a2222222222222222222222222222222";
@@ -923,11 +942,11 @@ mirror_target = 'mirror'
         .to_bytes();
     let contents = std::str::from_utf8(&contents)?;
     assert!(contents.contains("response.completed") && contents.contains("primary_tool"));
-    assert!(!contents.contains("mirror_tool"));
+    assert!(!contents.contains("mirror_tool") && !contents.contains("clean_tool"));
 
     let mut assert_pair = async |history: &Value, streaming: bool| {
         let mut pair = BTreeMap::new();
-        for _ in 0..2 {
+        for _ in 0..=targets.len() {
             let (target, mut body, has_authorization) =
                 timeout(duration, received.recv()).await.unwrap().unwrap();
             assert_eq!(body["model"], format!("model-{target}"));
@@ -937,9 +956,62 @@ mirror_target = 'mirror'
             body.as_object_mut().unwrap().remove("model");
             assert!(pair.insert(target, body).is_none());
         }
-        assert_eq!(pair["primary"], pair["mirror"]);
+        for target in targets {
+            assert_eq!(pair["primary"], pair[*target]);
+        }
     };
     assert_pair(&first["input"], true).await;
+    let has_attr = |attrs: &[opentelemetry::KeyValue], key: &str, value: &str| {
+        attrs
+            .iter()
+            .any(|attr| attr.key.as_str() == key && attr.value.as_str() == value)
+    };
+    let wait_for_span = async |trace: &str, name: &str, target: &str| {
+        timeout(duration, async {
+            loop {
+                if let Some(span) =
+                    exporter
+                        .get_finished_spans()
+                        .unwrap()
+                        .into_iter()
+                        .find(|span| {
+                            span.span_context.trace_id().to_string() == trace
+                                && span.name == name
+                                && (target.is_empty()
+                                    || has_attr(&span.attributes, "selected_target", target))
+                        })
+                {
+                    return span;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing span {name} for {trace} / {target}"))
+    };
+    let wait_for_attempt = async |trace: &str, target: &str, outcome: &str| {
+        let attempt = wait_for_span(trace, "switchyard.mirror", target).await;
+        let primary = wait_for_span(trace, "chat model-primary", "").await;
+        assert_eq!(attempt.parent_span_id, primary.span_context.span_id());
+        assert!(
+            has_attr(&attempt.attributes, "switchyard.mirror.outcome", outcome),
+            "expected {outcome}, got {:?}",
+            attempt.attributes
+        );
+        assert!(has_attr(
+            &attempt.attributes,
+            "gen_ai.request.model",
+            &format!("model-{target}")
+        ));
+        attempt
+    };
+    if targets.contains(&"clean") {
+        wait_for_attempt(first_trace, "clean", "ok").await;
+        assert!(!exporter.get_finished_spans()?.iter().any(|span| {
+            span.span_context.trace_id().to_string() == first_trace
+                && span.name == "chat model-mirror"
+        }));
+    }
     release_mirror.add_permits(1);
 
     let history = json!([
@@ -966,7 +1038,7 @@ mirror_target = 'mirror'
                 .iter()
                 .filter(|span| span.name.starts_with("chat model-"))
                 .count()
-                >= 4
+                >= 2 * (1 + targets.len())
             {
                 break spans;
             }
@@ -984,12 +1056,12 @@ mirror_target = 'mirror'
         panic!("both model calls should finish for both turns; exported: {names:?}");
     });
     for trace in [first_trace, second_trace] {
-        for role in ["primary", "mirror"] {
+        for target in std::iter::once("primary").chain(targets.iter().copied()) {
             let span = spans
                 .iter()
                 .find(|span| {
                     span.span_context.trace_id().to_string() == trace
-                        && span.name == format!("chat model-{role}")
+                        && span.name == format!("chat model-{target}")
                 })
                 .unwrap();
             let attr = |key| {
@@ -999,37 +1071,24 @@ mirror_target = 'mirror'
                     .map(|entry| entry.value.to_string())
                     .unwrap()
             };
+            let role = if target == "primary" {
+                "primary"
+            } else {
+                "mirror"
+            };
             assert_eq!(attr("switchyard.call_role"), role);
+            if role == "mirror" {
+                let attempt = wait_for_attempt(trace, target, "ok").await;
+                assert_eq!(span.parent_span_id, attempt.span_context.span_id());
+            } else {
+                assert_eq!(attr("switchyard.mirror.outcome"), "admitted");
+            }
             let output: Value = serde_json::from_str(&attr("output.value"))?;
-            assert_eq!(output[0]["name"], format!("{role}_tool"));
+            assert_eq!(output[0]["name"], format!("{target}_tool"));
             let arguments: Value = serde_json::from_str(output[0]["arguments"].as_str().unwrap())?;
-            assert_eq!(arguments["location"], role);
+            assert_eq!(arguments["location"], target);
         }
     }
-
-    let wait_for_outcome = async |trace: &str, name: &str, outcome: &str| {
-        timeout(duration, async {
-            loop {
-                let spans = exporter.get_finished_spans().unwrap();
-                if let Some(span) = spans.into_iter().find(|span| {
-                    span.span_context.trace_id().to_string() == trace && span.name == name
-                }) {
-                    assert!(
-                        span.attributes.iter().any(|attr| {
-                            attr.key.as_str() == "switchyard.mirror.outcome"
-                                && attr.value.as_str() == outcome
-                        }),
-                        "expected mirror outcome {outcome}, got {:?}",
-                        span.attributes
-                    );
-                    return span;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap()
-    };
 
     for (index, failure, status, outcome) in [
         (3, "mirror", StatusCode::OK, "error"),
@@ -1039,7 +1098,10 @@ mirror_target = 'mirror'
         let body = json!({"model":"agent","store":false,"input":format!("fail-{failure}")});
         let response = timeout(duration, send(body, &trace)).await??;
         assert_eq!(response.status(), status);
-        wait_for_outcome(&trace, "switchyard.mirror", outcome).await;
+        wait_for_attempt(&trace, "mirror", outcome).await;
+        if targets.contains(&"clean") {
+            wait_for_attempt(&trace, "clean", "ok").await;
+        }
     }
 
     for (index, body, outcome) in [
@@ -1067,7 +1129,10 @@ mirror_target = 'mirror'
         let trace = format!("{index:032x}");
         let response = timeout(duration, send(body, &trace)).await??;
         assert_eq!(response.status(), StatusCode::OK);
-        wait_for_outcome(&trace, "switchyard.mirror", outcome).await;
+        wait_for_attempt(&trace, "mirror", outcome).await;
+        if targets.contains(&"clean") {
+            wait_for_attempt(&trace, "clean", if index == 8 { "ok" } else { outcome }).await;
+        }
         assert!(!exporter.get_finished_spans()?.iter().any(|span| {
             span.span_context.trace_id().to_string() == trace && span.name == "chat model-mirror"
         }));
@@ -1076,9 +1141,27 @@ mirror_target = 'mirror'
     // Keep all eight mirror slots occupied while their primaries complete.
     for index in 9..17 {
         let body = json!({"model":"agent","stream":true,"input":"hold mirror open"});
-        let response = timeout(duration, send(body, &format!("{index:032x}"))).await??;
+        let trace = format!("{index:032x}");
+        let response = timeout(duration, send(body, &trace)).await??;
         assert_eq!(response.status(), StatusCode::OK);
         timeout(duration, response.into_body().collect()).await??;
+        if targets.contains(&"clean") {
+            // The fast target can finish while the slow target keeps its permit.
+            wait_for_attempt(
+                &trace,
+                "clean",
+                if index == 16 { "overloaded" } else { "ok" },
+            )
+            .await;
+            if index == 16 {
+                let primary = wait_for_span(&trace, "chat model-primary", "").await;
+                assert!(has_attr(
+                    &primary.attributes,
+                    "switchyard.mirror.outcome",
+                    "partially_admitted"
+                ));
+            }
+        }
     }
     let overflow_trace = format!("{:032x}", 17);
     let response = timeout(
@@ -1087,7 +1170,15 @@ mirror_target = 'mirror'
     )
     .await??;
     assert_eq!(response.status(), StatusCode::OK);
-    let span = wait_for_outcome(&overflow_trace, "chat model-primary", "overloaded").await;
+    for target in targets {
+        wait_for_attempt(&overflow_trace, target, "overloaded").await;
+    }
+    let span = wait_for_span(&overflow_trace, "chat model-primary", "").await;
+    assert!(has_attr(
+        &span.attributes,
+        "switchyard.mirror.outcome",
+        "overloaded"
+    ));
     assert!(
         !span
             .attributes
@@ -1098,7 +1189,43 @@ mirror_target = 'mirror'
     tokio::time::advance(Duration::from_secs(46)).await;
     tokio::time::resume();
     for index in 9..17 {
-        wait_for_outcome(&format!("{index:032x}"), "switchyard.mirror", "timeout").await;
+        wait_for_attempt(&format!("{index:032x}"), "mirror", "timeout").await;
+    }
+    let recovered_trace = format!("{:032x}", 18);
+    let response = timeout(
+        duration,
+        send(
+            json!({"model":"agent","input":"recovered"}),
+            &recovered_trace,
+        ),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    for target in targets {
+        wait_for_attempt(&recovered_trace, target, "ok").await;
+    }
+
+    let cancelled_trace = format!("{:032x}", 19);
+    let response = timeout(
+        duration,
+        send(
+            json!({"model":"agent","stream":true,"input":"cancel primary"}),
+            &cancelled_trace,
+        ),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    let primary = wait_for_span(&cancelled_trace, "chat model-primary", "").await;
+    assert!(has_attr(&primary.attributes, "outcome", "cancelled"));
+    assert!(has_attr(
+        &primary.attributes,
+        "switchyard.mirror.outcome",
+        "admitted"
+    ));
+    release_mirror.add_permits(1);
+    for target in targets {
+        wait_for_attempt(&cancelled_trace, target, "ok").await;
     }
     upstream_task.abort();
     Ok(())
