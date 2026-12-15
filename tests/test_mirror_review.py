@@ -217,6 +217,48 @@ def test_incomplete_mirror_does_not_disqualify_sibling(tmp_path, parallel_pair):
     assert not result["shortlist"]
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["overloaded", "failed", "incomplete", "unknown", "mismatched", "missing_output", "bad_tool"],
+)
+def test_quality_verdict_requires_evidence_for_selected_attempt(tmp_path, parallel_pair, case):
+    attempt, mirror = parallel_pair[3:5]
+    if case == "failed":
+        attempt["attributes"]["switchyard.mirror.outcome"] = "error"
+    elif case == "incomplete":
+        mirror["attributes"][TERMINAL_STATUS] = "incomplete"
+    elif case == "unknown":
+        mirror["attributes"].pop(TERMINAL_STATUS)
+    elif case == "mismatched":
+        mirror["input"] = {"model": "cheap", "input": "different history"}
+    elif case == "missing_output":
+        mirror.pop("output")
+    elif case == "bad_tool":
+        mirror["output"][0]["arguments"] = "not json"
+    attempt_id = "a3" if case == "overloaded" else "a2"
+    file = fixture(tmp_path, parallel_pair)
+    ledger = tmp_path / "reviews.jsonl"
+    selection = ["--json-file", file, "--content-turn", "p1", "--mirror-attempt"]
+    selected = report(*selection, attempt_id)["turns"][0]["mirror_alternatives"]
+    assert any(alt["mirror_attempt_id"] == attempt_id and "content" in alt for alt in selected)
+    for verdict in ("primary_preferred", "mirror_preferred", "both_reasonable"):
+        rejected = run(*selection, attempt_id, "--ledger", ledger, "--record-verdict", verdict)
+        assert rejected.returncode == 1 and attempt_id in rejected.stderr
+        assert "insufficient_evidence" in rejected.stderr and not ledger.exists()
+    report(*selection, "a1", "--ledger", ledger, "--record-verdict", "both_reasonable")
+    prior = ledger.read_bytes()
+    rejected = run(
+        *selection, attempt_id, "--ledger", ledger, "--record-verdict", "both_reasonable"
+    )
+    assert rejected.returncode == 1 and ledger.read_bytes() == prior
+    report(*selection, attempt_id, "--ledger", ledger, "--record-verdict", "insufficient_evidence")
+    summary = report("--summarize-ledger", ledger)
+    assert summary["unique_pairs"] == 2
+    assert summary["overall"]["verdicts"] == {"both_reasonable": 1}
+    assert summary["overall"]["quality_exclusions"] == {"insufficient_evidence": 1}
+    assert "private-history" not in ledger.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("target", [None, "qwen"])
 def test_parallel_attempts_require_distinct_target_identity(tmp_path, parallel_pair, target):
     parallel_pair[3]["attributes"]["selected_target"] = target
@@ -811,6 +853,8 @@ def test_opt_in_ledger_records_metadata_only_and_summarizes_trends(tmp_path, pai
         "judged": 1,
         "verdicts": {"both_reasonable": 1},
         "acceptable_rate": 1.0,
+        "ledgered_statuses": {"paired": 1},
+        "quality_exclusions": {},
         "primary_median_latency_ms": 5000,
         "mirror_median_latency_ms": 2000,
         "median_latency_saved_ms": 3000,
@@ -834,6 +878,40 @@ def test_opt_in_ledger_records_metadata_only_and_summarizes_trends(tmp_path, pai
         "Contains Spaces!",
     )
     assert bad_tag.returncode == 1 and "Reason tag" in bad_tag.stderr
+
+
+def test_rollup_checks_latest_record_without_rewriting_legacy_ledger(tmp_path, pair):
+    file = fixture(tmp_path, pair)
+    ledger = tmp_path / "reviews.jsonl"
+    record = ["--json-file", file, "--content-turn", "p1", "--ledger", ledger, "--record-verdict"]
+    report(*record, "both_reasonable")
+    good = json.loads(ledger.read_text(encoding="utf-8"))
+    # Old rows do not prove completion. Simulate an older diagnostic keyed by
+    # attempt only; a row containing both IDs links it to the same alternative.
+    legacy = {key: value for key, value in good.items() if key != "quality_evidence"}
+    diagnostic = dict(legacy, mirror_id=None, status="failed", verdict="insufficient_evidence")
+    legacy_pair = dict(legacy, trace_id="legacy", primary_id="legacy-p")
+    overload = dict(legacy, status="overloaded", mirror_id=None, mirror_attempt_id="a2")
+    original = "".join(json.dumps(row) + "\n" for row in (good, diagnostic, legacy_pair, overload))
+    ledger.write_text(original, encoding="utf-8")
+
+    summary = report("--summarize-ledger", ledger)
+    assert ledger.read_text(encoding="utf-8") == original
+    assert summary["unique_pairs"] == 3
+    assert summary["overall"]["ledgered_statuses"] == {"failed": 1, "paired": 1, "overloaded": 1}
+    assert summary["overall"]["quality_exclusions"] == {
+        "insufficient_evidence": 1,
+        "legacy_unverified": 1,
+        "unpaired": 1,
+    }
+    for group in [summary["overall"], *summary["by_model_pair"], *summary["by_bucket"]]:
+        assert group["judged"] == 0 and group["acceptable_rate"] is None
+
+    report(*record, "primary_preferred")
+    refreshed = report("--summarize-ledger", ledger)
+    assert refreshed["unique_pairs"] == 3
+    assert refreshed["overall"]["judged"] == 1
+    assert refreshed["overall"]["acceptable_rate"] == 0
 
 
 def test_recent_pairs_snapshot_ties_failures_and_filtered_io(langfuse):

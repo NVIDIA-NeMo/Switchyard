@@ -220,18 +220,26 @@ python3 examples/mirror-review/mirror_review.py \
   --ledger reviews.jsonl --record-verdict both_reasonable --reason-tag concise
 ```
 
-The ledger stores only structured metadata (trace/span IDs, models, latency,
-recorded cost, bucket tags, argument labels, verdict, and reason tag). Prompts,
-replies, and tool arguments are never written. Roll up trends with:
+A preference or `both_reasonable` requires a completed pair, matching captured
+inputs except for `model`, and usable captured outputs. If the selected attempt
+does not meet these conditions, you can still record `insufficient_evidence`.
+The ledger stores only structured metadata, including evidence checks and the
+verdict. Prompts, replies, and tool arguments are never written. Roll up trends with:
 
 ```sh
 python3 examples/mirror-review/mirror_review.py --summarize-ledger reviews.jsonl
 ```
 
-The summary keeps the latest verdict per primary and mirror pair. Different
-alternatives for the same primary keep separate verdicts. The summary reports
-unique primary turns and pairs, plus acceptable rate, median latency saved, and
-recorded cost overall, by model pair, and by bucket.
+The summary keeps the latest record per primary and mirror pair. Different
+alternatives for the same primary keep separate records. The acceptable rate is
+the share of eligible judgments marked `mirror_preferred` or `both_reasonable`.
+It is `null` when no judgments qualify. Older records without the needed
+evidence remain readable but do not count toward the rate. A newer
+`insufficient_evidence` record replaces an older judgment for that pair.
+
+The summary reports ledgered statuses and exclusions separately from quality.
+These counts cover recorded reviews, not all mirror traffic. Latency and
+recorded cost are reported overall, by model pair, and by bucket.
 
 ## Inspect one turn
 

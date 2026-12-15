@@ -37,6 +37,7 @@ from trends import (
     VERDICTS,
     append_ledger_entry,
     build_ledger_entry,
+    quality_exclusion,
     summarize_buckets,
     summarize_ledger,
     turn_buckets,
@@ -616,7 +617,14 @@ def review(
     else:
         selected = []
     if selected_turn and not selected:
-        turns[selected_turn.key]["content"] = {
+        turn = turns[selected_turn.key]
+        turn["quality_evidence"] = {
+            "completion": turn["comparison_status"],
+            "both_outputs_captured": False,
+            "tool_proposals_verified": False,
+        }
+        turn["quality_exclusion"] = quality_exclusion(turn)
+        turn["content"] = {
             "input_parity": "unverified",
             "review_question": "Need an unambiguous completed pair.",
         }
@@ -670,9 +678,10 @@ def review(
             if content["input_parity"] == "match_except_model":
                 evidence["verified_inputs"] += 1
                 turn["parity_evidence"] = content["parity_evidence"]
-            if all(
+            both_outputs_captured = all(
                 content[f"{role}_output"]["state"] == "captured" for role in ("primary", "mirror")
-            ):
+            )
+            if both_outputs_captured:
                 evidence["both_outputs_available"] += 1
             if "tool_proposals" in content:
                 evidence["comparable"] += 1
@@ -684,6 +693,13 @@ def review(
                 if entry := _shortlist_entry(pair.primary.id, content):
                     shortlist.append({**entry, **pair.alternative_ref()})
             else:
+                turn["quality_evidence"] = {
+                    "completion": turn["comparison_status"],
+                    "both_outputs_captured": both_outputs_captured,
+                    "tool_proposals_verified": content.get("tool_proposals")
+                    in {"none", "same", "different"},
+                }
+                turn["quality_exclusion"] = quality_exclusion(turn)
                 content["review_question"] = review_question(content)
                 turn["content"] = _selected_content(content)
 

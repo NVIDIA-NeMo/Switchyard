@@ -158,6 +158,24 @@ def summarize_buckets(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return summary
 
 
+def quality_exclusion(turn: dict[str, Any]) -> str | None:
+    status = turn.get("status")
+    if isinstance(status, str) and status != "paired":
+        return "unpaired"
+    evidence = turn.get("quality_evidence")
+    if status != "paired" or not isinstance(evidence, dict):
+        return "legacy_unverified"
+    if evidence.get("completion") != "completed":
+        return "generation_not_completed"
+    if turn.get("input_parity") != "match_except_model":
+        return "input_parity_unverified"
+    if evidence.get("both_outputs_captured") is not True:
+        return "outputs_unavailable"
+    if evidence.get("tool_proposals_verified") is not True:
+        return "tool_proposals_unverified"
+    return None
+
+
 def build_ledger_entry(
     trace_id: str,
     turn: dict[str, Any],
@@ -170,6 +188,13 @@ def build_ledger_entry(
         validate_reason_tag(reason_tag)
     primary = turn["primary"]
     mirror = turn.get("mirror") or {}
+    if verdict != "insufficient_evidence" and (reason := quality_exclusion(turn)):
+        attempt = turn.get("mirror_attempt_id") or primary["id"]
+        detail = {
+            "unpaired": f"attempt status is {turn.get('status')}",
+            "generation_not_completed": f"generation status is {turn.get('comparison_status')}",
+        }.get(reason, reason.replace("_", " "))
+        raise TraceError(f"Cannot judge {attempt}: {detail}. Use insufficient_evidence instead.")
     entry: dict[str, Any] = {
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "trace_id": trace_id,
@@ -178,7 +203,9 @@ def build_ledger_entry(
         "primary_model": primary.get("model"),
         "mirror_model": turn.get("mirror_model") or mirror.get("model"),
         "status": turn.get("status"),
+        "mirror_outcome": turn.get("mirror_outcome"),
         "input_parity": turn.get("input_parity", "unverified"),
+        "quality_evidence": turn["quality_evidence"],
         "primary_latency_ms": primary.get("latency_ms"),
         "mirror_latency_ms": mirror.get("latency_ms"),
         "primary_cost": (primary.get("cost") or {}).get("total"),
@@ -204,16 +231,31 @@ def append_ledger_entry(path: Path, entry: dict[str, Any]) -> None:
 
 
 def _rollup_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    verdicts = Counter(row["verdict"] for row in rows)
-    judged = sum(count for key, count in verdicts.items() if key != "insufficient_evidence")
+    verdicts: Counter[str] = Counter()
+    exclusions: Counter[str] = Counter()
+    reasons: Counter[str] = Counter()
+    statuses: Counter[str] = Counter()
+    for row in rows:
+        status = row.get("status")
+        statuses[status if isinstance(status, str) else "unknown"] += 1
+        verdict = row["verdict"]
+        exclusion = verdict if verdict == "insufficient_evidence" else quality_exclusion(row)
+        if exclusion:
+            exclusions[exclusion] += 1
+        else:
+            verdicts[verdict] += 1
+            if isinstance(tag := row.get("reason_tag"), str):
+                reasons[tag] += 1
+    judged = sum(verdicts.values())
     acceptable = verdicts["mirror_preferred"] + verdicts["both_reasonable"]
-    reasons = Counter(row["reason_tag"] for row in rows if isinstance(row.get("reason_tag"), str))
     turns = len({(row["trace_id"], row["primary_id"]) for row in rows})
     result: dict[str, Any] = {
         "turns": turns,
         "judged": judged,
         "verdicts": dict(verdicts),
         "acceptable_rate": round(acceptable / judged, 3) if judged else None,
+        "ledgered_statuses": dict(statuses),
+        "quality_exclusions": dict(exclusions),
         **_latency_and_cost_stats(rows),
     }
     if len(rows) != turns:
@@ -233,13 +275,12 @@ def summarize_ledger(path: Path) -> dict[str, Any]:
     except UnicodeDecodeError:
         raise TraceError("Ledger file is not valid UTF-8.") from None
 
-    total_entries = 0
-    latest_by_pair: dict[tuple[str, str, str | None], dict[str, Any]] = {}
+    entries = []
+    mirror_ids_by_attempt: dict[tuple[str, str, str], set[str]] = defaultdict(set)
     for line_number, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
-        total_entries += 1
         try:
             row = json.loads(stripped)
         except (ValueError, RecursionError):
@@ -255,13 +296,30 @@ def summarize_ledger(path: Path) -> dict[str, Any]:
             or verdict not in VERDICTS
         ):
             raise TraceError(f"Malformed ledger entry on line {line_number}.")
-        # Historical rows already recorded the mirror span for completed pairs.
-        # Only newer rows can identify an alternative that never made a model call.
-        mirror_id = row.get("mirror_id") or row.get("mirror_attempt_id")
-        if mirror_id is not None and not isinstance(mirror_id, str):
+        mirror_id, attempt_id = row.get("mirror_id"), row.get("mirror_attempt_id")
+        if any(
+            value is not None and not isinstance(value, str) for value in (mirror_id, attempt_id)
+        ):
             raise TraceError(f"Malformed mirror ID on ledger line {line_number}.")
-        latest_by_pair[(trace_id, primary_id, mirror_id)] = row
+        if mirror_id and attempt_id:
+            mirror_ids_by_attempt[(trace_id, primary_id, attempt_id)].add(mirror_id)
+        entries.append(row)
 
+    latest_by_pair: dict[tuple[str, str, tuple[str, str] | None], dict[str, Any]] = {}
+    for row in entries:
+        trace_id, primary_id = row["trace_id"], row["primary_id"]
+        mirror_id, attempt_id = row.get("mirror_id"), row.get("mirror_attempt_id")
+        if not mirror_id and attempt_id:
+            # Only co-occurring IDs can link an attempt-only row to a mirror call.
+            linked = mirror_ids_by_attempt.get((trace_id, primary_id, attempt_id), set())
+            if len(linked) == 1:
+                mirror_id = next(iter(linked))
+        alternative = (
+            ("mirror", mirror_id)
+            if mirror_id
+            else (("attempt", attempt_id) if attempt_id else None)
+        )
+        latest_by_pair[(trace_id, primary_id, alternative)] = row
     unique = list(latest_by_pair.values())
     by_model: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     by_bucket: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -283,7 +341,7 @@ def summarize_ledger(path: Path) -> dict[str, Any]:
 
     return {
         "ledger": str(path),
-        "total_entries": total_entries,
+        "total_entries": len(entries),
         "unique_turns": len({key[:2] for key in latest_by_pair}),
         "unique_pairs": len(unique),
         "overall": _rollup_group(unique),

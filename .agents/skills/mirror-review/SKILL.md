@@ -89,7 +89,8 @@ TRACE:PRIMARY` selections. For excerpts use the individual primary selector belo
    executing the mirror's proposals.
 6. Only when the user explicitly asks to track trends across sessions, record a
    metadata-only verdict to their chosen local JSONL file with `--ledger PATH
-   --record-verdict VERDICT` (and optional `--reason-tag TAG`). Never write a
+   --record-verdict VERDICT` (and optional `--reason-tag TAG`). If the selected
+   attempt lacks review evidence, only `insufficient_evidence` is accepted. Never write a
    ledger without permission, and never store prompts, replies, or tool
    arguments in it. Summarize accumulated trends with `--summarize-ledger PATH`,
    reporting acceptable rate (`mirror_preferred` + `both_reasonable` over judged
