@@ -75,31 +75,23 @@ async fn listen(hits: Hits) -> Result<String, TestError> {
     Ok(format!("http://{address}/v1"))
 }
 
-#[tokio::test]
-async fn system_one_route_tries_the_next_target_after_429() -> Result<(), TestError> {
-    let hits = Hits {
-        calls: Arc::default(),
-        first_status: StatusCode::TOO_MANY_REQUESTS,
-    };
-    let first = listen(hits.clone()).await?;
-    let second = listen(hits.clone()).await?;
-    // SAFETY: this process is the only writer of this test-only variable.
-    unsafe {
-        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
-    }
-    let source = format!(
+fn route_source(first: &str, second: &str, timeout_ms: Option<u64>) -> String {
+    let timeout = timeout_ms
+        .map(|timeout_ms| format!("timeout_ms = {timeout_ms}\n"))
+        .unwrap_or_default();
+    format!(
         r#"
 schema_version = 1
 
 [llm_clients.first]
 format = "openai_chat"
 base_url = "{first}"
-api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
+{timeout}api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
 
 [llm_clients.second]
 format = "openai_chat"
 base_url = "{second}"
-api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
+{timeout}api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
 
 [targets.perplexity]
 id = "perplexity/pplx-decider"
@@ -115,7 +107,22 @@ type = "passthrough"
 target = "perplexity"
 fallbacks = ["jev"]
 "#
-    );
+    )
+}
+
+#[tokio::test]
+async fn system_one_route_tries_the_next_target_after_429() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::TOO_MANY_REQUESTS,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    // SAFETY: this process is the only writer of this test-only variable.
+    unsafe {
+        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
+    }
+    let source = route_source(&first, &second, Some(5_000));
     let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
     let app = build_switchyard_router(
         ServerState::from_runner(runner).map_err(|error| error.to_string())?,
@@ -162,35 +169,7 @@ async fn system_one_route_returns_a_client_error_without_the_next_target() -> Re
     unsafe {
         std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
     }
-    let source = format!(
-        r#"
-schema_version = 1
-
-[llm_clients.first]
-format = "openai_chat"
-base_url = "{first}"
-api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
-
-[llm_clients.second]
-format = "openai_chat"
-base_url = "{second}"
-api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
-
-[targets.perplexity]
-id = "perplexity/pplx-decider"
-llm_client = "first"
-
-[targets.jev]
-id = "typesafe/jev"
-llm_client = "second"
-
-[routes.deciders]
-id = "router/deciders"
-type = "passthrough"
-target = "perplexity"
-fallbacks = ["jev"]
-"#
-    );
+    let source = route_source(&first, &second, Some(5_000));
     let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
     let app = build_switchyard_router(
         ServerState::from_runner(runner).map_err(|error| error.to_string())?,
@@ -214,5 +193,51 @@ fallbacks = ["jev"]
         .await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(hits.calls.lock().await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_refuses_a_target_with_no_timeout() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    unsafe {
+        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
+    }
+    let source = route_source(&first, &second, None);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "router/deciders",
+                        "state": "refund",
+                        "questions": {"billing": {"type": "noul", "instructions": "billing?"}}
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("timeout_ms")
+    );
+    assert_eq!(hits.calls.lock().await.len(), 0);
     Ok(())
 }

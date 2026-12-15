@@ -55,6 +55,8 @@ pub(crate) fn request_span(headers: &HeaderMap) -> tracing::Span {
         "switchyard.request",
         otel.kind = "server",
         openinference.span.kind = "CHAIN",
+        switchyard.route = tracing::field::Empty,
+        switchyard.model = tracing::field::Empty,
     );
     let _ = span.set_parent(parent);
     span

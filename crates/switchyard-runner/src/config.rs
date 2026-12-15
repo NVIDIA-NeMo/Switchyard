@@ -740,6 +740,28 @@ impl DeploymentConfig {
     }
 
     #[cfg(not(target_os = "wasi"))]
+    fn upstream_timeouts(&self, names: &BTreeSet<&str>) -> HashMap<ModelId, Duration> {
+        let mut timeouts = HashMap::new();
+        for name in names {
+            let Some(target) = self.targets.get(*name) else {
+                continue;
+            };
+            let Some(timeout_ms) = self
+                .llm_clients
+                .get(&target.llm_client)
+                .and_then(|client| client.timeout_ms)
+            else {
+                continue;
+            };
+            timeouts.insert(
+                ModelId::from((*name).to_string()),
+                Duration::from_millis(timeout_ms),
+            );
+        }
+        timeouts
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     fn decision_target(&self, name: &str) -> Option<DecisionTarget> {
         let target = self.targets.get(name)?;
         let client = self.llm_clients.get(&target.llm_client)?;
@@ -961,12 +983,14 @@ impl DeploymentConfig {
             }
             let config_toml = self.route_config_toml(route_name, &target_names);
             let bearers = self.upstream_bearers(&target_names)?;
+            let timeouts = self.upstream_timeouts(&target_names);
             let route_targets = target_names
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_upstream_bearers(bearers)
+                .with_upstream_timeouts(timeouts)
                 .with_infra(config.infra.clone())
                 .with_config_toml(config_toml)
                 .with_classifier_mode(match &config.algorithm {

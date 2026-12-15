@@ -10,12 +10,22 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use reqwest::Url;
 use serde_json::{Value, json};
+use tracing::Instrument;
 
 use crate::{ServerState, error_response};
 
 /// Posts `body` to each passthrough target until one accepts it.
 pub(super) async fn proxy(
     State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: std::result::Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let span = crate::observability::request_span(&headers);
+    proxy_inner(state, headers, body).instrument(span).await
+}
+
+async fn proxy_inner(
+    state: ServerState,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -72,15 +82,16 @@ pub(super) async fn proxy(
     };
     let hops = match route.system_one_hops() {
         Ok(hops) => hops,
-        Err(message) => {
+        Err(error) => {
             return error_response(
                 StatusCode::BAD_REQUEST,
-                message,
+                error.to_string(),
                 "invalid_request_error",
                 "invalid_request_error",
             );
         }
     };
+    tracing::Span::current().record("switchyard.route", route_model);
     let caller_authorization = headers.get(AUTHORIZATION).cloned();
     let mut last_failure: Option<Response> = None;
     for hop in &hops {
@@ -96,7 +107,11 @@ pub(super) async fn proxy(
             );
         };
         body["model"] = json!(hop.model.as_str());
-        let mut request = state.fallback_http.post(url).json(&body);
+        let mut request = state
+            .fallback_http
+            .post(url)
+            .timeout(hop.timeout)
+            .json(&body);
         if let Some(bearer) = &hop.bearer {
             request = request.bearer_auth(bearer);
         } else if let Some(authorization) = &caller_authorization {
@@ -104,10 +119,14 @@ pub(super) async fn proxy(
         }
         let response = match request.send().await {
             Ok(response) => response,
-            Err(_) => {
+            Err(error) => {
                 last_failure = Some(error_response(
                     StatusCode::BAD_GATEWAY,
-                    format!("system one upstream {} is unreachable", hop.model),
+                    format!(
+                        "system one upstream {} is unreachable: {}",
+                        hop.model,
+                        error.without_url()
+                    ),
                     "api_error",
                     "api_error",
                 ));
@@ -118,10 +137,14 @@ pub(super) async fn proxy(
         let content_type = response.headers().get(CONTENT_TYPE).cloned();
         let bytes = match response.bytes().await {
             Ok(bytes) => bytes,
-            Err(_) => {
+            Err(error) => {
                 last_failure = Some(error_response(
                     StatusCode::BAD_GATEWAY,
-                    format!("system one upstream {} closed before the body", hop.model),
+                    format!(
+                        "system one upstream {} closed before the body: {}",
+                        hop.model,
+                        error.without_url()
+                    ),
                     "api_error",
                     "api_error",
                 ));
@@ -130,10 +153,11 @@ pub(super) async fn proxy(
         };
         let http_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         if status.is_success() {
+            tracing::Span::current().record("switchyard.model", hop.model.as_str());
             return upstream_response(http_status, content_type, bytes.to_vec());
         }
         let failure = upstream_response(http_status, content_type, bytes.to_vec());
-        if failover(status) {
+        if is_failover_status(status) {
             last_failure = Some(failure);
             continue;
         }
@@ -149,9 +173,8 @@ pub(super) async fn proxy(
     })
 }
 
-/// Same statuses the chat fallback treats as a reason to try the next model, without the
-/// content-policy exception. A connection failure is handled by the caller.
-fn failover(status: reqwest::StatusCode) -> bool {
+/// 403, 408, 429, and any 5xx are reasons to try the next target.
+fn is_failover_status(status: reqwest::StatusCode) -> bool {
     matches!(
         status,
         reqwest::StatusCode::FORBIDDEN

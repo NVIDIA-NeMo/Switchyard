@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use libsy::{Algorithm, RoutingOutcome, RuntimeModels};
 use serde_json::Value;
@@ -103,6 +104,8 @@ pub struct SystemOneHop {
     pub base_url: String,
     /// Configured bearer token, when the llm client sets `api_key_env`.
     pub bearer: Option<String>,
+    /// Bound for this post, from the llm client's `timeout_ms`.
+    pub timeout: Duration,
 }
 
 /// A configured route with optional target eligibility checks.
@@ -113,6 +116,8 @@ pub struct Route {
     targets: Arc<HashMap<ModelId, DecisionTarget>>,
     /// Bearer tokens for target names, loaded from each llm client's `api_key_env`.
     bearers: Arc<HashMap<ModelId, String>>,
+    /// Per-target post bounds, loaded from each llm client's `timeout_ms`.
+    timeouts: Arc<HashMap<ModelId, Duration>>,
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
@@ -177,6 +182,7 @@ impl Route {
             eligibility: None,
             targets: Arc::new(targets),
             bearers: Arc::new(HashMap::new()),
+            timeouts: Arc::new(HashMap::new()),
             caller_auth,
             capabilities,
             infra: None,
@@ -190,6 +196,13 @@ impl Route {
     #[must_use]
     pub fn with_upstream_bearers(mut self, bearers: HashMap<ModelId, String>) -> Self {
         self.bearers = Arc::new(bearers);
+        self
+    }
+
+    /// Stores each target's `timeout_ms`. A target with no entry has no post bound.
+    #[must_use]
+    pub fn with_upstream_timeouts(mut self, timeouts: HashMap<ModelId, Duration>) -> Self {
+        self.timeouts = Arc::new(timeouts);
         self
     }
 
@@ -236,25 +249,41 @@ impl Route {
 
     /// Ordered System One calls for a passthrough route: the primary target, then `fallbacks`.
     ///
-    /// Other algorithms cannot serve this path because their model order is not a fixed list.
-    pub fn system_one_hops(&self) -> Result<Vec<SystemOneHop>, &'static str> {
+    /// Each target's llm client must set `timeout_ms`. Other algorithms have no fixed target order.
+    pub fn system_one_hops(&self) -> Result<Vec<SystemOneHop>, RunnerError> {
         if self.algorithm_name() != "passthrough" {
-            return Err("system one proxy requires a passthrough route");
+            return Err(RunnerError::Configuration {
+                message: "system one proxy requires a passthrough route".to_string(),
+                source: None,
+            });
         }
         let names = self.models().models_for(&Category::Any);
         let mut hops = Vec::with_capacity(names.len());
         for name in names {
             let Some(target) = self.targets.get(name) else {
-                return Err("passthrough route is missing a target");
+                return Err(RunnerError::Configuration {
+                    message: "passthrough route is missing a target".to_string(),
+                    source: None,
+                });
+            };
+            let Some(timeout) = self.timeouts.get(name).copied() else {
+                return Err(RunnerError::Configuration {
+                    message: format!("system one target {name} requires timeout_ms"),
+                    source: None,
+                });
             };
             hops.push(SystemOneHop {
                 model: target.model.clone(),
                 base_url: target.base_url.clone(),
                 bearer: self.bearers.get(name).cloned(),
+                timeout,
             });
         }
         if hops.is_empty() {
-            return Err("passthrough route has no targets");
+            return Err(RunnerError::Configuration {
+                message: "passthrough route has no targets".to_string(),
+                source: None,
+            });
         }
         Ok(hops)
     }
