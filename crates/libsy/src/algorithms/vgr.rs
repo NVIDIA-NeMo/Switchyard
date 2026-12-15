@@ -38,7 +38,6 @@ mod tests;
 /// A verification-gated route between an efficient and a capable tier.
 pub struct Vgr {
     route: FallThrough,
-    classifier: Arc<runtime::VgrClassifier>,
     /// The escalation hold, which lives outside the route's per-session state.
     affinity: Arc<AffinityRouter>,
 }
@@ -69,12 +68,8 @@ impl Vgr {
                 .with_processor(affinity.clone())
                 .with_classifier(Arc::new(runtime::Held(affinity.clone(), reason)));
         }
-        let route = route.with_classifier(classifier.clone());
-        Ok(Self {
-            route,
-            classifier,
-            affinity,
-        })
+        let route = route.with_classifier(classifier);
+        Ok(Self { route, affinity })
     }
 }
 
@@ -85,38 +80,19 @@ impl Algorithm for Vgr {
     }
 
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
-        // The handoff note is written for the capable tier, so an efficient stand-in gets the request
-        // as it arrived.
-        let arrived = self
-            .classifier
-            .efficient_may_stand_in(&request)
-            .then(|| request.clone());
         let ended = request
             .metadata
             .as_ref()
             .filter(|metadata| metadata.session_final == Some(true))
             .and_then(|metadata| metadata.session_id.clone());
-        let routed = self.route.execute(driver.clone(), request).await;
+        let routed = self.route.execute(driver, request).await;
         // The route drops its own state for a final request; the hold must go with it.
         if let Some(session) = ended {
             self.affinity.release_session(&session);
         }
         let mut outcome = routed?;
-        // Efficient answers are already buffered and have no fallback.
+        // An efficient answer must pass verification before it can be served.
         outcome.selected_model_ids.truncate(1);
-        let config = &self.classifier.config;
-        if let Some(arrived) = arrived
-            && outcome.response.is_none()
-            && outcome.selected_model_ids.first() == Some(&config.targets.capable)
-            // A failed generation must not be retried after the capable tier also rejects it.
-            && !driver.model_failed(&config.targets.efficient)
-            && self.classifier.efficient_may_stand_in(&arrived)
-        {
-            outcome
-                .selected_model_ids
-                .push(config.targets.efficient.clone());
-            outcome.fallback_request = Some(arrived);
-        }
         Ok(outcome)
     }
 
