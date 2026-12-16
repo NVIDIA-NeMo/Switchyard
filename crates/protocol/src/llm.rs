@@ -475,6 +475,9 @@ pub struct SamplingParams {
 pub struct OutputParams {
     /// Maximum tokens the model may generate.
     pub max_output_tokens: Option<u64>,
+    /// Text sequences that stop generation, in the caller's order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
     /// Provider-neutral or provider-specific structured-output configuration.
     pub response_format: Option<Value>,
     /// Whether the provider must enforce the response schema, overriding native
@@ -701,6 +704,8 @@ impl Usage {
 pub enum StopReason {
     /// Model completed its turn normally.
     EndTurn,
+    /// Model reached a caller-supplied stop sequence.
+    StopSequence,
     /// Model reached the configured output limit.
     MaxTokens,
     /// Model stopped to request a tool call.

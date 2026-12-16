@@ -5895,3 +5895,52 @@ fn non_anthropic_formats_add_cache_control_for_anthropic_models_unless_disabled(
     assert!(converse_other.get("additionalModelRequestFields").is_none());
     Ok(())
 }
+
+#[test]
+fn stop_sequences_follow_target_limits_and_loss_policy() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    for (target, path, limit) in [
+        (WireFormat::OpenAiChat, "/stop", 4),
+        (
+            WireFormat::AmazonConverse,
+            "/inferenceConfig/stopSequences",
+            2500,
+        ),
+        (WireFormat::OpenAiResponses, "/stop", 0),
+    ] {
+        let stops: Vec<_> = (0..=limit).map(|i| format!("END{i}")).collect();
+        let body = json!({
+            "model": "test", "max_tokens": 100, "stop_sequences": stops,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let mut request = engine
+            .decode_request(WireFormat::AnthropicMessages, &body, &policy)?
+            .request;
+        assert_eq!(request.output.stop_sequences.as_ref(), Some(&stops));
+        let encoded = engine.encode_request(target, &request, &policy)?;
+        assert_eq!(encoded.diagnostics.len(), 1);
+        assert_eq!(encoded.diagnostics[0].code, "lossy_conversion");
+        if limit == 0 {
+            assert!(encoded.body.pointer(path).is_none());
+            assert!(encoded.body.get("stop_sequences").is_none());
+        } else {
+            assert_eq!(encoded.body.pointer(path), Some(&json!(&stops[..limit])));
+        }
+        assert!(matches!(
+            engine.encode_request(target, &request, &strict),
+            Err(TranslationError::LossyConversion(_))
+        ));
+        request.output.stop_sequences = Some(stops[..limit].to_vec());
+        let exact = engine.encode_request(target, &request, &strict)?;
+        assert!(exact.diagnostics.is_empty());
+        if limit > 0 {
+            assert_eq!(exact.body.pointer(path), encoded.body.pointer(path));
+        }
+    }
+    Ok(())
+}

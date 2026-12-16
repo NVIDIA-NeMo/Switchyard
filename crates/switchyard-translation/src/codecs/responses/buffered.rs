@@ -57,6 +57,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 .filter(|model| !model.is_empty())
                 .map(ToOwned::to_owned),
             output: OutputParams {
+                stop_sequences: None,
                 max_output_tokens: body.get("max_output_tokens").and_then(Value::as_u64),
                 is_schema_enforced: decode_openai_schema_enforcement(response_format.as_ref()),
                 response_format,
@@ -262,6 +263,18 @@ impl FormatCodec for OpenAiResponsesCodec {
         if let Some(max_output_tokens) = request.output.max_output_tokens {
             body.insert("max_output_tokens".to_string(), json!(max_output_tokens));
         }
+        if request
+            .output
+            .stop_sequences
+            .as_ref()
+            .is_some_and(|stops| !stops.is_empty())
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "OpenAI Responses does not support stop sequences",
+            )?;
+        }
         if let Some(response_format) =
             encode_openai_format(&request.output, &mut diagnostics, policy)?
         {
@@ -429,15 +442,27 @@ impl FormatCodec for OpenAiResponsesCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         if let Some(body) =
-            exact_preserved_response(&response.preservation, WireFormat::OpenAiResponses, _policy)
+            exact_preserved_response(&response.preservation, WireFormat::OpenAiResponses, policy)
         {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
+        }
+        let mut diagnostics = Vec::new();
+        if response
+            .outputs
+            .iter()
+            .any(|output| output.stop_reason == Some(StopReason::StopSequence))
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "OpenAI Responses uses status 'completed' for both stop_sequence and end_turn",
+            )?;
         }
         let incomplete_reason = response
             .first_output()
@@ -464,9 +489,9 @@ impl FormatCodec for OpenAiResponsesCodec {
                     "tools": [],
                 }),
                 &response.preservation,
-                _policy,
+                policy,
             ),
-            diagnostics: Vec::new(),
+            diagnostics,
         })
     }
 }
