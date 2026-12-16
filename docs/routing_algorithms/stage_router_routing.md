@@ -560,10 +560,6 @@ See [Decision sources](#decision-sources).
 - Send the same session ID with every request of a session, and a different
   ID for each session. The check reads only the calls of the current session,
   so each session starts with no history.
-- On a route with a `pool` of more than two targets, the check reviews a
-  switch only when the agent's current model is the `efficient_target` or the
-  `capable_target`. A switch away from an intermediate target goes through
-  unchecked.
 - Switchyard keeps the history in the memory of one process, with the
   session's other routing state. The history is lost after the session's
   final request, after an hour without a request, after a config reload, and
