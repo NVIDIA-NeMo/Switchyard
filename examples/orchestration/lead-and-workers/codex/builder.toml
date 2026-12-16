@@ -1,0 +1,2 @@
+model = "builder"
+developer_instructions = "Edit only the implementation files assigned to you. Report the files changed, checks run and any interface concerns to the lead."

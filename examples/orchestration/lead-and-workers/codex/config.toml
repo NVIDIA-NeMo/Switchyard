@@ -1,0 +1,24 @@
+model_provider = "switchyard"
+model = "lead"
+
+[model_providers.switchyard]
+name = "Switchyard"
+base_url = "http://127.0.0.1:4000/v1"
+wire_api = "responses"
+supports_websockets = false
+
+[features]
+multi_agent_v2 = true
+
+[agents]
+enabled = true
+max_threads = 3
+max_depth = 1
+
+[agents.builder]
+description = "Implement the agreed interface."
+config_file = "builder.toml"
+
+[agents.tester]
+description = "Test the agreed behavior independently."
+config_file = "tester.toml"

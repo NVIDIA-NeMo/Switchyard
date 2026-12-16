@@ -1,0 +1,29 @@
+schema_version = 1
+
+[llm_clients.openai]
+format = "openai_responses"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[targets.full]
+id = "gpt-5.4"
+llm_client = "openai"
+
+[targets.small]
+id = "gpt-5.4-mini"
+llm_client = "openai"
+
+[routes.lead]
+id = "lead"
+type = "passthrough"
+target = "full"
+
+[routes.builder]
+id = "builder"
+type = "passthrough"
+target = "small"
+
+[routes.tester]
+id = "tester"
+type = "passthrough"
+target = "small"

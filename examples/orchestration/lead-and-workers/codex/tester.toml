@@ -1,0 +1,2 @@
+model = "tester"
+developer_instructions = "Write tests from the agreed interface. Edit only the test files assigned to you. Report coverage, failures and any assumptions to the lead."
