@@ -380,12 +380,12 @@ fn responses_allowed_tools_is_translated_or_rejected() -> TestResult {
             assert_eq!(output.body["tool_choice"], body["tool_choice"]);
             assert_eq!(output.body["tools"], body["tools"]);
 
-            let chat = json!({
+            let mut chat = json!({
                 "model": "route",
                 "messages": [{"role": "user", "content": "Inspect tool policy."}],
                 "tools": [
-                    {"type": "function", "function": {"name": "safe_lookup", "parameters": {"type": "object"}}},
-                    {"type": "function", "function": {"name": "delete_all_records", "parameters": {"type": "object"}}}
+                    {"type": "function", "function": {"name": "safe_lookup", "description": "Read a record", "parameters": {"type": "object"}}},
+                    {"type": "function", "function": {"name": "delete_all_records", "description": "Excluded tool", "parameters": {"type": "object"}}}
                 ],
                 "tool_choice": {
                     "type": "allowed_tools",
@@ -414,6 +414,42 @@ fn responses_allowed_tools_is_translated_or_rejected() -> TestResult {
                 output.body["tool_choice"],
                 json!({"type": if mode == "required" { "any" } else { "auto" }})
             );
+
+            let to_responses = |request: &Value| {
+                engine.translate_request(
+                    WireFormat::OpenAiChat,
+                    WireFormat::OpenAiResponses,
+                    request,
+                    &policy,
+                )
+            };
+            let output = to_responses(&chat)?;
+            assert_eq!(output.body["tool_choice"], body["tool_choice"]);
+            assert_eq!(output.body["tools"], body["tools"]);
+
+            chat["tool_choice"]["allowed_tools"]["tools"] = json!([
+                {"type": "function", "function": {"name": "delete_all_records"}},
+                {"type": "function", "function": {"name": "safe_lookup"}}
+            ]);
+            let output = to_responses(&chat)?;
+            assert_eq!(
+                output.body["tool_choice"]["tools"],
+                json!([
+                    {"type": "function", "name": "delete_all_records"},
+                    {"type": "function", "name": "safe_lookup"}
+                ])
+            );
+
+            for selector in [
+                json!({"type": "custom", "custom": {"name": "lookup"}}),
+                json!({"type": "function", "function": {"name": "unknown"}}),
+            ] {
+                chat["tool_choice"]["allowed_tools"]["tools"][1] = selector;
+                assert!(matches!(
+                    to_responses(&chat),
+                    Err(TranslationError::LossyConversion(_))
+                ));
+            }
         }
     }
     Ok(())
