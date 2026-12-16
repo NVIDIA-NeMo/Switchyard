@@ -175,6 +175,7 @@ struct CustomClassifierRouteConfig {
     judge_max_images: Option<usize>,
     max_output_tokens: u64,
     judge_deadline_ms: Option<u64>,
+    response_format_type: ClassifierResponseFormat,
 }
 
 /// Runtime model groups for a custom classifier, keyed by group name.
@@ -1787,10 +1788,9 @@ impl LlmClassifierRouteConfig {
                     || threshold_step.is_some()
                     || unmatched_steps.is_some()
                     || escalation.is_some()
-                    || *response_format_type != ClassifierResponseFormat::JsonSchema
                 {
                     return Err(AlgorithmConfigError::new(format!(
-                        "llm_classifier route {route_name} mode custom cannot use capability or escalation fields and response_format_type must be 'json_schema'"
+                        "llm_classifier route {route_name} mode custom cannot use capability or escalation fields"
                     )));
                 }
                 let (models, default_target) =
@@ -1812,6 +1812,7 @@ impl LlmClassifierRouteConfig {
                         judge_max_images: *judge_max_images,
                         max_output_tokens: *max_output_tokens,
                         judge_deadline_ms: *judge_deadline_ms,
+                        response_format_type: *response_format_type,
                     },
                 ))
             }
@@ -1964,6 +1965,7 @@ fn build_subagent_router_config(
             classifier_config.judge_max_images = config.judge_max_images;
             classifier_config.max_output_tokens = config.max_output_tokens;
             classifier_config.judge_deadline_ms = config.judge_deadline_ms;
+            classifier_config.response_format_type = config.response_format_type;
             let classifier = Arc::new(
                 LlmTaskClassifier::new(LlmClassifierConfig::Custom {
                     default_target: config.default_target.clone(),
@@ -2094,6 +2096,7 @@ fn build_algorithm(
                     classifier_config.judge_max_images = config.judge_max_images;
                     classifier_config.max_output_tokens = config.max_output_tokens;
                     classifier_config.judge_deadline_ms = config.judge_deadline_ms;
+                    classifier_config.response_format_type = config.response_format_type;
                     LlmTaskClassifier::new(LlmClassifierConfig::Custom {
                         default_target: config.default_target,
                         config: classifier_config,
