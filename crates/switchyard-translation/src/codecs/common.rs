@@ -131,6 +131,27 @@ pub(crate) fn allowed_function_tools(
     if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
         return Ok(None);
     }
+    let policy = choice.get("allowed_tools").unwrap_or(choice);
+    let (mode, names) = allowed_function_policy(policy, &request.tools)?;
+    // Filter the catalog, rather than rebuilding it from selectors, to retain definitions
+    // and avoid duplicating tools when the allowed list repeats a name.
+    let tools = request
+        .tools
+        .iter()
+        .filter(|tool| {
+            tool.function()
+                .is_some_and(|tool| names.contains(&tool.name))
+        })
+        .cloned()
+        .collect();
+    Ok(Some((tools, mode)))
+}
+
+/// Reads the mode and selected function names from a Chat or Responses allowed-tools policy.
+pub(crate) fn allowed_function_policy(
+    policy: &Value,
+    tools: &[Tool],
+) -> Result<(ToolChoice, Vec<String>)> {
     let error = || {
         TranslationError::LossyConversion(
             "allowed_tools translation requires auto or required mode \
@@ -138,7 +159,6 @@ pub(crate) fn allowed_function_tools(
                 .to_string(),
         )
     };
-    let policy = choice.get("allowed_tools").unwrap_or(choice);
     let mode = match policy.get("mode").and_then(Value::as_str) {
         Some("auto") => ToolChoice::Auto,
         Some("required") => ToolChoice::Required,
@@ -168,8 +188,7 @@ pub(crate) fn allowed_function_tools(
             }
             _ => name.to_string(),
         };
-        if !request
-            .tools
+        if !tools
             .iter()
             .filter_map(Tool::function)
             .any(|tool| tool.name == name)
@@ -178,18 +197,7 @@ pub(crate) fn allowed_function_tools(
         }
         names.push(name);
     }
-    // Filter the catalog, rather than rebuilding it from selectors, to retain definitions
-    // and avoid duplicating tools when the allowed list repeats a name.
-    let tools = request
-        .tools
-        .iter()
-        .filter(|tool| {
-            tool.function()
-                .is_some_and(|tool| names.contains(&tool.name))
-        })
-        .cloned()
-        .collect();
-    Ok(Some((tools, mode)))
+    Ok((mode, names))
 }
 
 /// Returns whether a role name is recognized by a supported provider API.

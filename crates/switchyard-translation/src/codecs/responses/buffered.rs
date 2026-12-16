@@ -10,10 +10,10 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, collect_responses_reasoning_text,
-    encrypted_reasoning_data, encrypted_reasoning_item_id, is_anthropic_request,
-    is_known_role_name, provider_extensions, reasoning_text_from_blocks, scale_temperature,
-    text_from_blocks,
+    OPENAI_REQUEST_KEY, allowed_function_policy, apply_anthropic_cache_control_if_target,
+    collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
+    is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
+    scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -250,14 +250,11 @@ impl FormatCodec for OpenAiResponsesCodec {
                 )?,
             );
         }
-        if let Some(choice) = &request.tool_choice
-            && let Some(choice) = encode_responses_tool_choice(
-                choice,
-                crate::codex_namespaces::tool_namespaces(&request.extensions),
-                crate::codex_custom_tools::custom_tools(&request.extensions),
-            )
-        {
-            body.insert("tool_choice".to_string(), choice);
+        if let Some(choice) = &request.tool_choice {
+            body.insert(
+                "tool_choice".to_string(),
+                encode_responses_tool_choice(choice, request)?,
+            );
         }
         if let Some(max_output_tokens) = request.output.max_output_tokens {
             body.insert("max_output_tokens".to_string(), json!(max_output_tokens));
@@ -1767,31 +1764,43 @@ fn encode_responses_tools(
 }
 
 // Encodes normalized tool choice into Responses JSON.
-fn encode_responses_tool_choice(
-    choice: &ToolChoice,
-    namespaces: Option<&Map<String, Value>>,
-    custom_tools: Option<&Map<String, Value>>,
-) -> Option<Value> {
-    match choice {
-        ToolChoice::Auto => Some(Value::String("auto".to_string())),
-        ToolChoice::Required => Some(Value::String("required".to_string())),
-        ToolChoice::None => Some(Value::String("none".to_string())),
-        ToolChoice::Tool { name } if custom_tools.is_some_and(|tools| tools.contains_key(name)) => {
-            Some(json!({"type": "custom", "name": name}))
-        }
+fn encode_responses_tool_choice(choice: &ToolChoice, request: &LlmRequest) -> Result<Value> {
+    Ok(match choice {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::None => json!("none"),
         ToolChoice::Tool { name } => {
+            if crate::codex_custom_tools::custom_tools(&request.extensions)
+                .is_some_and(|tools| tools.contains_key(name))
+            {
+                return Ok(json!({"type": "custom", "name": name}));
+            }
+            let namespaces = crate::codex_namespaces::tool_namespaces(&request.extensions);
             let split = namespaces.and_then(|namespaces| {
                 crate::codex_namespaces::split_qualified_name(namespaces, name)
             });
-            Some(match split {
+            match split {
                 Some((tool, namespace)) => {
                     json!({"type": "function", "name": tool, "namespace": namespace})
                 }
                 None => json!({"type": "function", "name": name}),
-            })
+            }
         }
-        ToolChoice::Raw(value) => Some(value.clone()),
-    }
+        ToolChoice::Raw(value) => {
+            if value["type"] == "allowed_tools"
+                && let Some(policy) = value.get("allowed_tools")
+            {
+                let (_, names) = allowed_function_policy(policy, &request.tools)?;
+                let tools: Vec<_> = names
+                    .into_iter()
+                    .map(|name| json!({"type": "function", "name": name}))
+                    .collect();
+                json!({"type": "allowed_tools", "mode": policy["mode"], "tools": tools})
+            } else {
+                value.clone()
+            }
+        }
+    })
 }
 
 // Decodes one Responses output item into a normalized response output.
