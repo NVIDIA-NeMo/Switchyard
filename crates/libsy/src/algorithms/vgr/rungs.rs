@@ -41,6 +41,8 @@ const GIVEN_ANALYSIS: &str = " You are also given a verifier's analysis of the r
 be cut off before its conclusion; weigh it, but judge the record yourself.";
 const TYPING_SYSTEM: &str = include_str!("../../prompts/vgr/typing-system.md");
 const TURN_JUDGE_SYSTEM: &str = include_str!("../../prompts/vgr/turn-judge-system.md");
+const TURN_JUDGE_QUESTION: &str =
+    "\n\nIs this run genuinely in trouble? Reply with exactly one word: yes or no.";
 
 #[derive(Clone, Copy)]
 pub(super) enum Question {
@@ -265,6 +267,21 @@ fn proposed_line(proposed: &AggLlmResponse) -> String {
         "[proposed next turn] [assistant] {}",
         clip_mid(&fragments.join(" "), TURN_MESSAGE_CHARS, 0.5)
     )
+}
+
+/// The turn view as one user message whose text ends with the question.
+///
+/// A judge shown alternating user and assistant messages can answer by writing the next
+/// assistant turn. One message leaves it nothing to continue but the question. Request
+/// attachments, when sent, follow the text.
+pub(super) fn single_message(view: &[Message]) -> Vec<Message> {
+    let mut record = view
+        .iter()
+        .filter_map(|message| message.text_content("\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    record.push_str(TURN_JUDGE_QUESTION);
+    vec![Message::text(Role::User, record)]
 }
 
 /// A turn-judge call built from a message list.
