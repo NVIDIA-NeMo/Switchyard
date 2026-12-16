@@ -121,6 +121,27 @@ trigger another workflow. It uses the same source tag as the Python release. If 
 fails, rerun its failed jobs or use the manual recovery steps in the
 [Go bindings README](../../bindings/go/README.md#publishing).
 
+## Node Bindings
+
+The **Node distributions** workflow builds and tests npm package artifacts on pull
+requests and manual runs. It does not publish packages or create release tags.
+
+Source metadata stays private to prevent publishing an incomplete source package.
+Packaging creates a public JavaScript package and six matching native packages for
+Linux GNU and musl x64/arm64 and macOS x64/arm64. Each native dependency is pinned
+to the wrapper version. Windows is not part of this matrix.
+
+Linux GNU builds target Debian Bookworm's glibc 2.36. Linux musl builds run in
+Alpine and are tested in a fresh Node 24 Alpine container. Linux consumer tests
+have no external network or Rust toolchain. Every platform installs the packed
+packages into a clean consumer with install scripts disabled and checks routing,
+translation, and TypeScript. The test also repeats `npm ci` offline using its
+generated lockfile.
+
+Node builds and primary tests use Node 24.24.0 and its bundled npm. The package
+keeps its Node 22.19.0 minimum. One compatibility job installs the Linux x64 GNU
+release package on that exact version without rebuilding it.
+
 ## Relay Plugin Bundles
 
 Official Relay plugin bundles are built and distributed by

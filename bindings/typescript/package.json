@@ -1,9 +1,14 @@
 {
   "name": "@switchyard/libsy",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "Composite routing bindings for Switchyard",
+  "description": "Switchyard routing algorithms and provider format translation for Node.js",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NVIDIA-NeMo/Switchyard.git",
+    "directory": "bindings/typescript"
+  },
   "type": "module",
   "engines": { "node": ">=22.19.0" },
   "exports": {
@@ -16,6 +21,7 @@
   "files": ["dist", "LICENSE", "NOTICE", "README.md"],
   "scripts": {
     "build": "node scripts/build.mjs && tsc",
+    "build:release": "node scripts/build.mjs --release && tsc",
     "typecheck": "tsc --noEmit -p tsconfig.test.json",
     "test": "node --test test/*.test.mjs"
   },
