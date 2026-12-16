@@ -73,16 +73,18 @@ providers apply their own defaults and accepted ranges.
 | <a href="../../../rust/switchyard_protocol/llm/struct.SamplingParams.html#structfield.top_p"><code>SamplingParams.top_p: Option&lt;f64&gt;</code></a> | Nucleus-sampling probability mass. | (omitted; refer to the note below) | `top_p` | `top_p` | `inferenceConfig.topP` |
 | <a href="../../../rust/switchyard_protocol/llm/struct.SamplingParams.html#structfield.top_k"><code>SamplingParams.top_k: Option&lt;i64&gt;</code></a> | Maximum candidate-token count. | (omitted; refer to the note below) | No standard field | No standard field | No standard field |
 | <a href="../../../rust/switchyard_protocol/llm/struct.OutputParams.html#structfield.max_output_tokens"><code>OutputParams.max_output_tokens: Option&lt;u64&gt;</code></a> | Output token budget. | `max_tokens` | `max_output_tokens` | `max_completion_tokens`, or legacy `max_tokens` | `inferenceConfig.maxTokens` |
-| <a href="../../../rust/switchyard_protocol/llm/struct.OutputParams.html#structfield.stop_sequences"><code>OutputParams.stop_sequences: Option&lt;Vec&lt;String&gt;&gt;</code></a> | Text sequences that stop generation. | `stop_sequences` | Unsupported | `stop` | `inferenceConfig.stopSequences` |
+| <a href="../../../rust/switchyard_protocol/llm/struct.OutputParams.html#structfield.stop_sequences"><code>OutputParams.stop_sequences: Option&lt;Vec&lt;String&gt;&gt;</code></a> | Text sequences that stop generation. | `stop_sequences` | Nonstandard `stop` (decode only) | `stop` | `inferenceConfig.stopSequences` |
 | <a href="../../../rust/switchyard_protocol/llm/struct.OutputParams.html#structfield.response_format"><code>OutputParams.response_format: Option&lt;Value&gt;</code></a> | Requested structured-output shape. | `output_config.format` | `text.format` | `response_format` | `outputConfig.textFormat` |
 | <a href="../../../rust/switchyard_protocol/llm/struct.OutputParams.html#structfield.is_schema_enforced"><code>OutputParams.is_schema_enforced: Option&lt;bool&gt;</code></a> | Override whether the provider must enforce the schema; absence retains native behavior. | Schema-backed output configuration | Schema strictness in `text.format` | Schema strictness in `response_format` | JSON schema is enforced |
 | <a href="../../../rust/switchyard_protocol/llm/struct.ReasoningParams.html#structfield.effort"><code>ReasoningParams.effort: Option&lt;String&gt;</code></a> | Requested reasoning effort. | `output_config.effort` | `reasoning.effort` | `reasoning_effort` | `outputConfig.effort` |
 | <a href="../../../rust/switchyard_protocol/llm/struct.ReasoningParams.html#structfield.raw"><code>ReasoningParams.raw: Option&lt;Value&gt;</code></a> | Provider-specific reasoning configuration. | `thinking` controls | `reasoning` object | No standard equivalent for the whole object | No standard field |
 
-**Stop sequences.** Switchyard converts a single Chat Completions `stop` string
-to a list. When rebuilding requests, it keeps the first four sequences for
-Chat Completions and the first 2,500 for Converse. OpenAI Responses omits the
-list. Dropping any sequences triggers a warning or an error under the
+**Stop sequences.** Switchyard decodes the nonstandard `stop` field in Responses
+requests for compatibility with [vLLM](https://docs.vllm.ai/en/v0.22.0/api/vllm/entrypoints/openai/responses/protocol/).
+As with Chat Completions, it accepts a string or a list of strings.
+When rebuilding requests, Switchyard omits `stop` for Responses, keeps the first
+four sequences for Chat Completions, and keeps the first 2,500 for Converse.
+Dropping any sequences triggers a warning or an error under the
 [lossy-conversion policy](translation.md#policies).
 
 **Anthropic sampling parameters:** Switchyard omits `temperature`, `top_p`, and `top_k` parameters

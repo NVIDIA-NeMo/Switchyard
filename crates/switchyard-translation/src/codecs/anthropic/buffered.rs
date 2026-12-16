@@ -9,7 +9,7 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 use super::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, MAX_TEMPERATURE};
 use crate::codecs::common::{
     anthropic_cache_control, decode_stop_sequences, is_anthropic_request, is_known_role_name,
-    provider_extensions, scale_temperature, stop_sequences, text_from_blocks,
+    provider_extensions, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
@@ -331,7 +331,7 @@ impl FormatCodec for AnthropicMessagesCodec {
             body.entry("cache_control".to_string())
                 .or_insert(cache_control);
         }
-        if let Some(stops) = stop_sequences(request) {
+        if let Some(stops) = &request.output.stop_sequences {
             body.insert("stop_sequences".into(), json!(stops));
         }
         if let Some(max_tokens) = request.output.max_output_tokens {

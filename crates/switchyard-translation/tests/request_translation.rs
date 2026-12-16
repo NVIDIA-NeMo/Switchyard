@@ -4044,26 +4044,35 @@ fn openai_request_to_anthropic_parameters() -> TestResult {
     Ok(())
 }
 
-// Verifies OpenAI string stop values map to Anthropic stop_sequences arrays.
 #[test]
-fn openai_stop_string_maps_to_anthropic_stop_sequences() -> TestResult {
+fn openai_stop_values_translate_to_all_supported_targets() -> TestResult {
     let engine = TranslationEngine::default();
-    let body = json!({
-        "model": "gpt-5",
-        "messages": [{"role": "user", "content": "hi"}],
-        "stop": "END"
-    });
-
-    let output = engine
-        .translate_request(
+    let policy = normalized_policy();
+    for (source, body) in [
+        (
             WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-            &body,
-            &TranslationPolicy::default(),
-        )?
-        .body;
-
-    assert_eq!(output["stop_sequences"], json!(["END"]));
+            json!({"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"stop":"END"}),
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({"model":"test","input":"hi","stop":["END"]}),
+        ),
+    ] {
+        let request = engine.decode_request(source, &body, &policy)?.request;
+        for (target, path) in [
+            (WireFormat::OpenAiChat, "/stop"),
+            (WireFormat::AnthropicMessages, "/stop_sequences"),
+            (WireFormat::AmazonConverse, "/inferenceConfig/stopSequences"),
+        ] {
+            let output = engine.encode_request(target, &request, &policy)?;
+            assert_eq!(
+                output.body.pointer(path),
+                Some(&json!(["END"])),
+                "{source} to {target}"
+            );
+        }
+        assert!(!request.extensions.fields.contains_key("stop"));
+    }
     Ok(())
 }
 

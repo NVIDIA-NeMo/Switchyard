@@ -13,7 +13,7 @@ use super::{
 };
 use crate::codecs::common::{
     allowed_function_tools, anthropic_cache_control, decode_stop_sequences, is_anthropic_model,
-    limited_stop_sequences, provider_extensions, scale_temperature, stop_sequences,
+    limited_stop_sequences, provider_extensions, scale_temperature,
 };
 use crate::codecs::media::{file_payload, image_payload, split_base64_data_uri};
 use crate::codecs::{
@@ -304,11 +304,11 @@ impl FormatCodec for AmazonConverseCodec {
         if let Some(p) = request.sampling.top_p {
             inference_config.insert("topP".into(), p.into());
         }
-        if let Some(stops) = stop_sequences(request) {
+        if let Some(stops) = &request.output.stop_sequences {
             inference_config.insert(
                 "stopSequences".into(),
                 limited_stop_sequences(
-                    &stops,
+                    stops,
                     FORMAT,
                     super::MAX_STOP_SEQUENCES,
                     &mut diagnostics,

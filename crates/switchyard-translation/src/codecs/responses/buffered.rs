@@ -11,9 +11,9 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
     OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, collect_responses_reasoning_text,
-    encrypted_reasoning_data, encrypted_reasoning_item_id, is_anthropic_request,
-    is_known_role_name, provider_extensions, reasoning_text_from_blocks, scale_temperature,
-    text_from_blocks,
+    decode_stop_sequences, encrypted_reasoning_data, encrypted_reasoning_item_id,
+    is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
+    scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -57,7 +57,10 @@ impl FormatCodec for OpenAiResponsesCodec {
                 .filter(|model| !model.is_empty())
                 .map(ToOwned::to_owned),
             output: OutputParams {
-                stop_sequences: None,
+                // vLLM supports `stop` as a nonstandard Responses field. Decode it so
+                // requests routed to other formats keep their stop sequences.
+                // https://github.com/vllm-project/vllm/blob/v0.22.0/vllm/entrypoints/openai/responses/protocol.py#L374-L388
+                stop_sequences: body.get("stop").and_then(decode_stop_sequences),
                 max_output_tokens: body.get("max_output_tokens").and_then(Value::as_u64),
                 is_schema_enforced: decode_openai_schema_enforcement(response_format.as_ref()),
                 response_format,
@@ -154,6 +157,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 "tools",
                 "tool_choice",
                 "max_output_tokens",
+                "stop",
                 "text",
                 "reasoning",
                 "temperature",

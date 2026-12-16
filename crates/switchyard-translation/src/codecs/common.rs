@@ -21,14 +21,6 @@ pub(crate) fn decode_stop_sequences(value: &Value) -> Option<Vec<String>> {
     }
 }
 
-// Responses-compatible endpoints can supply a nonstandard `stop` extension.
-pub(crate) fn stop_sequences(request: &LlmRequest) -> Option<std::borrow::Cow<'_, [String]>> {
-    if let Some(stops) = &request.output.stop_sequences {
-        return Some(stops.as_slice().into());
-    }
-    decode_stop_sequences(request.extensions.fields.get("stop")?).map(Into::into)
-}
-
 pub(crate) fn limited_stop_sequences(
     stops: &[String],
     target: WireFormat,
