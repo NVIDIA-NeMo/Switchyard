@@ -35,24 +35,24 @@ Start with Auto. Choose Task, Execution, or Composite when you need more control
 
 | Choice | How it chooses |
 | --- | --- |
-| **[Auto](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/overview/#auto)** | Uses the current default: Execution (Stage), efficient-first, with a confidence threshold of 0.5 and no classifier call. |
-| **[Task](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/llm_classifier_routing/)** | A model judges whether the efficient model can handle the task. |
-| **[Execution](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/stage_router_routing/)** | Uses recent tool activity and outcome signals to choose a model as the agent runs. |
-| **[Composite](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/composite_routing/)** | Combines Task and Execution: a classifier sets the default model tier when execution signals are uncertain. |
+| **[Auto](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/overview#auto)** | Uses the current default: Execution (Stage), efficient-first, with a confidence threshold of 0.5 and no classifier call. |
+| **[Task](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/task-llm-classifier)** | A model judges whether the efficient model can handle the task. |
+| **[Execution](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/execution-stage-router)** | Uses recent tool activity and outcome signals to choose a model as the agent runs. |
+| **[Composite](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/composite-routing)** | Combines Task and Execution: a classifier sets the default model tier when execution signals are uncertain. |
 
-The [routing overview](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/overview/) lists all strategies, including the [Plan/Execute configuration for Stage](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/stage_router_routing/#plan-and-execute), [escalation](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/escalation_router_routing/), [advisor](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/advisor_gate_routing/), [sub-agent](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/subagent_routing/), and [random](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/random_routing/).
+The [routing overview](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/overview) lists all strategies, including the [Plan/Execute configuration for Stage](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/execution-stage-router#plan-and-execute), [escalation](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/escalation-router-routing), [advisor](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/advisor-gate-routing), [sub-agent](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/sub-agent-aware-routing), and [random](https://docs.nvidia.com/nemo/switchyard/routing/algorithms/random-routing).
 
-[Prefill routing](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/prefill_routing/) is designed for fast, efficient model selection using a model's prefill activations and a classifier trained on your own evaluation data.
+[Prefill routing](https://docs.nvidia.com/nemo/switchyard/prefill-routing) is designed for fast, efficient model selection using a model's prefill activations and a classifier trained on your own evaluation data.
 
 ## Evaluation and reference
 
-[Compare benchmark results and configs](https://nvidia-nemo.github.io/Switchyard/benchmarks/) for Terminal-Bench 2.1 and DeepSWE.
-For latency and routing overhead testing, see [Soak Testing](https://nvidia-nemo.github.io/Switchyard/operations/soak_test/).
+[Compare benchmark results and configs](https://docs.nvidia.com/nemo/switchyard/evaluate-and-tune/benchmarks) for Terminal-Bench 2.1 and DeepSWE.
+For latency and routing overhead testing, see [Soak Testing](https://docs.nvidia.com/nemo/switchyard/reference/demo-server/soak-testing).
 
 ### Further reading
 
 - [Benchmark setup and profiles](https://github.com/NVIDIA-NeMo/Switchyard/blob/main/benchmark/README.md): run your own baseline and routing comparisons.
-- [Mechanics of Libsy](https://nvidia-nemo.github.io/Switchyard/mechanics_of_libsy/): steps, model calls, and routing outcomes.
-- [TOML schema](https://nvidia-nemo.github.io/Switchyard/reference/toml_schema/): configuration fields and defaults.
-- [Rust crate reference](https://nvidia-nemo.github.io/Switchyard/reference/rust_api/): core and optional integration crates.
+- [Mechanics of Libsy](https://docs.nvidia.com/nemo/switchyard/integrate-switchyard/mechanics-of-libsy): steps, model calls, and routing outcomes.
+- [TOML schema](https://docs.nvidia.com/nemo/switchyard/reference/runner-configuration-toml): configuration fields and defaults.
+- [Rust crate reference](https://docs.nvidia.com/nemo/switchyard/reference/rust-api): core and optional integration crates.
 - [Installation](https://github.com/NVIDIA-NeMo/Switchyard/blob/main/INSTALLATION.md): package and platform requirements.
