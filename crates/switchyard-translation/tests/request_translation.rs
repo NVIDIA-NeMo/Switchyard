@@ -5913,6 +5913,18 @@ fn stop_sequences_follow_target_limits_and_loss_policy() -> TestResult {
         lossy_conversion_policy: LossyConversionPolicy::Reject,
         ..normalized_policy()
     };
+    let chat = engine.translate_request(
+        WireFormat::AmazonConverse,
+        WireFormat::OpenAiChat,
+        &json!({
+            "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+            "inferenceConfig": {"stopSequences": []}
+        }),
+        &strict,
+    )?;
+    assert!(chat.body.get("stop").is_none());
+    assert!(chat.diagnostics.is_empty());
+
     for (target, path, limit) in [
         (WireFormat::OpenAiChat, "/stop", 4),
         (

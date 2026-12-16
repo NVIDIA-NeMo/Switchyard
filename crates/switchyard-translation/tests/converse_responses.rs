@@ -237,20 +237,15 @@ fn normalizes_stop_reasons_and_keeps_native_distinctions_without_preservation() 
         (WireFormat::OpenAiChat, "/choices/0/finish_reason", "stop"),
         (WireFormat::OpenAiResponses, "/status", "completed"),
     ] {
-        let encoded = engine.encode_response(target, &ir, &policy)?;
+        let encoded = engine.encode_response(target, &ir, &strict_rebuild())?;
         assert_eq!(encoded.body.pointer(path), Some(&json!(expected)));
+        assert!(encoded.diagnostics.is_empty());
         let decoded = engine.decode_response(target, &encoded.body, &policy)?;
         assert_eq!(decoded.response.outputs[0].content, ir.outputs[0].content);
         assert_eq!(
             decoded.response.outputs[0].stop_reason,
             Some(StopReason::EndTurn)
         );
-        assert_eq!(encoded.diagnostics.len(), 1);
-        assert_eq!(encoded.diagnostics[0].code, "lossy_conversion");
-        assert!(matches!(
-            engine.encode_response(target, &ir, &strict_rebuild()),
-            Err(TranslationError::LossyConversion(_))
-        ));
     }
     Ok(())
 }

@@ -456,18 +456,6 @@ impl FormatCodec for OpenAiResponsesCodec {
                 diagnostics: Vec::new(),
             });
         }
-        let mut diagnostics = Vec::new();
-        if response
-            .outputs
-            .iter()
-            .any(|output| output.stop_reason == Some(StopReason::StopSequence))
-        {
-            push_lossy(
-                &mut diagnostics,
-                policy,
-                "OpenAI Responses uses status 'completed' for both stop_sequence and end_turn",
-            )?;
-        }
         let incomplete_reason = response
             .first_output()
             .and_then(responses_incomplete_reason);
@@ -495,7 +483,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 &response.preservation,
                 policy,
             ),
-            diagnostics,
+            diagnostics: Vec::new(),
         })
     }
 }

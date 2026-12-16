@@ -270,16 +270,16 @@ impl FormatCodec for OpenAiChatCodec {
             body.insert("max_completion_tokens".to_string(), json!(value));
         }
         if let Some(stops) = &request.output.stop_sequences {
-            body.insert(
-                "stop".into(),
-                limited_stop_sequences(
-                    stops,
-                    WireFormat::OpenAiChat,
-                    super::MAX_STOP_SEQUENCES,
-                    &mut diagnostics,
-                    policy,
-                )?,
-            );
+            let stop = limited_stop_sequences(
+                stops,
+                WireFormat::OpenAiChat,
+                super::MAX_STOP_SEQUENCES,
+                &mut diagnostics,
+                policy,
+            )?;
+            if stop.as_array().is_some_and(|values| !values.is_empty()) {
+                body.insert("stop".into(), stop);
+            }
         }
         if let Some(value) = request.sampling.temperature {
             let value = scale_temperature(value, MAX_IR_TEMPERATURE, MAX_TEMPERATURE);
@@ -432,14 +432,6 @@ impl FormatCodec for OpenAiChatCodec {
             });
         }
         let output = response.first_output();
-        let mut diagnostics = Vec::new();
-        if output.and_then(|output| output.stop_reason) == Some(StopReason::StopSequence) {
-            push_lossy(
-                &mut diagnostics,
-                policy,
-                "Chat Completions uses finish_reason 'stop' for both stop_sequence and end_turn",
-            )?;
-        }
         let mut content = String::new();
         let mut refusal = None::<String>;
         let mut url_citations = output
@@ -546,7 +538,7 @@ impl FormatCodec for OpenAiChatCodec {
         });
         Ok(EncodedResponse {
             body: embed_preservation(body, &response.preservation, policy),
-            diagnostics,
+            diagnostics: Vec::new(),
         })
     }
 }
@@ -1397,6 +1389,7 @@ pub(crate) fn openai_finish_reason(reason: StopReason) -> &'static str {
         StopReason::MaxTokens => "length",
         StopReason::ToolUse => "tool_calls",
         StopReason::ContentFilter => "content_filter",
+        // Chat defines `stop` for both natural completion and a matched stop sequence.
         StopReason::EndTurn
         | StopReason::StopSequence
         | StopReason::Unknown
