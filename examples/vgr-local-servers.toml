@@ -19,11 +19,13 @@ context_discovery = "llama_cpp"
 # [llm_clients.efficient]
 # format = "openai_chat"
 # base_url = "http://localhost:11434/v1"
+# timeout_ms = 600000
 #
 # vLLM:
 # [llm_clients.efficient]
 # format = "openai_chat"
 # base_url = "http://localhost:8000/v1"
+# timeout_ms = 600000
 
 [llm_clients.capable]
 format = "openai_chat"
