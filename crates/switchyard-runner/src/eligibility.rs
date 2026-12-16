@@ -30,6 +30,10 @@ impl EligibilityPolicy {
         }
     }
 
+    pub(crate) fn requires_explicit_requirements(&self) -> bool {
+        self.require_explicit_requirements
+    }
+
     // Retain valid requirements before checking provider-held context for this turn.
     pub(crate) fn admit(&self, request: &Request) -> Result<TargetRequirements, LlmClientError> {
         let supplied = target_requirements(request)?;

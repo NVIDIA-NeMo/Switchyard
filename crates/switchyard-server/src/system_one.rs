@@ -3,30 +3,34 @@
 
 //! Forwards a System One body through a passthrough route's targets, in order.
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
+use axum::{Extension, Json};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::time::Instant;
 use tracing::Instrument;
 
-use crate::{ServerState, error_response};
+use crate::{ActiveDeployment, ServerState, error_response};
 
 /// Posts `body` to each passthrough target until one accepts it.
 pub(super) async fn proxy(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let span = crate::observability::request_span(&headers);
-    proxy_inner(state, headers, body).instrument(span).await
+    proxy_inner(state, deployment, headers, body)
+        .instrument(span)
+        .await
 }
 
 async fn proxy_inner(
     state: ServerState,
+    deployment: ActiveDeployment,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -73,7 +77,7 @@ async fn proxy_inner(
             "invalid_body",
         );
     }
-    let runner = state.deployment().runner;
+    let runner = deployment.runner;
     let Some(route) = runner.route(route_model) else {
         return error_response(
             StatusCode::NOT_FOUND,

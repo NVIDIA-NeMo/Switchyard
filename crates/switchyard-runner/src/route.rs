@@ -257,6 +257,15 @@ impl Route {
                 source: None,
             });
         }
+        if self
+            .eligibility
+            .as_ref()
+            .is_some_and(|eligibility| eligibility.policy.requires_explicit_requirements())
+        {
+            return Err(RunnerError::configuration(
+                "route requires explicit target requirements",
+            ));
+        }
         let names = self.models().models_for(&Category::Any);
         let mut hops = Vec::with_capacity(names.len());
         for name in names {
