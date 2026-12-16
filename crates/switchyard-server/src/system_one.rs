@@ -118,6 +118,18 @@ async fn proxy_inner(
             ));
             continue;
         };
+        if cleartext_remote(&url) && (hop.bearer.is_some() || caller_authorization.is_some()) {
+            last_failure = Some(error_response(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "target {} cannot send a credential to a non-loopback host over plain HTTP",
+                    hop.model
+                ),
+                "api_error",
+                "api_error",
+            ));
+            continue;
+        }
         body["model"] = json!(hop.model.as_str());
         let mut request = state
             .fallback_http
@@ -193,6 +205,22 @@ fn is_failover_status(status: reqwest::StatusCode) -> bool {
             | reqwest::StatusCode::REQUEST_TIMEOUT
             | reqwest::StatusCode::TOO_MANY_REQUESTS
     ) || status.is_server_error()
+}
+
+/// A credential on plain HTTP is limited to a loopback host.
+fn cleartext_remote(url: &Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    !host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 fn system_one_endpoint(base_url: &str) -> Option<Url> {

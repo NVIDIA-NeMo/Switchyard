@@ -252,6 +252,43 @@ async fn system_one_route_skips_the_next_target_after_the_deadline() -> Result<(
 }
 
 #[tokio::test]
+async fn system_one_route_skips_a_cleartext_remote_credential() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let second = listen(hits.clone()).await?;
+    let source = route_source("http://example.test/v1", &second, Some(5_000));
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "router/deciders",
+                        "state": "refund",
+                        "questions": {"billing": {"type": "noul", "instructions": "billing?"}}
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model, "typesafe/jev");
+    Ok(())
+}
+
+#[tokio::test]
 async fn system_one_route_refuses_explicit_target_requirements() -> Result<(), TestError> {
     let source = format!(
         "{}\n[routes.deciders.eligibility]\nrequire_explicit_requirements = true\n",

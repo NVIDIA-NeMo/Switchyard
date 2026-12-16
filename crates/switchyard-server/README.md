@@ -371,7 +371,8 @@ because a System One body does not carry those requirements. The posts share the
 timeout: each later target gets only
 the time still left, and a deadline that has already passed skips that post. A base URL that is
 not HTTP tries the next target, as a connection failure does. HTTP 403, 408, 429, and 5xx, and a
-connection failure, try the next target. Any other status is
+connection failure, try the next target. A credential is not sent to a non-loopback host over
+plain HTTP. That hop is skipped. Any other status is
 returned as-is. The first success body is returned unchanged. The upstream is expected to speak
 System One, including when it hides a provider-specific HTTP shape behind that path.
 
