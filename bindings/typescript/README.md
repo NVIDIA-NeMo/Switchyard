@@ -20,7 +20,7 @@ Release packages include a prebuilt Rust addon. npm selects the matching platfor
 package through optional dependencies, which must remain enabled. Installation
 does not run build scripts or download binaries from GitHub.
 
-Supported release platforms are Linux x64 and arm64 (glibc 2.36+ or Alpine 3.23+),
+Supported release platforms are Linux x64 and arm64 (glibc 2.36+ or Alpine 3.24+),
 and macOS x64 and arm64. Alpine Linux uses the musl package. Other platforms
 require a source build.
 

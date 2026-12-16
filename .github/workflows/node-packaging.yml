@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - "bindings/typescript/**"
-      - "crates/switchyard-node/**"
+      - "crates/**"
       - "scripts/release/package_node_bindings.mjs"
       - ".github/workflows/node-packaging.yml"
       - ".github/workflows/publish.yml"
@@ -46,13 +46,13 @@ jobs:
             rustflags: "-C target-cpu=generic"
           - platform: linux-x64-musl
             runner: ubuntu-latest
-            image: node:24.24.0-alpine
-            runtime: node:24.24.0-alpine
+            image: node:24.24.0-alpine3.24
+            runtime: node:24.24.0-alpine3.24
             rustflags: "-C target-cpu=generic -C target-feature=-crt-static"
           - platform: linux-arm64-musl
             runner: ubuntu-24.04-arm
-            image: node:24.24.0-alpine
-            runtime: node:24.24.0-alpine
+            image: node:24.24.0-alpine3.24
+            runtime: node:24.24.0-alpine3.24
             rustflags: "-C target-cpu=generic -C target-feature=-crt-static"
           - platform: darwin-x64
             runner: macos-15-intel
