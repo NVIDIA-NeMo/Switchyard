@@ -344,13 +344,18 @@ impl Algorithm for FallThrough {
 
     /// Appends a completed call to its session's history. Late reports cannot
     /// recreate an expired session.
-    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
+    async fn observe_call(
+        &self,
+        session_id: &str,
+        mut call: switchyard_costs::session::SessionCall,
+    ) {
         let Some(state) = self.existing_session(session_id) else {
             return;
         };
+        call.strip_payload();
         let mut state = state.lock().await;
         let session = state.session.get_or_insert_with(|| {
-            switchyard_costs::session::SessionState::new(session_id, Vec::new())
+            switchyard_costs::session::SessionState::new_without_trajectory(session_id, Vec::new())
         });
         if let Err(error) = session.append_call(call) {
             tracing::warn!(session_id, %error, "dropped a completed call");
@@ -953,5 +958,74 @@ mod tests {
         let states = states.lock();
         assert!(states.contains_key("session-1"));
         assert!(!states.contains_key("session-2"));
+    }
+
+    #[tokio::test]
+    async fn observe_call_strips_prompts_answers_and_headers() {
+        let router = Arc::new(FallThrough::new_with_state());
+        let session_state = router
+            .session_state(&request())
+            .expect("session state was inserted");
+
+        let mut llm_request = text_request(Some("strong".to_string()), "private user prompt");
+        prepend_system_prompt(&mut llm_request, "system secret");
+        let mut call =
+            switchyard_costs::session::SessionCall::new(switchyard_observability::ObservedCall {
+                outcome: switchyard_observability::ModelCallObservation {
+                    selected_model: "provider-strong".into(),
+                    is_success: true,
+                    duration: Duration::from_millis(25),
+                    usage: Some(switchyard_protocol::Usage {
+                        input_tokens: Some(120),
+                        output_tokens: Some(40),
+                        ..Default::default()
+                    }),
+                },
+                request: Arc::new(llm_request),
+                response: Some(Arc::new(switchyard_protocol::text_response(
+                    None,
+                    "private assistant answer",
+                ))),
+            });
+        call.request_metadata = Some(Metadata {
+            session_id: Some("session-1".into()),
+            agent_id: Some("agent-1".into()),
+            turn_id: Some("turn-1".into()),
+            http_headers: Some(
+                [(
+                    http::header::AUTHORIZATION,
+                    http::HeaderValue::from_static("Bearer secret"),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        });
+        call.response_metadata = Some(Metadata {
+            served_model: Some("strong".into()),
+            ..Default::default()
+        });
+        call.record_sent_request(512);
+
+        router.observe_call("session-1", call).await;
+
+        let state = session_state.lock().await;
+        let session = state.session.as_ref().expect("session history created");
+        assert_eq!(session.calls().len(), 1);
+        let stored = &session.calls()[0];
+        assert_eq!(*stored.observed.request, LlmRequest::default());
+        assert!(stored.observed.response.is_none());
+        assert!(stored.annotations().events.is_empty());
+        assert!(stored.annotations().states.is_empty());
+        assert_eq!(stored.served_model().as_str(), "strong");
+        assert_eq!(stored.sent_prompt_bytes(), Some(512));
+        assert_eq!(stored.turn_id(), Some("turn-1"));
+        let req_meta = stored
+            .request_metadata
+            .as_ref()
+            .expect("request metadata retained");
+        assert_eq!(req_meta.session_id.as_deref(), Some("session-1"));
+        assert_eq!(req_meta.agent_id.as_deref(), Some("agent-1"));
+        assert!(req_meta.http_headers.is_none());
     }
 }
