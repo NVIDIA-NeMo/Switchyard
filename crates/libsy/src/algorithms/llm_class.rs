@@ -1030,6 +1030,9 @@ mod tests {
             source: ImageSource::Url {
                 url: "https://example.test/image.png".into(),
                 detail: None,
+                media_type: None,
+                bucket_owner: None,
+                metadata: None,
             },
         };
         let mut request = classify_request();
@@ -1096,6 +1099,9 @@ mod tests {
             source: ImageSource::Url {
                 url: "https://example.test/frame.png".into(),
                 detail: None,
+                media_type: None,
+                bucket_owner: None,
+                metadata: None,
             },
         };
         let mut request = classify_request();

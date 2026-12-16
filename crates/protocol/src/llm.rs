@@ -160,6 +160,15 @@ pub enum ImageSource {
         url: String,
         /// Optional provider-specific image detail level.
         detail: Option<String>,
+        /// MIME type, when supplied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        /// AWS account ID of the bucket owner. Set only for `s3://` URLs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bucket_owner: Option<String>,
+        /// Image extensions grouped by provider (`openai`, `anthropic`, `amazon_converse`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
     },
     /// Base64-encoded image bytes.
     Base64 {
@@ -167,6 +176,12 @@ pub enum ImageSource {
         media_type: Option<String>,
         /// Base64-encoded bytes.
         data: String,
+        /// Optional provider-specific image detail level.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        /// Image extensions grouped by provider (`openai`, `anthropic`, `amazon_converse`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
     },
     /// Provider image source with no normalized representation.
     Raw(Value),
@@ -797,6 +812,18 @@ mod tests {
                 "arguments": {"query": "rust"}
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn image_sources_preserve_existing_json_shapes() -> Result<(), serde_json::Error> {
+        for value in [
+            json!({"type":"url","data":{"url":"https://example.org/photo","detail":"high"}}),
+            json!({"type":"base64","data":{"media_type":"image/png","data":"YQ=="}}),
+        ] {
+            let source: ImageSource = serde_json::from_value(value.clone())?;
+            assert_eq!(serde_json::to_value(source)?, value);
+        }
         Ok(())
     }
 

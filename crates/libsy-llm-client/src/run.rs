@@ -3785,6 +3785,9 @@ mod tests {
                     source: ImageSource::Url {
                         url: "https://example.test/red.bmp".into(),
                         detail: None,
+                        media_type: None,
+                        bucket_owner: None,
+                        metadata: None,
                     },
                 });
             }
@@ -3915,6 +3918,9 @@ mod tests {
                 source: ImageSource::Url {
                     url: "https://example.invalid/image.png".into(),
                     detail: None,
+                    media_type: None,
+                    bucket_owner: None,
+                    metadata: None,
                 },
             });
         let result = run(

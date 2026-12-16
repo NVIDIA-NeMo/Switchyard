@@ -6,65 +6,104 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
-use crate::codecs::openai_chat::decode_image_source;
+use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::WireFormat;
 use crate::llm::{ContentBlock, FileSource, ImageSource, MediaSource};
-use crate::util::json_string;
+use crate::policy::TranslationPolicy;
+use crate::util::{json_string, push_lossy};
 
-pub(super) struct ImagePayload {
-    pub(super) url: String,
-    pub(super) detail: Option<String>,
+pub(super) fn image_provider_metadata<'a>(
+    source: &'a ImageSource,
+    path: &str,
+) -> Option<&'a Value> {
+    match source {
+        ImageSource::Url { metadata, .. } | ImageSource::Base64 { metadata, .. } => {
+            metadata.as_ref()?.pointer(path)
+        }
+        ImageSource::Raw(_) => None,
+    }
 }
 
-pub(super) fn image_payload(source: &ImageSource) -> Option<ImagePayload> {
-    match source {
-        ImageSource::Url { url, detail } => Some(ImagePayload {
-            url: url.clone(),
-            detail: detail.clone(),
-        }),
-        ImageSource::Base64 { media_type, data } => {
-            media_type.as_ref().map(|media_type| ImagePayload {
-                url: format!("data:{media_type};base64,{data}"),
-                detail: None,
-            })
+pub(super) fn openai_image_encode(format: WireFormat, source: &ImageSource) -> Option<Value> {
+    let (url, detail) = match source {
+        ImageSource::Url { url, detail, .. } => (url.clone(), detail.as_deref()),
+        ImageSource::Base64 {
+            media_type,
+            data,
+            detail,
+            ..
+        } => (
+            format!("data:{};base64,{data}", media_type.as_deref()?),
+            detail.as_deref(),
+        ),
+        ImageSource::Raw(raw)
+            if format == WireFormat::OpenAiResponses
+                && raw["type"] == "input_image"
+                && raw["file_id"].is_string() =>
+        {
+            return Some(raw.clone());
         }
-        ImageSource::Raw(raw) => raw_image_payload(raw, "application/octet-stream"),
+        ImageSource::Raw(_) => return None,
+    };
+    let mut part = openai_image(format, url, detail);
+    if let Some(marker) = image_provider_metadata(source, "/openai/prompt_cache_breakpoint") {
+        part["prompt_cache_breakpoint"] = marker.clone();
     }
+    Some(part)
+}
+
+// Move the data URI into the output so large inline images are copied only once.
+fn openai_image(format: WireFormat, url: String, detail: Option<&str>) -> Value {
+    let mut part = json!({});
+    let image = match format {
+        WireFormat::OpenAiChat => {
+            part["type"] = "image_url".into();
+            part["image_url"]["url"] = url.into();
+            &mut part["image_url"]
+        }
+        WireFormat::OpenAiResponses => {
+            part["type"] = "input_image".into();
+            part["image_url"] = url.into();
+            &mut part
+        }
+        _ => unreachable!("expected an OpenAI format"),
+    };
+    if let Some(detail) = detail {
+        image["detail"] = detail.into();
+    }
+    part
 }
 
 /// Read a fetchable URL or data URI from a provider image block. File IDs stay opaque.
 pub fn image_url(block: &Value) -> Option<String> {
-    if !matches!(
-        block["type"].as_str(),
-        Some("image_url" | "input_image" | "image")
-    ) {
-        return None;
-    }
-    let source = decode_image_source(block.as_object()?)?;
-    let payload = match &source {
-        ImageSource::Raw(raw) => raw_image_payload(raw, "image/png"),
-        _ => image_payload(&source),
-    }?;
-    Some(payload.url)
+    let url = match block["type"].as_str()? {
+        "image_url" | "input_image" => {
+            let image = &block["image_url"];
+            image.as_str().or_else(|| image["url"].as_str())?
+        }
+        "image" => {
+            let source = &block["source"];
+            match source["type"].as_str()? {
+                "url" => source["url"].as_str()?,
+                "base64" => {
+                    let mime = source["media_type"].as_str()?;
+                    let data = source["data"].as_str()?;
+                    return Some(format!("data:{mime};base64,{data}"));
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(url.to_owned())
 }
 
-/// Encode a URL or data URI as an image block. Converse requires inline image data.
+/// Encode a URL or data URI as an image block. Converse accepts inline data or an S3 URI with a supported image extension.
 pub fn image_part(format: WireFormat, url: &str, detail: Option<&str>) -> Result<Value> {
     Ok(match format {
-        WireFormat::OpenAiChat => {
-            let mut source = json!({"url": url});
-            if let Some(detail) = detail {
-                source["detail"] = detail.into();
-            }
-            json!({"type":"image_url", "image_url":source})
-        }
-        WireFormat::OpenAiResponses => {
-            let mut part = json!({"type":"input_image", "image_url":url});
-            if let Some(detail) = detail {
-                part["detail"] = detail.into();
-            }
-            part
+        WireFormat::OpenAiChat | WireFormat::OpenAiResponses => {
+            openai_image(format, url.to_owned(), detail)
         }
         WireFormat::AnthropicMessages => match split_base64_data_uri(url) {
             Some((mime, data)) => json!({"type":"image", "source":{
@@ -72,55 +111,19 @@ pub fn image_part(format: WireFormat, url: &str, detail: Option<&str>) -> Result
             }}),
             None => json!({"type":"image", "source":{"type":"url", "url":url}}),
         },
-        WireFormat::AmazonConverse => return super::converse::inline_image_part(url),
-    })
-}
-
-// Recognizes common raw image shapes emitted by Anthropic and Responses.
-fn raw_image_payload(raw: &Value, default_mime: &str) -> Option<ImagePayload> {
-    let object = raw.as_object()?;
-    let object = if object.get("type").and_then(Value::as_str) == Some("image") {
-        let source = object.get("source").and_then(Value::as_object)?;
-        if !matches!(
-            source.get("type").and_then(Value::as_str),
-            Some("base64" | "url")
-        ) {
-            return None;
-        }
-        source
-    } else {
-        object
-    };
-    if let Some(url) = object.get("url").and_then(Value::as_str) {
-        return Some(ImagePayload {
-            url: url.to_string(),
-            detail: None,
-        });
-    }
-    if let Some(url) = object.get("image_url").and_then(Value::as_str) {
-        return Some(ImagePayload {
-            url: url.to_string(),
-            detail: None,
-        });
-    }
-    let data = object.get("data").and_then(Value::as_str)?;
-    let media_type = object
-        .get("media_type")
-        .and_then(Value::as_str)
-        .unwrap_or(default_mime);
-    Some(ImagePayload {
-        url: format!("data:{media_type};base64,{data}"),
-        detail: None,
+        WireFormat::AmazonConverse => return super::converse::image_part(url, None, None),
     })
 }
 
 pub(super) fn image_source_text(source: &ImageSource) -> String {
     match source {
-        ImageSource::Url { url, detail } => json_string(&json!({
+        ImageSource::Url { url, detail, .. } => json_string(&json!({
             "url": url,
             "detail": detail,
         })),
-        ImageSource::Base64 { media_type, data } => json_string(&json!({
+        ImageSource::Base64 {
+            media_type, data, ..
+        } => json_string(&json!({
             "media_type": media_type,
             "data": data,
         })),
@@ -233,12 +236,77 @@ pub(super) fn audio_part(source: &MediaSource) -> Result<Value> {
     }
 }
 
+pub(super) fn check_image_loss(
+    source: &ImageSource,
+    target: WireFormat,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<()> {
+    if let ImageSource::Url {
+        bucket_owner: Some(_),
+        ..
+    } = source
+        && target != WireFormat::AmazonConverse
+    {
+        push_lossy(
+            diagnostics,
+            policy,
+            format!("{target} cannot represent the S3 bucket owner"),
+        )?;
+    }
+    if matches!(
+        source,
+        ImageSource::Url {
+            detail: Some(_),
+            ..
+        } | ImageSource::Base64 {
+            detail: Some(_),
+            ..
+        }
+    ) && !matches!(target, WireFormat::OpenAiChat | WireFormat::OpenAiResponses)
+    {
+        push_lossy(
+            diagnostics,
+            policy,
+            format!("{target} does not support image detail levels"),
+        )?;
+    }
+    if target != WireFormat::AnthropicMessages
+        && image_provider_metadata(source, "/anthropic/transformations/oversized_image")
+            .is_some_and(|mode| mode != "downsize")
+    {
+        push_lossy(
+            diagnostics,
+            policy,
+            format!("{target} cannot preserve oversized_image behavior"),
+        )?;
+    }
+    if target != WireFormat::AmazonConverse
+        && image_provider_metadata(source, "/amazon_converse/error").is_some()
+    {
+        push_lossy(
+            diagnostics,
+            policy,
+            format!("{target} cannot preserve the Converse image error"),
+        )?;
+    }
+    Ok(())
+}
+
 // File IDs belong to their provider; a target cannot resolve another provider's image ID.
-pub(super) fn validate_media(block: &ContentBlock, target: WireFormat) -> Result<()> {
+pub(super) fn validate_media(
+    block: &ContentBlock,
+    target: WireFormat,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<()> {
     let is_unsupported = match block {
         ContentBlock::Image {
             source: ImageSource::Raw(raw),
         } => raw.get("file_id").is_some() && target != WireFormat::OpenAiResponses,
+        ContentBlock::Image { source } => {
+            return check_image_loss(source, target, diagnostics, policy);
+        }
         ContentBlock::Audio { .. } => target == WireFormat::AnthropicMessages,
         ContentBlock::File {
             source: FileSource::FileId(_),
@@ -252,7 +320,7 @@ pub(super) fn validate_media(block: &ContentBlock, target: WireFormat) -> Result
         }
         ContentBlock::ToolResult(result) => {
             for block in &result.content {
-                validate_media(block, target)?;
+                validate_media(block, target, diagnostics, policy)?;
             }
             false
         }

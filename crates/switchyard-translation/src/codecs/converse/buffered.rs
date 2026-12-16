@@ -15,7 +15,9 @@ use crate::codecs::common::{
     allowed_function_tools, anthropic_cache_control, is_anthropic_model, is_anthropic_request,
     provider_extensions, scale_temperature,
 };
-use crate::codecs::media::{file_payload, image_payload, split_base64_data_uri};
+use crate::codecs::media::{
+    check_image_loss, file_payload, image_provider_metadata, split_base64_data_uri,
+};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
 };
@@ -1280,18 +1282,34 @@ fn format_for<'a>(formats: &'a [(&str, &str)], mime: &str) -> Result<&'a str> {
         })
 }
 
-fn inline_image_source(image: &Value) -> Option<ImageSource> {
-    Some(ImageSource::Base64 {
-        media_type: Some(mime(IMAGES, image["format"].as_str()?)?.into()),
-        data: image.pointer("/source/bytes")?.as_str()?.into(),
+fn decode_image_source(image: &Value) -> Option<ImageSource> {
+    let media_type = Some(mime(IMAGES, image["format"].as_str()?)?.into());
+    let metadata = image
+        .get("error")
+        .map(|error| json!({"amazon_converse":{"error":error}}));
+    let source = &image["source"];
+    if let Some(data) = source["bytes"].as_str() {
+        return Some(ImageSource::Base64 {
+            media_type,
+            data: data.into(),
+            detail: None,
+            metadata,
+        });
+    }
+    let location = &source["s3Location"];
+    Some(ImageSource::Url {
+        url: location["uri"].as_str()?.into(),
+        media_type,
+        bucket_owner: location["bucketOwner"].as_str().map(str::to_owned),
+        detail: None,
+        metadata,
     })
 }
 
 fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock>> {
     if let Some(image) = block.get("image") {
         return Ok(Some(ContentBlock::Image {
-            // TODO: represent S3 URLs when ImageSource::Url can retain the format and bucket owner.
-            source: inline_image_source(image).unwrap_or_else(|| ImageSource::Raw(block.clone())),
+            source: decode_image_source(image).unwrap_or_else(|| ImageSource::Raw(block.clone())),
         }));
     }
     for (kind, formats) in [("audio", AUDIO), ("video", VIDEO)] {
@@ -1354,21 +1372,8 @@ fn encode_media(
 ) -> Result<Value> {
     match block {
         ContentBlock::Image { source } => {
-            let image = encode_image(source)?;
-            if matches!(
-                source,
-                ImageSource::Url {
-                    detail: Some(_),
-                    ..
-                }
-            ) {
-                push_lossy(
-                    diagnostics,
-                    policy,
-                    "Converse does not support image detail levels",
-                )?;
-            }
-            Ok(image)
+            check_image_loss(source, FORMAT, diagnostics, policy)?;
+            encode_image(source)
         }
         ContentBlock::Audio { source } => encode_av("audio", AUDIO, source, path),
         ContentBlock::Video { source } => encode_av("video", VIDEO, source, path),
@@ -1416,26 +1421,66 @@ fn encode_media(
 }
 
 fn encode_image(source: &ImageSource) -> Result<Value> {
-    match source {
-        ImageSource::Raw(raw) if raw.get("image").is_some() => Ok(raw.clone()),
-        ImageSource::Url { url, .. } => inline_image_part(url),
+    let mut block = match source {
+        ImageSource::Url {
+            url,
+            media_type,
+            bucket_owner,
+            ..
+        } => image_part(url, media_type.as_deref(), bucket_owner.as_deref())?,
         ImageSource::Base64 {
             media_type: Some(mime),
             data,
-        } if !mime.is_empty() && !mime.contains([';', ',']) && !data.contains('%') => {
-            inline_image_bytes(mime, data)
+            ..
+        } => inline_image_bytes(mime, data)?,
+        ImageSource::Raw(_)
+        | ImageSource::Base64 {
+            media_type: None, ..
+        } => {
+            return Err(unsupported_media_source("image"));
         }
-        _ => {
-            let payload = image_payload(source).ok_or_else(|| unsupported_media_source("image"))?;
-            inline_image_part(&payload.url)
-        }
+    };
+    if let Some(error) = image_provider_metadata(source, "/amazon_converse/error") {
+        block["image"]["error"] = error.clone();
     }
+    Ok(block)
 }
 
-pub(crate) fn inline_image_part(url: &str) -> Result<Value> {
-    let (mime, data) =
-        split_base64_data_uri(url).ok_or_else(|| unsupported_media_source("image"))?;
-    inline_image_bytes(mime, data)
+pub(crate) fn image_part(
+    url: &str,
+    media_type: Option<&str>,
+    bucket_owner: Option<&str>,
+) -> Result<Value> {
+    // Converse supports only S3 URLs for images. Data URIs must be sent as inline bytes.
+    // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ImageSource.html
+    let Some(path) = url.strip_prefix("s3://") else {
+        let (mime, data) =
+            split_base64_data_uri(url).ok_or_else(|| unsupported_media_source("image"))?;
+        return inline_image_bytes(mime, data);
+    };
+    let mime = media_type.or_else(|| s3_image_mime(path)).ok_or_else(|| {
+        TranslationError::LossyConversion("Cannot infer the Converse S3 image format".into())
+    })?;
+    let mut block = json!({"image":{
+        "format":format_for(IMAGES, mime)?,
+        "source":{"s3Location":{"uri":url}}
+    }});
+    if let Some(owner) = bucket_owner {
+        block["image"]["source"]["s3Location"]["bucketOwner"] = owner.into();
+    }
+    Ok(block)
+}
+
+fn s3_image_mime(path: &str) -> Option<&'static str> {
+    let (_, key) = path.split_once('/')?;
+    let (_, ext) = key.rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("jpg") {
+        return Some("image/jpeg");
+    }
+    IMAGES
+        .iter()
+        .find(|(format, _)| format.eq_ignore_ascii_case(ext))
+        .map(|(_, mime)| *mime)
 }
 
 fn inline_image_bytes(mime: &str, data: &str) -> Result<Value> {

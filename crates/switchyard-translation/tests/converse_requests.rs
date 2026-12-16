@@ -200,29 +200,104 @@ fn json_tool_results_translate_as_text_under_strict_policy() -> Result<()> {
 }
 
 #[test]
-fn s3_images_keep_the_raw_source_in_messages_and_tool_results() -> Result<()> {
-    let image = json!({"image":{"format":"png","source":{
-        "s3Location":{"uri":"s3://example/image","bucketOwner":"111122223333"}
-    }}});
-    let policy = normalized();
-    let request = decode_request(&user(json!([image])), &policy)?.request;
-    assert!(matches!(&request.messages[0].content[0],
-        ContentBlock::Image { source: ImageSource::Raw(raw) } if raw == &image));
-    let chat =
-        TranslationEngine::default().encode_request(WireFormat::OpenAiChat, &request, &policy)?;
-    assert_eq!(
-        chat.body["messages"][0]["content"][0],
-        json!({"type":"text","text":image.to_string()})
-    );
-    assert!(
-        chat.diagnostics
-            .iter()
-            .any(|d| d.code == "lossy_conversion")
-    );
+fn s3_images_preserve_metadata_and_infer_missing_formats() -> Result<()> {
+    let engine = TranslationEngine::default();
+    // The explicit PNG format wins even when the object key suggests JPEG.
+    for (uri, owner) in [
+        ("s3://example/photo.jpg", Some("111122223333")),
+        ("s3://example/photo", None),
+    ] {
+        let mut location = json!({"uri":uri});
+        if let Some(owner) = owner {
+            location["bucketOwner"] = owner.into();
+        }
+        let image = json!({"image":{"format":"png","source":{"s3Location":location}}});
+        let body = user(json!([image]));
+        let mut request = decode_request(&body, &strict())?.request;
+        assert_eq!(
+            request.messages[0].content[0],
+            ContentBlock::Image {
+                source: ImageSource::Url {
+                    url: uri.into(),
+                    media_type: Some("image/png".into()),
+                    bucket_owner: owner.map(str::to_owned),
+                    detail: None,
+                    metadata: None,
+                }
+            }
+        );
+        assert_eq!(encode_request(&request, &strict())?.body, body);
+        let history = tool_history(image);
+        let nested = decode_request(&history, &strict())?.request;
+        assert_eq!(encode_request(&nested, &strict())?.body, history);
 
-    let body = tool_history(image);
-    let nested = decode_request(&body, &policy)?.request;
-    assert_eq!(encode_request(&nested, &policy)?.body, body);
+        for target in TARGETS {
+            let output = if owner.is_some() {
+                assert!(engine.encode_request(target, &request, &strict()).is_err());
+                let output = engine.encode_request(target, &request, &normalized())?;
+                assert_eq!(output.diagnostics.len(), 1);
+                assert_eq!(output.diagnostics[0].code, "lossy_conversion");
+                output
+            } else {
+                let output = engine.encode_request(target, &request, &strict())?;
+                assert!(output.diagnostics.is_empty());
+                output
+            };
+            let decoded = engine
+                .decode_request(target, &output.body, &strict())?
+                .request;
+            assert!(matches!(
+                &decoded.messages[0].content[0],
+                ContentBlock::Image {
+                    source: ImageSource::Url { url, bucket_owner: None, .. }
+                } if url == uri
+            ));
+        }
+
+        if let ContentBlock::Image {
+            source: ImageSource::Url { media_type, .. },
+        } = &mut request.messages[0].content[0]
+        {
+            *media_type = Some("image/bmp".into());
+        }
+        assert!(encode_request(&request, &normalized()).is_err());
+    }
+
+    // Chat supplies no MIME type, so Converse must infer it from the S3 key.
+    for (uri, expected_format) in [
+        ("s3://example/folder/photo.jpg", Some("jpeg")),
+        ("s3://example/folder/photo.JPEG", Some("jpeg")),
+        ("s3://example/folder/photo.png", Some("png")),
+        ("s3://example/folder/photo.Gif", Some("gif")),
+        ("s3://example/folder/photo.webp", Some("webp")),
+        ("s3://example/photo", None),
+        ("s3://example/photo.bmp", None),
+        ("https://example/photo.png", None),
+    ] {
+        let chat = user(json!([{"type":"image_url","image_url":{"url":uri}}]));
+        let request = engine
+            .decode_request(WireFormat::OpenAiChat, &chat, &strict())?
+            .request;
+        let Some(format) = expected_format else {
+            assert!(
+                matches!(
+                    encode_request(&request, &normalized()),
+                    Err(switchyard_translation::TranslationError::LossyConversion(_))
+                ),
+                "{uri}"
+            );
+            continue;
+        };
+        let image = json!({"image":{"format":format,"source":{"s3Location":{"uri":uri}}}});
+        assert_eq!(
+            encode_request(&request, &strict())?.body,
+            user(json!([image]))
+        );
+        assert_eq!(
+            switchyard_translation::media::image_part(WireFormat::AmazonConverse, uri, None)?,
+            image
+        );
+    }
     Ok(())
 }
 
@@ -527,25 +602,44 @@ fn guardrail_field_names_in_tool_payloads_are_ordinary_data() -> Result<()> {
 }
 
 #[test]
-fn inline_audio_and_video_map_to_media_blocks() -> Result<()> {
+fn inline_media_maps_to_content_blocks() -> Result<()> {
+    let image = json!({"image":{"format":"png","source":{"bytes":"YQ=="}}});
+    assert_eq!(
+        switchyard_translation::media::image_part(
+            WireFormat::AmazonConverse,
+            "data:image/png;base64,YQ==",
+            None,
+        )?,
+        image
+    );
     let body = user(json!([
+        image,
         {"audio":{"format":"wav","source":{"bytes":"YQ=="}}},
         {"video":{"format":"webm","source":{"bytes":"Yg=="}}},
         {"audio":{"format":"mp3","source":{"bytes":"YQ=="}}},
         {"audio":{"format":"mka","source":{"bytes":"YQ=="}}}
     ]));
     let request = decode_request(&body, &normalized())?.request;
+    let content = &request.messages[0].content;
+    assert_eq!(
+        content[0],
+        ContentBlock::Image {
+            source: ImageSource::Base64 {
+                media_type: Some("image/png".into()),
+                data: "YQ==".into(),
+                detail: None,
+                metadata: None,
+            }
+        }
+    );
     assert!(matches!(
-        &request.messages[0].content[0],
+        &content[1],
         ContentBlock::Audio {
             source: MediaSource::Base64 { .. }
         }
     ));
-    assert!(matches!(
-        &request.messages[0].content[1],
-        ContentBlock::Video { .. }
-    ));
-    for block in &request.messages[0].content[2..] {
+    assert!(matches!(&content[2], ContentBlock::Video { .. }));
+    for block in &content[3..] {
         assert!(matches!(
             block,
             ContentBlock::Audio {
@@ -554,6 +648,19 @@ fn inline_audio_and_video_map_to_media_blocks() -> Result<()> {
         ));
     }
     assert_eq!(encode_request(&request, &normalized())?.body, body);
+
+    let body = user(json!([{"image":{"format":"bmp","source":{"bytes":"YQ=="}}}]));
+    let request = decode_request(&body, &normalized())?.request;
+    assert!(matches!(
+        request.messages[0].content[0],
+        ContentBlock::Image {
+            source: ImageSource::Raw(_)
+        }
+    ));
+    assert!(matches!(
+        encode_request(&request, &normalized()),
+        Err(switchyard_translation::TranslationError::LossyConversion(_))
+    ));
     Ok(())
 }
 
@@ -676,6 +783,28 @@ fn unknown_tool_choices_pass_through_all_request_encoders() -> Result<()> {
     for target in TARGETS {
         let encoded = engine.encode_request(target, &request, &policy)?;
         assert_eq!(encoded.body["tool_choice"], choice);
+    }
+    Ok(())
+}
+
+#[test]
+fn converse_image_errors_are_preserved_only_by_converse() -> Result<()> {
+    let engine = TranslationEngine::default();
+    let error = json!({"message":"Image processing failed"});
+    for source in [
+        json!({"bytes":"YQ=="}),
+        json!({"s3Location":{"uri":"s3://example/photo"}}),
+    ] {
+        let body = user(json!([{"image":{"format":"png","source":source,"error":error}}]));
+        let request = decode_request(&body, &strict())?.request;
+        assert_eq!(encode_request(&request, &strict())?.body, body);
+        for target in TARGETS {
+            assert!(engine.encode_request(target, &request, &strict()).is_err());
+            let output = engine.encode_request(target, &request, &normalized())?;
+            assert_eq!(output.diagnostics.len(), 1);
+            assert!(output.diagnostics[0].message.contains("image error"));
+            assert!(!output.body.to_string().contains("Image processing failed"));
+        }
     }
     Ok(())
 }

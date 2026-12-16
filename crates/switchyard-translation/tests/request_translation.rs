@@ -439,6 +439,8 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
         assert_eq!(restored.body["messages"][0]["content"][0], untitled);
     }
     let image = json!({"type": "input_image", "file_id": "file_image", "detail": "auto"});
+    let anthropic_image =
+        json!({"type": "image", "source": {"type": "file", "file_id": "file_anthropic"}});
     let audio =
         json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}});
     let file = json!({"type": "input_file", "file_url": "https://example.com/report.pdf"});
@@ -450,6 +452,12 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
         (Responses, Chat, image.clone(), None),
         (Responses, Anthropic, image.clone(), None),
         (Responses, Converse, image, None),
+        (
+            Anthropic,
+            Anthropic,
+            anthropic_image.clone(),
+            Some(anthropic_image),
+        ),
         (
             Responses,
             Anthropic,
@@ -575,6 +583,28 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
                 Err(TranslationError::LossyConversion(_))
             ),
             "{role}: {block}"
+        );
+    }
+
+    // A URL field alone cannot identify the provider's image block format.
+    let image = ContentBlock::Image {
+        source: ImageSource::Raw(json!({"url": "s3://bucket/photo.jpg"})),
+    };
+    let request = LlmRequest {
+        messages: vec![Message::new(Role::User, vec![image])],
+        ..LlmRequest::default()
+    };
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    for target in [Chat, Responses, Converse, Anthropic] {
+        assert!(
+            matches!(
+                engine.encode_request(target, &request, &strict),
+                Err(TranslationError::LossyConversion(_))
+            ),
+            "{target:?} accepted a raw image URL"
         );
     }
     Ok(())
@@ -2259,6 +2289,9 @@ fn anthropic_reports_dropped_instruction_content() -> TestResult {
         source: ImageSource::Url {
             url: "https://example.test/layout.png".into(),
             detail: None,
+            media_type: None,
+            bucket_owner: None,
+            metadata: None,
         },
     };
     let text = ContentBlock::Text {
@@ -3734,51 +3767,69 @@ fn anthropic_unmappable_output_format_is_rejected_under_strict_policy() -> TestR
 // base64, so it keeps the URL source it had before rather than reaching Anthropic mislabelled.
 #[test]
 fn openai_data_uri_images_translate_to_anthropic_sources() -> TestResult {
+    use WireFormat::{AnthropicMessages, OpenAiChat, OpenAiResponses};
     let engine = TranslationEngine::default();
+    let policy = normalized_policy();
     let cases = [
         (
-            "base64 data URI",
             json!({"url": "data:image/png;base64,aW1hZ2U=", "detail": "high"}),
             json!({"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}),
         ),
         (
-            "data URI carrying extra parameters",
-            json!({"url": "data:image/jpeg;charset=binary;base64,aW1hZ2U="}),
-            json!({"type": "base64", "media_type": "image/jpeg", "data": "aW1hZ2U="}),
+            json!({"url": "data:image/jpeg;charset=binary;base64,YQ=="}),
+            json!({"type": "base64", "media_type": "image/jpeg", "data": "YQ=="}),
         ),
         (
-            "percent-encoded data URI",
             json!({"url": "data:image/png;base64,YQ%3D%3D"}),
             json!({"type": "url", "url": "data:image/png;base64,YQ%3D%3D"}),
         ),
+        (
+            json!({"url": "data:;base64,YQ=="}),
+            json!({"type": "url", "url": "data:;base64,YQ=="}),
+        ),
     ];
-
-    for (case, image_url, expected_source) in cases {
-        let body = json!({
-            "model": "claude-sonnet-4-20250514",
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "What color is this?"},
-                    {"type": "image_url", "image_url": image_url}
-                ]
-            }]
-        });
-
-        let output = engine
-            .translate_request(
-                WireFormat::OpenAiChat,
-                WireFormat::AnthropicMessages,
-                &body,
-                &TranslationPolicy::default(),
-            )?
-            .body;
-
-        assert_eq!(
-            output["messages"][0]["content"][1],
-            json!({"type": "image", "source": expected_source}),
-            "{case}"
-        );
+    let mut chat = vec![json!({"type":"text","text":"What color is this?"})];
+    let mut responses = vec![json!({"type":"input_text","text":"What color is this?"})];
+    for (image_url, _) in &cases {
+        chat.push(json!({"type":"image_url","image_url":image_url}));
+        responses.push(json!({"type":"input_image","image_url":image_url["url"]}));
+    }
+    for (format, key, content) in [
+        (OpenAiChat, "messages", chat),
+        (OpenAiResponses, "input", responses),
+    ] {
+        let body = json!({(key):[{"role":"user","content":content}]});
+        let request = engine.decode_request(format, &body, &policy)?.request;
+        let decoded = &request.messages[0].content;
+        assert_eq!(decoded.len(), cases.len() + 1);
+        let output = engine.encode_request(AnthropicMessages, &request, &policy)?;
+        for (index, (image_url, expected)) in cases.iter().enumerate() {
+            let ContentBlock::Image { source } = &decoded[index + 1] else {
+                panic!("missing image for {format:?} {image_url}");
+            };
+            match source {
+                ImageSource::Base64 {
+                    media_type: Some(mime),
+                    data,
+                    metadata: None,
+                    ..
+                } => {
+                    assert_eq!(mime, &expected["media_type"]);
+                    assert_eq!(data, &expected["data"]);
+                }
+                ImageSource::Url {
+                    url,
+                    metadata: None,
+                    ..
+                } => assert_eq!(url, &expected["url"]),
+                _ => panic!("unexpected image source for {format:?} {image_url}: {source:?}"),
+            }
+            assert_eq!(
+                output.body["messages"][0]["content"][index + 1],
+                json!({"type":"image","source":expected}),
+                "{format:?} {image_url}"
+            );
+        }
     }
     Ok(())
 }
@@ -5428,6 +5479,7 @@ fn tool_result_media_survives_anthropic_and_responses_translation() -> TestResul
     // Responses -> Anthropic: typed blocks instead of one JSON string.
     let body = json!({
         "model": "gpt-5.2",
+        "tools": [{"type":"function","name":"capture","parameters":{"type":"object"}}],
         "input": [
             {"type": "function_call", "call_id": "call_1", "name": "capture", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "call_1", "output": [
@@ -5441,32 +5493,38 @@ fn tool_result_media_survives_anthropic_and_responses_translation() -> TestResul
             ]}
         ]
     });
-    let output = engine
-        .translate_request(
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    for target in [WireFormat::AnthropicMessages, WireFormat::AmazonConverse] {
+        let output = engine.translate_request(
             WireFormat::OpenAiResponses,
-            WireFormat::AnthropicMessages,
+            target,
             &body,
-            &TranslationPolicy::default(),
-        )?
-        .body;
-    let result = &output["messages"][1]["content"][0];
-    assert_eq!(result["type"], "tool_result");
-    assert_eq!(result["tool_use_id"], "call_1");
-    assert_eq!(
-        result["content"],
-        json!([
-            {"type": "text", "text": "media attached"},
-            {
-                "type": "image",
-                "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}
-            },
-            {
-                "type": "document",
-                "title": "report.pdf",
-                "source": {"type": "base64", "media_type": "application/pdf", "data": "ZG9jdW1lbnQ="}
-            }
-        ])
-    );
+            &normalized_policy(),
+        )?;
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("detail"))
+        );
+        assert!(
+            engine
+                .translate_request(WireFormat::OpenAiResponses, target, &body, &strict)
+                .is_err()
+        );
+        if target == WireFormat::AnthropicMessages {
+            let result = &output.body["messages"][1]["content"][0];
+            assert_eq!(result["type"], "tool_result");
+            assert_eq!(result["tool_use_id"], "call_1");
+            assert_eq!(
+                result["content"],
+                json!([{"type": "text", "text": "media attached"}, image, document])
+            );
+        }
+    }
     Ok(())
 }
 
@@ -5893,5 +5951,154 @@ fn non_anthropic_formats_add_cache_control_for_anthropic_models_unless_disabled(
         )?
         .body;
     assert!(converse_other.get("additionalModelRequestFields").is_none());
+    Ok(())
+}
+
+#[test]
+fn openai_images_share_detail_and_breakpoints_across_formats() -> TestResult {
+    use WireFormat::{OpenAiChat, OpenAiResponses};
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let marker = json!({"mode":"explicit","ttl":"12h"});
+    let meta = json!({"openai":{"prompt_cache_breakpoint":marker}});
+    for url in [
+        "https://example.org/image.png",
+        "data:image/png;base64,YQ==",
+    ] {
+        let chat = json!({
+            "type": "image_url",
+            "image_url": {"url": url, "detail": "auto"},
+            "prompt_cache_breakpoint": marker
+        });
+        let responses = json!({
+            "type": "input_image",
+            "image_url": url,
+            "detail": "auto",
+            "prompt_cache_breakpoint": marker
+        });
+        let formats = [
+            (OpenAiChat, "messages", chat),
+            (OpenAiResponses, "input", responses),
+        ];
+        for (format, key, part) in &formats {
+            let body = json!({(*key):[{"role":"user","content":[part]}]});
+            let request = engine.decode_request(*format, &body, &policy)?.request;
+            let expected = if url.starts_with("data:") {
+                ImageSource::Base64 {
+                    media_type: Some("image/png".into()),
+                    data: "YQ==".into(),
+                    detail: Some("auto".into()),
+                    metadata: Some(meta.clone()),
+                }
+            } else {
+                ImageSource::Url {
+                    url: url.into(),
+                    media_type: None,
+                    bucket_owner: None,
+                    detail: Some("auto".into()),
+                    metadata: Some(meta.clone()),
+                }
+            };
+            assert_eq!(
+                request.messages[0].content[0],
+                ContentBlock::Image { source: expected }
+            );
+            for (target, key, part) in &formats {
+                let encoded = engine.encode_request(*target, &request, &policy)?;
+                assert_eq!(&encoded.body[*key][0]["content"][0], part);
+                assert!(encoded.diagnostics.is_empty());
+            }
+            let output = engine.encode_request(WireFormat::AnthropicMessages, &request, &policy)?;
+            assert_eq!(output.diagnostics.len(), 1);
+            assert!(output.diagnostics[0].message.contains("detail"));
+            assert!(
+                output.body["messages"][0]["content"][0]
+                    .get("prompt_cache_breakpoint")
+                    .is_none()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn anthropic_base64_image_preserves_an_unspecified_media_type() -> TestResult {
+    let image = ContentBlock::Image {
+        source: ImageSource::Base64 {
+            media_type: None,
+            data: "YQ==".into(),
+            detail: None,
+            metadata: None,
+        },
+    };
+    let request = LlmRequest {
+        messages: vec![Message::new(Role::User, vec![image])],
+        ..LlmRequest::default()
+    };
+    let output = TranslationEngine::default().encode_request(
+        WireFormat::AnthropicMessages,
+        &request,
+        &normalized_policy(),
+    )?;
+    assert_eq!(
+        output.body["messages"][0]["content"][0]["source"],
+        json!({"type":"base64","media_type":null,"data":"YQ=="})
+    );
+    Ok(())
+}
+
+#[test]
+fn anthropic_image_transformations_round_trip_and_follow_loss_policy() -> TestResult {
+    use WireFormat::{AmazonConverse, AnthropicMessages, OpenAiChat, OpenAiResponses};
+    let engine = TranslationEngine::default();
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    for source in [
+        json!({"type":"url","url":"https://example.org/photo"}),
+        json!({"type":"base64","media_type":"image/png","data":"YQ=="}),
+    ] {
+        for transformations in [
+            json!({}),
+            json!({"oversized_image":"downsize"}),
+            json!({"oversized_image":"error"}),
+        ] {
+            let image = json!({"type":"image","source":source,"transformations":transformations});
+            let mut body = json!({"max_tokens":64,"messages":[{"role":"user","content":[image]}]});
+            body["messages"][0]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
+            let request = engine
+                .decode_request(AnthropicMessages, &body, &strict)?
+                .request;
+            let ContentBlock::Image { source: decoded } = &request.messages[0].content[0] else {
+                panic!("missing image")
+            };
+            let metadata = match decoded {
+                ImageSource::Url { metadata, .. } if source["type"] == "url" => metadata,
+                ImageSource::Base64 { metadata, .. } if source["type"] == "base64" => metadata,
+                _ => panic!("unexpected source for {source}"),
+            };
+            assert_eq!(
+                metadata.as_ref(),
+                Some(&json!({"anthropic":{"transformations":transformations}}))
+            );
+            let rebuilt = engine.encode_request(AnthropicMessages, &request, &strict)?;
+            assert_eq!(rebuilt.body["messages"][0]["content"][0], image);
+            let lossy = transformations["oversized_image"] == "error";
+            for target in [OpenAiChat, OpenAiResponses, AmazonConverse] {
+                if target == AmazonConverse && source["type"] == "url" {
+                    // Converse cannot encode the HTTPS fixture.
+                    continue;
+                }
+                let output = engine.encode_request(target, &request, &normalized_policy())?;
+                assert_eq!(output.diagnostics.len(), usize::from(lossy));
+                assert_eq!(
+                    engine.encode_request(target, &request, &strict).is_err(),
+                    lossy
+                );
+                assert!(!output.body.to_string().contains("transformations"));
+            }
+        }
+    }
     Ok(())
 }

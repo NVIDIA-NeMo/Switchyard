@@ -11,7 +11,9 @@ use crate::codecs::common::{
     anthropic_cache_control, is_anthropic_request, is_known_role_name, provider_extensions,
     scale_temperature, text_from_blocks,
 };
-use crate::codecs::media::{image_part, split_base64_data_uri};
+use crate::codecs::media::{
+    image_part, image_provider_metadata, split_base64_data_uri, validate_media,
+};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
 use crate::codecs::{
@@ -500,22 +502,23 @@ impl FormatCodec for AnthropicMessagesCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         super::super::responses::validate_response_output(response, WireFormat::AnthropicMessages)?;
         if let Some(body) = exact_preserved_response(
             &response.preservation,
             WireFormat::AnthropicMessages,
-            _policy,
+            policy,
         ) {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
         }
+        let mut diagnostics = Vec::new();
         let output = response.first_output();
         let (content, refusal) = output
-            .map(|output| encode_anthropic_content(&output.content))
+            .map(|output| encode_response_content(&output.content, &mut diagnostics, policy))
             .transpose()?
             .unwrap_or_else(|| (vec![json!({"type": "text", "text": ""})], None));
         let normalized_stop_reason = if refusal.is_some() {
@@ -539,8 +542,8 @@ impl FormatCodec for AnthropicMessagesCodec {
             "usage": encode_anthropic_usage(&response.usage),
         });
         Ok(EncodedResponse {
-            body: embed_preservation(body, &response.preservation, _policy),
-            diagnostics: Vec::new(),
+            body: embed_preservation(body, &response.preservation, policy),
+            diagnostics,
         })
     }
 }
@@ -839,7 +842,7 @@ fn decode_anthropic_content_block(
             is_error: block.get("is_error").and_then(Value::as_bool),
         })],
         Some("image") => vec![ContentBlock::Image {
-            source: ImageSource::Raw(Value::Object(block.clone())),
+            source: decode_anthropic_image(block),
         }],
         Some("video") => vec![ContentBlock::Video {
             source: crate::codecs::media::decode_video_source(block),
@@ -877,7 +880,7 @@ fn decode_tool_result_content(value: &Value) -> Vec<ContentBlock> {
                                 .to_string(),
                         }),
                         Some("image") => content.push(ContentBlock::Image {
-                            source: ImageSource::Raw(Value::Object(block.clone())),
+                            source: decode_anthropic_image(block),
                         }),
                         Some("document") => content.push(ContentBlock::File {
                             source: decode_anthropic_file_source(block),
@@ -897,6 +900,34 @@ fn decode_tool_result_content(value: &Value) -> Vec<ContentBlock> {
         other => vec![ContentBlock::Text {
             text: json_string(other),
         }],
+    }
+}
+
+fn decode_anthropic_image(block: &Map<String, Value>) -> ImageSource {
+    let source = block.get("source").unwrap_or(&Value::Null);
+    let metadata = block
+        .get("transformations")
+        .map(|value| json!({"anthropic":{"transformations":value}}));
+    match source["type"].as_str() {
+        Some("url") if let Some(url) = source["url"].as_str() => ImageSource::Url {
+            url: url.into(),
+            media_type: None,
+            detail: None,
+            bucket_owner: None,
+            metadata,
+        },
+        Some("base64")
+            if let (Some(mime), Some(data)) =
+                (source["media_type"].as_str(), source["data"].as_str()) =>
+        {
+            ImageSource::Base64 {
+                media_type: Some(mime.into()),
+                data: data.into(),
+                detail: None,
+                metadata,
+            }
+        }
+        _ => ImageSource::Raw(Value::Object(block.clone())),
     }
 }
 
@@ -975,7 +1006,7 @@ fn encode_anthropic_message(
         Role::Assistant => "assistant",
         Role::User | Role::Tool | Role::System | Role::Developer => "user",
     };
-    let content = encode_anthropic_content_with_policy(&message.content, diagnostics, policy)?;
+    let content = encode_request_content(&message.content, diagnostics, policy)?;
     let simple_text = content.len() == 1
         && content
             .first()
@@ -1026,7 +1057,7 @@ fn encode_anthropic_messages(
             if !message_is_tool_result_only(tool_message) {
                 break;
             }
-            content.extend(encode_anthropic_content_with_policy(
+            content.extend(encode_request_content(
                 &tool_message.content,
                 diagnostics,
                 policy,
@@ -1059,14 +1090,14 @@ fn message_is_tool_result_only(message: &Message) -> bool {
 }
 
 // Encodes content while applying lossy-conversion policy to unknown blocks.
-fn encode_anthropic_content_with_policy(
+fn encode_request_content(
     content: &[ContentBlock],
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
     for block in content {
-        crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
+        validate_media(block, WireFormat::AnthropicMessages, diagnostics, policy)?;
         match block {
             ContentBlock::Unknown { provider, raw } => {
                 reject_responses_native_input_item(provider, raw, WireFormat::AnthropicMessages)?;
@@ -1139,12 +1170,15 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
     }
 }
 
-// Encodes content without producing diagnostics for response paths.
-fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Option<String>)> {
+fn encode_response_content(
+    content: &[ContentBlock],
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<(Vec<Value>, Option<String>)> {
     let mut blocks = Vec::new();
     let mut refusal = None::<String>;
     for block in content {
-        crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
+        validate_media(block, WireFormat::AnthropicMessages, diagnostics, policy)?;
         if let ContentBlock::Refusal { text } = block {
             refusal.get_or_insert_with(String::new).push_str(text);
         } else {
@@ -1228,18 +1262,7 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
             }
             vec![item]
         }
-        ContentBlock::Image { source } => vec![match source {
-            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None)?,
-            ImageSource::Base64 { media_type, data } => json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": media_type.clone().unwrap_or_else(|| "image/png".to_string()),
-                    "data": data,
-                },
-            }),
-            ImageSource::Raw(raw) => raw.clone(),
-        }],
+        ContentBlock::Image { source } => vec![encode_anthropic_image(source)?],
         ContentBlock::File { source } => vec![encode_anthropic_file(source)?],
         ContentBlock::Audio { source } => vec![match source {
             MediaSource::Url { url, media_type } => {
@@ -1276,6 +1299,38 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
         }
         ContentBlock::Unknown { raw, .. } => vec![raw.clone()],
     })
+}
+
+fn encode_anthropic_image(source: &ImageSource) -> Result<Value> {
+    let mut block = match source {
+        ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None)?,
+        ImageSource::Base64 {
+            media_type, data, ..
+        } => json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            },
+        }),
+        ImageSource::Raw(raw)
+            if raw["type"] == "image"
+                && raw["source"]["type"] == "file"
+                && raw["source"]["file_id"].is_string() =>
+        {
+            return Ok(raw.clone());
+        }
+        ImageSource::Raw(_) => {
+            return Err(TranslationError::LossyConversion(
+                "unsupported Anthropic image source".into(),
+            ));
+        }
+    };
+    if let Some(transformations) = image_provider_metadata(source, "/anthropic/transformations") {
+        block["transformations"] = transformations.clone();
+    }
+    Ok(block)
 }
 
 // Encodes only provider-safe block shapes inside Anthropic tool results.
