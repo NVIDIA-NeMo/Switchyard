@@ -2202,6 +2202,7 @@ mod tests {
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "http://127.0.0.1:9/v1"
+timeout_ms = 5000
 
 [targets.only]
 id = "only-model"
@@ -2268,6 +2269,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "http://localhost:1/v1"
+timeout_ms = 5000
 [targets.judge]
 id = "judge-model"
 llm_client = "upstream"

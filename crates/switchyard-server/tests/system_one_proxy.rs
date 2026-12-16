@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -25,6 +26,7 @@ type TestError = Box<dyn Error + Send + Sync>;
 struct Hits {
     calls: Arc<Mutex<Vec<Call>>>,
     first_status: StatusCode,
+    first_delay: Duration,
 }
 
 struct Call {
@@ -51,6 +53,9 @@ async fn record(
         authorization,
     });
     if model == "perplexity/pplx-decider" {
+        if !hits.first_delay.is_zero() {
+            tokio::time::sleep(hits.first_delay).await;
+        }
         return (hits.first_status, Json(json!({"error": "refused"})));
     }
     (
@@ -115,6 +120,7 @@ async fn system_one_route_tries_the_next_target_after_429() -> Result<(), TestEr
     let hits = Hits {
         calls: Arc::default(),
         first_status: StatusCode::TOO_MANY_REQUESTS,
+        first_delay: Duration::ZERO,
     };
     let first = listen(hits.clone()).await?;
     let second = listen(hits.clone()).await?;
@@ -163,6 +169,7 @@ async fn system_one_route_returns_a_client_error_without_the_next_target() -> Re
     let hits = Hits {
         calls: Arc::default(),
         first_status: StatusCode::BAD_REQUEST,
+        first_delay: Duration::ZERO,
     };
     let first = listen(hits.clone()).await?;
     let second = listen(hits.clone()).await?;
@@ -196,18 +203,32 @@ async fn system_one_route_returns_a_client_error_without_the_next_target() -> Re
     Ok(())
 }
 
+#[test]
+fn system_one_route_refuses_a_target_with_no_timeout() {
+    let error = match Runner::from_toml(&route_source(
+        "http://127.0.0.1:9/v1",
+        "http://127.0.0.1:9/v1",
+        None,
+    )) {
+        Err(error) => error,
+        Ok(_) => panic!("a passthrough target without timeout_ms must fail at load"),
+    };
+    assert!(error.to_string().contains("requires timeout_ms"), "{error}");
+}
+
 #[tokio::test]
-async fn system_one_route_refuses_a_target_with_no_timeout() -> Result<(), TestError> {
+async fn system_one_route_skips_the_next_target_after_the_deadline() -> Result<(), TestError> {
     let hits = Hits {
         calls: Arc::default(),
         first_status: StatusCode::OK,
+        first_delay: Duration::from_millis(500),
     };
     let first = listen(hits.clone()).await?;
     let second = listen(hits.clone()).await?;
     unsafe {
         std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
     }
-    let source = route_source(&first, &second, None);
+    let source = route_source(&first, &second, Some(80));
     let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
     let app = build_switchyard_router(
         ServerState::from_runner(runner).map_err(|error| error.to_string())?,
@@ -229,15 +250,7 @@ async fn system_one_route_refuses_a_target_with_no_timeout() -> Result<(), TestE
                 .unwrap(),
         )
         .await?;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let bytes = response.into_body().collect().await?.to_bytes();
-    let payload: Value = serde_json::from_slice(&bytes)?;
-    assert!(
-        payload["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("timeout_ms")
-    );
-    assert_eq!(hits.calls.lock().await.len(), 0);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(hits.calls.lock().await.len(), 1);
     Ok(())
 }

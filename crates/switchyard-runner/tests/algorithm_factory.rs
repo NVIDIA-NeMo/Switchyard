@@ -14,6 +14,7 @@ schema_version = 1
 [llm_clients.answers]
 format = "openai_chat"
 base_url = "https://example.test/v1"
+timeout_ms = 5000
 api_key_env = "SWITCHYARD_FACTORY_TEST_KEY_THAT_IS_NOT_SET"
 [targets]
 fast = { id = "upstream/fast", llm_client = "answers" }

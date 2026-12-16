@@ -762,6 +762,28 @@ impl DeploymentConfig {
     }
 
     #[cfg(not(target_os = "wasi"))]
+    fn require_passthrough_timeouts(
+        &self,
+        route_name: &str,
+        names: &BTreeSet<&str>,
+    ) -> RunnerResult<()> {
+        for name in names {
+            let Some(target) = self.targets.get(*name) else {
+                continue;
+            };
+            let Some(client) = self.llm_clients.get(&target.llm_client) else {
+                continue;
+            };
+            if client.timeout_ms.is_none() {
+                return Err(RunnerError::configuration(format!(
+                    "route {route_name} target {name} requires timeout_ms"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     fn decision_target(&self, name: &str) -> Option<DecisionTarget> {
         let target = self.targets.get(name)?;
         let client = self.llm_clients.get(&target.llm_client)?;
@@ -983,6 +1005,9 @@ impl DeploymentConfig {
             }
             let config_toml = self.route_config_toml(route_name, &target_names);
             let bearers = self.upstream_bearers(&target_names)?;
+            if matches!(config.algorithm, AlgorithmSpec::Passthrough { .. }) {
+                self.require_passthrough_timeouts(route_name, &target_names)?;
+            }
             let timeouts = self.upstream_timeouts(&target_names);
             let route_targets = target_names
                 .into_iter()
@@ -1989,14 +2014,17 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "https://example.test/v1"
+timeout_ms = 5000
 
 [llm_clients.responses]
 format = "openai_responses"
 base_url = "https://example.test/v1"
+timeout_ms = 5000
 
 [llm_clients.anthropic]
 format = "anthropic_messages"
 base_url = "https://example.test"
+timeout_ms = 5000
 
 [targets.classifier]
 id = "classifier/model"
@@ -3689,6 +3717,7 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "https://example.test/v1"
+timeout_ms = 5000
 
 [targets.fast]
 id = "gpt-4o"
@@ -3728,10 +3757,12 @@ schema_version = 1
 [llm_clients.openai]
 format = "openai_chat"
 base_url = "https://example.test/v1"
+timeout_ms = 5000
 
 [llm_clients.azure]
 format = "openai_chat"
 base_url = "https://azure.test/v1"
+timeout_ms = 5000
 
 [targets.openai]
 id = "gpt-4o"
@@ -4155,11 +4186,13 @@ schema_version = 1
 [llm_clients.responses]
 format = "openai_responses"
 base_url = "https://gateway.example.test/v1"
+timeout_ms = 5000
 forward_auth = true
 
 [llm_clients.other]
 format = "{format}"
 base_url = "{base_url}"
+timeout_ms = 5000
 {auth}
 
 [targets]
@@ -4244,6 +4277,7 @@ schema_version = 1
 [llm_clients.anthropic]
 format = "anthropic_messages"
 base_url = "https://example.test"
+timeout_ms = 5000
 
 [targets.executor]
 id = "executor/model"

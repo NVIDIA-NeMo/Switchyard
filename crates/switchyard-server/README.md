@@ -365,8 +365,11 @@ name to a compatible target, rewrite the upstream model ID, and use that target'
 passthrough route. The server posts that body to each target's base URL at `/v1/systemone`,
 replacing `model` with the target's provider model id, primary target first and then `fallbacks`.
 A configured API key is sent. A target with no key forwards the caller's `Authorization` header.
-Each target's llm client must set `timeout_ms`. A missing timeout returns 400 and does not call
-upstream. HTTP 403, 408, 429, and 5xx, and a connection failure, try the next target. Any other status is
+Each target's llm client must set `timeout_ms`. A passthrough route whose target omits it fails
+while the config loads. The posts share the primary target's timeout: each later target gets only
+the time still left, and a deadline that has already passed skips that post. A base URL that is
+not HTTP tries the next target, as a connection failure does. HTTP 403, 408, 429, and 5xx, and a
+connection failure, try the next target. Any other status is
 returned as-is. The first success body is returned unchanged. The upstream is expected to speak
 System One, including when it hides a provider-specific HTTP shape behind that path.
 

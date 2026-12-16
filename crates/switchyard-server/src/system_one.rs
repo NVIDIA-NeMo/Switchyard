@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use reqwest::Url;
 use serde_json::{Value, json};
+use std::time::Instant;
 use tracing::Instrument;
 
 use crate::{ServerState, error_response};
@@ -93,24 +94,30 @@ async fn proxy_inner(
     };
     tracing::Span::current().record("switchyard.route", route_model);
     let caller_authorization = headers.get(AUTHORIZATION).cloned();
+    let route_deadline = Instant::now() + hops[0].timeout;
     let mut last_failure: Option<Response> = None;
     for hop in &hops {
+        let remaining = route_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let Some(url) = system_one_endpoint(&hop.base_url) else {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
+            last_failure = Some(error_response(
+                StatusCode::BAD_GATEWAY,
                 format!(
                     "target {} has a base_url that is not an absolute HTTP URL",
                     hop.model
                 ),
                 "api_error",
                 "api_error",
-            );
+            ));
+            continue;
         };
         body["model"] = json!(hop.model.as_str());
         let mut request = state
             .fallback_http
             .post(url)
-            .timeout(hop.timeout)
+            .timeout(remaining.min(hop.timeout))
             .json(&body);
         if let Some(bearer) = &hop.bearer {
             request = request.bearer_auth(bearer);

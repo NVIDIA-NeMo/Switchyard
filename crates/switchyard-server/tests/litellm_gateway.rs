@@ -62,6 +62,7 @@ schema_version = 1
 [llm_clients.gateway]
 format = "openai_responses"
 base_url = "{root}/v1"
+timeout_ms = 5000
 max_retries = 0
 
 [targets.claude]

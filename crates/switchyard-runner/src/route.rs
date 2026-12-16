@@ -517,7 +517,7 @@ mod tests {
 
     fn config(algorithm: &str) -> String {
         let mut source = String::from(
-            "schema_version = 1\n[llm_clients.primary]\nformat = 'openai_chat'\nbase_url = 'https://example.test/v1'\n",
+            "schema_version = 1\n[llm_clients.primary]\nformat = 'openai_chat'\nbase_url = 'https://example.test/v1'\ntimeout_ms = 5000\n",
         );
         for name in ["fast", "capable", "judge"] {
             source.push_str(&format!(

@@ -4,6 +4,8 @@ schema_version = 1
 format = "openai_responses"
 base_url = "https://chatgpt.com/backend-api/codex"
 forward_auth = true
+# The auto-review passthrough route requires a deadline on this client.
+timeout_ms = 600000
 
 [targets.capable]
 id = "gpt-6-sol"
