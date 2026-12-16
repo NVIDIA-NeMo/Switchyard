@@ -296,11 +296,13 @@ check does nothing and Stage's pick stands. Switchyard logs no warning, and
   different ID for each session. Codex and Claude Code send a session ID that
   Switchyard reads. For other clients, set the `x-switchyard-session-id`
   header.
-- **A price for both models.** Switchyard looks up each price by the exact
-  `id` of the target. The bundled price table has separate entries for
-  `gpt-6-luna` and `openai/gpt-6-luna`, and an `id` that it does not list has
-  no price. To add or change prices, pass `--pricing-file`. That file replaces
-  the whole bundled table, so list both models in it.
+- **A price for every model on the route.** Switchyard looks up each price by
+  the exact `id` of the target. The bundled price table has separate entries
+  for `gpt-6-luna` and `openai/gpt-6-luna`, and an `id` that it does not list
+  has no price. A switch to or from a model without a price is not checked.
+  To add or change prices, pass `--pricing-file`. That file replaces the whole
+  bundled table, so list every model in it. On a route with a `pool`, list
+  each pool target.
 - **Cache-read token counts from the provider.** The check learns each
   model's cache use from the counts that the provider reports. A call without
   a cache-read count adds no cache sample.
