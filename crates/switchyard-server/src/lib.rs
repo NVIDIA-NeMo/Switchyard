@@ -2825,6 +2825,7 @@ heq4EbghEn8ILmoUUYdTq60thJQen2IZyGOy5k3WuMKc/viVnNck7MTL\n\
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{upstream_url}"
+timeout_ms = 5000
 [targets.only]
 id = "only-model"
 llm_client = "upstream"

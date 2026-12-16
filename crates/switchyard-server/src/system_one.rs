@@ -73,7 +73,8 @@ async fn proxy_inner(
             "invalid_body",
         );
     }
-    let Some(route) = state.runner.route(route_model) else {
+    let runner = state.deployment().runner;
+    let Some(route) = runner.route(route_model) else {
         return error_response(
             StatusCode::NOT_FOUND,
             format!("No route registered for model {route_model}"),

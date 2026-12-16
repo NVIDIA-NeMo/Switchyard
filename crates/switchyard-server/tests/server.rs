@@ -981,6 +981,7 @@ fallback_client = "bedrock"
 [llm_clients.bedrock]
 format = "amazon_converse"
 base_url = "{}"
+timeout_ms = 5000
 forward_auth = true
 max_retries = 0
 [targets.provider]
@@ -5194,6 +5195,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "http://127.0.0.1:9999/v1"
+timeout_ms = 5000
 extra_headers = { x-secret-header = "do-not-expose" }
 
 [targets.fast]
