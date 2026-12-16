@@ -26,7 +26,7 @@ use tracing::Instrument;
 /// [`switchyard_protocol::LlmResponseStream`] or the terminal aggregate.
 use switchyard_protocol::{
     AggLlmResponse, Category, ContentBlock, DecisionRequest, DecisionResponse, ModelId, Request,
-    Response, StopReason,
+    Response, SessionKey, StopReason,
 };
 
 use crate::{DriverError, LibsyError, Result, State, observability};
@@ -943,12 +943,16 @@ pub trait Algorithm: Send + Sync + 'static {
         false
     }
 
-    /// Receives the model call that answered a request of `session_id`, after the
+    /// Receives the model call that answered a request for `session_key`, after the
     /// answer finishes. The call names the route target that answered, carries the
     /// usage that the answer reported, and records the size of
     /// the request that the target received. It keeps the request's session, agent
     /// and turn IDs, but no prompt text and no request headers.
-    async fn observe_call(&self, _session_id: &str, _call: switchyard_costs::session::SessionCall) {
+    async fn observe_call(
+        &self,
+        _session_key: &SessionKey,
+        _call: switchyard_costs::session::SessionCall,
+    ) {
     }
 
     /// Whether the host should summarize served answers for [`Self::observe_answer`].
@@ -956,11 +960,11 @@ pub trait Algorithm: Send + Sync + 'static {
         false
     }
 
-    /// Records the answer the host served for a request in `session_id`.
+    /// Records the answer the host served for a request under `session_key`.
     ///
     /// The host reports a streamed answer before forwarding its final chunk, so the
     /// session's next request is routed with this answer already recorded.
-    async fn observe_answer(&self, _session_id: &str, _answer: AnswerSummary) {}
+    async fn observe_answer(&self, _session_key: &SessionKey, _answer: AnswerSummary) {}
 
     /// Expose work requests and the final outcome so the host can control execution.
     ///

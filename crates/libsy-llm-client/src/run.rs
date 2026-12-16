@@ -35,7 +35,7 @@ use switchyard_observability::{ModelCallObservation, ObservedCall, RunObservatio
 use switchyard_protocol::{
     AggLlmResponse, LlmClientError, LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream,
     Message, Metadata, ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient,
-    RoutedLlmClient, RoutingFallbackReason, Usage, WireFormat,
+    RoutedLlmClient, RoutingFallbackReason, SessionKey, Usage, WireFormat,
 };
 use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
 
@@ -172,11 +172,15 @@ pub async fn run_with_session_observer(
         observer(RunObservation::Outcome(metadata));
     }
     let tracks_calls = algorithm.tracks_calls(&outcome.request);
+    let tracks_answers = algorithm.tracks_answers();
     let metadata = outcome.request.metadata.as_ref();
     let session = metadata
         .and_then(|metadata| metadata.session_id.as_deref())
         .filter(|id| !id.is_empty());
-    let collect_call = (tracks_calls && session.is_some()) || needs_full_call;
+    let session_key = (tracks_calls || tracks_answers)
+        .then(|| metadata.and_then(Metadata::session_key))
+        .flatten();
+    let collect_call = (tracks_calls && session_key.is_some()) || needs_full_call;
     let capture_request = if needs_full_call {
         RequestCapture::Full
     } else if collect_call {
@@ -260,15 +264,14 @@ pub async fn run_with_session_observer(
         if let Some(bytes) = sent_bytes {
             call.record_sent_request(bytes);
         }
-        let feedback = session
+        let feedback = session_key
+            .as_ref()
             .filter(|_| tracks_calls)
-            .map(|session| (Arc::clone(&algorithm), session.to_owned()));
+            .map(|key| (Arc::clone(&algorithm), key.clone()));
         response = report_call(feedback, session_observer, call, run_started, response).await;
     }
-    if let Some(session) = session
-        && algorithm.tracks_answers()
-    {
-        response = report_answer(algorithm, session.to_owned(), response).await;
+    if tracks_answers && let Some(session_key) = session_key {
+        response = report_answer(algorithm, session_key, response).await;
     }
     Ok((selected_model_id, response))
 }
@@ -276,7 +279,7 @@ pub async fn run_with_session_observer(
 /// Reports a completed answer call once. A stream can report
 /// its usage after its finish reason.
 async fn report_call(
-    feedback: Option<(Arc<dyn Algorithm>, String)>,
+    feedback: Option<(Arc<dyn Algorithm>, SessionKey)>,
     observer: Option<SessionCallObserver>,
     call: SessionCall,
     started: Instant,
@@ -288,7 +291,7 @@ async fn report_call(
             call.observed.outcome.usage = usage;
             call.observed.response = answer.map(Arc::new);
             call.observed.outcome.duration = started.elapsed();
-            if let Some((algorithm, session)) = &feedback {
+            if let Some((algorithm, session_key)) = &feedback {
                 let algorithm_call = if let Some(observer) = &observer {
                     let stripped = call.without_payload();
                     observer(call);
@@ -296,7 +299,7 @@ async fn report_call(
                 } else {
                     call
                 };
-                algorithm.observe_call(session, algorithm_call).await;
+                algorithm.observe_call(session_key, algorithm_call).await;
             } else if let Some(observer) = &observer {
                 observer(call);
             }
@@ -359,13 +362,13 @@ async fn report_call(
 /// so the client cannot send its next request first.
 async fn report_answer(
     algorithm: Arc<dyn Algorithm>,
-    session: String,
+    session_key: SessionKey,
     mut response: Response,
 ) -> Response {
     let stream = match response.llm_response {
         LlmResponse::Agg(aggregate) => {
             algorithm
-                .observe_answer(&session, AnswerSummary::of(&aggregate))
+                .observe_answer(&session_key, AnswerSummary::of(&aggregate))
                 .await;
             response.llm_response = LlmResponse::Agg(aggregate);
             return response;
@@ -373,12 +376,12 @@ async fn report_answer(
         LlmResponse::Stream(stream) => stream,
     };
     algorithm
-        .observe_answer(&session, AnswerSummary { final_reply: false })
+        .observe_answer(&session_key, AnswerSummary { final_reply: false })
         .await;
-    let report = (algorithm, session, Some(ResponseAccumulator::new()));
+    let report = (algorithm, session_key, Some(ResponseAccumulator::new()));
     response.llm_response = LlmResponse::Stream(Box::pin(stream::unfold(
         (stream, report),
-        |(mut stream, (algorithm, session, mut accumulator))| async move {
+        |(mut stream, (algorithm, session_key, mut accumulator))| async move {
             let item = stream.next().await?;
             let failed = match &item {
                 Err(_) => true,
@@ -390,7 +393,7 @@ async fn report_answer(
             if failed {
                 accumulator = None;
                 algorithm
-                    .observe_answer(&session, AnswerSummary { final_reply: false })
+                    .observe_answer(&session_key, AnswerSummary { final_reply: false })
                     .await;
             }
             let mut stopped = false;
@@ -402,9 +405,9 @@ async fn report_answer(
             }
             if stopped && let Some(answer) = accumulator.take() {
                 let answer = AnswerSummary::of(&answer.finish());
-                algorithm.observe_answer(&session, answer).await;
+                algorithm.observe_answer(&session_key, answer).await;
             }
-            Some((item, (stream, (algorithm, session, accumulator))))
+            Some((item, (stream, (algorithm, session_key, accumulator))))
         },
     )));
     response
@@ -2066,8 +2069,8 @@ mod tests {
             true
         }
 
-        async fn observe_call(&self, session: &str, call: SessionCall) {
-            assert_eq!(session, "chat");
+        async fn observe_call(&self, session: &SessionKey, call: SessionCall) {
+            assert_eq!(session, &SessionKey::new("chat", Some("agent".into())));
             let served = call.served_model().clone();
             let request = call.request_metadata.unwrap_or_default();
             self.turns.lock().push((request.turn_id.clone(), served));
@@ -2163,7 +2166,10 @@ mod tests {
                 });
             }
             let response = report_call(
-                Some((recorder.clone(), "chat".into())),
+                Some((
+                    recorder.clone(),
+                    SessionKey::new("chat", Some("agent".into())),
+                )),
                 Some(Arc::clone(&observer)),
                 feedback_call("weak"),
                 Instant::now(),
@@ -2254,7 +2260,7 @@ mod tests {
                 self.inner.tracks_calls(request)
             }
 
-            async fn observe_call(&self, session: &str, call: SessionCall) {
+            async fn observe_call(&self, session: &SessionKey, call: SessionCall) {
                 self.inner.observe_call(session, call).await;
             }
         }
@@ -2430,7 +2436,10 @@ mod tests {
             };
             let recorder = Arc::new(UsageRecorder::default());
             let response = report_call(
-                Some((recorder.clone(), "chat".into())),
+                Some((
+                    recorder.clone(),
+                    SessionKey::new("chat", Some("agent".into())),
+                )),
                 None,
                 feedback_call("weak"),
                 Instant::now(),
@@ -2471,7 +2480,7 @@ mod tests {
     async fn served_answer_is_reported_before_the_client_sees_it_end() -> Result<()> {
         #[derive(Default)]
         struct ReportingAlgorithm {
-            answers: Mutex<Vec<(String, bool)>>,
+            answers: Mutex<Vec<(SessionKey, bool)>>,
             tracking: bool,
         }
 
@@ -2493,10 +2502,10 @@ mod tests {
                 self.tracking
             }
 
-            async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
+            async fn observe_answer(&self, session_key: &SessionKey, answer: AnswerSummary) {
                 self.answers
                     .lock()
-                    .push((session_id.to_string(), answer.final_reply));
+                    .push((session_key.clone(), answer.final_reply));
             }
         }
 
@@ -2542,13 +2551,11 @@ mod tests {
                 assert!(algorithm.answers.lock().is_empty());
                 continue;
             }
+            let expected_key = SessionKey::new("session-1", None);
             if cancel {
                 stream.next().await;
                 drop(stream);
-                assert_eq!(
-                    *algorithm.answers.lock(),
-                    [("session-1".to_string(), false)]
-                );
+                assert_eq!(*algorithm.answers.lock(), [(expected_key, false)]);
                 continue;
             }
             while let Some(item) = stream.next().await {
@@ -2565,15 +2572,9 @@ mod tests {
             assert_eq!(
                 *algorithm.answers.lock(),
                 if final_reply {
-                    vec![
-                        ("session-1".to_string(), false),
-                        ("session-1".to_string(), true),
-                    ]
+                    vec![(expected_key.clone(), false), (expected_key, true)]
                 } else {
-                    vec![
-                        ("session-1".to_string(), false),
-                        ("session-1".to_string(), false),
-                    ]
+                    vec![(expected_key.clone(), false), (expected_key, false)]
                 }
             );
         }

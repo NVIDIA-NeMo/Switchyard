@@ -10,8 +10,8 @@
 //! so they can bind state such as affinity.
 //!
 //! The default `FallThrough` carries no session registry. Stateful compositions share one
-//! private [`State`] across turns with the same session ID. Requests without a session ID run
-//! against the caller state on the [`Driver`].
+//! private [`State`] across turns with the same [`SessionKey`] (session ID and optional agent ID).
+//! Requests without a session key run against the caller state on the [`Driver`].
 //!
 //! The selected target is offered first, then the rest of the category it was drawn from, then
 //! every other runtime target. The consumer may fall through that ordered candidate list when a
@@ -33,14 +33,17 @@ use crate::core::classifier::{Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
 use crate::{LibsyError, Result, RoutingOutcome};
-use switchyard_protocol::{Category, ModelId, Request, Response};
+use switchyard_protocol::{Category, Metadata, ModelId, Request, Response, SessionKey};
 
 struct SessionState {
     state: Arc<AsyncMutex<State>>,
     last_accessed: Instant,
 }
 
-type SessionStates = Mutex<HashMap<String, SessionState>>;
+type SessionStates = Mutex<HashMap<SessionKey, SessionState>>;
+
+/// Upper bound on retained per-session states between periodic cleanup sweeps.
+const MAX_SESSION_STATES: usize = 8192;
 
 /// Delete sessions that have been inactive this long. Catches sessions that did not terminate
 /// cleanly.
@@ -103,18 +106,30 @@ impl FallThrough {
 
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
     pub(crate) async fn execute(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
-        let session = session_id(&request);
-        if session.is_some() {
+        let session_key = self
+            .session_states
+            .is_some()
+            .then(|| request.metadata.as_ref().and_then(Metadata::session_key))
+            .flatten();
+        if session_key.is_some() {
             self.start_cleanup_task();
         }
-        let session_final = request
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.session_final)
-            == Some(true);
-        let result = self.execute_session(driver, request).await;
-        if session_final && let Some(session) = session.as_deref() {
-            self.remove_session(session);
+        let final_session_id = self
+            .session_states
+            .is_some()
+            .then(|| {
+                request
+                    .metadata
+                    .as_ref()
+                    .filter(|metadata| metadata.session_final == Some(true))
+                    .and_then(|metadata| metadata.session_id.as_deref())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten();
+        let result = self.execute_session(driver, request, session_key).await;
+        if let Some(session_id) = final_session_id.as_deref() {
+            self.remove_session(session_id);
         }
         result
     }
@@ -130,11 +145,16 @@ impl FallThrough {
         });
     }
 
-    async fn execute_session(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
+    async fn execute_session(
+        &self,
+        driver: Driver,
+        request: Request,
+        session_key: Option<SessionKey>,
+    ) -> Result<RoutingOutcome> {
         // The request is threaded mutably through the whole fold: any component may rewrite
         // it, later components see the rewrite, and the final value reaches the model.
         let mut request = request;
-        let session_state = self.session_state(&request);
+        let session_state = session_key.and_then(|key| self.session_state(key));
         let (score, served, prompts) = match session_state {
             Some(state) => {
                 let mut state = state.lock().await;
@@ -191,34 +211,46 @@ impl FallThrough {
         }
     }
 
-    /// Drops retained routing state once the host marks a session complete.
-    fn remove_session(&self, session: &str) {
+    /// Drops retained routing state for `session_id`, including any sub-agents under it.
+    ///
+    /// The host protocol defines `session_final` as a session-wide completion signal, so
+    /// any request in the session carrying `session_final = true` clears the whole session.
+    fn remove_session(&self, session_id: &str) {
         if let Some(states) = &self.session_states {
-            states.lock().remove(session);
+            states.lock().retain(|key, _| key.session_id != session_id);
         }
     }
 
     /// Looks up live state for feedback without creating or renewing the session.
-    fn existing_session(&self, session_id: &str) -> Option<Arc<AsyncMutex<State>>> {
+    fn existing_session(&self, session_key: &SessionKey) -> Option<Arc<AsyncMutex<State>>> {
         self.session_states
             .as_ref()?
             .lock()
-            .get(session_id)
+            .get(session_key)
             .map(|entry| Arc::clone(&entry.state))
     }
 
-    /// Returns this request's retained state without holding the registry lock.
-    fn session_state(&self, request: &Request) -> Option<Arc<AsyncMutex<State>>> {
+    /// Returns this session key's retained state without holding the registry lock.
+    fn session_state(&self, session_key: SessionKey) -> Option<Arc<AsyncMutex<State>>> {
         let states = self.session_states.as_ref()?;
-        let session_id = session_id(request)?;
         let mut states = states.lock();
         let now = Instant::now();
-        let session = states.entry(session_id).or_insert_with(|| SessionState {
-            state: Arc::new(AsyncMutex::new(State::default())),
-            last_accessed: now,
-        });
-        session.last_accessed = now;
-        Some(Arc::clone(&session.state))
+        if let Some(session) = states.get_mut(&session_key) {
+            session.last_accessed = now;
+            return Some(Arc::clone(&session.state));
+        }
+        if !evict_for_capacity(&mut states, now, SESSION_STATE_TTL, MAX_SESSION_STATES) {
+            return None;
+        }
+        let state = Arc::new(AsyncMutex::new(State::default()));
+        states.insert(
+            session_key,
+            SessionState {
+                state: Arc::clone(&state),
+                last_accessed: now,
+            },
+        );
+        Some(state)
     }
 
     pub(crate) async fn route(
@@ -296,23 +328,55 @@ async fn cleanup_inactive_sessions(states: Weak<SessionStates>) {
     }
 }
 
-fn remove_inactive_sessions(states: &SessionStates, now: Instant, ttl: Duration) {
-    states.lock().retain(|_, session| {
-        // The registry owns one strong reference. Any others belong to active requests,
-        // which must keep sharing this state until their routing work finishes.
-        Arc::strong_count(&session.state) > 1
-            || now.saturating_duration_since(session.last_accessed) < ttl
-    });
+fn is_live_session(session: &SessionState, now: Instant, ttl: Duration) -> bool {
+    // The registry owns one strong reference. Any others belong to active requests,
+    // which must keep sharing this state until their routing work finishes.
+    Arc::strong_count(&session.state) > 1
+        || now.saturating_duration_since(session.last_accessed) < ttl
 }
 
-fn session_id(request: &Request) -> Option<String> {
-    request
-        .metadata
-        .as_ref()?
-        .session_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
+fn remove_inactive_sessions(states: &SessionStates, now: Instant, ttl: Duration) {
+    states
+        .lock()
+        .retain(|_, session| is_live_session(session, now, ttl));
+}
+
+/// Ensures room for one new entry without evicting sessions that have requests in flight.
+/// Returns `false` when every slot is held by an active request.
+fn evict_for_capacity(
+    states: &mut HashMap<SessionKey, SessionState>,
+    now: Instant,
+    ttl: Duration,
+    max_sessions: usize,
+) -> bool {
+    if states.len() < max_sessions {
+        return true;
+    }
+    states.retain(|_, session| is_live_session(session, now, ttl));
+    if states.len() < max_sessions {
+        return true;
+    }
+    let victim = states
+        .iter()
+        .filter(|(_, session)| Arc::strong_count(&session.state) == 1)
+        .min_by_key(|(_, session)| session.last_accessed)
+        .map(|(key, _)| key.clone());
+    if let Some(victim) = victim {
+        tracing::debug!(
+            session_id = victim.session_id.as_str(),
+            agent_id = victim.agent_id.as_deref(),
+            max_sessions,
+            "evicted least-recently-accessed session state at capacity"
+        );
+        states.remove(&victim);
+        true
+    } else {
+        tracing::warn!(
+            max_sessions,
+            "session state registry is full of active requests; routing request without retained state"
+        );
+        false
+    }
 }
 
 #[async_trait]
@@ -346,24 +410,28 @@ impl Algorithm for FallThrough {
     /// recreate an expired session.
     async fn observe_call(
         &self,
-        session_id: &str,
+        session_key: &SessionKey,
         mut call: switchyard_costs::session::SessionCall,
     ) {
-        let Some(state) = self.existing_session(session_id) else {
+        let Some(state) = self.existing_session(session_key) else {
             return;
         };
         call.strip_payload();
+        let session_id = session_key.session_id.as_str();
         let mut state = state.lock().await;
         let session = state.session.get_or_insert_with(|| {
-            switchyard_costs::session::SessionState::new_without_trajectory(session_id, Vec::new())
+            switchyard_costs::session::SessionState::new_without_trajectory(
+                session_key.session_id.clone(),
+                Vec::new(),
+            )
         });
         if let Err(error) = session.append_call(call) {
             tracing::warn!(session_id, %error, "dropped a completed call");
         }
     }
 
-    async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
-        let Some(state) = self.existing_session(session_id) else {
+    async fn observe_answer(&self, session_key: &SessionKey, answer: AnswerSummary) {
+        let Some(state) = self.existing_session(session_key) else {
             return;
         };
         let mut state = state.lock().await;
@@ -375,10 +443,10 @@ impl Algorithm for FallThrough {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Classification;
     use crate::algorithms::llm_class::DefaultCategoryClassifier;
     use crate::algorithms::util::prompts;
     use crate::core::testing::{Serve, category_models, echo, reply, test_drive_with_models};
+    use crate::{Classification, StateValue};
     use switchyard_protocol::{LlmRequest, Message, Metadata, Role, completion_text, text_request};
 
     #[derive(Debug, thiserror::Error)]
@@ -508,8 +576,7 @@ mod tests {
                 _request: &mut Request,
                 _driver: &Driver,
             ) -> Result<(Classification, Option<Response>)> {
-                let target = if state.extra.get("answered") == Some(&crate::StateValue::Bool(true))
-                {
+                let target = if state.extra.get("answered") == Some(&StateValue::Bool(true)) {
                     "strong"
                 } else {
                     "weak"
@@ -521,10 +588,9 @@ mod tests {
             }
 
             fn observe_answer(&self, state: &mut State, answer: AnswerSummary) {
-                state.extra.insert(
-                    "answered".into(),
-                    crate::StateValue::Bool(answer.final_reply),
-                );
+                state
+                    .extra
+                    .insert("answered".into(), StateValue::Bool(answer.final_reply));
             }
         }
         assert!(!FallThrough::new_with_state().tracks_answers());
@@ -537,11 +603,17 @@ mod tests {
         assert!(router.tracks_answers());
         let (before, _) = run_turn(&router, echo()).await?;
         router
-            .observe_answer("unknown", AnswerSummary { final_reply: true })
+            .observe_answer(
+                &SessionKey::new("unknown", None),
+                AnswerSummary { final_reply: true },
+            )
             .await;
         let (unknown, _) = run_turn(&router, echo()).await?;
         router
-            .observe_answer("session-1", AnswerSummary { final_reply: true })
+            .observe_answer(
+                &SessionKey::new("session-1", None),
+                AnswerSummary { final_reply: true },
+            )
             .await;
         let (after, _) = run_turn(&router, echo()).await?;
         assert_eq!(
@@ -815,8 +887,6 @@ mod tests {
 
     #[tokio::test]
     async fn state_is_shared_within_a_session_and_isolated_between_sessions() -> Result<()> {
-        use crate::core::state::StateValue;
-
         fn count(state: &State) -> u32 {
             match state.extra.get("count") {
                 Some(StateValue::Count(n)) => *n,
@@ -863,6 +933,20 @@ mod tests {
         );
 
         let (turn1, _) = run_turn(&router, echo()).await?;
+        let (subagent_turn1, _) = run_request(
+            &router,
+            Request {
+                metadata: Some(Metadata {
+                    session_id: Some("session-1".to_string()),
+                    agent_id: Some("child-1".to_string()),
+                    is_subagent: true,
+                    ..Metadata::default()
+                }),
+                ..request()
+            },
+            echo(),
+        )
+        .await?;
         let (turn2, _) = run_turn(&router, echo()).await?;
         let final_request = Request {
             metadata: Some(Metadata {
@@ -894,6 +978,7 @@ mod tests {
         let (anonymous2, _) = run_request(&router, anonymous, echo()).await?;
 
         assert_eq!(turn1, "weak");
+        assert_eq!(subagent_turn1, "weak");
         assert_eq!(turn2, "strong");
         assert_eq!(final_turn, "strong");
         assert_eq!(restarted_session, "weak");
@@ -929,23 +1014,16 @@ mod tests {
             .as_ref()
             .expect("stateful router has a session registry")
             .lock();
-        assert!(!states.contains_key("session-1"));
+        assert!(!states.contains_key(&SessionKey::new("session-1", None)));
     }
 
     #[test]
     fn cleanup_removes_only_inactive_idle_sessions() {
         let router = FallThrough::new_with_state();
         let _active_state = router
-            .session_state(&request()) // session-1
+            .session_state(SessionKey::new("session-1", None))
             .expect("session state was inserted");
-        let inactive_request = Request {
-            metadata: Some(Metadata {
-                session_id: Some("session-2".to_string()),
-                ..Metadata::default()
-            }),
-            ..request()
-        };
-        drop(router.session_state(&inactive_request));
+        drop(router.session_state(SessionKey::new("session-2", None)));
 
         let states = router
             .session_states
@@ -956,15 +1034,28 @@ mod tests {
         remove_inactive_sessions(states, now, SESSION_STATE_TTL);
 
         let states = states.lock();
-        assert!(states.contains_key("session-1"));
-        assert!(!states.contains_key("session-2"));
+        assert!(states.contains_key(&SessionKey::new("session-1", None)));
+        assert!(!states.contains_key(&SessionKey::new("session-2", None)));
+    }
+
+    #[test]
+    fn session_registry_is_bounded_by_max_session_states() {
+        let router = FallThrough::new_with_state();
+        for index in 0..=MAX_SESSION_STATES {
+            drop(router.session_state(SessionKey::new(format!("session-{index}"), None)));
+        }
+        assert_eq!(
+            router.session_states.as_ref().unwrap().lock().len(),
+            MAX_SESSION_STATES
+        );
     }
 
     #[tokio::test]
     async fn observe_call_strips_prompts_answers_and_headers() {
         let router = Arc::new(FallThrough::new_with_state());
+        let session_key = SessionKey::new("session-1", None);
         let session_state = router
-            .session_state(&request())
+            .session_state(session_key.clone())
             .expect("session state was inserted");
 
         let mut llm_request = text_request(Some("strong".to_string()), "private user prompt");
@@ -1007,7 +1098,7 @@ mod tests {
         });
         call.record_sent_request(512);
 
-        router.observe_call("session-1", call).await;
+        router.observe_call(&session_key, call).await;
 
         let state = session_state.lock().await;
         let session = state.session.as_ref().expect("session history created");
