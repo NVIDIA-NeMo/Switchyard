@@ -834,6 +834,8 @@ fn encode_tools(
         (request.tools.as_slice(), request.tool_choice.as_ref()),
         |(tools, choice)| (tools.as_slice(), Some(choice)),
     );
+    let (tools, choice) =
+        crate::codecs::common::without_anthropic_server_tools(tools, choice, diagnostics, policy)?;
     if tools.is_empty() || choice == Some(&ToolChoice::None) {
         if crate::util::messages_have_tools(&request.messages) {
             return Err(TranslationError::LossyConversion(
