@@ -162,7 +162,8 @@ algorithms.
 
 To keep the deployment in the Relay configuration, nest the same version-1
 Switchyard configuration under `switchyard_config`. Keep the manifest path that
-`plugins add` wrote. In the samples, replace the example path with that path:
+`plugins add` wrote. In the samples, replace the example path with that path.
+A passthrough route requires `timeout_ms` on its llm client:
 
 ```toml
 [[plugins.dynamic]]
@@ -177,6 +178,7 @@ schema_version = 1
 [plugins.dynamic.config.switchyard_config.llm_clients.primary]
 format = "openai_chat"
 base_url = "https://example.test/v1"
+timeout_ms = 600000
 
 [plugins.dynamic.config.switchyard_config.targets.default]
 id = "example/model"

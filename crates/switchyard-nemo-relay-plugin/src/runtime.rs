@@ -959,6 +959,7 @@ mod tests {
                     "format": format,
                     "base_url": base_url,
                     "max_retries": 0,
+                    "timeout_ms": 5000,
                 }
             },
             "targets": {
