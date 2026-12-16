@@ -205,6 +205,11 @@ async fn system_one_route_returns_a_client_error_without_the_next_target() -> Re
 
 #[test]
 fn system_one_route_refuses_a_target_with_no_timeout() {
+    // SAFETY: this process is the only writer of this test-only variable.
+    // The load reads the key before it checks timeout_ms.
+    unsafe {
+        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
+    }
     let error = match Runner::from_toml(&route_source(
         "http://127.0.0.1:9/v1",
         "http://127.0.0.1:9/v1",
