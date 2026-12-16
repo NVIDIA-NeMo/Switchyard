@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::algorithms::util::prompts::{append_note, prepend_system_prompt};
-use crate::core::algorithm::{self, Algorithm, AnswerSummary, Driver};
+use crate::core::algorithm::{self, Algorithm, AnswerSummary, Driver, SessionGuard};
 use crate::core::classifier::{Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
@@ -127,9 +127,12 @@ impl FallThrough {
                     .map(str::to_string)
             })
             .flatten();
-        let result = self.execute_session(driver, request, session_key).await;
+        let mut result = self.execute_session(driver, request, session_key).await;
         if let Some(session_id) = final_session_id.as_deref() {
             self.remove_session(session_id);
+            if let Ok(outcome) = &mut result {
+                outcome.take_session_guard();
+            }
         }
         result
     }
@@ -155,7 +158,7 @@ impl FallThrough {
         // it, later components see the rewrite, and the final value reaches the model.
         let mut request = request;
         let session_state = session_key.and_then(|key| self.session_state(key));
-        let (score, served, prompts) = match session_state {
+        let (score, served, prompts) = match &session_state {
             Some(state) => {
                 let mut state = state.lock().await;
                 let (score, served) = self.route(&mut state, &driver, &mut request).await?;
@@ -178,8 +181,8 @@ impl FallThrough {
         // Nothing reads it on the way out: streamed or buffered, it reaches the caller
         // untouched.
         let target = score.target;
-        match served {
-            Some(response) => Ok(RoutingOutcome::answered(target, request, response)),
+        let mut outcome = match served {
+            Some(response) => RoutingOutcome::answered(target, request, response),
             None => {
                 // The rest of the category the decision came from leads: those are the
                 // alternatives to the model the classifier picked, in the order it ranked
@@ -206,9 +209,13 @@ impl FallThrough {
                         prepend_system_prompt(&mut outcome.request.llm_request, prompt);
                     }
                 }
-                Ok(outcome)
+                outcome
             }
+        };
+        if let Some(state) = session_state {
+            outcome = outcome.with_session_guard(SessionGuard::new(state));
         }
+        Ok(outcome)
     }
 
     /// Drops retained routing state for `session_id`, including any sub-agents under it.
@@ -221,13 +228,13 @@ impl FallThrough {
         }
     }
 
-    /// Looks up live state for feedback without creating or renewing the session.
+    /// Looks up live state for feedback, renewing its idle TTL, without creating
+    /// a missing session.
     fn existing_session(&self, session_key: &SessionKey) -> Option<Arc<AsyncMutex<State>>> {
-        self.session_states
-            .as_ref()?
-            .lock()
-            .get(session_key)
-            .map(|entry| Arc::clone(&entry.state))
+        let mut states = self.session_states.as_ref()?.lock();
+        let entry = states.get_mut(session_key)?;
+        entry.last_accessed = Instant::now();
+        Some(Arc::clone(&entry.state))
     }
 
     /// Returns this session key's retained state without holding the registry lock.
@@ -330,7 +337,7 @@ async fn cleanup_inactive_sessions(states: Weak<SessionStates>) {
 
 fn is_live_session(session: &SessionState, now: Instant, ttl: Duration) -> bool {
     // The registry owns one strong reference. Any others belong to active requests,
-    // which must keep sharing this state until their routing work finishes.
+    // which keep this state pinned until their reply is recorded or the request is cancelled.
     Arc::strong_count(&session.state) > 1
         || now.saturating_duration_since(session.last_accessed) < ttl
 }
@@ -1118,5 +1125,189 @@ mod tests {
         assert_eq!(req_meta.session_id.as_deref(), Some("session-1"));
         assert_eq!(req_meta.agent_id.as_deref(), Some("agent-1"));
         assert!(req_meta.http_headers.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_is_not_evicted_before_reply_is_observed() -> Result<()> {
+        struct AnswerAware;
+        #[async_trait]
+        impl Classifier for AnswerAware {
+            async fn score(
+                &self,
+                state: &mut State,
+                _request: &mut Request,
+                _driver: &Driver,
+            ) -> Result<(Classification, Option<Response>)> {
+                let target = if state.extra.get("answered") == Some(&StateValue::Bool(true)) {
+                    "strong"
+                } else {
+                    "weak"
+                };
+                Ok((Classification::Scores(vec![score(target, 1.0)]), None))
+            }
+
+            fn tracks_answers(&self) -> bool {
+                true
+            }
+
+            fn observe_answer(&self, state: &mut State, answer: AnswerSummary) {
+                state
+                    .extra
+                    .insert("answered".into(), StateValue::Bool(answer.final_reply));
+            }
+        }
+
+        let router = Arc::new(FallThrough::new_with_state().with_classifier(Arc::new(AnswerAware)));
+        let models = Arc::new(crate::RuntimeModels::new(category_models(
+            Category::Any,
+            &["strong", "weak"],
+        )));
+        let session_key = SessionKey::new("session-1", None);
+
+        // Turn 1 finishes routing; the host holds `outcome` while waiting for the model's reply.
+        let outcome = crate::drive(router.clone(), request(), models.clone(), |_| async {
+            Ok(())
+        })
+        .await?;
+        assert_eq!(outcome.selected_model_id()?, &ModelId::from("weak"));
+        assert_eq!(
+            Arc::strong_count(
+                &router
+                    .session_states
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .get(&session_key)
+                    .expect("session should be retained")
+                    .state
+            ),
+            2
+        );
+
+        // 8,192 other sessions arrive before the reply comes back.
+        for index in 0..MAX_SESSION_STATES {
+            drop(router.session_state(SessionKey::new(format!("other-{index}"), None)));
+        }
+        assert!(
+            router
+                .session_states
+                .as_ref()
+                .unwrap()
+                .lock()
+                .contains_key(&session_key)
+        );
+
+        // The reply arrives and is recorded while `outcome` is still live.
+        router
+            .observe_answer(&session_key, AnswerSummary { final_reply: true })
+            .await;
+        drop(outcome);
+        assert_eq!(
+            Arc::strong_count(
+                &router
+                    .session_states
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .get(&session_key)
+                    .expect("session should still be present")
+                    .state
+            ),
+            1
+        );
+
+        // A new session after the reply should evict an older idle session, not `session-1`.
+        drop(router.session_state(SessionKey::new("other-after-reply", None)));
+
+        // Turn 2 must still see the recorded reply and select "strong".
+        let next = crate::drive(router.clone(), request(), models, |_| async { Ok(()) }).await?;
+        assert_eq!(next.selected_model_id()?, &ModelId::from("strong"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_outcome_releases_session_for_eviction() -> Result<()> {
+        let router = Arc::new(
+            FallThrough::new_with_state().with_classifier(fixed(vec![score("weak", 1.0)])),
+        );
+        let models = Arc::new(crate::RuntimeModels::new(category_models(
+            Category::Any,
+            &["strong", "weak"],
+        )));
+        let session_key = SessionKey::new("session-1", None);
+
+        let outcome = crate::drive(router.clone(), request(), models, |_| async { Ok(()) }).await?;
+        assert_eq!(
+            Arc::strong_count(
+                &router
+                    .session_states
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .get(&session_key)
+                    .unwrap()
+                    .state
+            ),
+            2
+        );
+        drop(outcome);
+        assert_eq!(
+            Arc::strong_count(
+                &router
+                    .session_states
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .get(&session_key)
+                    .unwrap()
+                    .state
+            ),
+            1
+        );
+
+        for index in 0..MAX_SESSION_STATES {
+            drop(router.session_state(SessionKey::new(format!("other-{index}"), None)));
+        }
+        assert!(
+            !router
+                .session_states
+                .as_ref()
+                .unwrap()
+                .lock()
+                .contains_key(&session_key)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_session_clears_session_guard() -> Result<()> {
+        let router = Arc::new(
+            FallThrough::new_with_state().with_classifier(fixed(vec![score("weak", 1.0)])),
+        );
+        let models = Arc::new(crate::RuntimeModels::new(category_models(
+            Category::Any,
+            &["strong", "weak"],
+        )));
+        let final_request = Request {
+            metadata: Some(Metadata {
+                session_id: Some("session-1".to_string()),
+                session_final: Some(true),
+                ..Metadata::default()
+            }),
+            ..request()
+        };
+
+        let mut outcome =
+            crate::drive(router.clone(), final_request, models, |_| async { Ok(()) }).await?;
+        assert!(outcome.take_session_guard().is_none());
+        assert!(
+            !router
+                .session_states
+                .as_ref()
+                .unwrap()
+                .lock()
+                .contains_key(&SessionKey::new("session-1", None))
+        );
+        Ok(())
     }
 }

@@ -321,6 +321,29 @@ impl Drop for CallDecision {
     }
 }
 
+/// Opaque token keeping an algorithm's per-session state pinned while the host
+/// serves the routed response and reports completion feedback.
+///
+/// Hosts that execute a [`RoutingOutcome`] keep this guard alive until they record
+/// the reply (`observe_call` / `observe_answer`) or the request is cancelled.
+#[derive(Clone)]
+pub struct SessionGuard {
+    _state: Arc<dyn Send + Sync>,
+}
+
+impl SessionGuard {
+    /// Wraps a shared session reference so the host keeps it alive while serving the turn.
+    pub fn new<T: Send + Sync + 'static>(state: Arc<T>) -> Self {
+        Self { _state: state }
+    }
+}
+
+impl std::fmt::Debug for SessionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SessionGuard").finish_non_exhaustive()
+    }
+}
+
 /// The terminal result of routing.
 pub struct RoutingOutcome {
     /// Models selected by the algorithm, ordered best model first.
@@ -342,6 +365,8 @@ pub struct RoutingOutcome {
     pub metadata: Option<crate::OutcomeMetadata>,
     /// Routing state after the run, for hosts that store state outside the algorithm.
     pub state: State,
+    /// Optional token keeping algorithm-owned session state alive while the host serves the turn.
+    session_guard: Option<SessionGuard>,
 }
 
 impl RoutingOutcome {
@@ -371,6 +396,7 @@ impl RoutingOutcome {
             response: None,
             metadata: None,
             state: State::default(),
+            session_guard: None,
         }
     }
 
@@ -386,7 +412,20 @@ impl RoutingOutcome {
             response: Some(response),
             metadata: None,
             state: State::default(),
+            session_guard: None,
         }
+    }
+
+    /// Attaches a session guard that keeps per-session state alive until the host
+    /// records the reply or cancels the request.
+    pub fn with_session_guard(mut self, guard: SessionGuard) -> Self {
+        self.session_guard = Some(guard);
+        self
+    }
+
+    /// Takes the session guard, if the algorithm attached one.
+    pub fn take_session_guard(&mut self) -> Option<SessionGuard> {
+        self.session_guard.take()
     }
 }
 

@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use switchyard_costs::session::{SessionCall, prompt_bytes};
 use switchyard_libsy::{
     Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
-    RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
+    RoutingOutcome, RuntimeModels, SessionGuard, drive, prepend_system_prompt,
 };
 use switchyard_observability::{ModelCallObservation, ObservedCall, RunObservation, RunObserver};
 use switchyard_protocol::{
@@ -161,11 +161,12 @@ pub async fn run_with_session_observer(
         .and_then(|outcome| outcome.response.as_ref())
         .and_then(Response::served_model);
     emit_routing_observations(&observer, &routing_observations, answered_model);
-    let outcome = outcome?;
+    let mut outcome = outcome?;
     let overhead = run_started.elapsed();
     metrics::record_routing_overhead(&algorithm_name, overhead);
 
     let selected_model_id = outcome.selected_model_id()?.clone();
+    let session_guard = outcome.take_session_guard();
     if let Some(observer) = &observer
         && let Some(metadata) = outcome.metadata
     {
@@ -268,10 +269,18 @@ pub async fn run_with_session_observer(
             .as_ref()
             .filter(|_| tracks_calls)
             .map(|key| (Arc::clone(&algorithm), key.clone()));
-        response = report_call(feedback, session_observer, call, run_started, response).await;
+        response = report_call(
+            feedback,
+            session_observer,
+            call,
+            run_started,
+            session_guard.clone(),
+            response,
+        )
+        .await;
     }
     if tracks_answers && let Some(session_key) = session_key {
-        response = report_answer(algorithm, session_key, response).await;
+        response = report_answer(algorithm, session_key, session_guard, response).await;
     }
     Ok((selected_model_id, response))
 }
@@ -283,32 +292,35 @@ async fn report_call(
     observer: Option<SessionCallObserver>,
     call: SessionCall,
     started: Instant,
+    session_guard: Option<SessionGuard>,
     mut response: Response,
 ) -> Response {
     let needs_answer = observer.is_some();
-    let report =
-        async move |mut call: SessionCall, usage: Option<Usage>, answer: Option<AggLlmResponse>| {
-            call.observed.outcome.usage = usage;
-            call.observed.response = answer.map(Arc::new);
-            call.observed.outcome.duration = started.elapsed();
-            if let Some((algorithm, session_key)) = &feedback {
-                let algorithm_call = if let Some(observer) = &observer {
-                    let stripped = call.without_payload();
-                    observer(call);
-                    stripped
-                } else {
-                    call
-                };
-                algorithm.observe_call(session_key, algorithm_call).await;
-            } else if let Some(observer) = &observer {
+    let report = async move |mut call: SessionCall,
+                             usage: Option<Usage>,
+                             answer: Option<AggLlmResponse>,
+                             _session_guard: Option<SessionGuard>| {
+        call.observed.outcome.usage = usage;
+        call.observed.response = answer.map(Arc::new);
+        call.observed.outcome.duration = started.elapsed();
+        if let Some((algorithm, session_key)) = &feedback {
+            let algorithm_call = if let Some(observer) = &observer {
+                let stripped = call.without_payload();
                 observer(call);
-            }
-        };
+                stripped
+            } else {
+                call
+            };
+            algorithm.observe_call(session_key, algorithm_call).await;
+        } else if let Some(observer) = &observer {
+            observer(call);
+        }
+    };
     match response.llm_response {
         LlmResponse::Agg(ref answer) => {
             let usage = Some(answer.usage.clone());
             let body = needs_answer.then(|| answer.clone());
-            report(call, usage, body).await;
+            report(call, usage, body, session_guard).await;
         }
         LlmResponse::Stream(mut upstream) => {
             response.llm_response = LlmResponse::Stream(Box::pin(async_stream::stream! {
@@ -316,12 +328,12 @@ async fn report_call(
                 let mut usage = None;
                 let mut stopped = false;
                 let mut failed = false;
-                // Empty once the call is reported.
-                let mut report_state = Some((call, needs_answer.then(ResponseAccumulator::new)));
+                // Empty once the call is reported or the stream fails.
+                let mut report_state = Some((call, needs_answer.then(ResponseAccumulator::new), session_guard));
                 while let Some(item) = upstream.next().await {
                     match &item {
                         Ok(event) => for chunk in event.normalized() {
-                            if let Some((_, Some(answer))) = &mut report_state {
+                            if let Some((_, Some(answer), _)) = &mut report_state {
                                 answer.push(chunk.clone());
                             }
                             match chunk {
@@ -333,6 +345,9 @@ async fn report_call(
                         },
                         Err(_) => failed = true,
                     }
+                    if failed {
+                        report_state = None;
+                    }
                     // Native clients can drop the stream on its terminal event. Chat's
                     // finish reason can precede usage or an error, so wait for its EOF.
                     if stopped && !failed && let Ok(event) = &item
@@ -340,17 +355,17 @@ async fn report_call(
                         && CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
                             codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
                         })
-                        && let Some((call, answer)) = report_state.take()
+                        && let Some((call, answer, guard)) = report_state.take()
                     {
-                        report(call, usage.clone(), answer.map(ResponseAccumulator::finish)).await;
+                        report(call, usage.clone(), answer.map(ResponseAccumulator::finish), guard).await;
                     }
                     yield item;
                 }
                 // A decoder returns an error when its stream ends before the terminal
                 // event, so a clean end is a completed answer. Some Chat providers send
                 // no finish reason before it.
-                if !failed && let Some((call, answer)) = report_state {
-                    report(call, usage, answer.map(ResponseAccumulator::finish)).await;
+                if !failed && let Some((call, answer, guard)) = report_state {
+                    report(call, usage, answer.map(ResponseAccumulator::finish), guard).await;
                 }
             }));
         }
@@ -363,6 +378,7 @@ async fn report_call(
 async fn report_answer(
     algorithm: Arc<dyn Algorithm>,
     session_key: SessionKey,
+    session_guard: Option<SessionGuard>,
     mut response: Response,
 ) -> Response {
     let stream = match response.llm_response {
@@ -378,10 +394,14 @@ async fn report_answer(
     algorithm
         .observe_answer(&session_key, AnswerSummary { final_reply: false })
         .await;
-    let report = (algorithm, session_key, Some(ResponseAccumulator::new()));
+    let report = (
+        algorithm,
+        session_key,
+        Some((ResponseAccumulator::new(), session_guard)),
+    );
     response.llm_response = LlmResponse::Stream(Box::pin(stream::unfold(
         (stream, report),
-        |(mut stream, (algorithm, session_key, mut accumulator))| async move {
+        |(mut stream, (algorithm, session_key, mut pending))| async move {
             let item = stream.next().await?;
             let failed = match &item {
                 Err(_) => true,
@@ -391,23 +411,23 @@ async fn report_answer(
                     .any(|chunk| matches!(chunk, LlmResponseChunk::StreamError { .. })),
             };
             if failed {
-                accumulator = None;
+                let _guard = pending.take().and_then(|(_, guard)| guard);
                 algorithm
                     .observe_answer(&session_key, AnswerSummary { final_reply: false })
                     .await;
             }
             let mut stopped = false;
-            if let (Ok(event), Some(answer)) = (&item, accumulator.as_mut()) {
+            if let (Ok(event), Some((answer, _))) = (&item, pending.as_mut()) {
                 for chunk in event.normalized() {
                     stopped |= matches!(chunk, LlmResponseChunk::MessageStop { .. });
                     answer.push(chunk.clone());
                 }
             }
-            if stopped && let Some(answer) = accumulator.take() {
+            if stopped && let Some((answer, _guard)) = pending.take() {
                 let answer = AnswerSummary::of(&answer.finish());
                 algorithm.observe_answer(&session_key, answer).await;
             }
-            Some((item, (stream, (algorithm, session_key, accumulator))))
+            Some((item, (stream, (algorithm, session_key, pending))))
         },
     )));
     response
@@ -2173,6 +2193,7 @@ mod tests {
                 Some(Arc::clone(&observer)),
                 feedback_call("weak"),
                 Instant::now(),
+                None,
                 stream_response(chunks),
             )
             .await;
@@ -2443,6 +2464,7 @@ mod tests {
                 None,
                 feedback_call("weak"),
                 Instant::now(),
+                None,
                 Response {
                     llm_response: LlmResponse::Stream(upstream),
                     metadata: None,
@@ -2577,6 +2599,239 @@ mod tests {
                     vec![(expected_key.clone(), false), (expected_key, false)]
                 }
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_guard_stays_live_until_reply_is_recorded_or_request_is_cancelled() -> Result<()>
+    {
+        use tokio::sync::Notify;
+
+        struct GuardedAlgorithm {
+            session: Arc<()>,
+            tracks_answers: bool,
+            tracks_calls: bool,
+            answer_counts: Mutex<Vec<usize>>,
+            call_counts: Mutex<Vec<usize>>,
+        }
+
+        impl GuardedAlgorithm {
+            fn new(tracks_answers: bool, tracks_calls: bool) -> Arc<Self> {
+                Arc::new(Self {
+                    session: Arc::new(()),
+                    tracks_answers,
+                    tracks_calls,
+                    answer_counts: Mutex::new(Vec::new()),
+                    call_counts: Mutex::new(Vec::new()),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl Algorithm for GuardedAlgorithm {
+            fn name(&self) -> &str {
+                "guarded_test"
+            }
+
+            async fn route(
+                self: Arc<Self>,
+                _driver: Driver,
+                request: Request,
+            ) -> Result<RoutingOutcome> {
+                Ok(RoutingOutcome::route_to("weak".into(), Vec::new(), request)
+                    .with_session_guard(SessionGuard::new(Arc::clone(&self.session))))
+            }
+
+            fn tracks_answers(&self) -> bool {
+                self.tracks_answers
+            }
+
+            async fn observe_answer(&self, _session_key: &SessionKey, _answer: AnswerSummary) {
+                self.answer_counts
+                    .lock()
+                    .push(Arc::strong_count(&self.session));
+            }
+
+            fn tracks_calls(&self, _request: &Request) -> bool {
+                self.tracks_calls
+            }
+
+            async fn observe_call(&self, _session_key: &SessionKey, _call: SessionCall) {
+                self.call_counts
+                    .lock()
+                    .push(Arc::strong_count(&self.session));
+            }
+        }
+
+        struct BlockingClient {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl RoutedLlmClient for BlockingClient {
+            async fn call(
+                &self,
+                _request: Request,
+            ) -> std::result::Result<Response, LlmClientError> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(Response {
+                    llm_response: LlmResponse::Agg(text_response(Some("weak".into()), "ok")),
+                    metadata: None,
+                    upstream_headers: Default::default(),
+                })
+            }
+        }
+
+        let session_request = || Request {
+            metadata: Some(switchyard_protocol::Metadata {
+                session_id: Some("session-1".to_string()),
+                ..Default::default()
+            }),
+            ..request()
+        };
+
+        // 1. Buffered request: guard stays pinned while the model is answering and during
+        //    observe_answer, then drops once the reply is recorded.
+        {
+            let algorithm = GuardedAlgorithm::new(true, false);
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let client = Arc::new(BlockingClient {
+                started: started.clone(),
+                release: release.clone(),
+            });
+            let handle = tokio::spawn(run(
+                algorithm.clone(),
+                ClientRouter::single(client),
+                session_request(),
+                to_category_map(&["weak"]),
+                None,
+            ));
+            started.notified().await;
+            assert_eq!(Arc::strong_count(&algorithm.session), 2);
+            release.notify_one();
+            handle.await.unwrap()?;
+            assert_eq!(*algorithm.answer_counts.lock(), [2]);
+            assert_eq!(Arc::strong_count(&algorithm.session), 1);
+        }
+
+        // 2. Cancelled while the model is still answering: guard drops immediately.
+        {
+            let algorithm = GuardedAlgorithm::new(true, false);
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let client = Arc::new(BlockingClient {
+                started: started.clone(),
+                release,
+            });
+            let handle = tokio::spawn(run(
+                algorithm.clone(),
+                ClientRouter::single(client),
+                session_request(),
+                to_category_map(&["weak"]),
+                None,
+            ));
+            started.notified().await;
+            assert_eq!(Arc::strong_count(&algorithm.session), 2);
+            handle.abort();
+            let _ = handle.await;
+            assert!(algorithm.answer_counts.lock().is_empty());
+            assert_eq!(Arc::strong_count(&algorithm.session), 1);
+        }
+
+        // 3. Streaming with tracks_answers (normal completion, mid-stream error, cancellation).
+        for (first, cancel) in [
+            (FirstOutcome::StreamSuccess, false),
+            (FirstOutcome::MidStreamError, false),
+            (FirstOutcome::StreamSuccess, true),
+        ] {
+            let algorithm = GuardedAlgorithm::new(true, false);
+            let client = Arc::new(CandidateClient {
+                calls: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+                first,
+            });
+            let (_, response) = run(
+                algorithm.clone(),
+                ClientRouter::single(client),
+                session_request(),
+                to_category_map(&["weak"]),
+                None,
+            )
+            .await?;
+            let LlmResponse::Stream(mut stream) = response.llm_response else {
+                panic!("expected a streamed answer");
+            };
+            assert_eq!(Arc::strong_count(&algorithm.session), 2);
+            if cancel {
+                let _ = stream.next().await;
+                assert_eq!(Arc::strong_count(&algorithm.session), 2);
+                drop(stream);
+                assert_eq!(Arc::strong_count(&algorithm.session), 1);
+                continue;
+            }
+            while let Some(item) = stream.next().await {
+                let done = item.is_err()
+                    || item.as_ref().is_ok_and(|event| {
+                        event.normalized().iter().any(|chunk| {
+                            matches!(
+                                chunk,
+                                LlmResponseChunk::MessageStop { .. }
+                                    | LlmResponseChunk::StreamError { .. }
+                            )
+                        })
+                    });
+                if done {
+                    assert_eq!(Arc::strong_count(&algorithm.session), 1);
+                }
+            }
+            assert_eq!(*algorithm.answer_counts.lock(), [2, 2]);
+            assert_eq!(Arc::strong_count(&algorithm.session), 1);
+        }
+
+        // 4. Streaming with both tracks_calls and tracks_answers (normal, error, cancel).
+        for (first, cancel) in [
+            (FirstOutcome::StreamSuccess, false),
+            (FirstOutcome::MidStreamError, false),
+            (FirstOutcome::StreamSuccess, true),
+        ] {
+            let algorithm = GuardedAlgorithm::new(true, true);
+            let client = Arc::new(CandidateClient {
+                calls: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+                first,
+            });
+            let (_, response) = run(
+                algorithm.clone(),
+                ClientRouter::single(client),
+                session_request(),
+                to_category_map(&["weak"]),
+                None,
+            )
+            .await?;
+            let LlmResponse::Stream(mut stream) = response.llm_response else {
+                panic!("expected a streamed answer");
+            };
+            // Both report_call and report_answer hold a guard clone while streaming.
+            assert_eq!(Arc::strong_count(&algorithm.session), 3);
+            if cancel {
+                let _ = stream.next().await;
+                drop(stream);
+                assert_eq!(Arc::strong_count(&algorithm.session), 1);
+                continue;
+            }
+            while stream.next().await.is_some() {}
+            assert!(algorithm.answer_counts.lock().iter().all(|&c| c > 1));
+            if matches!(first, FirstOutcome::StreamSuccess) {
+                assert_eq!(algorithm.call_counts.lock().len(), 1);
+                assert!(algorithm.call_counts.lock()[0] > 1);
+            } else {
+                assert!(algorithm.call_counts.lock().is_empty());
+            }
+            assert_eq!(Arc::strong_count(&algorithm.session), 1);
         }
         Ok(())
     }
