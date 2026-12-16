@@ -15,7 +15,7 @@ use switchyard_protocol::{
 
 pub(super) const MAX_OUTPUT_TOKENS: u64 = 4;
 
-/// Minimum combined yes/no probability for the first token to count as a verdict.
+/// Minimum combined yes/no probability for the scored token to count as a verdict.
 const MIN_VERDICT_MASS: f64 = 0.5;
 
 /// Disables reasoning for one verifier call, including llama.cpp thinking templates.
@@ -120,15 +120,14 @@ fn bare_verdict(text: &str) -> Option<bool> {
 }
 
 fn verdict_word(token: &str) -> Option<bool> {
-    match token
-        .trim()
-        .trim_matches(['"', '\'', '.', ','])
-        .to_lowercase()
-        .as_str()
-    {
-        "yes" | "y" | "true" => Some(true),
-        "no" | "n" | "false" => Some(false),
-        _ => None,
+    let word = token.trim().trim_matches(['"', '\'', '.', ',']);
+    let is = |s: &str| word.eq_ignore_ascii_case(s);
+    if is("yes") || is("y") || is("true") {
+        Some(true)
+    } else if is("no") || is("n") || is("false") {
+        Some(false)
+    } else {
+        None
     }
 }
 
