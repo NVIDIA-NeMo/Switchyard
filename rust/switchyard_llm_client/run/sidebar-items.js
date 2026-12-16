@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["decide","run"],"struct":["ClientRouter"]};
+window.SIDEBAR_ITEMS = {"fn":["decide","decide_with_observer","run","run_with_session_observer"],"struct":["ClientRouter"],"type":["SessionCallObserver"]};

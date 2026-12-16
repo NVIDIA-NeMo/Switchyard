@@ -116,81 +116,89 @@
 <a href=#116 id=116 data-nosnippet>116</a>            WireFormat::OpenAiChat,
 <a href=#117 id=117 data-nosnippet>117</a>            WireFormat::OpenAiResponses,
 <a href=#118 id=118 data-nosnippet>118</a>            WireFormat::AnthropicMessages,
-<a href=#119 id=119 data-nosnippet>119</a>        ] {
-<a href=#120 id=120 data-nosnippet>120</a>            <span class="kw">let </span>field = <span class="kw">if </span>format == WireFormat::OpenAiResponses {
-<a href=#121 id=121 data-nosnippet>121</a>                <span class="string">"input"
-<a href=#122 id=122 data-nosnippet>122</a>            </span>} <span class="kw">else </span>{
-<a href=#123 id=123 data-nosnippet>123</a>                <span class="string">"messages"
-<a href=#124 id=124 data-nosnippet>124</a>            </span>};
-<a href=#125 id=125 data-nosnippet>125</a>            <span class="kw">let </span><span class="kw-2">mut </span>body = <span class="macro">json!</span>({<span class="string">"model"</span>: <span class="string">"model"</span>, <span class="string">"max_tokens"</span>: <span class="number">32</span>});
-<a href=#126 id=126 data-nosnippet>126</a>            body[field] = <span class="macro">json!</span>([{<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: summary}]);
-<a href=#127 id=127 data-nosnippet>127</a>            <span class="kw">let </span>request = decode_request(format, <span class="kw-2">&amp;</span>body).unwrap();
-<a href=#128 id=128 data-nosnippet>128</a>            <span class="macro">assert!</span>(
-<a href=#129 id=129 data-nosnippet>129</a>                request.is_compaction &amp;&amp; request.has_compaction,
-<a href=#130 id=130 data-nosnippet>130</a>                <span class="string">"{format:?}"
-<a href=#131 id=131 data-nosnippet>131</a>            </span>);
-<a href=#132 id=132 data-nosnippet>132</a>            body[field]
-<a href=#133 id=133 data-nosnippet>133</a>                .as_array_mut()
-<a href=#134 id=134 data-nosnippet>134</a>                .unwrap()
-<a href=#135 id=135 data-nosnippet>135</a>                .push(<span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="string">"Now fix the parser"</span>}));
-<a href=#136 id=136 data-nosnippet>136</a>            <span class="kw">let </span>request = decode_request(format, <span class="kw-2">&amp;</span>body).unwrap();
-<a href=#137 id=137 data-nosnippet>137</a>            <span class="macro">assert!</span>(
-<a href=#138 id=138 data-nosnippet>138</a>                !request.is_compaction &amp;&amp; request.has_compaction,
-<a href=#139 id=139 data-nosnippet>139</a>                <span class="string">"{format:?}"
-<a href=#140 id=140 data-nosnippet>140</a>            </span>);
-<a href=#141 id=141 data-nosnippet>141</a>        }
-<a href=#142 id=142 data-nosnippet>142</a>    }
-<a href=#143 id=143 data-nosnippet>143</a>
-<a href=#144 id=144 data-nosnippet>144</a>    <span class="attr">#[test]
-<a href=#145 id=145 data-nosnippet>145</a>    </span><span class="kw">fn </span>compaction_request_and_quoted_summary_do_not_mark_history() {
-<a href=#146 id=146 data-nosnippet>146</a>        <span class="kw">let </span>summary = <span class="string">"Another language model started to solve this problem and produced a summary of its thinking process."</span>;
-<a href=#147 id=147 data-nosnippet>147</a>        <span class="kw">for </span>message <span class="kw">in </span>[
-<a href=#148 id=148 data-nosnippet>148</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="string">"Summarize existing work."</span>}),
-<a href=#149 id=149 data-nosnippet>149</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="macro">format!</span>(<span class="string">"Explain this phrase: {summary}"</span>)}),
-<a href=#150 id=150 data-nosnippet>150</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"assistant"</span>, <span class="string">"content"</span>: summary}),
-<a href=#151 id=151 data-nosnippet>151</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"system"</span>, <span class="string">"content"</span>: summary}),
-<a href=#152 id=152 data-nosnippet>152</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"developer"</span>, <span class="string">"content"</span>: summary}),
-<a href=#153 id=153 data-nosnippet>153</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"tool"</span>, <span class="string">"tool_call_id"</span>: <span class="string">"read"</span>, <span class="string">"content"</span>: summary}),
-<a href=#154 id=154 data-nosnippet>154</a>        ] {
-<a href=#155 id=155 data-nosnippet>155</a>            <span class="kw">let </span>body = <span class="macro">json!</span>({<span class="string">"messages"</span>: [message]});
-<a href=#156 id=156 data-nosnippet>156</a>            <span class="kw">let </span><span class="kw-2">mut </span>request = decode_request(WireFormat::OpenAiChat, <span class="kw-2">&amp;</span>body).unwrap();
-<a href=#157 id=157 data-nosnippet>157</a>            <span class="macro">assert!</span>(!request.is_compaction &amp;&amp; !request.has_compaction);
-<a href=#158 id=158 data-nosnippet>158</a>            <span class="kw">let </span><span class="kw-2">mut </span>headers = http::HeaderMap::new();
-<a href=#159 id=159 data-nosnippet>159</a>            headers.insert(
-<a href=#160 id=160 data-nosnippet>160</a>                <span class="string">"x-codex-turn-metadata"</span>,
-<a href=#161 id=161 data-nosnippet>161</a>                <span class="string">r#"{"request_kind":"compaction"}"#</span>.parse().unwrap(),
-<a href=#162 id=162 data-nosnippet>162</a>            );
-<a href=#163 id=163 data-nosnippet>163</a>            <span class="kw">super</span>::normalize_compaction(<span class="kw-2">&amp;mut </span>request, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>headers));
-<a href=#164 id=164 data-nosnippet>164</a>            <span class="macro">assert!</span>(request.is_compaction &amp;&amp; !request.has_compaction);
-<a href=#165 id=165 data-nosnippet>165</a>        }
-<a href=#166 id=166 data-nosnippet>166</a>    }
-<a href=#167 id=167 data-nosnippet>167</a>
-<a href=#168 id=168 data-nosnippet>168</a>    <span class="attr">#[test]
-<a href=#169 id=169 data-nosnippet>169</a>    </span><span class="kw">fn </span>summary_continues_but_fresh_user_input_does_not() {
-<a href=#170 id=170 data-nosnippet>170</a>        <span class="kw">let </span><span class="kw-2">mut </span>body = <span class="macro">json!</span>({<span class="string">"messages"</span>: [
-<a href=#171 id=171 data-nosnippet>171</a>            {<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: [
-<a href=#172 id=172 data-nosnippet>172</a>                {<span class="string">"type"</span>: <span class="string">"text"</span>, <span class="string">"text"</span>: <span class="string">"prior context\n[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] summary"</span>},
-<a href=#173 id=173 data-nosnippet>173</a>                {<span class="string">"type"</span>: <span class="string">"image_url"</span>, <span class="string">"image_url"</span>: {<span class="string">"url"</span>: <span class="string">"https://example.com/image.png"</span>}}
-<a href=#174 id=174 data-nosnippet>174</a>            ]},
-<a href=#175 id=175 data-nosnippet>175</a>            {<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="string">"&lt;environment_context&gt;updated&lt;/environment_context&gt;"</span>}
-<a href=#176 id=176 data-nosnippet>176</a>        ]});
-<a href=#177 id=177 data-nosnippet>177</a>        <span class="kw">let </span>request = decode_request(WireFormat::OpenAiChat, <span class="kw-2">&amp;</span>body).unwrap();
-<a href=#178 id=178 data-nosnippet>178</a>        <span class="macro">assert!</span>(request.is_compaction &amp;&amp; request.has_compaction);
-<a href=#179 id=179 data-nosnippet>179</a>        <span class="kw">for </span>role <span class="kw">in </span>[<span class="kw">super</span>::Role::System, <span class="kw">super</span>::Role::Developer] {
-<a href=#180 id=180 data-nosnippet>180</a>            <span class="kw">let </span><span class="kw-2">mut </span>with_instruction = request.clone();
-<a href=#181 id=181 data-nosnippet>181</a>            with_instruction
-<a href=#182 id=182 data-nosnippet>182</a>                .messages
-<a href=#183 id=183 data-nosnippet>183</a>                .push(<span class="kw">super</span>::Message::text(role, <span class="string">"Follow repository instructions"</span>));
-<a href=#184 id=184 data-nosnippet>184</a>            with_instruction.is_compaction = <span class="bool-val">false</span>;
-<a href=#185 id=185 data-nosnippet>185</a>            <span class="kw">super</span>::normalize_compaction(<span class="kw-2">&amp;mut </span>with_instruction, <span class="prelude-val">None</span>);
-<a href=#186 id=186 data-nosnippet>186</a>            <span class="macro">assert!</span>(with_instruction.is_compaction);
-<a href=#187 id=187 data-nosnippet>187</a>        }
-<a href=#188 id=188 data-nosnippet>188</a>        body[<span class="string">"messages"</span>]
-<a href=#189 id=189 data-nosnippet>189</a>            .as_array_mut()
-<a href=#190 id=190 data-nosnippet>190</a>            .unwrap()
-<a href=#191 id=191 data-nosnippet>191</a>            .push(<span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="string">"Now fix the parser"</span>}));
-<a href=#192 id=192 data-nosnippet>192</a>        <span class="kw">let </span>followup = decode_request(WireFormat::OpenAiChat, <span class="kw-2">&amp;</span>body).unwrap();
-<a href=#193 id=193 data-nosnippet>193</a>        <span class="macro">assert!</span>(!followup.is_compaction &amp;&amp; followup.has_compaction);
-<a href=#194 id=194 data-nosnippet>194</a>    }
-<a href=#195 id=195 data-nosnippet>195</a>}
+<a href=#119 id=119 data-nosnippet>119</a>            WireFormat::AmazonConverse,
+<a href=#120 id=120 data-nosnippet>120</a>        ] {
+<a href=#121 id=121 data-nosnippet>121</a>            <span class="kw">let </span>field = <span class="kw">if </span>format == WireFormat::OpenAiResponses {
+<a href=#122 id=122 data-nosnippet>122</a>                <span class="string">"input"
+<a href=#123 id=123 data-nosnippet>123</a>            </span>} <span class="kw">else </span>{
+<a href=#124 id=124 data-nosnippet>124</a>                <span class="string">"messages"
+<a href=#125 id=125 data-nosnippet>125</a>            </span>};
+<a href=#126 id=126 data-nosnippet>126</a>            <span class="kw">let </span>user_message = |text: <span class="kw-2">&amp;</span>str| <span class="kw">match </span>format {
+<a href=#127 id=127 data-nosnippet>127</a>                WireFormat::AmazonConverse =&gt; <span class="macro">json!</span>({<span class="string">"role"</span>:<span class="string">"user"</span>,<span class="string">"content"</span>:[{<span class="string">"text"</span>:text}]}),
+<a href=#128 id=128 data-nosnippet>128</a>                <span class="kw">_ </span>=&gt; <span class="macro">json!</span>({<span class="string">"role"</span>:<span class="string">"user"</span>,<span class="string">"content"</span>:text}),
+<a href=#129 id=129 data-nosnippet>129</a>            };
+<a href=#130 id=130 data-nosnippet>130</a>            <span class="kw">let </span><span class="kw-2">mut </span>body = <span class="kw">match </span>format {
+<a href=#131 id=131 data-nosnippet>131</a>                WireFormat::AmazonConverse =&gt; <span class="macro">json!</span>({}),
+<a href=#132 id=132 data-nosnippet>132</a>                <span class="kw">_ </span>=&gt; <span class="macro">json!</span>({<span class="string">"model"</span>: <span class="string">"model"</span>, <span class="string">"max_tokens"</span>: <span class="number">32</span>}),
+<a href=#133 id=133 data-nosnippet>133</a>            };
+<a href=#134 id=134 data-nosnippet>134</a>            body[field] = <span class="macro">json!</span>([user_message(summary)]);
+<a href=#135 id=135 data-nosnippet>135</a>            <span class="kw">let </span>request = decode_request(format, <span class="kw-2">&amp;</span>body).unwrap();
+<a href=#136 id=136 data-nosnippet>136</a>            <span class="macro">assert!</span>(
+<a href=#137 id=137 data-nosnippet>137</a>                request.is_compaction &amp;&amp; request.has_compaction,
+<a href=#138 id=138 data-nosnippet>138</a>                <span class="string">"{format:?}"
+<a href=#139 id=139 data-nosnippet>139</a>            </span>);
+<a href=#140 id=140 data-nosnippet>140</a>            body[field]
+<a href=#141 id=141 data-nosnippet>141</a>                .as_array_mut()
+<a href=#142 id=142 data-nosnippet>142</a>                .unwrap()
+<a href=#143 id=143 data-nosnippet>143</a>                .push(user_message(<span class="string">"Now fix the parser"</span>));
+<a href=#144 id=144 data-nosnippet>144</a>            <span class="kw">let </span>request = decode_request(format, <span class="kw-2">&amp;</span>body).unwrap();
+<a href=#145 id=145 data-nosnippet>145</a>            <span class="macro">assert!</span>(
+<a href=#146 id=146 data-nosnippet>146</a>                !request.is_compaction &amp;&amp; request.has_compaction,
+<a href=#147 id=147 data-nosnippet>147</a>                <span class="string">"{format:?}"
+<a href=#148 id=148 data-nosnippet>148</a>            </span>);
+<a href=#149 id=149 data-nosnippet>149</a>        }
+<a href=#150 id=150 data-nosnippet>150</a>    }
+<a href=#151 id=151 data-nosnippet>151</a>
+<a href=#152 id=152 data-nosnippet>152</a>    <span class="attr">#[test]
+<a href=#153 id=153 data-nosnippet>153</a>    </span><span class="kw">fn </span>compaction_request_and_quoted_summary_do_not_mark_history() {
+<a href=#154 id=154 data-nosnippet>154</a>        <span class="kw">let </span>summary = <span class="string">"Another language model started to solve this problem and produced a summary of its thinking process."</span>;
+<a href=#155 id=155 data-nosnippet>155</a>        <span class="kw">for </span>message <span class="kw">in </span>[
+<a href=#156 id=156 data-nosnippet>156</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="string">"Summarize existing work."</span>}),
+<a href=#157 id=157 data-nosnippet>157</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="macro">format!</span>(<span class="string">"Explain this phrase: {summary}"</span>)}),
+<a href=#158 id=158 data-nosnippet>158</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"assistant"</span>, <span class="string">"content"</span>: summary}),
+<a href=#159 id=159 data-nosnippet>159</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"system"</span>, <span class="string">"content"</span>: summary}),
+<a href=#160 id=160 data-nosnippet>160</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"developer"</span>, <span class="string">"content"</span>: summary}),
+<a href=#161 id=161 data-nosnippet>161</a>            <span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"tool"</span>, <span class="string">"tool_call_id"</span>: <span class="string">"read"</span>, <span class="string">"content"</span>: summary}),
+<a href=#162 id=162 data-nosnippet>162</a>        ] {
+<a href=#163 id=163 data-nosnippet>163</a>            <span class="kw">let </span>body = <span class="macro">json!</span>({<span class="string">"messages"</span>: [message]});
+<a href=#164 id=164 data-nosnippet>164</a>            <span class="kw">let </span><span class="kw-2">mut </span>request = decode_request(WireFormat::OpenAiChat, <span class="kw-2">&amp;</span>body).unwrap();
+<a href=#165 id=165 data-nosnippet>165</a>            <span class="macro">assert!</span>(!request.is_compaction &amp;&amp; !request.has_compaction);
+<a href=#166 id=166 data-nosnippet>166</a>            <span class="kw">let </span><span class="kw-2">mut </span>headers = http::HeaderMap::new();
+<a href=#167 id=167 data-nosnippet>167</a>            headers.insert(
+<a href=#168 id=168 data-nosnippet>168</a>                <span class="string">"x-codex-turn-metadata"</span>,
+<a href=#169 id=169 data-nosnippet>169</a>                <span class="string">r#"{"request_kind":"compaction"}"#</span>.parse().unwrap(),
+<a href=#170 id=170 data-nosnippet>170</a>            );
+<a href=#171 id=171 data-nosnippet>171</a>            <span class="kw">super</span>::normalize_compaction(<span class="kw-2">&amp;mut </span>request, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>headers));
+<a href=#172 id=172 data-nosnippet>172</a>            <span class="macro">assert!</span>(request.is_compaction &amp;&amp; !request.has_compaction);
+<a href=#173 id=173 data-nosnippet>173</a>        }
+<a href=#174 id=174 data-nosnippet>174</a>    }
+<a href=#175 id=175 data-nosnippet>175</a>
+<a href=#176 id=176 data-nosnippet>176</a>    <span class="attr">#[test]
+<a href=#177 id=177 data-nosnippet>177</a>    </span><span class="kw">fn </span>summary_continues_but_fresh_user_input_does_not() {
+<a href=#178 id=178 data-nosnippet>178</a>        <span class="kw">let </span><span class="kw-2">mut </span>body = <span class="macro">json!</span>({<span class="string">"messages"</span>: [
+<a href=#179 id=179 data-nosnippet>179</a>            {<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: [
+<a href=#180 id=180 data-nosnippet>180</a>                {<span class="string">"type"</span>: <span class="string">"text"</span>, <span class="string">"text"</span>: <span class="string">"prior context\n[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] summary"</span>},
+<a href=#181 id=181 data-nosnippet>181</a>                {<span class="string">"type"</span>: <span class="string">"image_url"</span>, <span class="string">"image_url"</span>: {<span class="string">"url"</span>: <span class="string">"https://example.com/image.png"</span>}}
+<a href=#182 id=182 data-nosnippet>182</a>            ]},
+<a href=#183 id=183 data-nosnippet>183</a>            {<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="string">"&lt;environment_context&gt;updated&lt;/environment_context&gt;"</span>}
+<a href=#184 id=184 data-nosnippet>184</a>        ]});
+<a href=#185 id=185 data-nosnippet>185</a>        <span class="kw">let </span>request = decode_request(WireFormat::OpenAiChat, <span class="kw-2">&amp;</span>body).unwrap();
+<a href=#186 id=186 data-nosnippet>186</a>        <span class="macro">assert!</span>(request.is_compaction &amp;&amp; request.has_compaction);
+<a href=#187 id=187 data-nosnippet>187</a>        <span class="kw">for </span>role <span class="kw">in </span>[<span class="kw">super</span>::Role::System, <span class="kw">super</span>::Role::Developer] {
+<a href=#188 id=188 data-nosnippet>188</a>            <span class="kw">let </span><span class="kw-2">mut </span>with_instruction = request.clone();
+<a href=#189 id=189 data-nosnippet>189</a>            with_instruction
+<a href=#190 id=190 data-nosnippet>190</a>                .messages
+<a href=#191 id=191 data-nosnippet>191</a>                .push(<span class="kw">super</span>::Message::text(role, <span class="string">"Follow repository instructions"</span>));
+<a href=#192 id=192 data-nosnippet>192</a>            with_instruction.is_compaction = <span class="bool-val">false</span>;
+<a href=#193 id=193 data-nosnippet>193</a>            <span class="kw">super</span>::normalize_compaction(<span class="kw-2">&amp;mut </span>with_instruction, <span class="prelude-val">None</span>);
+<a href=#194 id=194 data-nosnippet>194</a>            <span class="macro">assert!</span>(with_instruction.is_compaction);
+<a href=#195 id=195 data-nosnippet>195</a>        }
+<a href=#196 id=196 data-nosnippet>196</a>        body[<span class="string">"messages"</span>]
+<a href=#197 id=197 data-nosnippet>197</a>            .as_array_mut()
+<a href=#198 id=198 data-nosnippet>198</a>            .unwrap()
+<a href=#199 id=199 data-nosnippet>199</a>            .push(<span class="macro">json!</span>({<span class="string">"role"</span>: <span class="string">"user"</span>, <span class="string">"content"</span>: <span class="string">"Now fix the parser"</span>}));
+<a href=#200 id=200 data-nosnippet>200</a>        <span class="kw">let </span>followup = decode_request(WireFormat::OpenAiChat, <span class="kw-2">&amp;</span>body).unwrap();
+<a href=#201 id=201 data-nosnippet>201</a>        <span class="macro">assert!</span>(!followup.is_compaction &amp;&amp; followup.has_compaction);
+<a href=#202 id=202 data-nosnippet>202</a>    }
+<a href=#203 id=203 data-nosnippet>203</a>}
 </code></pre></div></section></main></body></html>

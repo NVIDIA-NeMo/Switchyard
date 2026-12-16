@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["FormatRegistry","RequestIrOutput","ResponseIrOutput","TranslationEngine","TranslationOutput"],"type":["RawEventStream"]};
+window.SIDEBAR_ITEMS = {"struct":["FormatRegistry","RequestIrOutput","ResponseIrOutput","StreamToolRestorer","TranslationEngine","TranslationOutput"],"type":["RawEventStream"]};

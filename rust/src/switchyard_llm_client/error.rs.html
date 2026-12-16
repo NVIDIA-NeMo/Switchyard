@@ -42,7 +42,7 @@
 <a href=#42 id=42 data-nosnippet>42</a>}
 <a href=#43 id=43 data-nosnippet>43</a>
 <a href=#44 id=44 data-nosnippet>44</a><span class="comment">// Case-insensitive substring match of any phrase against the message.
-<a href=#45 id=45 data-nosnippet>45</a></span><span class="kw">fn </span>contains_any(message: <span class="kw-2">&amp;</span>str, phrases: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; bool {
+<a href=#45 id=45 data-nosnippet>45</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>contains_any(message: <span class="kw-2">&amp;</span>str, phrases: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; bool {
 <a href=#46 id=46 data-nosnippet>46</a>    <span class="kw">let </span>lower = message.to_ascii_lowercase();
 <a href=#47 id=47 data-nosnippet>47</a>    phrases.iter().any(|phrase| lower.contains(phrase))
 <a href=#48 id=48 data-nosnippet>48</a>}
