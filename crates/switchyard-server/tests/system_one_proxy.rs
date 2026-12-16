@@ -80,6 +80,11 @@ async fn listen(hits: Hits) -> Result<String, TestError> {
     Ok(format!("http://{address}/v1"))
 }
 
+/// `PATH` is a non-secret variable that already exists, so these tests do not write the environment.
+fn configured_bearer() -> Result<String, TestError> {
+    Ok(format!("Bearer {}", std::env::var("PATH")?))
+}
+
 fn route_source(first: &str, second: &str, timeout_ms: Option<u64>) -> String {
     let timeout = timeout_ms
         .map(|timeout_ms| format!("timeout_ms = {timeout_ms}\n"))
@@ -91,12 +96,12 @@ schema_version = 1
 [llm_clients.first]
 format = "openai_chat"
 base_url = "{first}"
-{timeout}api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
+{timeout}api_key_env = "PATH"
 
 [llm_clients.second]
 format = "openai_chat"
 base_url = "{second}"
-{timeout}api_key_env = "SY_SYSTEM_ONE_TEST_KEY"
+{timeout}api_key_env = "PATH"
 
 [targets.perplexity]
 id = "perplexity/pplx-decider"
@@ -124,10 +129,7 @@ async fn system_one_route_tries_the_next_target_after_429() -> Result<(), TestEr
     };
     let first = listen(hits.clone()).await?;
     let second = listen(hits.clone()).await?;
-    // SAFETY: this process is the only writer of this test-only variable.
-    unsafe {
-        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
-    }
+    let bearer = configured_bearer()?;
     let source = route_source(&first, &second, Some(5_000));
     let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
     let app = build_switchyard_router(
@@ -158,8 +160,8 @@ async fn system_one_route_tries_the_next_target_after_429() -> Result<(), TestEr
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].model, "perplexity/pplx-decider");
     assert_eq!(calls[1].model, "typesafe/jev");
-    assert_eq!(calls[0].authorization.as_deref(), Some("Bearer test-key"));
-    assert_eq!(calls[1].authorization.as_deref(), Some("Bearer test-key"));
+    assert_eq!(calls[0].authorization.as_deref(), Some(bearer.as_str()));
+    assert_eq!(calls[1].authorization.as_deref(), Some(bearer.as_str()));
     Ok(())
 }
 
@@ -173,9 +175,6 @@ async fn system_one_route_returns_a_client_error_without_the_next_target() -> Re
     };
     let first = listen(hits.clone()).await?;
     let second = listen(hits.clone()).await?;
-    unsafe {
-        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
-    }
     let source = route_source(&first, &second, Some(5_000));
     let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
     let app = build_switchyard_router(
@@ -205,11 +204,6 @@ async fn system_one_route_returns_a_client_error_without_the_next_target() -> Re
 
 #[test]
 fn system_one_route_refuses_a_target_with_no_timeout() {
-    // SAFETY: this process is the only writer of this test-only variable.
-    // The load reads the key before it checks timeout_ms.
-    unsafe {
-        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
-    }
     let error = match Runner::from_toml(&route_source(
         "http://127.0.0.1:9/v1",
         "http://127.0.0.1:9/v1",
@@ -230,9 +224,6 @@ async fn system_one_route_skips_the_next_target_after_the_deadline() -> Result<(
     };
     let first = listen(hits.clone()).await?;
     let second = listen(hits.clone()).await?;
-    unsafe {
-        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
-    }
     let source = route_source(&first, &second, Some(80));
     let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
     let app = build_switchyard_router(
@@ -262,10 +253,6 @@ async fn system_one_route_skips_the_next_target_after_the_deadline() -> Result<(
 
 #[tokio::test]
 async fn system_one_route_refuses_explicit_target_requirements() -> Result<(), TestError> {
-    // SAFETY: this process is the only writer of this test-only variable.
-    unsafe {
-        std::env::set_var("SY_SYSTEM_ONE_TEST_KEY", "test-key");
-    }
     let source = format!(
         "{}\n[routes.deciders.eligibility]\nrequire_explicit_requirements = true\n",
         route_source(
