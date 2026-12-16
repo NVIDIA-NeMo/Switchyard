@@ -328,3 +328,41 @@ async fn system_one_route_refuses_explicit_target_requirements() -> Result<(), T
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn system_one_route_refuses_task_scoped_eligibility() -> Result<(), TestError> {
+    let source = format!(
+        "{}\n[routes.deciders.eligibility]\nscope = \"task\"\n",
+        route_source(
+            "http://127.0.0.1:9/v1",
+            "http://127.0.0.1:9/v1",
+            Some(5_000)
+        )
+    );
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "router/deciders",
+                        "state": "refund",
+                        "questions": {"billing": {"type": "noul", "instructions": "billing?"}}
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let payload = String::from_utf8(bytes.to_vec())?;
+    assert!(payload.contains("valid task id"), "{payload}");
+    Ok(())
+}

@@ -366,8 +366,9 @@ passthrough route. The server posts that body to each target's base URL at `/v1/
 replacing `model` with the target's provider model id, primary target first and then `fallbacks`.
 A configured API key is sent. A target with no key forwards the caller's `Authorization` header.
 Each target's llm client must set `timeout_ms`. A passthrough route whose target omits it fails
-while the config loads. A passthrough route that requires explicit target requirements is refused,
-because a System One body does not carry those requirements. The posts share the primary target's
+while the config loads. Before it posts, a route with target eligibility runs the same admission
+as an ordinary request. A System One body carries no target requirements and no task id, so a route
+that requires explicit requirements, or that keeps requirements for a task, is refused. The posts share the primary target's
 timeout: each later target gets only
 the time still left, and a deadline that has already passed skips that post. A base URL that is
 not HTTP tries the next target, as a connection failure does. HTTP 403, 408, 429, and 5xx, and a

@@ -250,6 +250,8 @@ impl Route {
     /// Ordered System One calls for a passthrough route: the primary target, then `fallbacks`.
     ///
     /// Each target's llm client must set `timeout_ms`. Other algorithms have no fixed target order.
+    /// A route with target eligibility admits an empty request first. A System One body carries no
+    /// target requirements, task id, or Responses continuation state.
     pub fn system_one_hops(&self) -> Result<Vec<SystemOneHop>, RunnerError> {
         if self.algorithm_name() != "passthrough" {
             return Err(RunnerError::Configuration {
@@ -257,14 +259,8 @@ impl Route {
                 source: None,
             });
         }
-        if self
-            .eligibility
-            .as_ref()
-            .is_some_and(|eligibility| eligibility.policy.requires_explicit_requirements())
-        {
-            return Err(RunnerError::configuration(
-                "route requires explicit target requirements",
-            ));
+        if let Some(eligibility) = &self.eligibility {
+            eligibility.policy.admit(&Request::default())?;
         }
         let names = self.models().models_for(&Category::Any);
         let mut hops = Vec::with_capacity(names.len());
