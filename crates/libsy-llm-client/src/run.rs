@@ -79,7 +79,7 @@ struct RoutingRequests {
 }
 
 // Correlate the returned response with the exact call, even when several calls use the same target.
-const ROUTING_REQUEST_INDEX_KEY: &str = "switchyard.routing_request_index";
+const ROUTING_REQUEST_INDEX: &str = "switchyard.routing_request_index";
 const ROUTING_OBSERVATION_INDEX_KEY: &str = "switchyard.routing_observation_index";
 
 /// Request-scoped callback for the finalized answer and its normalized request.
@@ -593,10 +593,7 @@ async fn serve(
                 .get_or_insert_default()
                 .extra_metadata
                 .get_or_insert_default()
-                .insert(
-                    ROUTING_REQUEST_INDEX_KEY.to_owned(),
-                    requests.len().to_string(),
-                );
+                .insert(ROUTING_REQUEST_INDEX.to_owned(), requests.len().to_string());
             requests.push(sent_request);
         }
         Ok(response)
@@ -608,7 +605,7 @@ fn take_routing_request(
     response: &mut Response,
     requests: &RoutingRequests,
 ) -> Option<SentRequest> {
-    let index = take_metadata_index(response, ROUTING_REQUEST_INDEX_KEY)?;
+    let index = take_metadata_index(response, ROUTING_REQUEST_INDEX)?;
     requests.requests.lock().get(index).cloned()
 }
 
