@@ -920,9 +920,17 @@ fn decode_responses_reasoning_item(item: &Map<String, Value>) -> Vec<ContentBloc
     if let Some(text) = item.get("text").and_then(Value::as_str) {
         parts.push(text.to_string());
     }
-    // Encrypted reasoning must be replayed under the provider-issued item id;
-    // retain the original item only when it carries that opaque payload.
-    let details = if item.get("encrypted_content").is_some() {
+    // Retain the original item when it carries an encrypted payload or a
+    // provider-issued item id so Responses replay preserves its identity.
+    let has_encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|data| !data.is_empty());
+    let has_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let details = if has_encrypted || has_id {
         vec![Value::Object(item.clone())]
     } else {
         Vec::new()
