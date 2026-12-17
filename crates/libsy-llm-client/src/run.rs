@@ -79,8 +79,8 @@ struct RoutingRequests {
 }
 
 // Correlate the returned response with the exact call, even when several calls use the same target.
-const ROUTING_REQUEST_INDEX: &str = "switchyard.routing_request_index";
-const ROUTING_OBSERVATION_INDEX: &str = "switchyard.routing_observation_index";
+const ROUTING_REQUEST_INDEX_KEY: &str = "switchyard.routing_request_index";
+const ROUTING_OBSERVATION_INDEX_KEY: &str = "switchyard.routing_observation_index";
 
 /// Request-scoped callback for the finalized answer and its normalized request.
 /// The host can append the call to its own session. Keep this callback fast because
@@ -156,12 +156,12 @@ pub async fn run_with_session_observer(
             .await
         }
     };
-    let answer_index = outcome
+    let answer_observation_index = outcome
         .as_mut()
         .ok()
         .and_then(|outcome| outcome.response.as_mut())
-        .and_then(|response| take_response_index(response, ROUTING_OBSERVATION_INDEX));
-    emit_routing_observations(&observer, &routing_observations, answer_index);
+        .and_then(|response| take_metadata_index(response, ROUTING_OBSERVATION_INDEX_KEY));
+    emit_routing_observations(&observer, &routing_observations, answer_observation_index);
     let mut outcome = outcome?;
     let overhead = run_started.elapsed();
     metrics::record_routing_overhead(&algorithm_name, overhead);
@@ -478,12 +478,12 @@ pub async fn decide_with_observer(
             .await
         }
     };
-    let answer_index = outcome
+    let answer_observation_index = outcome
         .as_mut()
         .ok()
         .and_then(|outcome| outcome.response.as_mut())
-        .and_then(|response| take_response_index(response, ROUTING_OBSERVATION_INDEX));
-    emit_routing_observations(&observer, &routing_observations, answer_index);
+        .and_then(|response| take_metadata_index(response, ROUTING_OBSERVATION_INDEX_KEY));
+    emit_routing_observations(&observer, &routing_observations, answer_observation_index);
     let mut outcome = outcome?;
     let selected_model_id = outcome.selected_model_id()?.clone();
     outcome.request = clients.prepare_completion_request(outcome.request, &selected_model_id);
@@ -530,14 +530,14 @@ async fn serve_decision(
 fn emit_routing_observations(
     observer: &Option<RunObserver>,
     observations: &Option<Arc<Mutex<Vec<RunObservation>>>>,
-    answer_index: Option<usize>,
+    answer_observation_index: Option<usize>,
 ) {
     let (Some(observer), Some(observations)) = (observer, observations) else {
         return;
     };
     for (index, observation) in observations.lock().drain(..).enumerate() {
         observer(match observation {
-            RunObservation::LlmCall(call) if answer_index == Some(index) => {
+            RunObservation::LlmCall(call) if answer_observation_index == Some(index) => {
                 RunObservation::AnswerCall(call)
             }
             observation => observation,
@@ -593,7 +593,10 @@ async fn serve(
                 .get_or_insert_default()
                 .extra_metadata
                 .get_or_insert_default()
-                .insert(ROUTING_REQUEST_INDEX.to_owned(), requests.len().to_string());
+                .insert(
+                    ROUTING_REQUEST_INDEX_KEY.to_owned(),
+                    requests.len().to_string(),
+                );
             requests.push(sent_request);
         }
         Ok(response)
@@ -605,11 +608,11 @@ fn take_routing_request(
     response: &mut Response,
     requests: &RoutingRequests,
 ) -> Option<SentRequest> {
-    let index = take_response_index(response, ROUTING_REQUEST_INDEX)?;
+    let index = take_metadata_index(response, ROUTING_REQUEST_INDEX_KEY)?;
     requests.requests.lock().get(index).cloned()
 }
 
-fn take_response_index(response: &mut Response, key: &str) -> Option<usize> {
+fn take_metadata_index(response: &mut Response, key: &str) -> Option<usize> {
     let metadata = response.metadata.as_mut()?;
     let extra = metadata.extra_metadata.as_mut()?;
     let index = extra.remove(key)?.parse::<usize>().ok()?;
@@ -824,7 +827,7 @@ async fn call_one(
             .get_or_insert_default()
             .extra_metadata
             .get_or_insert_default()
-            .insert(ROUTING_OBSERVATION_INDEX.to_owned(), index.to_string());
+            .insert(ROUTING_OBSERVATION_INDEX_KEY.to_owned(), index.to_string());
     }
     result
 }
@@ -2060,6 +2063,8 @@ mod tests {
     #[tokio::test]
     async fn answer_observation_matches_the_returned_call()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use RunObservation::{AnswerCall, LlmCall};
+
         struct InspectedAnswer;
 
         #[async_trait]
@@ -2131,27 +2136,16 @@ mod tests {
                 let captured = Arc::clone(&events);
                 let observer: RunObserver = Arc::new(move |event| captured.lock().push(event));
                 let models = to_category_map(&["shared"]);
+                let algorithm = Arc::new(InspectedAnswer);
+                let request = request();
+                let observer = Some(observer);
                 let response = if decide_only {
-                    decide_with_observer(
-                        Arc::new(InspectedAnswer),
-                        clients,
-                        request(),
-                        models,
-                        Some(observer),
-                    )
-                    .await?
-                    .response
-                    .unwrap()
+                    decide_with_observer(algorithm, clients, request, models, observer)
+                        .await?
+                        .response
+                        .unwrap()
                 } else {
-                    run(
-                        Arc::new(InspectedAnswer),
-                        clients,
-                        request(),
-                        models,
-                        Some(observer),
-                    )
-                    .await?
-                    .1
+                    run(algorithm, clients, request, models, observer).await?.1
                 };
                 assert_eq!(
                     response.metadata.as_ref().unwrap().extra_metadata,
@@ -2160,25 +2154,18 @@ mod tests {
                 let answer = response.llm_response.into_agg().await?;
                 assert_eq!(answer.usage.input_tokens, Some(22));
                 assert_eq!(answer.id.as_deref(), response_id);
-                let calls: Vec<_> = events
-                    .lock()
-                    .iter()
-                    .filter_map(|event| {
-                        let (role, call) = match event {
-                            RunObservation::LlmCall(call) => ("routing", call),
-                            RunObservation::AnswerCall(call) => ("answer", call),
-                            _ => return None,
-                        };
-                        Some((role, call.usage.as_ref().unwrap().input_tokens))
-                    })
-                    .collect();
+                let events = events.lock();
+                let [LlmCall(first), AnswerCall(answer), LlmCall(last), ..] = &events[..] else {
+                    panic!("unexpected call roles: decide_only={decide_only}, stream={stream}");
+                };
+                assert!(
+                    !events[3..]
+                        .iter()
+                        .any(|event| matches!(event, LlmCall(_) | AnswerCall(_)))
+                );
                 assert_eq!(
-                    calls,
-                    [
-                        ("routing", Some(11)),
-                        ("answer", Some(22)),
-                        ("routing", Some(33))
-                    ],
+                    [first, answer, last].map(|call| call.usage.as_ref().unwrap().input_tokens),
+                    [Some(11), Some(22), Some(33)],
                     "decide_only={decide_only}, stream={stream}, response_id={response_id:?}"
                 );
             }
