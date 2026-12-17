@@ -1262,12 +1262,53 @@ fn content_filter_and_refusal_streams_translate_across_formats() -> TestResult {
         &delta,
     )?;
     assert_eq!(events.len(), 3);
-    assert_eq!(
-        events[0]["choices"][0]["delta"]["content"],
-        "cyber: This request was declined because it could enable cyber harm."
-    );
+    let refusal_text = "cyber: This request was declined because it could enable cyber harm.";
+    assert_eq!(events[0]["choices"][0]["delta"]["content"], refusal_text);
     assert_eq!(events[1]["choices"][0]["delta"]["refusal"], "");
     assert_eq!(events[2]["choices"][0]["finish_reason"], "stop");
+
+    // Anthropic can supply refusal details after the last text block closes.
+    // Responses keeps the text and the refusal marker in one message.
+    let source = WireFormat::AnthropicMessages;
+    let target = WireFormat::OpenAiResponses;
+    let no_details = json!({"type":"message_delta","delta":{"stop_reason":"refusal"}});
+    for (stop, suffix) in [(no_details, ""), (delta.clone(), refusal_text)] {
+        let input = [
+            json!({"type":"message_start","message":{"id":"msg_1","model":"test"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi. "}}),
+            json!({"type":"content_block_stop","index":0}),
+            stop,
+            json!({"type":"message_stop"}),
+        ];
+        let events = translate_stream(&engine, source, target, &input)?;
+        let mut decoder = StreamTranslationState::default();
+        let mut encoder = StreamTranslationState::default();
+        let mut rebuilt = Vec::new();
+        for event in input {
+            let chunks = decode_stream_event(&mut decoder, source, &event);
+            rebuilt.extend(engine.encode_stream_event(
+                &mut encoder,
+                target,
+                LlmResponseStreamEvent::new(chunks),
+            )?);
+        }
+        rebuilt.extend(engine.finish_stream(&mut encoder, target)?);
+        assert_eq!(rebuilt, events);
+        let done: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| &event["item"])
+            .collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["content"][0]["text"], format!("Hi. {suffix}"));
+        assert_eq!(
+            done[0]["content"][1],
+            json!({"type":"refusal","refusal":""})
+        );
+        let terminal = events.last().ok_or("missing terminal Responses event")?;
+        assert_eq!(terminal["type"], "response.completed");
+        assert_eq!(terminal["response"]["output"], json!(done));
+    }
 
     // Without preservation, refusal metadata carries no explanation; it is already text.
     let mut state =
@@ -3228,30 +3269,37 @@ fn openai_chat_content_filter_finish_translates_to_responses_incomplete_event() 
     Ok(())
 }
 
-// Verifies an Anthropic-vocabulary token-limit stop also terminates with response.incomplete.
+// Anthropic reports the token limit after the last text block has stopped.
 #[test]
 fn anthropic_max_tokens_stop_translates_to_responses_incomplete_event() -> TestResult {
     let engine = TranslationEngine::default();
-    let mut state =
-        StreamTranslationState::new(WireFormat::AnthropicMessages, WireFormat::OpenAiResponses);
-    let delta = json!({
-        "type": "message_delta",
-        "delta": {"stop_reason": "max_tokens"},
-        "usage": {"output_tokens": 1}
-    });
-
-    let mut events = engine.translate_event(
-        &mut state,
+    let events = translate_stream(
+        &engine,
         WireFormat::AnthropicMessages,
         WireFormat::OpenAiResponses,
-        &delta,
+        &[
+            json!({"type":"message_start","message":{"id":"msg_1","model":"test"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"First."}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Partial"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ],
     )?;
-    events.extend(engine.finish_stream(&mut state, WireFormat::OpenAiResponses)?);
-
-    let Some(terminal) = events.last() else {
-        return Err("finish should emit a terminal Responses event".into());
-    };
+    let done: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .map(|event| &event["item"])
+        .collect();
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[0]["status"], "completed");
+    assert_eq!(done[1]["status"], "incomplete");
+    assert_eq!(done[1]["content"][0]["text"], "Partial");
+    let terminal = events.last().ok_or("missing terminal Responses event")?;
     assert_eq!(terminal["type"], "response.incomplete");
+    assert_eq!(terminal["response"]["output"], json!(done));
     assert_eq!(
         terminal["response"]["incomplete_details"],
         json!({"reason": "max_output_tokens"})

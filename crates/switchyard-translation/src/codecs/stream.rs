@@ -368,6 +368,20 @@ pub(crate) fn encode_response_stream_event(
         state.source = Some(source);
     }
 
+    // The Responses encoder needs the refusal reason before it handles the
+    // explanation carried by the preceding text delta in the same event.
+    if target.as_str() == WireFormat::OpenAiResponses.as_str()
+        && let [
+            ..,
+            LlmResponseChunk::TextDelta { .. },
+            LlmResponseChunk::MessageStop {
+                reason: Some(reason),
+            },
+        ] = normalized.as_slice()
+        && reason == "refusal"
+    {
+        state.stop_reason = Some(reason.clone());
+    }
     normalized
         .into_iter()
         .flat_map(|chunk| target_codec.encode_event(state, chunk))

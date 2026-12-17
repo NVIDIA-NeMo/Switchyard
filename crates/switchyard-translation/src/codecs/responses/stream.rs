@@ -427,12 +427,22 @@ fn encode_responses_stream(
             record_source_identity(state, id, model);
             ensure_responses_created(state)
         }
+        LlmResponseChunk::ContentBlockStart {
+            kind: ContentBlockKind::Text,
+            ..
+        } => {
+            let mut out = Vec::new();
+            finish_stopped_text(state, &mut out);
+            out
+        }
         LlmResponseChunk::ContentBlockStart { .. } => Vec::new(),
         LlmResponseChunk::ContentBlockStop { kind, index } => {
             let mut out = Vec::new();
             match kind {
                 ContentBlockKind::Text if state.text_source_index == Some(index) => {
-                    finish_responses_text(state, &mut out, "completed", false)
+                    // The source can report a token limit after the final block stops.
+                    // Keep the item open until another item starts or we know the stop reason.
+                    state.text_source_index = None;
                 }
                 ContentBlockKind::Text => {}
                 ContentBlockKind::ToolCall => finish_responses_tool(state, &mut out, index),
@@ -441,8 +451,7 @@ fn encode_responses_stream(
             out
         }
         LlmResponseChunk::TextDelta { index, text } => {
-            state.text_source_index = Some(index);
-            encode_responses_text_delta(state, text)
+            encode_responses_text_delta(state, index, text)
         }
         LlmResponseChunk::ReasoningDelta { index, text } => {
             encode_responses_reasoning_delta(state, index, text)
@@ -570,6 +579,12 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     }));
     state.finished = true;
     out
+}
+
+fn finish_stopped_text(state: &mut StreamTranslationState, out: &mut Vec<Value>) {
+    if state.response_text_started && state.text_source_index.is_none() {
+        finish_responses_text(state, out, "completed", false);
+    }
 }
 
 fn finish_responses_text(
@@ -1098,8 +1113,19 @@ fn ensure_responses_message_started(state: &mut StreamTranslationState) -> Vec<V
 }
 
 // Accumulates assistant text and emits Responses text delta events.
-fn encode_responses_text_delta(state: &mut StreamTranslationState, text: String) -> Vec<Value> {
-    let mut out = ensure_responses_message_started(state);
+fn encode_responses_text_delta(
+    state: &mut StreamTranslationState,
+    index: usize,
+    text: String,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    // Anthropic refusal details follow the text block stop and belong to the
+    // same message. Other deltas can implicitly start a new block.
+    if state.stop_reason.as_deref() != Some("refusal") {
+        finish_stopped_text(state, &mut out);
+    }
+    state.text_source_index = Some(index);
+    out.extend(ensure_responses_message_started(state));
     if !state.response_text_started {
         state.response_text_started = true;
         let output_index = state.response_text_output_index.unwrap_or(0);
@@ -1204,6 +1230,7 @@ fn ensure_responses_reasoning_started(
     {
         return out;
     }
+    finish_stopped_text(state, &mut out);
     // Held summaries of earlier items open first, so they keep their place in the output.
     out.extend(open_held_reasoning(state, Some(index)));
     let output_index = state.next_response_output_index;
@@ -1314,6 +1341,7 @@ fn encode_responses_tool_delta(
         let Some(name) = tool.name.clone() else {
             return out;
         };
+        finish_stopped_text(state, &mut out);
         // The call opens its item next; held reasoning opens first to keep its place.
         out.extend(open_held_reasoning(state, None));
         let output_index = state.next_response_output_index;
