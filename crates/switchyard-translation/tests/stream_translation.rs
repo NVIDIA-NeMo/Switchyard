@@ -4527,6 +4527,24 @@ fn responses_custom_tool_calls_decode_from_the_finished_item() -> TestResult {
 }
 
 #[test]
+fn namespaced_custom_calls_use_qualified_names_in_the_stream() -> TestResult {
+    let engine = TranslationEngine::default();
+    let source = WireFormat::OpenAiResponses;
+    let item = json!({"type": "custom_tool_call", "name": "exec", "namespace": "functions",
+                      "call_id": "call_1", "input": "return 42"});
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        let mut state = StreamTranslationState::new(source, WireFormat::OpenAiChat);
+        let event = json!({"type": kind, "output_index": 0, "item": item});
+        let decoded = engine.decode_stream_event(&mut state, source, event)?;
+        assert!(decoded.normalized().iter().any(|chunk| matches!(
+            chunk,
+            LlmResponseChunk::ToolCallDelta { name: Some(name), .. } if name == "functions__exec"
+        )));
+    }
+    Ok(())
+}
+
+#[test]
 fn stream_end_rules_follow_each_format() -> TestResult {
     let engine = TranslationEngine::default();
     for (format, terminal, other, done_is_terminal) in [

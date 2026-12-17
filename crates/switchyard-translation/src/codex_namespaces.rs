@@ -24,7 +24,7 @@
 //! namespace against its default group: dropping a builtin group's namespace
 //! would look the call up in the wrong place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 use switchyard_protocol::ProviderExtensions;
@@ -36,6 +36,16 @@ pub use switchyard_protocol::codex_namespaces::{
 /// Joins a namespace and a tool name into the name used on the wire.
 pub fn qualified_tool_name(namespace: &str, tool: &str) -> String {
     format!("{namespace}{NAMESPACE_SEPARATOR}{tool}")
+}
+
+/// Calls and forced choices must use the same qualified name as the definition.
+pub fn wire_tool_name(item: &Map<String, Value>) -> Option<String> {
+    let name = item.get("name")?.as_str()?;
+    let namespace = item
+        .get("namespace")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    Some(namespace.map_or_else(|| name.to_owned(), |ns| qualified_tool_name(ns, name)))
 }
 
 /// Records that `qualified` was produced by flattening a tool out of `namespace`.
@@ -95,9 +105,9 @@ pub fn qualified_tool_origins(
         .collect()
 }
 
-/// Restore the Codex tool name and namespace on function calls and argument completions.
+/// Restore the Codex tool name and namespace on tool calls and argument completions.
 ///
-/// Walks the whole value, covering `function_call` items in buffered responses
+/// Walks the whole value, covering tool calls in buffered responses
 /// and streaming events, plus the top-level name in
 /// `response.function_call_arguments.done`. Preserves an existing `namespace`.
 pub fn restore_qualified_tool_names(body: &mut Value, origins: &HashMap<String, (String, String)>) {
@@ -113,7 +123,9 @@ pub fn restore_qualified_tool_names(body: &mut Value, origins: &HashMap<String, 
         Value::Object(object) => {
             if matches!(
                 object.get("type").and_then(Value::as_str),
-                Some("function_call" | "response.function_call_arguments.done")
+                Some(
+                    "function_call" | "custom_tool_call" | "response.function_call_arguments.done"
+                )
             ) && let Some(name) = object.get("name").and_then(Value::as_str)
                 && let Some((tool, namespace)) = origins.get(name)
             {
@@ -138,46 +150,47 @@ pub fn restore_qualified_tool_names(body: &mut Value, origins: &HashMap<String, 
 ///
 /// The Responses encoder rebuilds `namespace` containers and `namespace` fields on
 /// calls for the client, and a replayed preserved body still holds them as sent.
-/// Providers accept only flat function tools, so this pass runs on every body sent
-/// to a Responses upstream. It names each child `<namespace>__<tool>`, moves the
-/// `namespace` field of `function_call` items and a `tool_choice` into the name,
-/// and gives each function tool a string `description`.
+/// Flatten top-level tools and their references together. Codex also embeds
+/// custom tools in `additional_tools`, which keeps the native namespace.
 pub fn flatten_codex_namespaces_for_provider(body: &mut Value) {
     let Value::Object(object) = body else {
         return;
     };
-    if let Some(Value::Array(items)) = object.get_mut("input") {
-        for item in items.iter_mut().filter_map(Value::as_object_mut) {
-            if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                move_namespace_into_name(item);
-            }
-        }
-    }
+    let mut custom = HashSet::new();
     if let Some(Value::Array(tools)) = object.get_mut("tools") {
         let mut flat = Vec::with_capacity(tools.len());
         for tool in std::mem::take(tools) {
-            push_flat_tool(&mut flat, tool);
+            push_flat_tool(&mut flat, tool, &mut custom);
         }
         *tools = flat;
     }
+    let flatten = |item: &mut Map<String, Value>| match item.get("type").and_then(Value::as_str) {
+        Some("function" | "function_call") => move_namespace_into_name(item),
+        Some("custom" | "custom_tool_call")
+            if wire_tool_name(item).is_some_and(|name| custom.contains(&name)) =>
+        {
+            move_namespace_into_name(item);
+        }
+        _ => {}
+    };
+    if let Some(Value::Array(items)) = object.get_mut("input") {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            flatten(item);
+        }
+    }
     if let Some(Value::Object(choice)) = object.get_mut("tool_choice") {
-        match choice.get("type").and_then(Value::as_str) {
-            Some("function") => move_namespace_into_name(choice),
-            Some("allowed_tools") => {
-                if let Some(Value::Array(tools)) = choice.get_mut("tools") {
-                    for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
-                        if tool.get("type").and_then(Value::as_str) == Some("function") {
-                            move_namespace_into_name(tool);
-                        }
-                    }
-                }
+        flatten(choice);
+        if choice.get("type").and_then(Value::as_str) == Some("allowed_tools")
+            && let Some(Value::Array(tools)) = choice.get_mut("tools")
+        {
+            for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
+                flatten(tool);
             }
-            _ => {}
         }
     }
 }
 
-fn push_flat_tool(out: &mut Vec<Value>, tool: Value) {
+fn push_flat_tool(out: &mut Vec<Value>, tool: Value, custom: &mut HashSet<String>) {
     let Value::Object(mut object) = tool else {
         out.push(tool);
         return;
@@ -197,9 +210,17 @@ fn push_flat_tool(out: &mut Vec<Value>, tool: Value) {
                 out.push(child);
                 continue;
             };
-            if child.get("type").and_then(Value::as_str) == Some("function") {
+            if matches!(
+                child.get("type").and_then(Value::as_str),
+                Some("function" | "custom")
+            ) {
                 qualify_name(&mut child, &namespace);
                 ensure_function_description(&mut child);
+                if child.get("type").and_then(Value::as_str) == Some("custom")
+                    && let Some(name) = child.get("name").and_then(Value::as_str)
+                {
+                    custom.insert(name.to_owned());
+                }
             }
             out.push(Value::Object(child));
         }
