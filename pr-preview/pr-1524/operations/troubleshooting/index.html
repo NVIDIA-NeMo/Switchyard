@@ -2586,7 +2586,7 @@ log field, a log line, or a <code>--dry-run</code> message.</p>
 </tr>
 <tr>
 <td>Every request lands on one model</td>
-<td><code>curl -s localhost:4000/v1/stats &#124; jq -c '.models &#124; map_values(.calls)'</code> and <code>.algorithm_stats.stage_router.routing_decisions</code></td>
+<td><code>curl -s localhost:4000/v1/stats &#124; jq -c '.models, .targets &#124; map_values(.calls)'</code> shows calls by model ID, then by target name. Compare with <code>.algorithm_stats.stage_router.routing_decisions</code>.</td>
 <td>Chat-only traffic (<code>fall_open</code> only), both tiers using the same model, an unreachable <code>capable_first</code> threshold, or one tier serving the other's fallbacks.</td>
 <td>See the matching rows in <a href="#silent-misconfigurations">Silent misconfigurations</a> and <a href="../../routing_algorithms/overview/#when-auto-does-not-route">When Auto does not route</a>.</td>
 </tr>
@@ -2639,10 +2639,10 @@ log field, a log line, or a <code>--dry-run</code> message.</p>
 <td><a href="../../reference/toml_schema/#auto">Auto</a>, the <a href="../../reference/toml_schema/#stage_router">stage_router keys</a>, and the <a href="../../reference/toml_schema/#validation-errors">validation errors</a>.</td>
 </tr>
 <tr>
-<td>The server does not start: two targets <code>both name model</code></td>
-<td>The <code>--dry-run</code> message</td>
-<td>Two targets share a model ID on one client with different <code>reasoning_effort</code>, <code>extra_body</code>, or <code>omit_body_fields</code>.</td>
-<td><a href="../../routing_algorithms/model_selection/#reasoning-effort">Reasoning effort</a>.</td>
+<td>The server reports <code>disagree on approval labels</code></td>
+<td>The <code>--dry-run</code> message names both targets.</td>
+<td>Two targets share an <code>id</code> and <code>llm_client</code> but have different <code>labels</code>.</td>
+<td>Use the same approved labels for both targets.</td>
 </tr>
 <tr>
 <td>The client shows zero input tokens on <code>/v1/messages</code></td>
