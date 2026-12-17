@@ -1897,7 +1897,7 @@ fn decode_responses_output_item(
             content: decode_responses_reasoning_item(item),
             stop_reason: None,
         })),
-        Some(kind) if super::is_native_output(kind) => Ok(Some(ResponseOutput {
+        Some(kind) if super::is_passthrough_output(kind) => Ok(Some(ResponseOutput {
             url_citations: Vec::new(),
             role: Role::Assistant,
             content: vec![ContentBlock::Unknown {
@@ -1906,7 +1906,15 @@ fn decode_responses_output_item(
             }],
             stop_reason: None,
         })),
-        _ => Ok(None),
+        other => {
+            let kind = other.unwrap_or("<missing>");
+            push_lossy(
+                diagnostics,
+                policy,
+                format!("Unsupported Responses output item type `{kind}` was dropped"),
+            )?;
+            Ok(None)
+        }
     }
 }
 
@@ -1971,7 +1979,7 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                     matches!(block, ContentBlock::ToolCall(_))
                         || matches!(block, ContentBlock::Unknown { provider, raw }
                             if provider.as_str() == WireFormat::OpenAiResponses.as_str()
-                                && raw["type"].as_str().is_some_and(super::is_native_output))
+                                && raw["type"].as_str().is_some_and(super::is_passthrough_output))
                 });
                 let mut content = Vec::new();
                 let mut text_offset = 0;
@@ -2086,20 +2094,24 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                     }));
                 }
 
-                items.extend(output.content.iter().filter_map(|block| match block {
-                    ContentBlock::ToolCall(call) => Some(json!({
-                        "type": "function_call",
-                        "call_id": call.id,
-                        "name": call.name,
-                        "arguments": json_string_python_style(&call.arguments),
-                    })),
-                    ContentBlock::Unknown { provider, raw }
-                        if provider.as_str() == WireFormat::OpenAiResponses.as_str()
-                            && raw["type"].as_str().is_some_and(super::is_native_output) =>
-                    {
-                        Some(raw.clone())
+                items.extend(output.content.iter().filter_map(|block| {
+                    match block {
+                        ContentBlock::ToolCall(call) => Some(json!({
+                            "type": "function_call",
+                            "call_id": call.id,
+                            "name": call.name,
+                            "arguments": json_string_python_style(&call.arguments),
+                        })),
+                        ContentBlock::Unknown { provider, raw }
+                            if provider.as_str() == WireFormat::OpenAiResponses.as_str()
+                                && raw["type"]
+                                    .as_str()
+                                    .is_some_and(super::is_passthrough_output) =>
+                        {
+                            Some(raw.clone())
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 }));
 
                 items

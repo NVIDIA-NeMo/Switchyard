@@ -260,6 +260,107 @@ fn responses_native_output_is_preserved_or_rejected() -> TestResult {
 }
 
 #[test]
+fn responses_hosted_output_is_retained_and_unknown_items_report_lossy() -> TestResult {
+    let engine = TranslationEngine::default();
+    let web_search = json!({
+        "id": "ws_731",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {"type": "search", "query": "Switchyard"}
+    });
+    let message = json!({
+        "id": "msg_visible_731",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Visible answer", "annotations": []}]
+    });
+    let body = json!({
+        "id": "resp_web_731",
+        "model": "provider",
+        "status": "completed",
+        "output": [web_search, message]
+    });
+    let reject = TranslationPolicy {
+        lossy_conversion_policy: switchyard_translation::LossyConversionPolicy::Reject,
+        ..TranslationPolicy::default()
+    };
+
+    let decoded = engine.decode_response(WireFormat::OpenAiResponses, &body, &reject)?;
+    assert!(decoded.diagnostics.is_empty());
+    assert!(
+        decoded
+            .response
+            .outputs
+            .iter()
+            .flat_map(|out| &out.content)
+            .any(|block| matches!(
+                block,
+                ContentBlock::Unknown { raw, .. } if raw["type"] == "web_search_call"
+            ))
+    );
+
+    let mut stripped = decoded.response.clone();
+    stripped.preservation.responses.clear();
+    let reconstructed = engine.encode_response(
+        WireFormat::OpenAiResponses,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert!(
+        reconstructed.body["output"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == &web_search))
+    );
+
+    let chat = engine.encode_response(
+        WireFormat::OpenAiChat,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        chat.body["choices"][0]["message"]["content"],
+        "Visible answer"
+    );
+    let anthropic = engine.encode_response(
+        WireFormat::AnthropicMessages,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        anthropic.body["content"],
+        json!([{"type": "text", "text": "Visible answer"}])
+    );
+    let converse = engine.encode_response(
+        WireFormat::AmazonConverse,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        converse.body["output"]["message"]["content"],
+        json!([{"text": "Visible answer"}])
+    );
+
+    let unknown_body = json!({
+        "id": "resp_unknown",
+        "model": "provider",
+        "status": "completed",
+        "output": [{"type": "future_item", "id": "fi_1"}, message]
+    });
+    let warned = engine.decode_response(
+        WireFormat::OpenAiResponses,
+        &unknown_body,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(warned.diagnostics.len(), 1);
+    assert!(matches!(
+        engine.decode_response(WireFormat::OpenAiResponses, &unknown_body, &reject),
+        Err(switchyard_translation::TranslationError::LossyConversion(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn url_citations_survive_chat_responses_and_converse_translation() -> TestResult {
     let engine = TranslationEngine::default();
     let citation = json!({

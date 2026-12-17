@@ -1050,6 +1050,15 @@ fn encode_blocks(
                     && let Some(data) = raw["data"].as_str()
                 {
                     json!({"reasoningContent":{"redactedContent":data}})
+                } else if role == Role::Assistant
+                    && crate::codecs::responses::is_hosted_output_block(provider, raw)
+                {
+                    push_lossy(
+                        diagnostics,
+                        policy,
+                        "Responses hosted output item omitted from Converse",
+                    )?;
+                    continue;
                 } else {
                     reject_responses_native_input_item(provider, raw, FORMAT)?;
                     if role == Role::System {
