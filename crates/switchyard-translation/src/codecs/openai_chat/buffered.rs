@@ -586,7 +586,19 @@ fn prepend_openai_reasoning_blocks(content: &mut Vec<ContentBlock>, object: &Map
     }
 }
 
-// Returns structured reasoning details in their original order.
+// Returns true when a detail is a Responses reasoning item without an opaque encrypted payload.
+fn is_unencrypted_responses_reasoning_item(detail: &Value) -> bool {
+    detail.as_object().is_some_and(|item| {
+        item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && !item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|data| !data.is_empty())
+    })
+}
+
+// Returns structured reasoning details in their original order, omitting Responses-only
+// reasoning items that carry no encrypted payload.
 fn reasoning_details_from_blocks(content: &[ContentBlock]) -> Vec<Value> {
     content
         .iter()
@@ -595,6 +607,7 @@ fn reasoning_details_from_blocks(content: &[ContentBlock]) -> Vec<Value> {
             _ => None,
         })
         .flatten()
+        .filter(|detail| !is_unencrypted_responses_reasoning_item(detail))
         .cloned()
         .collect()
 }
@@ -1088,12 +1101,20 @@ fn encode_openai_message_structured_reasoning(
     let fallback = content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Reasoning { text, details, .. }
-                if !details.is_empty()
-                    && reasoning_text_from_details(details).as_deref() != Some(text.as_str())
-                    && !text.is_empty() =>
-            {
-                Some(text.as_str())
+            ContentBlock::Reasoning {
+                text,
+                signature,
+                details,
+            } if !text.is_empty() => {
+                let has_emitted_detail = details
+                    .iter()
+                    .any(|detail| !is_unencrypted_responses_reasoning_item(detail));
+                if has_emitted_detail {
+                    (reasoning_text_from_details(details).as_deref() != Some(text.as_str()))
+                        .then_some(text.as_str())
+                } else {
+                    signature.is_none().then_some(text.as_str())
+                }
             }
             _ => None,
         })
