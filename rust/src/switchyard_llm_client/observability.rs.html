@@ -185,195 +185,196 @@
 <a href=#185 id=185 data-nosnippet>185</a><span class="kw">fn </span>stop_reason_name(reason: StopReason) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
 <a href=#186 id=186 data-nosnippet>186</a>    <span class="kw">match </span>reason {
 <a href=#187 id=187 data-nosnippet>187</a>        StopReason::EndTurn =&gt; <span class="string">"end_turn"</span>,
-<a href=#188 id=188 data-nosnippet>188</a>        StopReason::MaxTokens =&gt; <span class="string">"max_tokens"</span>,
-<a href=#189 id=189 data-nosnippet>189</a>        StopReason::ToolUse =&gt; <span class="string">"tool_use"</span>,
-<a href=#190 id=190 data-nosnippet>190</a>        StopReason::ContentFilter =&gt; <span class="string">"content_filter"</span>,
-<a href=#191 id=191 data-nosnippet>191</a>        StopReason::Error =&gt; <span class="string">"error"</span>,
-<a href=#192 id=192 data-nosnippet>192</a>        StopReason::Unknown =&gt; <span class="string">"unknown"</span>,
-<a href=#193 id=193 data-nosnippet>193</a>    }
-<a href=#194 id=194 data-nosnippet>194</a>}
-<a href=#195 id=195 data-nosnippet>195</a>
-<a href=#196 id=196 data-nosnippet>196</a><span class="kw">fn </span>gen_ai_output_type(response_format: <span class="kw-2">&amp;</span>serde_json::Value) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt; {
-<a href=#197 id=197 data-nosnippet>197</a>    <span class="kw">match </span>response_format
-<a href=#198 id=198 data-nosnippet>198</a>        .get(<span class="string">"type"</span>)
-<a href=#199 id=199 data-nosnippet>199</a>        .and_then(serde_json::Value::as_str)
-<a href=#200 id=200 data-nosnippet>200</a>    {
-<a href=#201 id=201 data-nosnippet>201</a>        <span class="prelude-val">Some</span>(<span class="string">"json" </span>| <span class="string">"json_object" </span>| <span class="string">"json_schema"</span>) =&gt; <span class="prelude-val">Some</span>(<span class="string">"json"</span>),
-<a href=#202 id=202 data-nosnippet>202</a>        <span class="prelude-val">Some</span>(<span class="string">"text"</span>) =&gt; <span class="prelude-val">Some</span>(<span class="string">"text"</span>),
-<a href=#203 id=203 data-nosnippet>203</a>        <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#204 id=204 data-nosnippet>204</a>    }
-<a href=#205 id=205 data-nosnippet>205</a>}
-<a href=#206 id=206 data-nosnippet>206</a>
-<a href=#207 id=207 data-nosnippet>207</a><span class="kw">fn </span>client_call_error_type(error: <span class="kw-2">&amp;</span>LibsyError) -&gt; Cow&lt;<span class="lifetime">'static</span>, str&gt; {
-<a href=#208 id=208 data-nosnippet>208</a>    <span class="kw">match </span>error {
-<a href=#209 id=209 data-nosnippet>209</a>        LibsyError::ClientCall { source, .. } =&gt; llm_client_error_type(source),
-<a href=#210 id=210 data-nosnippet>210</a>        LibsyError::TargetNotFound { .. } =&gt; Cow::Borrowed(<span class="string">"target_not_found"</span>),
-<a href=#211 id=211 data-nosnippet>211</a>        LibsyError::NoTargets =&gt; Cow::Borrowed(<span class="string">"no_targets"</span>),
-<a href=#212 id=212 data-nosnippet>212</a>        LibsyError::InvalidRequest { .. } =&gt; Cow::Borrowed(<span class="string">"invalid_request"</span>),
-<a href=#213 id=213 data-nosnippet>213</a>        LibsyError::AlgorithmError { .. } =&gt; Cow::Borrowed(<span class="string">"algorithm_error"</span>),
-<a href=#214 id=214 data-nosnippet>214</a>        LibsyError::InvalidDecision { .. } =&gt; Cow::Borrowed(<span class="string">"invalid_decision"</span>),
-<a href=#215 id=215 data-nosnippet>215</a>        LibsyError::Driver(<span class="kw">_</span>) =&gt; Cow::Borrowed(<span class="string">"driver_error"</span>),
-<a href=#216 id=216 data-nosnippet>216</a>        LibsyError::MissingFinalResponse =&gt; Cow::Borrowed(<span class="string">"missing_final_response"</span>),
-<a href=#217 id=217 data-nosnippet>217</a>        LibsyError::External { .. } =&gt; Cow::Borrowed(<span class="string">"_OTHER"</span>),
-<a href=#218 id=218 data-nosnippet>218</a>    }
-<a href=#219 id=219 data-nosnippet>219</a>}
-<a href=#220 id=220 data-nosnippet>220</a>
-<a href=#221 id=221 data-nosnippet>221</a><span class="kw">fn </span>llm_client_error_type(error: <span class="kw-2">&amp;</span>LlmClientError) -&gt; Cow&lt;<span class="lifetime">'static</span>, str&gt; {
-<a href=#222 id=222 data-nosnippet>222</a>    <span class="kw">match </span>error {
-<a href=#223 id=223 data-nosnippet>223</a>        LlmClientError::InvalidRequest { .. } =&gt; Cow::Borrowed(<span class="string">"invalid_request"</span>),
-<a href=#224 id=224 data-nosnippet>224</a>        LlmClientError::RequestTranslation(<span class="kw">_</span>) =&gt; Cow::Borrowed(<span class="string">"request_translation"</span>),
-<a href=#225 id=225 data-nosnippet>225</a>        LlmClientError::RequestEncoding(<span class="kw">_</span>) =&gt; Cow::Borrowed(<span class="string">"request_encoding"</span>),
-<a href=#226 id=226 data-nosnippet>226</a>        LlmClientError::ResponseTranslation(<span class="kw">_</span>) =&gt; Cow::Borrowed(<span class="string">"response_translation"</span>),
-<a href=#227 id=227 data-nosnippet>227</a>        LlmClientError::Configuration { .. } =&gt; Cow::Borrowed(<span class="string">"configuration"</span>),
-<a href=#228 id=228 data-nosnippet>228</a>        LlmClientError::Transport { .. } =&gt; Cow::Borrowed(<span class="string">"transport"</span>),
-<a href=#229 id=229 data-nosnippet>229</a>        LlmClientError::TemporarilyUnavailable =&gt; Cow::Borrowed(<span class="string">"temporarily_unavailable"</span>),
-<a href=#230 id=230 data-nosnippet>230</a>        LlmClientError::Timeout { .. } =&gt; Cow::Borrowed(<span class="string">"timeout"</span>),
-<a href=#231 id=231 data-nosnippet>231</a>        LlmClientError::ContextWindowExceeded { .. } =&gt; Cow::Borrowed(<span class="string">"context_window_exceeded"</span>),
-<a href=#232 id=232 data-nosnippet>232</a>        LlmClientError::UpstreamHttp { status, .. } =&gt; Cow::Owned(status.as_str().to_owned()),
-<a href=#233 id=233 data-nosnippet>233</a>        LlmClientError::InvalidResponse { .. } =&gt; Cow::Borrowed(<span class="string">"invalid_response"</span>),
-<a href=#234 id=234 data-nosnippet>234</a>        LlmClientError::Host { .. } =&gt; Cow::Borrowed(<span class="string">"host"</span>),
-<a href=#235 id=235 data-nosnippet>235</a>        LlmClientError::Ffi { .. } =&gt; Cow::Borrowed(<span class="string">"ffi"</span>),
-<a href=#236 id=236 data-nosnippet>236</a>        <span class="kw">_ </span>=&gt; Cow::Borrowed(<span class="string">"_OTHER"</span>),
-<a href=#237 id=237 data-nosnippet>237</a>    }
-<a href=#238 id=238 data-nosnippet>238</a>}
-<a href=#239 id=239 data-nosnippet>239</a>
-<a href=#240 id=240 data-nosnippet>240</a><span class="comment">// Keep the client span alive until the response is drained, errors, or is abandoned.
-<a href=#241 id=241 data-nosnippet>241</a></span><span class="kw">struct </span>ObservedClientStream {
-<a href=#242 id=242 data-nosnippet>242</a>    stream: LlmResponseStream,
-<a href=#243 id=243 data-nosnippet>243</a>    observer: <span class="prelude-ty">Option</span>&lt;ClientStreamObserver&gt;,
-<a href=#244 id=244 data-nosnippet>244</a>}
-<a href=#245 id=245 data-nosnippet>245</a>
-<a href=#246 id=246 data-nosnippet>246</a><span class="kw">impl </span>Stream <span class="kw">for </span>ObservedClientStream {
-<a href=#247 id=247 data-nosnippet>247</a>    <span class="kw">type </span>Item = std::result::Result&lt;LlmResponseStreamEvent, LlmClientError&gt;;
-<a href=#248 id=248 data-nosnippet>248</a>
-<a href=#249 id=249 data-nosnippet>249</a>    <span class="kw">fn </span>poll_next(<span class="kw-2">mut </span><span class="self">self</span>: Pin&lt;<span class="kw-2">&amp;mut </span><span class="self">Self</span>&gt;, cx: <span class="kw-2">&amp;mut </span>TaskContext&lt;<span class="lifetime">'_</span>&gt;) -&gt; Poll&lt;<span class="prelude-ty">Option</span>&lt;<span class="self">Self</span>::Item&gt;&gt; {
-<a href=#250 id=250 data-nosnippet>250</a>        <span class="kw">match </span><span class="self">self</span>.stream.as_mut().poll_next(cx) {
-<a href=#251 id=251 data-nosnippet>251</a>            Poll::Ready(<span class="prelude-val">Some</span>(item)) =&gt; {
-<a href=#252 id=252 data-nosnippet>252</a>                <span class="kw">let </span>failed = <span class="self">self
-<a href=#253 id=253 data-nosnippet>253</a>                    </span>.observer
-<a href=#254 id=254 data-nosnippet>254</a>                    .as_mut()
-<a href=#255 id=255 data-nosnippet>255</a>                    .is_some_and(|observer| observer.observe(<span class="kw-2">&amp;</span>item));
-<a href=#256 id=256 data-nosnippet>256</a>                <span class="kw">if </span>failed {
-<a href=#257 id=257 data-nosnippet>257</a>                    <span class="self">self</span>.observer.take();
-<a href=#258 id=258 data-nosnippet>258</a>                }
-<a href=#259 id=259 data-nosnippet>259</a>                Poll::Ready(<span class="prelude-val">Some</span>(item))
-<a href=#260 id=260 data-nosnippet>260</a>            }
-<a href=#261 id=261 data-nosnippet>261</a>            Poll::Ready(<span class="prelude-val">None</span>) =&gt; {
-<a href=#262 id=262 data-nosnippet>262</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">mut </span>observer) = <span class="self">self</span>.observer.take() {
-<a href=#263 id=263 data-nosnippet>263</a>                    observer.complete();
-<a href=#264 id=264 data-nosnippet>264</a>                }
-<a href=#265 id=265 data-nosnippet>265</a>                Poll::Ready(<span class="prelude-val">None</span>)
-<a href=#266 id=266 data-nosnippet>266</a>            }
-<a href=#267 id=267 data-nosnippet>267</a>            Poll::Pending =&gt; Poll::Pending,
-<a href=#268 id=268 data-nosnippet>268</a>        }
-<a href=#269 id=269 data-nosnippet>269</a>    }
-<a href=#270 id=270 data-nosnippet>270</a>}
-<a href=#271 id=271 data-nosnippet>271</a>
-<a href=#272 id=272 data-nosnippet>272</a><span class="doccomment">/// What the span has recorded for this stream so far.
-<a href=#273 id=273 data-nosnippet>273</a></span><span class="attr">#[derive(PartialEq)]
-<a href=#274 id=274 data-nosnippet>274</a></span><span class="kw">enum </span>Outcome {
-<a href=#275 id=275 data-nosnippet>275</a>    <span class="doccomment">/// Still streaming. Dropping the response now is a cancellation.
-<a href=#276 id=276 data-nosnippet>276</a>    </span>Open,
-<a href=#277 id=277 data-nosnippet>277</a>    <span class="doccomment">/// The model finished its message, so `outcome` is already `ok` and dropping the
-<a href=#278 id=278 data-nosnippet>278</a>    /// response is no longer a cancellation. Observation continues: OpenAI Chat sends usage
-<a href=#279 id=279 data-nosnippet>279</a>    /// in a chunk *after* the one carrying `finish_reason`, so stopping here would lose it.
-<a href=#280 id=280 data-nosnippet>280</a>    </span>Completed,
-<a href=#281 id=281 data-nosnippet>281</a>    <span class="doccomment">/// An error is recorded and terminal; nothing later is worth observing.
-<a href=#282 id=282 data-nosnippet>282</a>    </span>Failed,
-<a href=#283 id=283 data-nosnippet>283</a>}
-<a href=#284 id=284 data-nosnippet>284</a>
-<a href=#285 id=285 data-nosnippet>285</a><span class="kw">struct </span>ClientStreamObserver {
-<a href=#286 id=286 data-nosnippet>286</a>    span: Span,
-<a href=#287 id=287 data-nosnippet>287</a>    outcome: Outcome,
-<a href=#288 id=288 data-nosnippet>288</a>}
-<a href=#289 id=289 data-nosnippet>289</a>
-<a href=#290 id=290 data-nosnippet>290</a><span class="kw">impl </span>ClientStreamObserver {
-<a href=#291 id=291 data-nosnippet>291</a>    <span class="doccomment">/// Records what `item` says about the response. Returns whether the stream has failed —
-<a href=#292 id=292 data-nosnippet>292</a>    /// the only state in which the caller should stop observing.
-<a href=#293 id=293 data-nosnippet>293</a>    </span><span class="kw">fn </span>observe(
-<a href=#294 id=294 data-nosnippet>294</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
-<a href=#295 id=295 data-nosnippet>295</a>        item: <span class="kw-2">&amp;</span>std::result::Result&lt;LlmResponseStreamEvent, LlmClientError&gt;,
-<a href=#296 id=296 data-nosnippet>296</a>    ) -&gt; bool {
-<a href=#297 id=297 data-nosnippet>297</a>        <span class="kw">match </span>item {
-<a href=#298 id=298 data-nosnippet>298</a>            <span class="prelude-val">Ok</span>(event) =&gt; {
-<a href=#299 id=299 data-nosnippet>299</a>                <span class="kw">for </span>chunk <span class="kw">in </span>event.normalized() {
-<a href=#300 id=300 data-nosnippet>300</a>                    <span class="self">self</span>.observe_chunk(chunk);
-<a href=#301 id=301 data-nosnippet>301</a>                    <span class="kw">if </span><span class="self">self</span>.outcome == Outcome::Failed {
-<a href=#302 id=302 data-nosnippet>302</a>                        <span class="kw">break</span>;
-<a href=#303 id=303 data-nosnippet>303</a>                    }
-<a href=#304 id=304 data-nosnippet>304</a>                }
-<a href=#305 id=305 data-nosnippet>305</a>            }
-<a href=#306 id=306 data-nosnippet>306</a>            <span class="prelude-val">Err</span>(error) =&gt; {
-<a href=#307 id=307 data-nosnippet>307</a>                <span class="kw">let </span>error_type = llm_client_error_type(error);
-<a href=#308 id=308 data-nosnippet>308</a>                <span class="kw">match </span>error {
-<a href=#309 id=309 data-nosnippet>309</a>                    LlmClientError::Host { .. } =&gt; record_host_error(<span class="kw-2">&amp;</span><span class="self">self</span>.span),
-<a href=#310 id=310 data-nosnippet>310</a>                    LlmClientError::UpstreamHttp { status, .. } =&gt; record_client_error(
-<a href=#311 id=311 data-nosnippet>311</a>                        <span class="kw-2">&amp;</span><span class="self">self</span>.span,
-<a href=#312 id=312 data-nosnippet>312</a>                        <span class="kw-2">&amp;</span>error_type,
-<a href=#313 id=313 data-nosnippet>313</a>                        <span class="kw-2">&amp;</span><span class="macro">format_args!</span>(<span class="string">"upstream HTTP {}"</span>, status.as_u16()),
-<a href=#314 id=314 data-nosnippet>314</a>                    ),
-<a href=#315 id=315 data-nosnippet>315</a>                    LlmClientError::ContextWindowExceeded { model, .. } =&gt; record_client_error(
-<a href=#316 id=316 data-nosnippet>316</a>                        <span class="kw-2">&amp;</span><span class="self">self</span>.span,
-<a href=#317 id=317 data-nosnippet>317</a>                        <span class="kw-2">&amp;</span>error_type,
-<a href=#318 id=318 data-nosnippet>318</a>                        <span class="kw-2">&amp;</span><span class="macro">format_args!</span>(<span class="string">"context window exceeded for model {model}"</span>),
-<a href=#319 id=319 data-nosnippet>319</a>                    ),
-<a href=#320 id=320 data-nosnippet>320</a>                    <span class="kw">_ </span>=&gt; record_client_error(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="kw-2">&amp;</span>error_type, error),
-<a href=#321 id=321 data-nosnippet>321</a>                }
-<a href=#322 id=322 data-nosnippet>322</a>                <span class="self">self</span>.outcome = Outcome::Failed;
-<a href=#323 id=323 data-nosnippet>323</a>            }
-<a href=#324 id=324 data-nosnippet>324</a>        }
-<a href=#325 id=325 data-nosnippet>325</a>        <span class="self">self</span>.outcome == Outcome::Failed
-<a href=#326 id=326 data-nosnippet>326</a>    }
-<a href=#327 id=327 data-nosnippet>327</a>
-<a href=#328 id=328 data-nosnippet>328</a>    <span class="kw">fn </span>observe_chunk(<span class="kw-2">&amp;mut </span><span class="self">self</span>, chunk: <span class="kw-2">&amp;</span>LlmResponseChunk) {
-<a href=#329 id=329 data-nosnippet>329</a>        <span class="kw">match </span>chunk {
-<a href=#330 id=330 data-nosnippet>330</a>            LlmResponseChunk::MessageStart { id, model } =&gt; {
-<a href=#331 id=331 data-nosnippet>331</a>                record_optional(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="string">"gen_ai.response.id"</span>, id.as_deref());
-<a href=#332 id=332 data-nosnippet>332</a>                record_optional(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="string">"gen_ai.response.model"</span>, model.as_deref());
-<a href=#333 id=333 data-nosnippet>333</a>            }
-<a href=#334 id=334 data-nosnippet>334</a>            LlmResponseChunk::Usage(usage) =&gt; record_gen_ai_usage(<span class="kw-2">&amp;</span><span class="self">self</span>.span, usage),
-<a href=#335 id=335 data-nosnippet>335</a>            LlmResponseChunk::MessageStop { reason } =&gt; {
-<a href=#336 id=336 data-nosnippet>336</a>                record_finish_reasons(<span class="kw-2">&amp;</span><span class="self">self</span>.span, reason.iter().cloned());
-<a href=#337 id=337 data-nosnippet>337</a>                <span class="self">self</span>.complete();
-<a href=#338 id=338 data-nosnippet>338</a>            }
-<a href=#339 id=339 data-nosnippet>339</a>            LlmResponseChunk::DecodeError { message } =&gt; {
-<a href=#340 id=340 data-nosnippet>340</a>                record_client_error(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="string">"response_translation"</span>, message);
-<a href=#341 id=341 data-nosnippet>341</a>                <span class="self">self</span>.outcome = Outcome::Failed;
-<a href=#342 id=342 data-nosnippet>342</a>            }
-<a href=#343 id=343 data-nosnippet>343</a>            LlmResponseChunk::StreamError { .. } =&gt; {
-<a href=#344 id=344 data-nosnippet>344</a>                record_client_error(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="string">"502"</span>, <span class="kw-2">&amp;</span><span class="string">"upstream HTTP 502"</span>);
-<a href=#345 id=345 data-nosnippet>345</a>                <span class="self">self</span>.outcome = Outcome::Failed;
-<a href=#346 id=346 data-nosnippet>346</a>            }
-<a href=#347 id=347 data-nosnippet>347</a>            <span class="kw">_ </span>=&gt; {}
-<a href=#348 id=348 data-nosnippet>348</a>        }
-<a href=#349 id=349 data-nosnippet>349</a>    }
-<a href=#350 id=350 data-nosnippet>350</a>
-<a href=#351 id=351 data-nosnippet>351</a>    <span class="doccomment">/// Records the normal terminal outcome, unless an error already claimed it.
-<a href=#352 id=352 data-nosnippet>352</a>    </span><span class="kw">fn </span>complete(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#353 id=353 data-nosnippet>353</a>        <span class="kw">if </span><span class="self">self</span>.outcome == Outcome::Open {
-<a href=#354 id=354 data-nosnippet>354</a>            <span class="self">self</span>.span.record(<span class="string">"outcome"</span>, <span class="string">"ok"</span>);
-<a href=#355 id=355 data-nosnippet>355</a>            <span class="self">self</span>.outcome = Outcome::Completed;
-<a href=#356 id=356 data-nosnippet>356</a>        }
-<a href=#357 id=357 data-nosnippet>357</a>    }
-<a href=#358 id=358 data-nosnippet>358</a>}
-<a href=#359 id=359 data-nosnippet>359</a>
-<a href=#360 id=360 data-nosnippet>360</a><span class="kw">impl </span>Drop <span class="kw">for </span>ClientStreamObserver {
-<a href=#361 id=361 data-nosnippet>361</a>    <span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#362 id=362 data-nosnippet>362</a>        <span class="kw">if </span><span class="self">self</span>.outcome == Outcome::Open {
-<a href=#363 id=363 data-nosnippet>363</a>            <span class="self">self</span>.span.record(<span class="string">"outcome"</span>, <span class="string">"cancelled"</span>);
-<a href=#364 id=364 data-nosnippet>364</a>        }
-<a href=#365 id=365 data-nosnippet>365</a>    }
-<a href=#366 id=366 data-nosnippet>366</a>}
-<a href=#367 id=367 data-nosnippet>367</a>
-<a href=#368 id=368 data-nosnippet>368</a><span class="comment">// Host error messages may contain private request data.
-<a href=#369 id=369 data-nosnippet>369</a></span><span class="kw">fn </span>record_host_error(span: <span class="kw-2">&amp;</span>Span) {
-<a href=#370 id=370 data-nosnippet>370</a>    record_client_error(span, <span class="string">"host"</span>, <span class="kw-2">&amp;</span><span class="macro">format_args!</span>(<span class="string">"host client error"</span>));
-<a href=#371 id=371 data-nosnippet>371</a>}
-<a href=#372 id=372 data-nosnippet>372</a>
-<a href=#373 id=373 data-nosnippet>373</a><span class="kw">fn </span>record_client_error(span: <span class="kw-2">&amp;</span>Span, error_type: <span class="kw-2">&amp;</span>str, error: <span class="kw-2">&amp;</span><span class="kw">dyn </span>std::fmt::Display) {
-<a href=#374 id=374 data-nosnippet>374</a>    span.record(<span class="string">"outcome"</span>, <span class="string">"error"</span>);
-<a href=#375 id=375 data-nosnippet>375</a>    span.record(<span class="string">"otel.status_code"</span>, <span class="string">"ERROR"</span>);
-<a href=#376 id=376 data-nosnippet>376</a>    span.record(<span class="string">"error.type"</span>, error_type);
-<a href=#377 id=377 data-nosnippet>377</a>    span.record(<span class="string">"error"</span>, tracing::field::display(error));
-<a href=#378 id=378 data-nosnippet>378</a>}
+<a href=#188 id=188 data-nosnippet>188</a>        StopReason::StopSequence =&gt; <span class="string">"stop_sequence"</span>,
+<a href=#189 id=189 data-nosnippet>189</a>        StopReason::MaxTokens =&gt; <span class="string">"max_tokens"</span>,
+<a href=#190 id=190 data-nosnippet>190</a>        StopReason::ToolUse =&gt; <span class="string">"tool_use"</span>,
+<a href=#191 id=191 data-nosnippet>191</a>        StopReason::ContentFilter =&gt; <span class="string">"content_filter"</span>,
+<a href=#192 id=192 data-nosnippet>192</a>        StopReason::Error =&gt; <span class="string">"error"</span>,
+<a href=#193 id=193 data-nosnippet>193</a>        StopReason::Unknown =&gt; <span class="string">"unknown"</span>,
+<a href=#194 id=194 data-nosnippet>194</a>    }
+<a href=#195 id=195 data-nosnippet>195</a>}
+<a href=#196 id=196 data-nosnippet>196</a>
+<a href=#197 id=197 data-nosnippet>197</a><span class="kw">fn </span>gen_ai_output_type(response_format: <span class="kw-2">&amp;</span>serde_json::Value) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt; {
+<a href=#198 id=198 data-nosnippet>198</a>    <span class="kw">match </span>response_format
+<a href=#199 id=199 data-nosnippet>199</a>        .get(<span class="string">"type"</span>)
+<a href=#200 id=200 data-nosnippet>200</a>        .and_then(serde_json::Value::as_str)
+<a href=#201 id=201 data-nosnippet>201</a>    {
+<a href=#202 id=202 data-nosnippet>202</a>        <span class="prelude-val">Some</span>(<span class="string">"json" </span>| <span class="string">"json_object" </span>| <span class="string">"json_schema"</span>) =&gt; <span class="prelude-val">Some</span>(<span class="string">"json"</span>),
+<a href=#203 id=203 data-nosnippet>203</a>        <span class="prelude-val">Some</span>(<span class="string">"text"</span>) =&gt; <span class="prelude-val">Some</span>(<span class="string">"text"</span>),
+<a href=#204 id=204 data-nosnippet>204</a>        <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#205 id=205 data-nosnippet>205</a>    }
+<a href=#206 id=206 data-nosnippet>206</a>}
+<a href=#207 id=207 data-nosnippet>207</a>
+<a href=#208 id=208 data-nosnippet>208</a><span class="kw">fn </span>client_call_error_type(error: <span class="kw-2">&amp;</span>LibsyError) -&gt; Cow&lt;<span class="lifetime">'static</span>, str&gt; {
+<a href=#209 id=209 data-nosnippet>209</a>    <span class="kw">match </span>error {
+<a href=#210 id=210 data-nosnippet>210</a>        LibsyError::ClientCall { source, .. } =&gt; llm_client_error_type(source),
+<a href=#211 id=211 data-nosnippet>211</a>        LibsyError::TargetNotFound { .. } =&gt; Cow::Borrowed(<span class="string">"target_not_found"</span>),
+<a href=#212 id=212 data-nosnippet>212</a>        LibsyError::NoTargets =&gt; Cow::Borrowed(<span class="string">"no_targets"</span>),
+<a href=#213 id=213 data-nosnippet>213</a>        LibsyError::InvalidRequest { .. } =&gt; Cow::Borrowed(<span class="string">"invalid_request"</span>),
+<a href=#214 id=214 data-nosnippet>214</a>        LibsyError::AlgorithmError { .. } =&gt; Cow::Borrowed(<span class="string">"algorithm_error"</span>),
+<a href=#215 id=215 data-nosnippet>215</a>        LibsyError::InvalidDecision { .. } =&gt; Cow::Borrowed(<span class="string">"invalid_decision"</span>),
+<a href=#216 id=216 data-nosnippet>216</a>        LibsyError::Driver(<span class="kw">_</span>) =&gt; Cow::Borrowed(<span class="string">"driver_error"</span>),
+<a href=#217 id=217 data-nosnippet>217</a>        LibsyError::MissingFinalResponse =&gt; Cow::Borrowed(<span class="string">"missing_final_response"</span>),
+<a href=#218 id=218 data-nosnippet>218</a>        LibsyError::External { .. } =&gt; Cow::Borrowed(<span class="string">"_OTHER"</span>),
+<a href=#219 id=219 data-nosnippet>219</a>    }
+<a href=#220 id=220 data-nosnippet>220</a>}
+<a href=#221 id=221 data-nosnippet>221</a>
+<a href=#222 id=222 data-nosnippet>222</a><span class="kw">fn </span>llm_client_error_type(error: <span class="kw-2">&amp;</span>LlmClientError) -&gt; Cow&lt;<span class="lifetime">'static</span>, str&gt; {
+<a href=#223 id=223 data-nosnippet>223</a>    <span class="kw">match </span>error {
+<a href=#224 id=224 data-nosnippet>224</a>        LlmClientError::InvalidRequest { .. } =&gt; Cow::Borrowed(<span class="string">"invalid_request"</span>),
+<a href=#225 id=225 data-nosnippet>225</a>        LlmClientError::RequestTranslation(<span class="kw">_</span>) =&gt; Cow::Borrowed(<span class="string">"request_translation"</span>),
+<a href=#226 id=226 data-nosnippet>226</a>        LlmClientError::RequestEncoding(<span class="kw">_</span>) =&gt; Cow::Borrowed(<span class="string">"request_encoding"</span>),
+<a href=#227 id=227 data-nosnippet>227</a>        LlmClientError::ResponseTranslation(<span class="kw">_</span>) =&gt; Cow::Borrowed(<span class="string">"response_translation"</span>),
+<a href=#228 id=228 data-nosnippet>228</a>        LlmClientError::Configuration { .. } =&gt; Cow::Borrowed(<span class="string">"configuration"</span>),
+<a href=#229 id=229 data-nosnippet>229</a>        LlmClientError::Transport { .. } =&gt; Cow::Borrowed(<span class="string">"transport"</span>),
+<a href=#230 id=230 data-nosnippet>230</a>        LlmClientError::TemporarilyUnavailable =&gt; Cow::Borrowed(<span class="string">"temporarily_unavailable"</span>),
+<a href=#231 id=231 data-nosnippet>231</a>        LlmClientError::Timeout { .. } =&gt; Cow::Borrowed(<span class="string">"timeout"</span>),
+<a href=#232 id=232 data-nosnippet>232</a>        LlmClientError::ContextWindowExceeded { .. } =&gt; Cow::Borrowed(<span class="string">"context_window_exceeded"</span>),
+<a href=#233 id=233 data-nosnippet>233</a>        LlmClientError::UpstreamHttp { status, .. } =&gt; Cow::Owned(status.as_str().to_owned()),
+<a href=#234 id=234 data-nosnippet>234</a>        LlmClientError::InvalidResponse { .. } =&gt; Cow::Borrowed(<span class="string">"invalid_response"</span>),
+<a href=#235 id=235 data-nosnippet>235</a>        LlmClientError::Host { .. } =&gt; Cow::Borrowed(<span class="string">"host"</span>),
+<a href=#236 id=236 data-nosnippet>236</a>        LlmClientError::Ffi { .. } =&gt; Cow::Borrowed(<span class="string">"ffi"</span>),
+<a href=#237 id=237 data-nosnippet>237</a>        <span class="kw">_ </span>=&gt; Cow::Borrowed(<span class="string">"_OTHER"</span>),
+<a href=#238 id=238 data-nosnippet>238</a>    }
+<a href=#239 id=239 data-nosnippet>239</a>}
+<a href=#240 id=240 data-nosnippet>240</a>
+<a href=#241 id=241 data-nosnippet>241</a><span class="comment">// Keep the client span alive until the response is drained, errors, or is abandoned.
+<a href=#242 id=242 data-nosnippet>242</a></span><span class="kw">struct </span>ObservedClientStream {
+<a href=#243 id=243 data-nosnippet>243</a>    stream: LlmResponseStream,
+<a href=#244 id=244 data-nosnippet>244</a>    observer: <span class="prelude-ty">Option</span>&lt;ClientStreamObserver&gt;,
+<a href=#245 id=245 data-nosnippet>245</a>}
+<a href=#246 id=246 data-nosnippet>246</a>
+<a href=#247 id=247 data-nosnippet>247</a><span class="kw">impl </span>Stream <span class="kw">for </span>ObservedClientStream {
+<a href=#248 id=248 data-nosnippet>248</a>    <span class="kw">type </span>Item = std::result::Result&lt;LlmResponseStreamEvent, LlmClientError&gt;;
+<a href=#249 id=249 data-nosnippet>249</a>
+<a href=#250 id=250 data-nosnippet>250</a>    <span class="kw">fn </span>poll_next(<span class="kw-2">mut </span><span class="self">self</span>: Pin&lt;<span class="kw-2">&amp;mut </span><span class="self">Self</span>&gt;, cx: <span class="kw-2">&amp;mut </span>TaskContext&lt;<span class="lifetime">'_</span>&gt;) -&gt; Poll&lt;<span class="prelude-ty">Option</span>&lt;<span class="self">Self</span>::Item&gt;&gt; {
+<a href=#251 id=251 data-nosnippet>251</a>        <span class="kw">match </span><span class="self">self</span>.stream.as_mut().poll_next(cx) {
+<a href=#252 id=252 data-nosnippet>252</a>            Poll::Ready(<span class="prelude-val">Some</span>(item)) =&gt; {
+<a href=#253 id=253 data-nosnippet>253</a>                <span class="kw">let </span>failed = <span class="self">self
+<a href=#254 id=254 data-nosnippet>254</a>                    </span>.observer
+<a href=#255 id=255 data-nosnippet>255</a>                    .as_mut()
+<a href=#256 id=256 data-nosnippet>256</a>                    .is_some_and(|observer| observer.observe(<span class="kw-2">&amp;</span>item));
+<a href=#257 id=257 data-nosnippet>257</a>                <span class="kw">if </span>failed {
+<a href=#258 id=258 data-nosnippet>258</a>                    <span class="self">self</span>.observer.take();
+<a href=#259 id=259 data-nosnippet>259</a>                }
+<a href=#260 id=260 data-nosnippet>260</a>                Poll::Ready(<span class="prelude-val">Some</span>(item))
+<a href=#261 id=261 data-nosnippet>261</a>            }
+<a href=#262 id=262 data-nosnippet>262</a>            Poll::Ready(<span class="prelude-val">None</span>) =&gt; {
+<a href=#263 id=263 data-nosnippet>263</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">mut </span>observer) = <span class="self">self</span>.observer.take() {
+<a href=#264 id=264 data-nosnippet>264</a>                    observer.complete();
+<a href=#265 id=265 data-nosnippet>265</a>                }
+<a href=#266 id=266 data-nosnippet>266</a>                Poll::Ready(<span class="prelude-val">None</span>)
+<a href=#267 id=267 data-nosnippet>267</a>            }
+<a href=#268 id=268 data-nosnippet>268</a>            Poll::Pending =&gt; Poll::Pending,
+<a href=#269 id=269 data-nosnippet>269</a>        }
+<a href=#270 id=270 data-nosnippet>270</a>    }
+<a href=#271 id=271 data-nosnippet>271</a>}
+<a href=#272 id=272 data-nosnippet>272</a>
+<a href=#273 id=273 data-nosnippet>273</a><span class="doccomment">/// What the span has recorded for this stream so far.
+<a href=#274 id=274 data-nosnippet>274</a></span><span class="attr">#[derive(PartialEq)]
+<a href=#275 id=275 data-nosnippet>275</a></span><span class="kw">enum </span>Outcome {
+<a href=#276 id=276 data-nosnippet>276</a>    <span class="doccomment">/// Still streaming. Dropping the response now is a cancellation.
+<a href=#277 id=277 data-nosnippet>277</a>    </span>Open,
+<a href=#278 id=278 data-nosnippet>278</a>    <span class="doccomment">/// The model finished its message, so `outcome` is already `ok` and dropping the
+<a href=#279 id=279 data-nosnippet>279</a>    /// response is no longer a cancellation. Observation continues: OpenAI Chat sends usage
+<a href=#280 id=280 data-nosnippet>280</a>    /// in a chunk *after* the one carrying `finish_reason`, so stopping here would lose it.
+<a href=#281 id=281 data-nosnippet>281</a>    </span>Completed,
+<a href=#282 id=282 data-nosnippet>282</a>    <span class="doccomment">/// An error is recorded and terminal; nothing later is worth observing.
+<a href=#283 id=283 data-nosnippet>283</a>    </span>Failed,
+<a href=#284 id=284 data-nosnippet>284</a>}
+<a href=#285 id=285 data-nosnippet>285</a>
+<a href=#286 id=286 data-nosnippet>286</a><span class="kw">struct </span>ClientStreamObserver {
+<a href=#287 id=287 data-nosnippet>287</a>    span: Span,
+<a href=#288 id=288 data-nosnippet>288</a>    outcome: Outcome,
+<a href=#289 id=289 data-nosnippet>289</a>}
+<a href=#290 id=290 data-nosnippet>290</a>
+<a href=#291 id=291 data-nosnippet>291</a><span class="kw">impl </span>ClientStreamObserver {
+<a href=#292 id=292 data-nosnippet>292</a>    <span class="doccomment">/// Records what `item` says about the response. Returns whether the stream has failed —
+<a href=#293 id=293 data-nosnippet>293</a>    /// the only state in which the caller should stop observing.
+<a href=#294 id=294 data-nosnippet>294</a>    </span><span class="kw">fn </span>observe(
+<a href=#295 id=295 data-nosnippet>295</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
+<a href=#296 id=296 data-nosnippet>296</a>        item: <span class="kw-2">&amp;</span>std::result::Result&lt;LlmResponseStreamEvent, LlmClientError&gt;,
+<a href=#297 id=297 data-nosnippet>297</a>    ) -&gt; bool {
+<a href=#298 id=298 data-nosnippet>298</a>        <span class="kw">match </span>item {
+<a href=#299 id=299 data-nosnippet>299</a>            <span class="prelude-val">Ok</span>(event) =&gt; {
+<a href=#300 id=300 data-nosnippet>300</a>                <span class="kw">for </span>chunk <span class="kw">in </span>event.normalized() {
+<a href=#301 id=301 data-nosnippet>301</a>                    <span class="self">self</span>.observe_chunk(chunk);
+<a href=#302 id=302 data-nosnippet>302</a>                    <span class="kw">if </span><span class="self">self</span>.outcome == Outcome::Failed {
+<a href=#303 id=303 data-nosnippet>303</a>                        <span class="kw">break</span>;
+<a href=#304 id=304 data-nosnippet>304</a>                    }
+<a href=#305 id=305 data-nosnippet>305</a>                }
+<a href=#306 id=306 data-nosnippet>306</a>            }
+<a href=#307 id=307 data-nosnippet>307</a>            <span class="prelude-val">Err</span>(error) =&gt; {
+<a href=#308 id=308 data-nosnippet>308</a>                <span class="kw">let </span>error_type = llm_client_error_type(error);
+<a href=#309 id=309 data-nosnippet>309</a>                <span class="kw">match </span>error {
+<a href=#310 id=310 data-nosnippet>310</a>                    LlmClientError::Host { .. } =&gt; record_host_error(<span class="kw-2">&amp;</span><span class="self">self</span>.span),
+<a href=#311 id=311 data-nosnippet>311</a>                    LlmClientError::UpstreamHttp { status, .. } =&gt; record_client_error(
+<a href=#312 id=312 data-nosnippet>312</a>                        <span class="kw-2">&amp;</span><span class="self">self</span>.span,
+<a href=#313 id=313 data-nosnippet>313</a>                        <span class="kw-2">&amp;</span>error_type,
+<a href=#314 id=314 data-nosnippet>314</a>                        <span class="kw-2">&amp;</span><span class="macro">format_args!</span>(<span class="string">"upstream HTTP {}"</span>, status.as_u16()),
+<a href=#315 id=315 data-nosnippet>315</a>                    ),
+<a href=#316 id=316 data-nosnippet>316</a>                    LlmClientError::ContextWindowExceeded { model, .. } =&gt; record_client_error(
+<a href=#317 id=317 data-nosnippet>317</a>                        <span class="kw-2">&amp;</span><span class="self">self</span>.span,
+<a href=#318 id=318 data-nosnippet>318</a>                        <span class="kw-2">&amp;</span>error_type,
+<a href=#319 id=319 data-nosnippet>319</a>                        <span class="kw-2">&amp;</span><span class="macro">format_args!</span>(<span class="string">"context window exceeded for model {model}"</span>),
+<a href=#320 id=320 data-nosnippet>320</a>                    ),
+<a href=#321 id=321 data-nosnippet>321</a>                    <span class="kw">_ </span>=&gt; record_client_error(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="kw-2">&amp;</span>error_type, error),
+<a href=#322 id=322 data-nosnippet>322</a>                }
+<a href=#323 id=323 data-nosnippet>323</a>                <span class="self">self</span>.outcome = Outcome::Failed;
+<a href=#324 id=324 data-nosnippet>324</a>            }
+<a href=#325 id=325 data-nosnippet>325</a>        }
+<a href=#326 id=326 data-nosnippet>326</a>        <span class="self">self</span>.outcome == Outcome::Failed
+<a href=#327 id=327 data-nosnippet>327</a>    }
+<a href=#328 id=328 data-nosnippet>328</a>
+<a href=#329 id=329 data-nosnippet>329</a>    <span class="kw">fn </span>observe_chunk(<span class="kw-2">&amp;mut </span><span class="self">self</span>, chunk: <span class="kw-2">&amp;</span>LlmResponseChunk) {
+<a href=#330 id=330 data-nosnippet>330</a>        <span class="kw">match </span>chunk {
+<a href=#331 id=331 data-nosnippet>331</a>            LlmResponseChunk::MessageStart { id, model } =&gt; {
+<a href=#332 id=332 data-nosnippet>332</a>                record_optional(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="string">"gen_ai.response.id"</span>, id.as_deref());
+<a href=#333 id=333 data-nosnippet>333</a>                record_optional(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="string">"gen_ai.response.model"</span>, model.as_deref());
+<a href=#334 id=334 data-nosnippet>334</a>            }
+<a href=#335 id=335 data-nosnippet>335</a>            LlmResponseChunk::Usage(usage) =&gt; record_gen_ai_usage(<span class="kw-2">&amp;</span><span class="self">self</span>.span, usage),
+<a href=#336 id=336 data-nosnippet>336</a>            LlmResponseChunk::MessageStop { reason } =&gt; {
+<a href=#337 id=337 data-nosnippet>337</a>                record_finish_reasons(<span class="kw-2">&amp;</span><span class="self">self</span>.span, reason.iter().cloned());
+<a href=#338 id=338 data-nosnippet>338</a>                <span class="self">self</span>.complete();
+<a href=#339 id=339 data-nosnippet>339</a>            }
+<a href=#340 id=340 data-nosnippet>340</a>            LlmResponseChunk::DecodeError { message } =&gt; {
+<a href=#341 id=341 data-nosnippet>341</a>                record_client_error(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="string">"response_translation"</span>, message);
+<a href=#342 id=342 data-nosnippet>342</a>                <span class="self">self</span>.outcome = Outcome::Failed;
+<a href=#343 id=343 data-nosnippet>343</a>            }
+<a href=#344 id=344 data-nosnippet>344</a>            LlmResponseChunk::StreamError { .. } =&gt; {
+<a href=#345 id=345 data-nosnippet>345</a>                record_client_error(<span class="kw-2">&amp;</span><span class="self">self</span>.span, <span class="string">"502"</span>, <span class="kw-2">&amp;</span><span class="string">"upstream HTTP 502"</span>);
+<a href=#346 id=346 data-nosnippet>346</a>                <span class="self">self</span>.outcome = Outcome::Failed;
+<a href=#347 id=347 data-nosnippet>347</a>            }
+<a href=#348 id=348 data-nosnippet>348</a>            <span class="kw">_ </span>=&gt; {}
+<a href=#349 id=349 data-nosnippet>349</a>        }
+<a href=#350 id=350 data-nosnippet>350</a>    }
+<a href=#351 id=351 data-nosnippet>351</a>
+<a href=#352 id=352 data-nosnippet>352</a>    <span class="doccomment">/// Records the normal terminal outcome, unless an error already claimed it.
+<a href=#353 id=353 data-nosnippet>353</a>    </span><span class="kw">fn </span>complete(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#354 id=354 data-nosnippet>354</a>        <span class="kw">if </span><span class="self">self</span>.outcome == Outcome::Open {
+<a href=#355 id=355 data-nosnippet>355</a>            <span class="self">self</span>.span.record(<span class="string">"outcome"</span>, <span class="string">"ok"</span>);
+<a href=#356 id=356 data-nosnippet>356</a>            <span class="self">self</span>.outcome = Outcome::Completed;
+<a href=#357 id=357 data-nosnippet>357</a>        }
+<a href=#358 id=358 data-nosnippet>358</a>    }
+<a href=#359 id=359 data-nosnippet>359</a>}
+<a href=#360 id=360 data-nosnippet>360</a>
+<a href=#361 id=361 data-nosnippet>361</a><span class="kw">impl </span>Drop <span class="kw">for </span>ClientStreamObserver {
+<a href=#362 id=362 data-nosnippet>362</a>    <span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#363 id=363 data-nosnippet>363</a>        <span class="kw">if </span><span class="self">self</span>.outcome == Outcome::Open {
+<a href=#364 id=364 data-nosnippet>364</a>            <span class="self">self</span>.span.record(<span class="string">"outcome"</span>, <span class="string">"cancelled"</span>);
+<a href=#365 id=365 data-nosnippet>365</a>        }
+<a href=#366 id=366 data-nosnippet>366</a>    }
+<a href=#367 id=367 data-nosnippet>367</a>}
+<a href=#368 id=368 data-nosnippet>368</a>
+<a href=#369 id=369 data-nosnippet>369</a><span class="comment">// Host error messages may contain private request data.
+<a href=#370 id=370 data-nosnippet>370</a></span><span class="kw">fn </span>record_host_error(span: <span class="kw-2">&amp;</span>Span) {
+<a href=#371 id=371 data-nosnippet>371</a>    record_client_error(span, <span class="string">"host"</span>, <span class="kw-2">&amp;</span><span class="macro">format_args!</span>(<span class="string">"host client error"</span>));
+<a href=#372 id=372 data-nosnippet>372</a>}
+<a href=#373 id=373 data-nosnippet>373</a>
+<a href=#374 id=374 data-nosnippet>374</a><span class="kw">fn </span>record_client_error(span: <span class="kw-2">&amp;</span>Span, error_type: <span class="kw-2">&amp;</span>str, error: <span class="kw-2">&amp;</span><span class="kw">dyn </span>std::fmt::Display) {
+<a href=#375 id=375 data-nosnippet>375</a>    span.record(<span class="string">"outcome"</span>, <span class="string">"error"</span>);
+<a href=#376 id=376 data-nosnippet>376</a>    span.record(<span class="string">"otel.status_code"</span>, <span class="string">"ERROR"</span>);
+<a href=#377 id=377 data-nosnippet>377</a>    span.record(<span class="string">"error.type"</span>, error_type);
+<a href=#378 id=378 data-nosnippet>378</a>    span.record(<span class="string">"error"</span>, tracing::field::display(error));
+<a href=#379 id=379 data-nosnippet>379</a>}
 </code></pre></div></section></main></body></html>
