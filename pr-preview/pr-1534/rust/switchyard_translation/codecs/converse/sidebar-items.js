@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["decode_request","decode_response","encode_frame","encode_request","encode_response"],"struct":["AmazonConverseCodec","AmazonConverseStreamCodec"]};
