@@ -401,11 +401,13 @@ impl AnswerSummary {
     /// Summarizes a completed answer.
     pub fn of(response: &AggLlmResponse) -> Self {
         let final_reply = response.outputs.iter().all(|output| {
-            matches!(output.stop_reason, None | Some(StopReason::EndTurn))
-                && !output
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+            matches!(
+                output.stop_reason,
+                None | Some(StopReason::EndTurn | StopReason::StopSequence)
+            ) && !output
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
         }) && response.outputs.iter().any(|output| {
             output.role == switchyard_protocol::Role::Assistant
                 && output.content.iter().any(
@@ -1030,6 +1032,8 @@ mod tests {
         assert!(AnswerSummary::of(&answer).final_reply);
         answer.outputs[0].stop_reason = Some(StopReason::MaxTokens);
         assert!(!AnswerSummary::of(&answer).final_reply);
+        answer.outputs[0].stop_reason = Some(StopReason::StopSequence);
+        assert!(AnswerSummary::of(&answer).final_reply);
         answer.outputs[0].stop_reason = Some(StopReason::EndTurn);
         let mut tool = answer.outputs[0].clone();
         tool.content = vec![ContentBlock::ToolCall(switchyard_protocol::ToolCall {
