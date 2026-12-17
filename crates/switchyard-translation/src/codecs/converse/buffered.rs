@@ -1029,6 +1029,7 @@ fn encode_blocks(
 ) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
     let mut visible_indices = Vec::new();
+    let mut omitted_hosted_output = false;
     for (index, block) in content.iter().enumerate() {
         let block_path = format_args!("{path}[{index}]");
         let wire = match block {
@@ -1050,6 +1051,16 @@ fn encode_blocks(
                     && let Some(data) = raw["data"].as_str()
                 {
                     json!({"reasoningContent":{"redactedContent":data}})
+                } else if role == Role::Assistant
+                    && crate::codecs::responses::is_hosted_output_block(provider, raw)
+                {
+                    push_lossy(
+                        diagnostics,
+                        policy,
+                        "Responses hosted output item omitted from Converse",
+                    )?;
+                    omitted_hosted_output = true;
+                    continue;
                 } else {
                     reject_responses_native_input_item(provider, raw, FORMAT)?;
                     if role == Role::System {
@@ -1177,9 +1188,13 @@ fn encode_blocks(
         ));
     }
     if blocks.is_empty() && !content.is_empty() {
-        return Err(TranslationError::LossyConversion(
-            "None of the content blocks could be represented in Converse".into(),
-        ));
+        if omitted_hosted_output {
+            blocks.push(json!({"text": ""}));
+        } else {
+            return Err(TranslationError::LossyConversion(
+                "None of the content blocks could be represented in Converse".into(),
+            ));
+        }
     }
     if !url_citations.is_empty() {
         blocks =

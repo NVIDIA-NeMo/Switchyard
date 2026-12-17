@@ -431,6 +431,7 @@ impl FormatCodec for OpenAiChatCodec {
                 diagnostics: Vec::new(),
             });
         }
+        let mut diagnostics = Vec::new();
         let output = response.first_output();
         let mut content = String::new();
         let mut refusal = None::<String>;
@@ -457,8 +458,14 @@ impl FormatCodec for OpenAiChatCodec {
                         }
                         url_citations.retain(|citation| citation.start_index < citation.end_index);
                     }
-                    ContentBlock::Unknown { raw, .. } => {
-                        if let Some(text) = raw.as_str() {
+                    ContentBlock::Unknown { provider, raw } => {
+                        if super::super::responses::is_hosted_output_block(provider, raw) {
+                            push_lossy(
+                                &mut diagnostics,
+                                policy,
+                                "Responses hosted output item omitted from OpenAI Chat",
+                            )?;
+                        } else if let Some(text) = raw.as_str() {
                             content.push_str(text);
                             content_offset += text.chars().count();
                         }
@@ -538,7 +545,7 @@ impl FormatCodec for OpenAiChatCodec {
         });
         Ok(EncodedResponse {
             body: embed_preservation(body, &response.preservation, policy),
-            diagnostics: Vec::new(),
+            diagnostics,
         })
     }
 }
