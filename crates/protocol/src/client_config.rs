@@ -31,6 +31,16 @@ pub enum ResponsesReasoningPolicy {
     Drop,
 }
 
+/// The OpenAI Chat field a target expects assistant reasoning under.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningFormat {
+    /// The `reasoning` field.
+    OpenAi,
+    /// The `reasoning_content` field.
+    Deepseek,
+}
+
 /// Representation expected by the target endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

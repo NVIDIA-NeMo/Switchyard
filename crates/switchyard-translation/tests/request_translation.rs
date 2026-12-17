@@ -3080,6 +3080,34 @@ fn openai_chat_encrypted_reasoning_details_retain_fallback() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn openai_chat_rebuilt_history_preserves_each_turns_reasoning_field() -> TestResult {
+    let engine = TranslationEngine::default();
+    let encrypted = json!([{"type": "reasoning.encrypted", "data": "opaque"}]);
+    let body = json!({
+        "model": REASONING_MODEL,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "first", "reasoning_content": "Historical reasoning"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "second", "reasoning": "Next reasoning"},
+            {"role": "assistant", "content": "third", "reasoning_content": "Encrypted fallback", "reasoning_details": encrypted},
+        ]
+    });
+
+    let output = engine
+        .translate_request(
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiChat,
+            &body,
+            &normalized_policy(),
+        )?
+        .body;
+
+    assert_eq!(output["messages"], body["messages"]);
+    Ok(())
+}
+
 // Verifies merged reasoning re-emerges as a Responses reasoning item ahead of
 // the turn's function call when encoding back to the Responses format.
 #[test]
