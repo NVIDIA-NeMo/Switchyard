@@ -17,7 +17,8 @@ use switchyard_protocol::{
 
 use super::fall_through::{FallThrough, session_from_prompt_cache_key};
 use super::util::affinity::is_environment_context;
-use super::util::llm_judge::libsy_error_reason;
+use super::util::llm_judge::{libsy_error_reason, report_fail_open};
+use super::util::robustness::safe_error_summary;
 use crate::{
     Algorithm, Classification, Classifier, Driver, LibsyError, Result, RoutingOutcome, Score,
     State, StateValue,
@@ -48,15 +49,8 @@ pub struct HandoffRouter {
 impl HandoffRouter {
     /// `ready_threshold` applies to P(READY); ties stay capable. The default d3
     /// operating point is 0.5. Any other threshold needs development evaluation.
-    pub fn new(ready_threshold: f64) -> Result<Self> {
-        Self::new_with_state_format(ready_threshold, HandoffStateFormat::default())
-    }
-
-    /// Select the state representation expected by the judge's native formatter.
-    pub fn new_with_state_format(
-        ready_threshold: f64,
-        state_format: HandoffStateFormat,
-    ) -> Result<Self> {
+    /// `state_format` selects the state representation the judge's native formatter expects.
+    pub fn new(ready_threshold: f64, state_format: HandoffStateFormat) -> Result<Self> {
         if !(0.0..=1.0).contains(&ready_threshold) {
             return Err(LibsyError::AlgorithmError {
                 message: "handoff ready_threshold must be between 0 and 1".into(),
@@ -85,8 +79,7 @@ impl Algorithm for HandoffRouter {
         mut request: Request,
     ) -> Result<RoutingOutcome> {
         let capable = driver.models_for(&Category::Capable).to_vec();
-        let original_metadata = request.metadata.clone();
-        session_from_prompt_cache_key(&mut request);
+        let original_metadata = session_from_prompt_cache_key(&mut request);
         let metadata = request.metadata.get_or_insert_default();
         if let Some(session) = metadata.session_id.as_deref().filter(|s| !s.is_empty()) {
             // Scope both the lock and session-final cleanup to this task/agent.
@@ -114,7 +107,7 @@ impl Algorithm for HandoffRouter {
 struct HandoffState {
     task: Option<u64>,
     prefix: Vec<u64>,
-    ready: bool,
+    /// Set once the judge finds the task ready; the session stays on efficient after.
     handoff_turn: Option<usize>,
 }
 
@@ -144,7 +137,7 @@ fn state_key(request: &Request) -> String {
 /// Match Python json.dumps(..., ensure_ascii=False), including spacing and key
 /// order. A string state reaches the native d3 formatter verbatim; a Rust JSON
 /// object would reorder the role/content keys and change the trained prompt.
-fn state_text(history: &[(&str, String)]) -> String {
+fn state_text(history: &[(&str, &str)]) -> String {
     let messages = history
         .iter()
         .map(|(role, content)| {
@@ -159,23 +152,15 @@ fn state_text(history: &[(&str, String)]) -> String {
     format!(r#"{{"history": [{messages}]}}"#)
 }
 
-fn decision_request(
-    history: &[(&str, String)],
-    state_format: HandoffStateFormat,
-) -> DecisionRequest {
+fn decision_request(history: &[(&str, &str)], state_format: HandoffStateFormat) -> DecisionRequest {
     let input = match state_format {
         HandoffStateFormat::JsonString => Value::String(state_text(history)),
         HandoffStateFormat::JsonObject => {
-            // Preserve role before content, matching Python's training dictionaries.
+            // Role before content, as in Python's training dictionaries (preserve_order).
             // Nemotron escapes and serializes this object in its native formatter.
             let history: Vec<_> = history
                 .iter()
-                .map(|(role, content)| {
-                    let mut message = serde_json::Map::new();
-                    message.insert("role".into(), json!(role));
-                    message.insert("content".into(), json!(content));
-                    Value::Object(message)
-                })
+                .map(|(role, content)| json!({"role": role, "content": content}))
                 .collect();
             json!({"history": history})
         }
@@ -196,6 +181,65 @@ fn decision_request(
     }
 }
 
+impl HandoffClassifier {
+    /// Judges each tool turn past `saved.prefix` until one is READY or a call fails.
+    /// Returns the reason code, the last READY probability, and the judge call count.
+    async fn judge(
+        &self,
+        driver: &Driver,
+        saved: &mut HandoffState,
+        observations: &[String],
+        fingerprints: &[u64],
+    ) -> Result<(&'static str, Option<f64>, usize)> {
+        let judge = driver.first_model_for(&Category::Judge)?;
+        let processed = saved.prefix.len();
+        let mut history = Vec::new();
+        let mut probability = None;
+        let mut calls = 0;
+        for (index, observation) in observations.iter().enumerate() {
+            history.push(("user", observation.as_str()));
+            if index >= processed {
+                calls += 1;
+                let response = driver
+                    .call_decision(decision_request(&history, self.state_format), judge.clone())
+                    .await;
+                let score = response.and_then(|response| {
+                    match response.answers.get("handoff").map(|a| &a.value) {
+                        Some(DecisionValue::Boolean(BooleanEstimate::ProbabilityTrue(p)))
+                            if (0.0..=1.0).contains(&p.0) =>
+                        {
+                            Ok(p.0)
+                        }
+                        _ => Err(LibsyError::invalid_decision(
+                            judge.clone(),
+                            "handoff requires a finite READY probability",
+                        )),
+                    }
+                });
+                match score {
+                    Ok(p) => {
+                        probability = Some(p);
+                        saved.prefix.push(fingerprints[index]);
+                        if p > self.ready_threshold {
+                            saved.handoff_turn = Some(index + 1);
+                            return Ok(("handoff_ready", probability, calls));
+                        }
+                    }
+                    Err(error) => {
+                        // Leave this boundary unprocessed so a later request can retry.
+                        // Never insert a fabricated NOT_READY answer.
+                        let reason = libsy_error_reason(&error);
+                        report_fail_open(judge.as_str(), safe_error_summary(&error), reason);
+                        return Ok((reason, probability, calls));
+                    }
+                }
+            }
+            history.push(("assistant", NOT_READY));
+        }
+        Ok(("not_ready", probability, calls))
+    }
+}
+
 #[async_trait]
 impl Classifier for HandoffClassifier {
     async fn score(
@@ -205,7 +249,6 @@ impl Classifier for HandoffClassifier {
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
         let mut probability = None;
-        let mut reason = "not_ready";
         let mut ready = false;
         let mut handoff_turn = None;
         let mut tool_turns = 0;
@@ -225,18 +268,17 @@ impl Classifier for HandoffClassifier {
         } else {
             observations(&request.llm_request.messages)
         };
-        match (saved, view) {
-            (Err(_), _) => reason = "invalid_state",
-            (_, Err(error)) => reason = error,
+        let reason = match (saved, view) {
+            (Err(_), _) => "invalid_state",
+            (_, Err(error)) => error,
             (Ok(mut saved), Ok((task, observations))) => {
                 tool_turns = observations.len();
-                handoff_turn = saved.handoff_turn;
                 let task = fingerprint(&task);
                 let fingerprints: Vec<_> = observations.iter().map(|s| fingerprint(s)).collect();
                 let changed = saved.task.is_some_and(|old| old != task)
                     || !fingerprints.starts_with(&saved.prefix);
-                if changed && !request.llm_request.has_compaction {
-                    reason = "history_changed";
+                let reason = if changed && !request.llm_request.has_compaction {
+                    "history_changed"
                 } else {
                     if changed {
                         // Compaction replaced earlier turns with a summary. Restart the
@@ -244,58 +286,16 @@ impl Classifier for HandoffClassifier {
                         saved.prefix.clear();
                     }
                     saved.task = Some(task);
-                    if saved.ready {
-                        ready = true;
-                        reason = "handoff_retained";
+                    let reason = if saved.handoff_turn.is_some() {
+                        "handoff_retained"
                     } else {
-                        let judge = driver.first_model_for(&Category::Judge)?;
-                        let mut history = Vec::new();
-                        let processed = saved.prefix.len();
-                        for (index, observation) in observations.iter().enumerate() {
-                            history.push(("user", observation.clone()));
-                            if index >= processed {
-                                judge_calls += 1;
-                                let response = driver
-                                    .call_decision(
-                                        decision_request(&history, self.state_format),
-                                        judge.clone(),
-                                    )
-                                    .await;
-                                let score = response.and_then(|response| {
-                                    match response.answers.get("handoff").map(|a| &a.value) {
-                                        Some(DecisionValue::Boolean(
-                                            BooleanEstimate::ProbabilityTrue(p),
-                                        )) if (0.0..=1.0).contains(&p.0) => Ok(p.0),
-                                        _ => Err(LibsyError::invalid_decision(
-                                            judge.clone(),
-                                            "handoff requires a finite READY probability",
-                                        )),
-                                    }
-                                });
-                                match score {
-                                    Ok(p) => {
-                                        probability = Some(p);
-                                        saved.prefix.push(fingerprints[index]);
-                                        if p > self.ready_threshold {
-                                            saved.ready = true;
-                                            saved.handoff_turn = Some(index + 1);
-                                            handoff_turn = saved.handoff_turn;
-                                            ready = true;
-                                            reason = "handoff_ready";
-                                            break;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        // Leave this boundary unprocessed so a later request
-                                        // can retry. Never insert a fabricated NOT_READY answer.
-                                        reason = libsy_error_reason(&error);
-                                        break;
-                                    }
-                                }
-                            }
-                            history.push(("assistant", NOT_READY.into()));
-                        }
-                    }
+                        let reason;
+                        (reason, probability, judge_calls) = self
+                            .judge(driver, &mut saved, &observations, &fingerprints)
+                            .await?;
+                        reason
+                    };
+                    ready = saved.handoff_turn.is_some();
                     if ready {
                         saved.prefix = fingerprints;
                     }
@@ -303,9 +303,12 @@ impl Classifier for HandoffClassifier {
                         LibsyError::external("serializing handoff state", error)
                     })?;
                     state.extra.insert(key, StateValue::String(serialized));
-                }
+                    reason
+                };
+                handoff_turn = saved.handoff_turn;
+                reason
             }
-        }
+        };
         let category = if ready {
             Category::Efficient
         } else {
@@ -333,19 +336,18 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn format_observation(task: &str, turn: usize, call: &ToolCall, output: &str) -> String {
+/// `task` is set only for the first turn, which opens the judge session.
+fn format_observation(task: Option<&str>, turn: usize, call: &ToolCall, output: &str) -> String {
     let id = escape(&call.id);
     let name = escape(&call.name);
     let arguments = escape(&call.arguments.to_string());
     let output = escape(output);
-    let session = if turn == 1 {
+    let session = task.map_or_else(String::new, |task| {
         format!(
             "<handoff_judge_session>\n  <input_type>original_task</input_type>\n  <original_task>\n{}\n    </original_task>\n</handoff_judge_session>\n\n",
             escape(task)
         )
-    } else {
-        String::new()
-    };
+    });
     format!(
         "{session}<handoff_judge_observation>\n  <input_type>large_agent_tool_turn</input_type>\n  <turn_index>\n{turn}\n    </turn_index>\n\n  <tool_call>\n    <tool_call_id>\n{id}\n    </tool_call_id>\n    <tool_name>\n{name}\n    </tool_name>\n    <tool_arguments>\n{arguments}\n    </tool_arguments>\n  </tool_call>\n  <tool_response>\n    <tool_call_id>\n{id}\n    </tool_call_id>\n    <content>\n{output}\n    </content>\n  </tool_response>\n</handoff_judge_observation>"
     )
@@ -397,8 +399,9 @@ fn observations(messages: &[Message]) -> std::result::Result<(String, Vec<String
                     } else {
                         output
                     };
+                    let first_task = observations.is_empty().then(|| task.join("\n"));
                     observations.push(format_observation(
-                        &task.join("\n"),
+                        first_task.as_deref(),
                         observations.len() + 1,
                         call,
                         &output,

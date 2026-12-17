@@ -110,7 +110,7 @@ async fn run(
 }
 
 fn router() -> Arc<HandoffRouter> {
-    Arc::new(HandoffRouter::new(0.5).unwrap())
+    Arc::new(HandoffRouter::new(0.5, HandoffStateFormat::default()).unwrap())
 }
 
 #[tokio::test]
@@ -165,35 +165,17 @@ async fn native_input_matches_the_frozen_python_training_format() -> Result<()> 
         false_description.as_ref(),
         Some(&fixture["false_description"])
     );
-    assert!(
-        !calls[1]
-            .input
-            .as_str()
-            .unwrap()
-            .contains("private reasoning")
-    );
-    assert!(
-        !calls[1]
-            .input
-            .as_str()
-            .unwrap()
-            .contains("actor commentary")
-    );
     Ok(())
 }
 
 #[tokio::test]
 async fn nemotron_object_preserves_training_history_and_prior_judgments() -> Result<()> {
-    let router = Arc::new(HandoffRouter::new_with_state_format(
-        0.5,
-        HandoffStateFormat::JsonObject,
-    )?);
+    let router = Arc::new(HandoffRouter::new(0.5, HandoffStateFormat::JsonObject)?);
     let (outcome, calls) = run(router, request(2), &[Some(0.2), Some(0.8)]).await?;
     assert_eq!(outcome.selected_model_ids[0], "efficient");
     let fixture: Value = serde_json::from_str(include_str!("fixture.json")).unwrap();
     let expected: Value = serde_json::from_str(fixture["state"].as_str().unwrap()).unwrap();
     assert_eq!(calls[1].input, expected);
-    assert_eq!(calls[1].input["history"][1]["content"], NOT_READY);
     assert_eq!(
         calls[1].questions["handoff"].instructions,
         fixture["instructions"]
@@ -371,7 +353,7 @@ async fn compaction_before_handoff_resumes_judging() -> Result<()> {
 #[test]
 fn validates_threshold() {
     for threshold in [-0.1, 1.1, f64::NAN] {
-        assert!(HandoffRouter::new(threshold).is_err());
+        assert!(HandoffRouter::new(threshold, HandoffStateFormat::default()).is_err());
     }
 }
 

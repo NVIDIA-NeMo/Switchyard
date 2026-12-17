@@ -22,7 +22,7 @@ efficient = {{ id = "efficient/model", llm_client = "answers" }}
 [decision_clients.d3]
 format = "system_one"
 endpoint = "{endpoint}/v1/systemone"
-api_key_env = "SWITCHYARD_HANDOFF_TEST_KEY"
+api_key_env = "PATH"
 timeout_ms = 2000
 [decision_targets.d3]
 id = "d3-nano-lora-checkpoint-400"
@@ -77,10 +77,6 @@ fn answer(model: &str) -> Value {
 #[tokio::test]
 async fn handoff_uses_existing_system_one_transport_and_preserves_actor_history()
 -> Result<(), Box<dyn std::error::Error>> {
-    // One test owns this variable; production configuration also uses a named secret.
-    unsafe {
-        std::env::set_var("SWITCHYARD_HANDOFF_TEST_KEY", "test-only");
-    }
     for (case, object_state) in [
         ("ready", false),
         ("context", false),
@@ -174,9 +170,6 @@ async fn handoff_uses_existing_system_one_transport_and_preserves_actor_history(
         assert_eq!(actor["messages"][2]["content"], "parser code");
         server.verify().await;
     }
-    unsafe {
-        std::env::remove_var("SWITCHYARD_HANDOFF_TEST_KEY");
-    }
     Ok(())
 }
 
@@ -197,16 +190,7 @@ async fn efficient_failure(
     should_fallback: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await;
-    // This separate name avoids changing another test's environment.
-    let key = format!("SWITCHYARD_HANDOFF_FAILURE_TEST_{}", code.to_uppercase());
-    let source = config(&server.uri()).replace("SWITCHYARD_HANDOFF_TEST_KEY", &key);
-    unsafe {
-        std::env::set_var(&key, "test-only");
-    }
-    let runner = Runner::from_toml(&source)?;
-    unsafe {
-        std::env::remove_var(&key);
-    }
+    let runner = Runner::from_toml(&config(&server.uri()))?;
     Mock::given(method("POST"))
         .and(path("/v1/systemone"))
         .respond_with(

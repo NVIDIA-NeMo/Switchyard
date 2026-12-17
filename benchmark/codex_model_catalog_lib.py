@@ -109,7 +109,6 @@ def _build_codex_model_catalog(
     # A newer host CLI can omit fields required by the pinned container CLI.
     # Fill missing compatibility fields without overriding bundled capabilities.
     template = {**_fallback_codex_model_template(), **_load_codex_model_template(codex_bin)}
-    template.setdefault("supports_reasoning_summaries", True)
     models: list[dict[str, Any]] = []
     for priority, (model_id, display_name, description) in enumerate(entries):
         model = copy.deepcopy(template)

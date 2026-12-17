@@ -1365,20 +1365,6 @@ impl AlgorithmSpec {
     /// Target names grouped as the runtime [`Driver`](libsy::Driver) expects them.
     fn runtime_model_names(&self, route_name: &str) -> AlgorithmResult<RuntimeModelNames> {
         let parent = match self {
-            Self::Handoff {
-                capable_target,
-                efficient_target,
-                judge_target,
-                ..
-            } => category_models([
-                (Category::Capable, vec![capable_target.clone()]),
-                (Category::Efficient, vec![efficient_target.clone()]),
-                (Category::Judge, vec![judge_target.clone()]),
-                (
-                    Category::Any,
-                    vec![capable_target.clone(), efficient_target.clone()],
-                ),
-            ]),
             Self::Noop { .. } => HashMap::new(),
             Self::Random { targets, .. } | Self::PrefillRouter { targets, .. } => {
                 category_models([(Category::Any, targets.clone())])
@@ -1414,14 +1400,25 @@ impl AlgorithmSpec {
             Self::Auto {
                 capable_target,
                 efficient_target,
-            } => category_models([
-                (Category::Capable, vec![capable_target.clone()]),
-                (Category::Efficient, vec![efficient_target.clone()]),
-                (
-                    Category::Any,
-                    vec![capable_target.clone(), efficient_target.clone()],
-                ),
-            ]),
+            }
+            | Self::Handoff {
+                capable_target,
+                efficient_target,
+                ..
+            } => {
+                let mut models = category_models([
+                    (Category::Capable, vec![capable_target.clone()]),
+                    (Category::Efficient, vec![efficient_target.clone()]),
+                    (
+                        Category::Any,
+                        vec![capable_target.clone(), efficient_target.clone()],
+                    ),
+                ]);
+                if let Self::Handoff { judge_target, .. } = self {
+                    models.insert(Category::Judge, vec![judge_target.clone()]);
+                }
+                models
+            }
             Self::Composite { stage, .. } => {
                 let any_targets: Vec<String> = match &stage.pool {
                     Some(pool) => pool.targets.clone(),
@@ -2059,14 +2056,13 @@ fn build_algorithm(
                     "handoff requires distinct capable and efficient targets",
                 ));
             }
-            let algorithm =
-                HandoffRouter::new_with_state_format(ready_threshold.unwrap_or(0.5), *state_format)
-                    .map_err(|error| {
-                        AlgorithmConfigError::with_source(
-                            format!("handoff route {route_name}: {error}"),
-                            error,
-                        )
-                    })?;
+            let algorithm = HandoffRouter::new(ready_threshold.unwrap_or(0.5), *state_format)
+                .map_err(|error| {
+                    AlgorithmConfigError::with_source(
+                        format!("handoff route {route_name}: {error}"),
+                        error,
+                    )
+                })?;
             Ok(Arc::new(algorithm))
         }
         AlgorithmSpec::Random {

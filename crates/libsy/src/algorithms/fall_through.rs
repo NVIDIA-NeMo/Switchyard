@@ -33,7 +33,7 @@ use crate::core::classifier::{Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
 use crate::{LibsyError, Result, RoutingOutcome};
-use switchyard_protocol::{Category, ModelId, Request, Response};
+use switchyard_protocol::{Category, Metadata, ModelId, Request, Response};
 
 struct SessionState {
     state: Arc<AsyncMutex<State>>,
@@ -317,22 +317,24 @@ fn session_id(request: &Request) -> Option<String> {
 
 /// Use the body's `prompt_cache_key` as the session ID when no session ID arrived.
 /// Codex sets it to its conversation ID, and relays that resend Codex requests can
-/// drop the session headers while keeping the body.
-pub(crate) fn session_from_prompt_cache_key(request: &mut Request) {
-    let Some(key) = request
+/// drop the session headers while keeping the body. Returns the metadata as it
+/// arrived, which the caller restores on the outcome.
+pub(crate) fn session_from_prompt_cache_key(request: &mut Request) -> Option<Metadata> {
+    let arrived = request.metadata.clone();
+    if let Some(key) = request
         .llm_request
         .extensions
         .fields
         .get("prompt_cache_key")
         .and_then(serde_json::Value::as_str)
         .filter(|key| !key.is_empty())
-    else {
-        return;
-    };
-    let metadata = request.metadata.get_or_insert_default();
-    if metadata.session_id.as_deref().is_none_or(str::is_empty) {
-        metadata.session_id = Some(key.to_string());
+    {
+        let metadata = request.metadata.get_or_insert_default();
+        if metadata.session_id.as_deref().is_none_or(str::is_empty) {
+            metadata.session_id = Some(key.to_string());
+        }
     }
+    arrived
 }
 
 #[async_trait]

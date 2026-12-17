@@ -319,8 +319,7 @@ impl Algorithm for StageRouter {
         mut request: Request,
     ) -> Result<crate::RoutingOutcome> {
         // Key holds and sticky pins by the session; restore the caller's metadata after.
-        let original_metadata = request.metadata.clone();
-        session_from_prompt_cache_key(&mut request);
+        let original_metadata = session_from_prompt_cache_key(&mut request);
         let mut outcome = self.route.execute(driver, request).await?;
         outcome.request.metadata = original_metadata;
         Ok(outcome)
