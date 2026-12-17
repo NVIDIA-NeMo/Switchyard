@@ -2561,42 +2561,47 @@
 
 
 <h1 id="handoff-routing">Handoff routing<a class="headerlink" href="#handoff-routing" title="Permanent link">&para;</a></h1>
-<p>The <code>handoff</code> policy starts a coding task on the capable model. A decision model
-checks each completed tool observation. When its READY probability exceeds the
-threshold, the efficient model takes over for the rest of that task.</p>
-<p>This policy supports the d3-nano and Nemotron Decide AgentBaton adapters. Its question contains
-the frozen training rubric. Its state contains the original task, all tool calls
-and results in order, and earlier valid NOT_READY judgments. It uses Switchyard's
-existing native decision transport.</p>
+<p>The <code>handoff</code> policy starts a coding task on the capable model. After each
+completed tool call, a decision model judges whether the task is ready to hand
+off. When its READY probability exceeds the threshold, the efficient model takes
+over for the rest of that task.</p>
+<p>The decision model can be any model served through a System One endpoint
+(<code>/v1/systemone</code>). Switchyard asks it one Boolean question named <code>handoff</code>. True
+means READY: the efficient model can finish the remaining work. False means
+NOT_READY. The question carries fixed instructions. The input holds the original
+task, every tool call and result in order, and the earlier NOT_READY judgments.</p>
 <h2 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h2>
 <p>Define the capable and efficient completion targets as usual, then add:</p>
-<div class="language-toml highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">[decision_clients.d3]</span>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">[decision_clients.decisions]</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="n">format</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;system_one&quot;</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">endpoint</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;http://127.0.0.1:8001/v1/systemone&quot;</span>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">api_key_env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;D3_API_KEY&quot;</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">api_key_env</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;DECISION_API_KEY&quot;</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">timeout_ms</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">30000</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="k">[decision_targets.d3_handoff]</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;d3-nano-lora-checkpoint-400&quot;</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="n">decision_client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;d3&quot;</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="k">[decision_targets.handoff_judge]</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;my-handoff-decision-model&quot;</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="n">decision_client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;decisions&quot;</span>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="k">[routes.handoff]</span>
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;switchyard/handoff&quot;</span>
 </span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="n">type</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;handoff&quot;</span>
 </span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="n">capable_target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;capable&quot;</span>
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="n">efficient_target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;efficient&quot;</span>
-</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="n">judge_target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;d3_handoff&quot;</span>
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="n">judge_target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;handoff_judge&quot;</span>
 </span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="n">ready_threshold</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0.5</span>
 </span></code></pre></div>
-<p>For Nemotron Decide, select its decision target and add <code>state_format = "json_object"</code>
-to the route. Its native formatter serializes the history object. The default,
-<code>"json_string"</code>, sends the JSON text used by d3. Both use the same frozen training
-question and false/true meanings; selecting a model ID alone does not change the format.
-A complete Sol/Luna example is in
-<code>benchmark/routing-profiles/tb21-nemotron-handoff-sol-luna.toml</code>.</p>
-<p>The endpoint must serve the trained adapter with the same input format and scoring
-used in training. It must reject overlong inputs rather than truncate them. The model ID
-above is a deployment name; the router does not download or serve its weights.</p>
+<p><code>judge_target</code> must name a decision target. <code>ready_threshold</code> defaults to 0.5,
+and a probability equal to the threshold stays on capable.</p>
+<p><code>state_format</code> sets how the history reaches the decision model:</p>
+<ul>
+<li><code>"json_string"</code> (default) sends the history as one JSON text string.</li>
+<li><code>"json_object"</code> sends the history as a JSON object. The endpoint serializes it.</li>
+</ul>
+<p>Use the format your decision model was trained with. The model ID is the name the
+endpoint serves; Switchyard does not download or serve model weights. The endpoint
+must reject overlong inputs rather than truncate them. See the
+<a href="../../reference/toml_schema/#decision_clientsname">decision client reference</a> and
+<a href="../../protocols/decisions/">decision protocols</a> for the endpoint settings.</p>
 <p>Use a stable session ID, and distinct task and agent IDs where a session contains
 multiple tasks or agents. SDK callers without a session must carry the returned
 routing state into later calls. Send complete conversation history on each request.</p>
@@ -2607,13 +2612,13 @@ body, so the handoff state still carries over between turns. Without a session I
 or <code>prompt_cache_key</code>, the router keeps no state. Each request then judges the full
 history again, which adds one judge call per tool turn.</p>
 <h2 id="context-and-fallback">Context and fallback<a class="headerlink" href="#context-and-fallback" title="Permanent link">&para;</a></h2>
-<p>The judge has no recent-message window. Its input retains every tool observation;
-the actor receives the full original request, including its instructions and tools.
-Assistant commentary and private reasoning are not part of the trained judge view.
+<p>The judge has no recent-message window. Its input keeps every tool observation.
+The actor receives the full original request, including its instructions and tools.
+The judge does not see assistant commentary or reasoning.
 Tool arguments use the normalized protocol's JSON representation.</p>
 <p>Switchyard waits for all outstanding tool calls to have results before handoff.
-Repeated requests reuse earlier judgments. A valid READY decision is retained;
-there is no ongoing quality judge that switches the task back to capable.</p>
+Repeated requests reuse earlier judgments. A READY decision is kept for the rest of
+the task; the router does not switch the task back to capable.</p>
 <p>Judge errors, invalid scores, incomplete history, and detected history changes
 keep the request on capable. Failed judgments do not become synthetic NOT_READY
 labels. If the efficient endpoint rejects the full context, the existing completion
@@ -2623,10 +2628,10 @@ request, the error is returned without shortening history.</p>
 <p>This first version handles a single coding task with text tool observations.
 User follow-ups after tool execution and unsupported content keep the request on capable.</p>
 <h2 id="before-using-it-in-a-benchmark">Before using it in a benchmark<a class="headerlink" href="#before-using-it-in-a-benchmark" title="Permanent link">&para;</a></h2>
-<p>Check the serving endpoint's probabilities against the offline checkpoint on the
-same inputs, including long examples. Confirm that the adapter is loaded, the
-false/true options keep their trained meanings, and context overflow is rejected.
-Choose any alternative threshold on development data only.</p>
+<p>Check that the endpoint returns the same probabilities as the decision model gives
+offline on the same inputs, including long ones. Confirm that true still means READY
+and that overlong inputs are rejected. Choose any other threshold on development
+data only.</p>
 <p>Measure completed-task success, judge latency and cost, successor input cost,
 handoff timing, and fallback counts. Offline agreement with readiness labels does
 not establish online task success or savings.</p>
