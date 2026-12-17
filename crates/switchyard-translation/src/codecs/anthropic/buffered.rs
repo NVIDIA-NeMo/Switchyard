@@ -8,8 +8,8 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, MAX_TEMPERATURE};
 use crate::codecs::common::{
-    anthropic_cache_control, decode_stop_sequences, is_anthropic_request, is_known_role_name,
-    provider_extensions, scale_temperature, text_from_blocks,
+    anthropic_cache_control, decode_stop_sequences, is_anthropic_model, is_anthropic_request,
+    is_known_role_name, provider_extensions, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
@@ -324,12 +324,12 @@ impl FormatCodec for AnthropicMessagesCodec {
                     body.insert(field.to_string(), value.clone());
                 }
             }
-        }
-        // Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
-        // despite older Anthropic docs claiming Bedrock rejects it.
-        if let Some(cache_control) = anthropic_cache_control(request) {
-            body.entry("cache_control".to_string())
-                .or_insert(cache_control);
+        } else if is_anthropic_model(request.model.as_deref())
+            && let Some(cache_control) = anthropic_cache_control(request)
+        {
+            // Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
+            // despite older Anthropic docs claiming Bedrock rejects it.
+            body.insert("cache_control".to_string(), cache_control);
         }
         if let Some(stops) = &request.output.stop_sequences {
             body.insert("stop_sequences".into(), json!(stops));

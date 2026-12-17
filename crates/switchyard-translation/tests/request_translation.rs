@@ -5836,6 +5836,41 @@ fn openai_prompt_caching_translates_to_anthropic_unless_explicitly_disabled() ->
 }
 
 #[test]
+fn anthropic_messages_gates_injected_cache_control_on_anthropic_model() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+
+    for (source, body, expected) in [
+        (
+            WireFormat::OpenAiResponses,
+            json!({"model": "nvidia/nvidia/nemotron-3.5-super-vl", "input": "hello"}),
+            None,
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"model": "nvidia/nvidia/nemotron-3.5-super-vl", "messages": [{"role": "user", "content": "hello"}]}),
+            None,
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            json!({
+                "model": "nvidia/nvidia/nemotron-3.5-super-vl",
+                "max_tokens": 64,
+                "cache_control": {"type": "ephemeral"},
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            Some(json!({"type": "ephemeral"})),
+        ),
+    ] {
+        let output = engine
+            .translate_request(source, WireFormat::AnthropicMessages, &body, &policy)?
+            .body;
+        assert_eq!(output.get("cache_control"), expected.as_ref());
+    }
+    Ok(())
+}
+
+#[test]
 fn non_anthropic_formats_add_cache_control_for_anthropic_models_unless_disabled() -> TestResult {
     let engine = TranslationEngine::default();
     let default_policy = TranslationPolicy::default();
