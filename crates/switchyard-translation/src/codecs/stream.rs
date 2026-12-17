@@ -97,6 +97,12 @@ pub struct StreamTranslationState {
     /// several reasoning items (GPT-5 emits one ahead of each tool call); each becomes its
     /// own output item so none of their encrypted payloads is lost.
     pub(crate) response_reasoning: BTreeMap<usize, ResponseReasoningState>,
+    /// Positions of ID-only reasoning announcements in the queued Responses chunks,
+    /// keyed by source index. The encrypted payload can supply a different ID.
+    #[serde(default)]
+    pub(crate) pending_response_ids: BTreeMap<usize, usize>,
+    #[serde(default)]
+    pub(crate) pending_response_chunks: Vec<LlmResponseChunk>,
     /// Source indexes whose provider reasoning item id was already announced while DECODING.
     pub(crate) decoded_reasoning_ids: std::collections::BTreeSet<usize>,
     pub(crate) next_response_output_index: usize,

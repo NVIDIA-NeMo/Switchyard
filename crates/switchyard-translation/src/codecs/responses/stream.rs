@@ -83,7 +83,7 @@ impl StreamCodec for OpenAiResponsesStreamCodec {
         // Exact replay emits `raw` once. Normalized encodings only advance codec state;
         // their generated events are discarded and must not create sequence-number gaps.
         for chunk in normalized {
-            drop(encode_responses_stream(state, chunk));
+            drop(encode_responses_chunk(state, chunk));
         }
         state.response_sequence_number = raw
             .get("sequence_number")
@@ -97,7 +97,8 @@ impl StreamCodec for OpenAiResponsesStreamCodec {
     }
 
     fn finish(&self, state: &mut StreamTranslationState) -> Vec<Value> {
-        let events = finish_responses_stream(state);
+        let mut events = flush_pending_response(state);
+        events.extend(finish_responses_stream(state));
         add_sequence_numbers(state, events)
     }
 }
@@ -413,8 +414,80 @@ fn decode_responses_stream(
     }
 }
 
-// Encodes neutral streaming events into OpenAI Responses events.
+// Bedrock can replace an ID-only reasoning announcement when encrypted content
+// arrives in the final response. The Python SDK appends items in announcement
+// order and indexes them by output_index, so later items must wait as well.
 fn encode_responses_stream(
+    state: &mut StreamTranslationState,
+    event: LlmResponseChunk,
+) -> Vec<Value> {
+    if state.errored {
+        return Vec::new();
+    }
+    match &event {
+        LlmResponseChunk::ReasoningDetailsDelta {
+            index,
+            details,
+            text,
+        } if text.is_empty()
+            && is_reasoning_id_announcement(details)
+            && !state.response_reasoning.contains_key(index) =>
+        {
+            state
+                .pending_response_ids
+                .insert(*index, state.pending_response_chunks.len());
+        }
+        LlmResponseChunk::ReasoningDetailsDelta { index, details, .. } => {
+            if let Some(position) = state.pending_response_ids.remove(index)
+                && let Some(id) = encrypted_reasoning_item_id(details)
+                && let Some(LlmResponseChunk::ReasoningDetailsDelta { details, .. }) =
+                    state.pending_response_chunks.get_mut(position)
+                && let [announcement] = details.as_mut_slice()
+            {
+                announcement["id"] = Value::String(id);
+            }
+        }
+        LlmResponseChunk::ReasoningDelta { text, .. } if text.is_empty() => {}
+        LlmResponseChunk::ReasoningDelta { index, .. }
+        | LlmResponseChunk::ContentBlockStop {
+            kind: ContentBlockKind::Reasoning,
+            index,
+        } => {
+            state.pending_response_ids.remove(index);
+        }
+        LlmResponseChunk::MessageStop { .. } => state.pending_response_ids.clear(),
+        LlmResponseChunk::DecodeError { .. } | LlmResponseChunk::StreamError { .. } => {
+            state.pending_response_ids.clear();
+            state.pending_response_chunks.clear();
+        }
+        _ => {}
+    }
+    if !state.pending_response_ids.is_empty() {
+        state.pending_response_chunks.push(event);
+        return ensure_responses_created(state);
+    }
+    if state.pending_response_chunks.is_empty() {
+        return encode_responses_chunk(state, event);
+    }
+    state.pending_response_chunks.push(event);
+    flush_pending_response(state)
+}
+
+fn is_reasoning_id_announcement(details: &[Value]) -> bool {
+    matches!(details, [detail] if detail["type"] == "reasoning.encrypted"
+        && detail["id"].is_string() && detail.get("data").is_none())
+}
+
+fn flush_pending_response(state: &mut StreamTranslationState) -> Vec<Value> {
+    state.pending_response_ids.clear();
+    std::mem::take(&mut state.pending_response_chunks)
+        .into_iter()
+        .flat_map(|chunk| encode_responses_chunk(state, chunk))
+        .collect()
+}
+
+// Encodes neutral streaming events into OpenAI Responses events.
+fn encode_responses_chunk(
     state: &mut StreamTranslationState,
     event: LlmResponseChunk,
 ) -> Vec<Value> {
@@ -680,19 +753,19 @@ fn finish_responses_text(
 fn finish_responses_reasoning(
     state: &mut StreamTranslationState,
     out: &mut Vec<Value>,
-    index: usize,
+    source_index: usize,
 ) {
     let Some(output_index) = state
         .response_reasoning
-        .get(&index)
+        .get(&source_index)
         .and_then(|item| item.output_index)
     else {
         return;
     };
     // Encrypted-only reasoning streamed no text, so it gets no summary part; the item
     // itself still closes so the client can replay its `encrypted_content`.
-    let item_id = responses_reasoning_item_id(state, index);
-    let reasoning = &state.response_reasoning[&index];
+    let item_id = responses_reasoning_item_id(state, source_index);
+    let reasoning = &state.response_reasoning[&source_index];
     let mut summary = Vec::new();
     if !reasoning.text.is_empty() {
         out.push(json!({
@@ -732,11 +805,19 @@ fn finish_responses_reasoning(
         "item": item,
     }));
     state.response_completed_items.insert(output_index, item);
-    state.response_reasoning.remove(&index);
+    state.response_reasoning.remove(&source_index);
 }
 
-fn finish_responses_tool(state: &mut StreamTranslationState, out: &mut Vec<Value>, index: usize) {
-    let Some(tool) = state.tool_states.get(&index).filter(|tool| tool.started) else {
+fn finish_responses_tool(
+    state: &mut StreamTranslationState,
+    out: &mut Vec<Value>,
+    source_index: usize,
+) {
+    let Some(tool) = state
+        .tool_states
+        .get(&source_index)
+        .filter(|tool| tool.started)
+    else {
         return;
     };
     let output_index = tool.response_output_index.unwrap_or(0);
@@ -765,7 +846,7 @@ fn finish_responses_tool(state: &mut StreamTranslationState, out: &mut Vec<Value
         "item": item,
     }));
     state.response_completed_items.insert(output_index, item);
-    if let Some(tool) = state.tool_states.get_mut(&index) {
+    if let Some(tool) = state.tool_states.get_mut(&source_index) {
         tool.started = false;
         tool.arguments = String::new();
     }

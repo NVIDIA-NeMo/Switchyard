@@ -3782,7 +3782,7 @@ fn responses_stream_decodes_encrypted_reasoning_item_into_details() -> TestResul
         let event = json!({"type": kind, "output_index": 0, "item": item});
         engine.decode_stream_event(&mut state, format, event)?;
     }
-    let late = engine.decode_stream_event(&mut state, format, completed)?;
+    let late = engine.decode_stream_event(&mut state, format, completed.clone())?;
     assert_eq!(
         late.normalized(),
         &[
@@ -3791,6 +3791,35 @@ fn responses_stream_decodes_encrypted_reasoning_item_into_details() -> TestResul
             LlmResponseChunk::MessageStop { reason: None }
         ]
     );
+
+    // Bedrock streamed a tool between the empty reasoning item and the encrypted
+    // payload. Rebuild from normalized chunks so raw JSON replay cannot hide ID loss.
+    let tool = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"noop","arguments":"{}"});
+    let events = reencode_responses_events(vec![
+        json!({"type":"response.output_item.added","output_index":0,"item":item}),
+        json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":""}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.output_item.added","output_index":1,"item":tool}),
+        json!({"type":"response.output_item.done","output_index":1,"item":tool}),
+        json!({"type":"response.completed","response":{"output":[completed["response"]["output"][0],tool]}}),
+    ])?;
+    let added: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "response.output_item.added")
+        .collect();
+    assert_eq!(added.len(), 2);
+    assert_eq!(added[0]["output_index"], 0);
+    assert_eq!(added[0]["item"]["id"], "rs_upstream");
+    assert_eq!(added[1]["output_index"], 1);
+    assert_eq!(added[1]["item"]["call_id"], "call_1");
+    let done = events
+        .iter()
+        .find(|e| e["type"] == "response.output_item.done" && e["output_index"] == 0)
+        .ok_or("missing reasoning item")?;
+    assert_eq!(done["item"], completed["response"]["output"][0]);
+    let output = &events.last().ok_or("missing final response")?["response"]["output"];
+    assert_eq!(output[0], done["item"]);
+    assert_eq!(output[1]["call_id"], "call_1");
     Ok(())
 }
 
@@ -4381,6 +4410,40 @@ fn responses_stream_empty_reasoning_delta_opens_no_summary_part() -> TestResult 
         "{types:?}"
     );
     assert!(types.contains(&"response.output_item.added"), "{types:?}");
+    // An ID-only item with no payload keeps its announced ID at block stop or EOF.
+    for explicit_stop in [false, true] {
+        let mut state = StreamTranslationState::default();
+        let announcement = LlmResponseChunk::ReasoningDetailsDelta {
+            index: 0,
+            details: vec![json!({"type":"reasoning.encrypted","id":"rs_empty"})],
+            text: String::new(),
+        };
+        let initial = engine.encode_stream_event(
+            &mut state,
+            format,
+            LlmResponseStreamEvent::new(vec![announcement]),
+        )?;
+        assert!(initial.iter().all(|e| e["type"] == "response.created"));
+        let mut output = Vec::new();
+        if explicit_stop {
+            let stop = LlmResponseChunk::ContentBlockStop {
+                kind: ContentBlockKind::Reasoning,
+                index: 0,
+            };
+            output.extend(engine.encode_stream_event(
+                &mut state,
+                format,
+                LlmResponseStreamEvent::new(vec![stop]),
+            )?);
+            assert_eq!(output.len(), 2);
+        }
+        output.extend(engine.finish_stream(&mut state, format)?);
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0]["item"]["id"], "rs_empty");
+        assert_eq!(output[1]["type"], "response.output_item.done");
+        assert_eq!(output[1]["item"]["id"], "rs_empty");
+        assert_eq!(output[2]["response"]["output"][0], output[1]["item"]);
+    }
     Ok(())
 }
 
