@@ -24,8 +24,8 @@ pub use eligibility::require_target_labels;
 pub use algorithm::{
     AdvisorTriggerConfig, AlgorithmConfigError, AlgorithmSpec, CategoryModelConfig, ClassifierMode,
     ClassifierPolicyConfig, DecisionJudgeRouteConfig, LlmClassifierRouteConfig,
-    StageClassifierConfig, StageProfileConfig, StageSettingsConfig, SubagentRouteConfig,
-    VgrModeConfig, VgrRouteConfig,
+    StageClassifierConfig, StageProfileConfig, StageSettingsConfig, SubagentRoleConfig,
+    SubagentRouteConfig, VgrModeConfig, VgrRouteConfig,
 };
 pub use algorithm_factory::{AlgorithmFactory, ConfiguredAlgorithm};
 #[cfg(not(target_os = "wasi"))]

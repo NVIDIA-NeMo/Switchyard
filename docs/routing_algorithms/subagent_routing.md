@@ -137,7 +137,16 @@ targets from the first example and replace its `subagents` table with this one.
 [routes.agent.subagents]
 type = "role"
 default_target = "worker"
-targets = { research = "worker", review = "reviewer" }
+
+[routes.agent.subagents.targets]
+research = "worker"
+
+[routes.agent.subagents.targets.review]
+target = "reviewer"
+description = "Check a proposed change for bugs."
+when = "A patch and its tests are ready."
+reason = "Get a second opinion before merging."
+review = "Verify each finding against the patch."
 ```
 
 Use the same model ID, `agent`, for the lead and every worker. Send both headers
@@ -156,6 +165,46 @@ This returns `reviewer` in `selected.target` without calling a provider.
 For inference, use the same headers on the usual model endpoint. The selected
 model receives the context the harness sends.
 
-Role names match exactly. Missing or unknown roles use `default_target`.
+Role names match exactly. Use printable ASCII without leading or trailing
+spaces so each name can travel in an HTTP header. Missing or unknown roles
+use `default_target`.
 A failed request does not fall back to a different role. Keep a separate
 response chain for each agent when using `previous_response_id`.
+
+### Keep the lead's role choices in sync
+
+A Python harness can build the role parameter of its existing delegation tool
+from the same configuration that routes worker calls. Load the edited
+`routes.toml` once and reuse the configured route.
+
+```python
+import json
+from pathlib import Path
+
+from switchyard.libsy import AlgorithmFactory
+
+source = Path("routes.toml").read_text()
+agent = AlgorithmFactory.from_toml(source).build_configured()["agent"]
+roles = agent.subagent_roles()
+role_parameter = {
+    "type": "string",
+    "enum": sorted(roles),
+    "description": "Choose a worker role. " + json.dumps(roles),
+}
+
+
+def worker_steps(request, role):
+    if role not in roles:
+        raise ValueError(f"Unknown role {role!r}")
+    headers = {
+        "x-switchyard-is-subagent": "true",
+        "x-switchyard-agent-role": role,
+    }
+    return agent.run_stream(request, headers=headers)
+```
+
+`subagent_roles()` returns only the guidance fields supplied for each role.
+Here `research` maps to `{}` and `review` maps to four strings. Target names
+stay out of the role parameter. The harness decides how to present the guidance,
+start workers and verify their results. Only include guidance suitable for the
+lead model. Keep private worker instructions in the harness.

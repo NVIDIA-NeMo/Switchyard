@@ -180,7 +180,7 @@ pub(crate) struct RouteConfig {
     tool_calling: Option<bool>,
     reasoning_levels: Option<Vec<String>>,
     vision: Option<bool>,
-    algorithm: AlgorithmSpec,
+    pub(crate) algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
 }

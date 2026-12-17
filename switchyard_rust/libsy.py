@@ -328,6 +328,14 @@ if TYPE_CHECKING:
             """
             ...
 
+        def subagent_roles(self) -> dict[str, dict[str, str]]:
+            """Map each role to its optional description, when, reason and review strings.
+
+            Requires ``build_configured()``. Roles without guidance map to empty dictionaries.
+            Routes without a role policy return an empty dictionary.
+            """
+            ...
+
         def run_stream(
             self,
             request: Mapping[str, object],

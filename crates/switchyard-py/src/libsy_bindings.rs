@@ -1102,6 +1102,16 @@ impl PyConfiguredAlgorithm {
         Ok(targets)
     }
 
+    /// Roles and guidance for a harness's existing delegation tool.
+    fn subagent_roles(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let ConfiguredBackend::Governed(algorithm) = &self.inner else {
+            return Err(py_libsy_error(
+                "role discovery requires AlgorithmFactory.build_configured()",
+            ));
+        };
+        to_python(py, algorithm.subagent_roles())
+    }
+
     /// Yield host-owned model and decision calls for a normalized request.
     /// Omitted labels mean no assessment; an empty collection supplies no new requirements.
     /// The host authorizes `task_id`, which overrides any task ID in `headers`.

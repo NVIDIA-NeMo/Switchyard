@@ -5685,6 +5685,16 @@ async fn subagent_roles_select_one_target_without_a_judge() -> TestResult {
 #[test]
 fn subagent_role_config_rejects_invalid_mappings() {
     let config = role_config("http://localhost:1234");
+    for value in [
+        r#"{ target = "missing", description = "Inspect images" }"#,
+        r#"{ description = "Inspect images" }"#,
+        r#"{ target = "vision", descripton = "Inspect images" }"#,
+        r#"{ target = "vision", when = false }"#,
+        r#"{ target = "vision", review = "  " }"#,
+    ] {
+        let invalid = config.replace(r#"image = "vision""#, &format!("image = {value}"));
+        assert!(load_test_config(&invalid).is_err(), "{invalid}");
+    }
     for invalid in [
         config.replace("image = \"vision\"", "image = \"missing\""),
         config.replace(
@@ -5694,6 +5704,8 @@ fn subagent_role_config_rejects_invalid_mappings() {
         config.replace("image = \"vision\", research = \"worker\"", ""),
         config.replace("image =", "\"\" ="),
         config.replace("image =", "\" image\" ="),
+        config.replace("image =", r#""révision" ="#),
+        config.replace("image =", r#""im\nage" ="#),
     ] {
         assert!(load_test_config(&invalid).is_err(), "{invalid}");
     }

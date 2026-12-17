@@ -352,6 +352,20 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
 | `subagents` | No | Nested `passthrough`, `role`, or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
 
+#### Role-based sub-agent routing
+
+On a `passthrough`, `stage_router`, or `composite` route, set
+`subagents.type = "role"` and provide a `default_target` for missing or
+unmapped roles. Each entry in `subagents.targets` maps an exact role name to
+either a target name or a table with a required `target` name. Both forms can
+appear in the same map. Use nonempty, printable ASCII role names without
+leading or trailing spaces.
+
+The table accepts optional, nonempty strings for `description` (what the worker does),
+`when` (when to delegate), `reason` (why to delegate), and `review` (how to
+check the result). These fields guide the harness. Only the role name and
+target mapping affect routing. See [Route by role](../routing_algorithms/subagent_routing.md#route-by-role).
+
 ### `random`
 
 Splits traffic across targets. See
