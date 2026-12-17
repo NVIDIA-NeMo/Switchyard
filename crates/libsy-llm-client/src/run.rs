@@ -3064,7 +3064,8 @@ mod tests {
                     timeout: None,
                 }),
                 None,
-            )])
+            )
+            .with_provider_model("claude-sonnet-4-5")])
             .map_err(|error| LibsyError::external("building test client", error))?,
         );
         let clients = ClientRouter::new(HashMap::from([(ModelId::from("weak"), client)]));
