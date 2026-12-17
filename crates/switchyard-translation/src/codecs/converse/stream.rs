@@ -14,13 +14,11 @@ use serde_json::{Value, json};
 use switchyard_protocol::LlmClientError;
 
 use super::{decode_usage, new_response_id, usage_fields};
-use crate::LlmResponseChunk;
 use crate::codecs::stream::{StreamCodec, StreamTranslationState};
 use crate::format::{FormatId, WireFormat};
+use crate::{ContentBlockKind, LlmResponseChunk};
 
-/// Converse event boundaries can differ from IR chunk boundaries. On decode, a
-/// `contentBlockStop` closes a block without producing an IR chunk. On encode,
-/// several tool-call chunks can supply the ID and name needed for one `contentBlockStart`.
+/// Tracks source blocks and destination blocks independently during translation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ConverseStreamState {
@@ -118,7 +116,10 @@ impl StreamCodec for AmazonConverseStreamCodec {
             }
             "contentBlockStop" => {
                 state.converse.opaque_blocks.remove(&index);
-                return vec![];
+                let Some(kind) = state.decoded_blocks.remove(&index) else {
+                    return vec![];
+                };
+                LlmResponseChunk::ContentBlockStop { kind, index }
             }
             "messageStop" => {
                 let reason = data["stopReason"].as_str().map(|reason| {
@@ -145,6 +146,24 @@ impl StreamCodec for AmazonConverseStreamCodec {
             }
             _ => return vec![],
         };
+        // Only tool calls have a native start. Text and reasoning begin with a delta.
+        let block_kind = match chunk {
+            LlmResponseChunk::ToolCallDelta { .. } => ContentBlockKind::ToolCall,
+            LlmResponseChunk::TextDelta { .. } => ContentBlockKind::Text,
+            LlmResponseChunk::ReasoningDelta { .. }
+            | LlmResponseChunk::ReasoningDetailsDelta { .. } => ContentBlockKind::Reasoning,
+            _ => return vec![chunk],
+        };
+        state.decoded_blocks.insert(index, block_kind);
+        if kind == "contentBlockStart" {
+            return vec![
+                LlmResponseChunk::ContentBlockStart {
+                    kind: block_kind,
+                    index,
+                },
+                chunk,
+            ];
+        }
         vec![chunk]
     }
 
@@ -168,6 +187,27 @@ impl StreamCodec for AmazonConverseStreamCodec {
             }
             _ if state.finished => {}
             LlmResponseChunk::MessageStart { .. } => start_message(state, &mut out),
+            // A tool start needs its ID and name. All blocks open on the first usable delta.
+            LlmResponseChunk::ContentBlockStart { .. } => {}
+            LlmResponseChunk::ContentBlockStop { kind, index } => {
+                let destination = match kind {
+                    ContentBlockKind::Text if state.text_source_index == Some(index) => {
+                        state.text_source_index = None;
+                        state.text_block_index.take()
+                    }
+                    ContentBlockKind::Text => None,
+                    ContentBlockKind::Reasoning => state.converse.reasoning_blocks.remove(&index),
+                    ContentBlockKind::ToolCall => state
+                        .tool_states
+                        .get(&index)
+                        .and_then(|tool| tool.content_index),
+                };
+                if let Some(index) = destination
+                    && state.converse.open_blocks.remove(&index)
+                {
+                    out.push(json!({"contentBlockStop":{"contentBlockIndex":index}}));
+                }
+            }
             LlmResponseChunk::TextDelta { ref text, .. } => {
                 emit_block_delta(state, &mut out, &event, json!({"text":text}));
             }
@@ -271,6 +311,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
                 state.tool_states.entry(index).or_default().content_index = Some(index);
             } else if data["delta"]["text"].is_string() {
                 state.text_block_index.get_or_insert(index);
+                state.text_source_index = Some(index);
             } else if data["delta"]["reasoningContent"].is_object() {
                 state.converse.reasoning_blocks.insert(index, index);
             }
@@ -279,6 +320,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
             state.converse.open_blocks.remove(&index);
             if state.text_block_index == Some(index) {
                 state.text_block_index = None;
+                state.text_source_index = None;
             }
             state.converse.reasoning_blocks.remove(&index);
             state.tool_states.remove(&index);
@@ -331,7 +373,8 @@ fn emit_block_delta(
         index
     };
     let index = match event {
-        LlmResponseChunk::TextDelta { .. } => {
+        LlmResponseChunk::TextDelta { index, .. } => {
+            state.text_source_index = Some(*index);
             *state.text_block_index.get_or_insert_with(open_block)
         }
         LlmResponseChunk::ReasoningDelta { index, .. }
@@ -348,7 +391,7 @@ fn emit_block_delta(
 
 fn stop_message(state: &mut StreamTranslationState, out: &mut Vec<Value>, reason: Option<&str>) {
     start_message(state, out);
-    // The IR has no per-block stop. Close each remaining block when the message ends.
+    // Sources such as Chat can leave blocks open until message end.
     for index in std::mem::take(&mut state.converse.open_blocks) {
         out.push(json!({"contentBlockStop":{"contentBlockIndex":index}}));
     }

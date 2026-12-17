@@ -12,8 +12,8 @@ use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use switchyard_protocol::{LlmResponseStreamEvent, ResponseAccumulator, StopReason};
 use switchyard_translation::{
-    LlmResponseChunk, LlmStreamError, StreamTranslationState, TranslationEngine, WireFormat,
-    decode_stream_event,
+    ContentBlockKind, LlmResponseChunk, LlmStreamError, StreamTranslationState, TranslationEngine,
+    WireFormat, decode_stream_event,
 };
 
 use common::{REASONING_MODEL, text_and_encrypted_reasoning_details};
@@ -2415,16 +2415,12 @@ fn converse_thinking_signature_streams_to_anthropic_before_tool_use() -> TestRes
 
     translate(json!({"messageStart":{"role":"assistant"}}))?;
     for (target_index, source_index) in [2, 5].into_iter().enumerate() {
-        let mut expected = Vec::new();
-        if target_index > 0 {
-            expected.push(json!({"type":"content_block_stop","index":target_index - 1}));
-        }
-        expected.extend([
+        let expected = [
             json!({"type":"content_block_start","index":target_index,
                 "content_block":{"type":"thinking","thinking":"","signature":""}}),
             json!({"type":"content_block_delta","index":target_index,
                 "delta":{"type":"thinking_delta","thinking":"Checking."}}),
-        ]);
+        ];
         assert_eq!(
             translate(
                 json!({"contentBlockDelta":{"contentBlockIndex":source_index,
@@ -2450,13 +2446,15 @@ fn converse_thinking_signature_streams_to_anthropic_before_tool_use() -> TestRes
                     "delta":{"type":"signature_delta","signature":fragment}})]
             );
         }
-        translate(json!({"contentBlockStop":{"contentBlockIndex":source_index}}))?;
+        assert_eq!(
+            translate(json!({"contentBlockStop":{"contentBlockIndex":source_index}}))?,
+            [json!({"type":"content_block_stop","index":target_index})]
+        );
     }
     assert_eq!(
         translate(json!({"contentBlockStart":{"contentBlockIndex":6,
             "start":{"toolUse":{"toolUseId":"tool_1","name":"get_weather"}}}}))?,
         [
-            json!({"type":"content_block_stop","index":1}),
             json!({"type":"content_block_start","index":2,"content_block":{
                 "type":"tool_use","id":"tool_1","name":"get_weather","input":{}}}),
         ]
@@ -2534,10 +2532,27 @@ fn responses_parallel_tools_stream_immediately_to_converse() -> TestResult {
                 "delta":{"toolUse":{"input":fragment}}}})]
         );
     }
+    let args_done =
+        json!({"type":"response.function_call_arguments.done","output_index":1,"arguments":"{}"});
+    assert!(
+        engine
+            .translate_event(&mut state, source, target, &args_done)?
+            .is_empty()
+    );
+    let done = json!({"type":"response.output_item.done","output_index":1,
+        "item":{"type":"function_call","call_id":"ping_host","name":"ping_host","arguments":"{}"}});
+    assert_eq!(
+        engine.translate_event(&mut state, source, target, &done)?,
+        [json!({"contentBlockStop":{"contentBlockIndex":0}})]
+    );
+    assert!(
+        engine
+            .translate_event(&mut state, source, target, &done)?
+            .is_empty()
+    );
     assert_eq!(
         engine.finish_stream(&mut state, target)?,
         [
-            json!({"contentBlockStop":{"contentBlockIndex":0}}),
             json!({"contentBlockStop":{"contentBlockIndex":1}}),
             json!({"messageStop":{"stopReason":"end_turn"}}),
         ]
@@ -3691,19 +3706,42 @@ fn responses_stream_decodes_encrypted_reasoning_item_into_details() -> TestResul
         }
     });
 
+    let completed = json!({"type": "response.completed", "response": {"output": [event["item"]]}});
     let decoded = engine.decode_stream_event(&mut state, format, event)?;
-
+    let encrypted = LlmResponseChunk::ReasoningDetailsDelta {
+        index: 0,
+        details: vec![json!({
+            "type": "reasoning.encrypted",
+            "data": "opaque-encrypted-reasoning",
+            "id": "rs_upstream"
+        })],
+        text: String::new(),
+    };
+    assert_eq!(decoded.normalized(), std::slice::from_ref(&encrypted));
+    let repeated = engine.decode_stream_event(&mut state, format, completed.clone())?;
+    let stop = LlmResponseChunk::ContentBlockStop {
+        kind: ContentBlockKind::Reasoning,
+        index: 0,
+    };
     assert_eq!(
-        decoded.normalized(),
-        &[LlmResponseChunk::ReasoningDetailsDelta {
-            index: 0,
-            details: vec![json!({
-                "type": "reasoning.encrypted",
-                "data": "opaque-encrypted-reasoning",
-                "id": "rs_upstream"
-            })],
-            text: String::new(),
-        }]
+        repeated.normalized(),
+        &[stop.clone(), LlmResponseChunk::MessageStop { reason: None }]
+    );
+
+    let mut state = StreamTranslationState::new(format, format);
+    let item = json!({"type": "reasoning", "id": "rs_early", "summary": []});
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        let event = json!({"type": kind, "output_index": 0, "item": item});
+        engine.decode_stream_event(&mut state, format, event)?;
+    }
+    let late = engine.decode_stream_event(&mut state, format, completed)?;
+    assert_eq!(
+        late.normalized(),
+        &[
+            encrypted,
+            stop,
+            LlmResponseChunk::MessageStop { reason: None }
+        ]
     );
     Ok(())
 }
@@ -3855,6 +3893,10 @@ fn responses_stream_decodes_reasoning_text_from_added_done_and_completed_once() 
     assert_eq!(
         decoded.normalized(),
         &[
+            LlmResponseChunk::ContentBlockStart {
+                kind: ContentBlockKind::Reasoning,
+                index: 0
+            },
             LlmResponseChunk::ReasoningDetailsDelta {
                 index: 0,
                 details: vec![json!({"type": "reasoning.encrypted", "id": "rs_a"})],
@@ -4298,6 +4340,35 @@ fn responses_stream_empty_reasoning_delta_opens_no_summary_part() -> TestResult 
 fn responses_terminal_snapshots_recover_missing_output_once() -> TestResult {
     let engine = TranslationEngine::default();
     let source = WireFormat::OpenAiResponses;
+    let mut state = StreamTranslationState::new(source, WireFormat::OpenAiChat);
+    for delta in [
+        json!({"type": "response.output_text.delta", "output_index": 0, "delta": "Hé"}),
+        json!({"type": "response.output_text.delta", "output_index": 0, "delta": "llo"}),
+        json!({"type": "response.function_call_arguments.delta", "output_index": 1, "delta": r#"{"city":"Paris"}"#}),
+    ] {
+        let decoded = engine.decode_stream_event(&mut state, source, delta)?;
+        assert_eq!(decoded.normalized().len(), 1);
+    }
+    let saved = serde_json::to_string(&state)?;
+    assert!(!saved.contains("Héllo"));
+    assert!(!saved.contains("Paris"));
+    let done = json!({"type": "response.output_item.done", "output_index": 0,
+        "item": {"type": "message", "content": [{"type": "output_text", "text": "Héllo!"}]}});
+    let decoded = engine.decode_stream_event(&mut state, source, done)?;
+    assert_eq!(
+        decoded.normalized(),
+        &[
+            LlmResponseChunk::TextDelta {
+                index: 0,
+                text: "!".into()
+            },
+            LlmResponseChunk::ContentBlockStop {
+                kind: ContentBlockKind::Text,
+                index: 0
+            }
+        ]
+    );
+
     let output = json!([
         {"type": "message", "role": "assistant", "content": [
             {"type": "output_text", "text": "Visible answer"}
@@ -4562,6 +4633,101 @@ fn stream_end_rules_follow_each_format() -> TestResult {
             done_is_terminal,
             "{format}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn text_after_tool_starts_a_new_block() -> TestResult {
+    use WireFormat::{AmazonConverse, AnthropicMessages, OpenAiResponses};
+    let engine = TranslationEngine::default();
+    let input = [
+        json!({"type":"message_start","message":{"id":"msg_1","model":"test"}}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"T"}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"0"}}),
+        json!({"type":"content_block_stop","index":2}),
+        json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"call_1","name":"noop","input":{}}}),
+        json!({"type":"content_block_stop","index":3}),
+        json!({"type":"content_block_start","index":4,"content_block":{"type":"text","text":"T2"}}),
+        json!({"type":"content_block_stop","index":4}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        json!({"type":"message_stop"}),
+    ];
+    let converse = translate_stream(&engine, AnthropicMessages, AmazonConverse, &input)?;
+    assert_eq!(
+        converse[1..converse.len() - 1],
+        [
+            json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"T"}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"0"}}}),
+            json!({"contentBlockStop":{"contentBlockIndex":0}}),
+            json!({"contentBlockStart":{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"call_1","name":"noop"}}}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{}"}}}}),
+            json!({"contentBlockStop":{"contentBlockIndex":1}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":2,"delta":{"text":"T2"}}}),
+            json!({"contentBlockStop":{"contentBlockIndex":2}}),
+        ]
+    );
+    for (source, events) in [
+        (AnthropicMessages, input.as_slice()),
+        (AmazonConverse, converse.as_slice()),
+    ] {
+        let responses = translate_stream(&engine, source, OpenAiResponses, events)?;
+        let output = &responses.last().ok_or("missing response")?["response"]["output"];
+        assert_eq!(output[0]["content"][0]["text"], "T0");
+        assert_eq!(output[1]["name"], "noop");
+        assert_eq!(output[2]["content"][0]["text"], "T2");
+        let rebuilt = translate_stream(&engine, OpenAiResponses, AmazonConverse, &responses)?;
+        assert_eq!(
+            rebuilt[1..converse.len() - 1],
+            converse[1..converse.len() - 1]
+        );
+    }
+    Ok(())
+}
+
+// Converse can close the second call while the first still has arguments in flight.
+#[test]
+fn converse_parallel_tool_stops_preserve_call_order() -> TestResult {
+    use WireFormat::{AmazonConverse, AnthropicMessages, OpenAiResponses};
+    let engine = TranslationEngine::default();
+    for target in [OpenAiResponses, AnthropicMessages] {
+        let mut state = StreamTranslationState::new(AmazonConverse, target);
+        let mut send = |event| engine.translate_event(&mut state, AmazonConverse, target, &event);
+        send(json!({"messageStart":{"role":"assistant"}}))?;
+        for (index, name) in [(3, "ping"), (7, "lookup")] {
+            send(json!({"contentBlockStart":{"contentBlockIndex":index,
+                "start":{"toolUse":{"toolUseId":name,"name":name}}}}))?;
+            send(json!({"contentBlockDelta":{"contentBlockIndex":index,
+                "delta":{"toolUse":{"input":if index == 3 { "{" } else { "{}" }}}}}))?;
+        }
+        let second = send(json!({"contentBlockStop":{"contentBlockIndex":7}}))?;
+        send(
+            json!({"contentBlockDelta":{"contentBlockIndex":3,"delta":{"toolUse":{"input":"}"}}}}),
+        )?;
+        let first = send(json!({"contentBlockStop":{"contentBlockIndex":3}}))?;
+        send(json!({"messageStop":{"stopReason":"tool_use"}}))?;
+        let tail = engine.finish_stream(&mut state, target)?;
+        if target == OpenAiResponses {
+            for (events, index) in [(&second, 1), (&first, 0)] {
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0]["type"], "response.function_call_arguments.done");
+                assert_eq!(events[0]["arguments"], "{}");
+                assert_eq!(events[1]["type"], "response.output_item.done");
+                assert_eq!(events[1]["output_index"], index);
+            }
+            assert_eq!(tail.len(), 1);
+            let output = &tail[0]["response"]["output"];
+            assert_eq!(output[0], first[1]["item"]);
+            assert_eq!(output[1], second[1]["item"]);
+        } else {
+            assert!(second.is_empty());
+            assert_eq!(first[0], json!({"type":"content_block_stop","index":0}));
+            assert_eq!(first[1]["content_block"]["name"], "lookup");
+            assert_eq!(first[2]["delta"]["partial_json"], "{}");
+            assert_eq!(first[3], json!({"type":"content_block_stop","index":1}));
+            assert!(tail.iter().all(|e| e["type"] != "content_block_stop"));
+        }
     }
     Ok(())
 }
