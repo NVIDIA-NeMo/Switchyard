@@ -40,8 +40,8 @@ question and false/true meanings; selecting a model ID alone does not change the
 A complete Sol/Luna example is in
 `benchmark/routing-profiles/tb21-nemotron-handoff-sol-luna.toml`.
 
-The endpoint must serve the trained adapter with the model's native formatter, attention,
-and readout. It must reject overlong inputs rather than truncate them. The model ID
+The endpoint must serve the trained adapter with the same input format and scoring
+used in training. It must reject overlong inputs rather than truncate them. The model ID
 above is a deployment name; the router does not download or serve its weights.
 
 Use a stable session ID, and distinct task and agent IDs where a session contains
@@ -74,8 +74,7 @@ does not change the retained handoff phase. If neither endpoint can accept the
 request, the error is returned without shortening history.
 
 This first version handles a single coding task with text tool observations.
-User follow-ups after tool execution and unsupported content stay on capable,
-rather than being silently omitted from the judge's evidence.
+User follow-ups after tool execution and unsupported content keep the request on capable.
 
 ## Before using it in a benchmark
 

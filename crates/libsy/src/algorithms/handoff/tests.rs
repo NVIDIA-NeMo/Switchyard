@@ -316,6 +316,20 @@ async fn codex_environment_updates_keep_the_handoff() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn blank_user_text_after_tools_keeps_the_handoff() -> Result<()> {
+    let router = router();
+    run(router.clone(), request(1), &[Some(0.8)]).await?;
+    let mut blank = request(2);
+    blank
+        .llm_request
+        .messages
+        .insert(3, Message::text(Role::User, " \n"));
+    let (result, _) = run(router, blank, &[]).await?;
+    assert_eq!(result.selected_model_ids[0], "efficient");
+    Ok(())
+}
+
 fn compacted(count: usize) -> Request {
     let mut request = request(count);
     request.llm_request.messages.insert(

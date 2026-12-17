@@ -366,9 +366,9 @@ fn observations(messages: &[Message]) -> std::result::Result<(String, Vec<String
         for block in &message.content {
             match block {
                 ContentBlock::Text { text } if message.role == Role::User => {
-                    if !seen.is_empty() && !text.trim().is_empty() {
+                    if !seen.is_empty() {
                         // Codex re-sends its environment, e.g. when the date changes.
-                        if is_environment_context(block) {
+                        if text.trim().is_empty() || is_environment_context(block) {
                             continue;
                         }
                         return Err("user_followup");
