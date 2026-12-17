@@ -896,6 +896,9 @@ impl Classifier for StageClassifier {
                 None
             };
             if let Some((target, category, source)) = held {
+                // Pool holds extract signals only to check hard overrides; clear
+                // them once held so Event::Decision keeps the remaining hold.
+                state.tool_signals = None;
                 record_routing_decision(source, driver.provider_model(&target));
                 driver.set_evidence(serde_json::json!({"source": source.as_str()}));
                 return Ok((
