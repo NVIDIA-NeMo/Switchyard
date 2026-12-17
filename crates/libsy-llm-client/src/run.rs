@@ -405,13 +405,14 @@ async fn report_answer(
             let item = stream.next().await?;
             let failed = match &item {
                 Err(_) => true,
-                Ok(event) => event
-                    .normalized()
-                    .iter()
-                    .any(|chunk| matches!(chunk, LlmResponseChunk::StreamError { .. })),
+                Ok(event) => event.normalized().iter().any(|chunk| {
+                    matches!(
+                        chunk,
+                        LlmResponseChunk::StreamError { .. } | LlmResponseChunk::DecodeError { .. }
+                    )
+                }),
             };
-            if failed {
-                let _guard = pending.take().and_then(|(_, guard)| guard);
+            if failed && let Some((_, _guard)) = pending.take() {
                 algorithm
                     .observe_answer(&session_key, AnswerSummary { final_reply: false })
                     .await;
@@ -1549,6 +1550,7 @@ mod tests {
         Unauthorized,
         StreamSuccess,
         MidStreamError,
+        MidStreamDecodeError,
     }
 
     struct CandidateClient {
@@ -1596,7 +1598,21 @@ mod tests {
                         LlmResponseChunk::StreamError {
                             message: "stream failed".to_string(),
                         },
-                        LlmResponseChunk::MessageStop { reason: Some("stop".into()) },
+                        LlmResponseChunk::MessageStop {
+                            reason: Some("stop".into()),
+                        },
+                    ])),
+                    FirstOutcome::MidStreamDecodeError => Ok(stream_response(vec![
+                        LlmResponseChunk::TextDelta {
+                            index: 0,
+                            text: "partial".to_string(),
+                        },
+                        LlmResponseChunk::DecodeError {
+                            message: "decode failed".to_string(),
+                        },
+                        LlmResponseChunk::MessageStop {
+                            reason: Some("stop".into()),
+                        },
                     ])),
                 };
             }
@@ -2536,6 +2552,7 @@ mod tests {
             (false, FirstOutcome::StreamSuccess, true, false),
             (true, FirstOutcome::StreamSuccess, true, false),
             (true, FirstOutcome::MidStreamError, false, false),
+            (true, FirstOutcome::MidStreamDecodeError, false, false),
             (true, FirstOutcome::StreamSuccess, false, true),
         ] {
             let algorithm = Arc::new(ReportingAlgorithm {
@@ -2746,6 +2763,7 @@ mod tests {
         for (first, cancel) in [
             (FirstOutcome::StreamSuccess, false),
             (FirstOutcome::MidStreamError, false),
+            (FirstOutcome::MidStreamDecodeError, false),
             (FirstOutcome::StreamSuccess, true),
         ] {
             let algorithm = GuardedAlgorithm::new(true, false);
@@ -2781,6 +2799,7 @@ mod tests {
                                 chunk,
                                 LlmResponseChunk::MessageStop { .. }
                                     | LlmResponseChunk::StreamError { .. }
+                                    | LlmResponseChunk::DecodeError { .. }
                             )
                         })
                     });
@@ -2796,6 +2815,7 @@ mod tests {
         for (first, cancel) in [
             (FirstOutcome::StreamSuccess, false),
             (FirstOutcome::MidStreamError, false),
+            (FirstOutcome::MidStreamDecodeError, false),
             (FirstOutcome::StreamSuccess, true),
         ] {
             let algorithm = GuardedAlgorithm::new(true, true);
