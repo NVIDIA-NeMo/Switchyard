@@ -126,3 +126,36 @@ classifier, replace the `subagents` table above with:
 type = "passthrough"
 target = "worker"
 ```
+
+## Route by role
+
+A harness can choose when to delegate and what context to send. Switchyard can
+map each role to a target without a classifier call. Keep the parent route and
+targets from the first example and replace its `subagents` table with this one.
+
+```toml
+[routes.agent.subagents]
+type = "role"
+default_target = "worker"
+targets = { research = "worker", review = "reviewer" }
+```
+
+Use the same model ID, `agent`, for the lead and every worker. Send both headers
+on each delegated request, including tool results. A role alone leaves the
+request on the parent route.
+
+```sh
+curl -sS http://127.0.0.1:4000/v1/decision \
+  -H 'Content-Type: application/json' \
+  -H 'x-switchyard-is-subagent: true' \
+  -H 'x-switchyard-agent-role: review' \
+  -d '{"input_format":"openai_chat","request":{"model":"agent","messages":[{"role":"user","content":"Check the sources"}]}}'
+```
+
+This returns `reviewer` in `selected.target` without calling a provider.
+For inference, use the same headers on the usual model endpoint. The selected
+model receives the context the harness sends.
+
+Role names match exactly. Missing or unknown roles use `default_target`.
+A failed request does not fall back to a different role. Keep a separate
+response chain for each agent when using `previous_response_id`.

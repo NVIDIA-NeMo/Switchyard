@@ -42,6 +42,7 @@ type Input struct {
 type RequestMetadata struct {
 	SessionID       string `json:"session_id,omitempty"`
 	AgentID         string `json:"agent_id,omitempty"`
+	AgentRole       string `json:"agent_role,omitempty"`
 	IsSubagent      bool   `json:"is_subagent,omitempty"`
 	IsDelegatedWork bool   `json:"is_delegated_work,omitempty"`
 	SessionFinal    *bool  `json:"session_final,omitempty"`

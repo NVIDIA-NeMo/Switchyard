@@ -350,7 +350,7 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 | Key | Required | Meaning |
 |---|:---:|---|
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
-| `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
+| `subagents` | No | Nested `passthrough`, `role`, or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
 
 ### `random`
 
@@ -527,7 +527,7 @@ the signals work and for tuning.
 | `tool_semantics.new` | No | `[]` | Exact ASCII case-insensitive domain tool names that demonstrate forward activity without favoring either tier. |
 | `handoff_notes` | No | unset | Table of notes appended to the forwarded request when the signals pick a tier. Keys below. |
 | `classifier` | No | unset | Table for the optional capability judge consulted on ambiguous turns. Keys below. |
-| `subagents` | No | unset | Nested `passthrough` or custom `llm_classifier` policy used only for delegated sub-agent work. See [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md). |
+| `subagents` | No | unset | Nested `passthrough`, `role`, or custom `llm_classifier` policy used only for delegated sub-agent work. See [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md). |
 
 #### `pool` keys
 

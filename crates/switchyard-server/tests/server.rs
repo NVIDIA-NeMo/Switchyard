@@ -5596,6 +5596,109 @@ async fn tool_approval_replies_follow_route_capabilities() -> TestResult {
     Ok(())
 }
 
+fn role_config(base_url: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{base_url}"
+[targets]
+lead = {{ id = "model/lead", llm_client = "upstream" }}
+worker = {{ id = "model/worker", llm_client = "upstream" }}
+vision = {{ id = "model/vision", llm_client = "upstream" }}
+[routes.team]
+id = "team"
+type = "passthrough"
+target = "lead"
+[routes.team.subagents]
+type = "role"
+default_target = "worker"
+targets = {{ image = "vision", research = "worker" }}
+"#
+    )
+}
+
+#[tokio::test]
+async fn subagent_roles_select_one_target_without_a_judge() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = build_switchyard_router(load_test_config(&role_config(&upstream.base_url))?);
+    let body = json!({"model":"team","messages":[{"role":"user","content":"review this"}]});
+    let role = ("x-switchyard-agent-role", "image");
+    let child = ("x-switchyard-is-subagent", "true");
+    for (headers, expected) in [
+        (vec![role], "lead"),
+        (vec![child, role], "vision"),
+        (
+            vec![child, ("x-switchyard-agent-role", "research")],
+            "worker",
+        ),
+        (vec![child, ("x-switchyard-agent-role", "lead")], "worker"),
+        (vec![child], "worker"),
+        (vec![child, role, ("x-openai-subagent", "compact")], "lead"),
+    ] {
+        let response = send_with_headers(
+            &app,
+            "POST",
+            "/v1/decision",
+            Some(json!({"input_format":"openai_chat","request":body})),
+            &headers,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::OK);
+        let decision = response.json()?;
+        assert_eq!(decision["selected"]["target"], expected);
+        assert_eq!(decision["fallbacks"], json!([]));
+    }
+    assert!(upstream.models().await.is_empty());
+
+    let continuation = json!({"model":"team","messages":[
+        {"role":"tool","tool_call_id":"call_1","content":"tool output"}
+    ]});
+    for (request, headers) in [
+        (body.clone(), vec![]),
+        (body.clone(), vec![child, role]),
+        (continuation, vec![child, role]),
+        (body, vec![]),
+    ] {
+        let response = send_with_headers(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            Some(request),
+            &headers,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+    assert_eq!(
+        upstream.models().await,
+        ["model/lead", "model/vision", "model/vision", "model/lead"]
+    );
+    assert_eq!(
+        upstream.calls.lock().await[2]["messages"][0]["content"],
+        "tool output"
+    );
+    Ok(())
+}
+
+#[test]
+fn subagent_role_config_rejects_invalid_mappings() {
+    let config = role_config("http://localhost:1234");
+    for invalid in [
+        config.replace("image = \"vision\"", "image = \"missing\""),
+        config.replace(
+            "default_target = \"worker\"",
+            "default_target = \"missing\"",
+        ),
+        config.replace("image = \"vision\", research = \"worker\"", ""),
+        config.replace("image =", "\"\" ="),
+        config.replace("image =", "\" image\" ="),
+    ] {
+        assert!(load_test_config(&invalid).is_err(), "{invalid}");
+    }
+}
+
 // Tool results and blank user messages must not replace the classifier's task text.
 #[tokio::test]
 async fn subagent_tool_continuations_are_classified_on_every_request_across_apis() -> TestResult {
