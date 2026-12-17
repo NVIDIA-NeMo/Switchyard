@@ -131,17 +131,17 @@ async fn proxy_inner(
             continue;
         }
         body["model"] = json!(hop.model.as_str());
-        let mut request = state
-            .fallback_http
-            .post(url)
-            .timeout(remaining.min(hop.timeout))
-            .json(&body);
+        let mut request = state.fallback_http.post(url).json(&body);
         if let Some(bearer) = &hop.bearer {
             request = request.bearer_auth(bearer);
         } else if let Some(authorization) = &caller_authorization {
             request = request.header(AUTHORIZATION, authorization);
         }
-        let response = match request.send().await {
+        let remaining = route_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let response = match request.timeout(remaining.min(hop.timeout)).send().await {
             Ok(response) => response,
             Err(error) => {
                 last_failure = Some(error_response(
@@ -212,15 +212,12 @@ fn cleartext_remote(url: &Url) -> bool {
     if url.scheme() != "http" {
         return false;
     }
-    let Some(host) = url.host_str() else {
-        return true;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return false;
+    match url.host() {
+        Some(url::Host::Domain(domain)) => !domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => !address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => !address.is_loopback(),
+        None => true,
     }
-    !host
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|address| address.is_loopback())
 }
 
 fn system_one_endpoint(base_url: &str) -> Option<Url> {
@@ -249,4 +246,18 @@ fn upstream_response(
         response.headers_mut().insert(CONTENT_TYPE, content_type);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleartext_remote;
+    use reqwest::Url;
+
+    #[test]
+    fn ipv6_loopback_can_carry_a_credential_over_plain_http() {
+        let loopback = Url::parse("http://[::1]:8000/v1").unwrap();
+        assert!(!cleartext_remote(&loopback));
+        let remote = Url::parse("http://[2001:db8::1]/v1").unwrap();
+        assert!(cleartext_remote(&remote));
+    }
 }
