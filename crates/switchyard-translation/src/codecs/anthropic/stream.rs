@@ -6,13 +6,13 @@
 use serde_json::{Map, Value, json};
 
 use super::buffered::decode_anthropic_refusal;
-use crate::LlmResponseChunk;
 use crate::codecs::stream::{
     StreamCodec, StreamTranslationState, record_source_identity, state_source_is,
     target_message_id_or_source_message_id, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
 use crate::util::sanitize_anthropic_tool_use_id;
+use crate::{ContentBlockKind, LlmResponseChunk};
 
 /// Stream codec for Anthropic Messages events.
 pub struct AnthropicMessagesStreamCodec;
@@ -123,16 +123,19 @@ fn decode_anthropic_stream(
         Some("content_block_delta") => decode_anthropic_content_block_delta(state, object),
         Some("content_block_stop") => {
             let index = object.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let mut out = Vec::new();
             if state.empty_anthropic_tool_inputs.remove(&index) {
-                vec![LlmResponseChunk::ToolCallDelta {
+                out.push(LlmResponseChunk::ToolCallDelta {
                     index,
                     id: None,
                     name: None,
                     arguments_delta: Some("{}".to_string()),
-                }]
-            } else {
-                Vec::new()
+                });
             }
+            if let Some(kind) = state.decoded_blocks.remove(&index) {
+                out.push(LlmResponseChunk::ContentBlockStop { kind, index });
+            }
+            out
         }
         Some("message_delta") => {
             let mut out = Vec::new();
@@ -215,6 +218,28 @@ fn encode_anthropic_stream(
                 })]
             }
         }
+        LlmResponseChunk::ContentBlockStart {
+            kind: ContentBlockKind::Text,
+            index,
+        } => ensure_anthropic_text_block(state, index),
+        LlmResponseChunk::ContentBlockStart { .. } => Vec::new(),
+        LlmResponseChunk::ContentBlockStop { kind, index } => match kind {
+            ContentBlockKind::Text if state.text_source_index == Some(index) => {
+                close_anthropic_text_block(state)
+            }
+            ContentBlockKind::Reasoning
+                if state.anthropic_reasoning_source_index == Some(index) =>
+            {
+                close_anthropic_reasoning_block(state)
+            }
+            ContentBlockKind::ToolCall => {
+                if let Some(tool) = state.tool_states.get_mut(&index) {
+                    tool.block_stopped = true;
+                }
+                close_anthropic_tool_blocks(state, false)
+            }
+            _ => Vec::new(),
+        },
         LlmResponseChunk::TextDelta { index, text } => {
             state.output_tokens_seen += 1;
             let mut out = ensure_anthropic_text_block(state, index);
@@ -315,16 +340,9 @@ fn finish_anthropic_stream(state: &mut StreamTranslationState) -> Vec<Value> {
         ));
     }
 
-    if state.text_block_started {
-        if let Some(index) = state.text_block_index {
-            out.push(json!({"type": "content_block_stop", "index": index}));
-        }
-        state.text_block_started = false;
-    }
-
+    out.extend(close_anthropic_text_block(state));
     out.extend(close_anthropic_reasoning_block(state));
-
-    out.extend(close_anthropic_tool_blocks(state));
+    out.extend(close_anthropic_tool_blocks(state, true));
 
     if !state.emitted_content_block
         && !matches!(
@@ -368,47 +386,50 @@ fn decode_anthropic_content_block_start(
     object: &Map<String, Value>,
 ) -> Vec<LlmResponseChunk> {
     let index = object.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let block = object.get("content_block").and_then(Value::as_object);
-    match block
-        .and_then(|block| block.get("type"))
-        .and_then(Value::as_str)
-    {
-        Some("text") => block
-            .and_then(|block| block.get("text"))
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-            .map(|text| {
-                vec![LlmResponseChunk::TextDelta {
-                    index,
-                    text: text.to_string(),
-                }]
-            })
-            .unwrap_or_default(),
-        Some("thinking") => {
-            let mut out = Vec::new();
+    let Some(block) = object.get("content_block").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let kind = match block.get("type").and_then(Value::as_str) {
+        Some("text") => ContentBlockKind::Text,
+        Some("thinking") => ContentBlockKind::Reasoning,
+        Some("tool_use") => ContentBlockKind::ToolCall,
+        _ => return Vec::new(),
+    };
+    state.decoded_blocks.insert(index, kind);
+    let mut out = vec![LlmResponseChunk::ContentBlockStart { kind, index }];
+    match kind {
+        ContentBlockKind::Text => {
             if let Some(text) = block
-                .and_then(|block| block.get("thinking"))
+                .get("text")
                 .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
+                .filter(|t| !t.is_empty())
+            {
+                out.push(LlmResponseChunk::TextDelta {
+                    index,
+                    text: text.to_owned(),
+                });
+            }
+        }
+        ContentBlockKind::Reasoning => {
+            if let Some(text) = block
+                .get("thinking")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
             {
                 out.push(LlmResponseChunk::ReasoningDelta {
                     index,
-                    text: text.to_string(),
+                    text: text.to_owned(),
                 });
             }
             if let Some(signature) = block
-                .and_then(|block| block.get("signature"))
+                .get("signature")
                 .and_then(Value::as_str)
-                .filter(|signature| !signature.is_empty())
+                .filter(|s| !s.is_empty())
             {
                 out.push(anthropic_signature_delta(index, signature));
             }
-            out
         }
-        Some("tool_use") => {
-            let Some(block) = block else {
-                return Vec::new();
-            };
+        ContentBlockKind::ToolCall => {
             if block
                 .get("input")
                 .and_then(Value::as_object)
@@ -416,7 +437,7 @@ fn decode_anthropic_content_block_start(
             {
                 state.empty_anthropic_tool_inputs.insert(index);
             }
-            vec![LlmResponseChunk::ToolCallDelta {
+            out.push(LlmResponseChunk::ToolCallDelta {
                 index,
                 id: block
                     .get("id")
@@ -427,10 +448,10 @@ fn decode_anthropic_content_block_start(
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
                 arguments_delta: block.get("input").and_then(tool_input_delta),
-            }]
+            });
         }
-        _ => Vec::new(),
     }
+    out
 }
 
 // Converts Anthropic content-block deltas into neutral text or argument deltas.
@@ -495,20 +516,28 @@ fn anthropic_signature_delta(index: usize, signature: &str) -> LlmResponseChunk 
     }
 }
 
+fn close_anthropic_text_block(state: &mut StreamTranslationState) -> Vec<Value> {
+    state.text_source_index = None;
+    match state.text_block_index.take() {
+        Some(index) => vec![json!({"type":"content_block_stop","index":index})],
+        None => Vec::new(),
+    }
+}
+
 // Starts an Anthropic text block when the target stream needs one.
 fn ensure_anthropic_text_block(
     state: &mut StreamTranslationState,
     output_index: usize,
 ) -> Vec<Value> {
     let mut out = close_anthropic_reasoning_block(state);
-    if state.text_block_started {
+    if state.text_block_index.is_some() {
         return out;
     }
     out.extend(close_preceding_responses_tools(state, output_index));
     let index = state.next_content_index;
     state.next_content_index += 1;
+    state.text_source_index = Some(output_index);
     state.text_block_index = Some(index);
-    state.text_block_started = true;
     state.emitted_content_block = true;
     out.push(json!({
         "type": "content_block_start",
@@ -524,12 +553,7 @@ fn ensure_anthropic_reasoning_block(
     output_index: usize,
 ) -> Vec<Value> {
     let mut out = Vec::new();
-    if state.text_block_started {
-        if let Some(index) = state.text_block_index {
-            out.push(json!({"type": "content_block_stop", "index": index}));
-        }
-        state.text_block_started = false;
-    }
+    out.extend(close_anthropic_text_block(state));
     if state.reasoning_block_started {
         if state.anthropic_reasoning_source_index == Some(output_index) {
             return out;
@@ -593,30 +617,30 @@ fn close_preceding_responses_tools(
             .values()
             .all(|tool| serde_json::from_str::<Map<String, Value>>(&tool.arguments).is_ok())
     {
-        return close_anthropic_tool_blocks(state);
+        return close_anthropic_tool_blocks(state, true);
     }
     Vec::new()
 }
 
-fn close_anthropic_tool_blocks(state: &mut StreamTranslationState) -> Vec<Value> {
+// Anthropic requires sequential blocks. A deferred tool can finish before the active one.
+fn close_anthropic_tool_blocks(state: &mut StreamTranslationState, flush: bool) -> Vec<Value> {
     let mut out = Vec::new();
-    let active = state.active_anthropic_tool.take();
-    for index in active
-        .into_iter()
-        .chain(std::mem::take(&mut state.deferred_anthropic_tools))
-    {
-        if Some(index) != active {
-            out.extend(encode_anthropic_tool_delta(state, index, None, None, None));
+    while let Some(index) = state.active_anthropic_tool {
+        let Some(tool) = state.tool_states.get_mut(&index) else {
+            break;
+        };
+        if !flush && (!tool.block_stopped || !tool.started) {
+            break;
         }
-        if let Some(tool) = state.tool_states.get_mut(&index) {
-            if let Some(content_index) = tool.content_index {
-                out.push(json!({"type": "content_block_stop", "index": content_index}));
-            }
-            tool.started = false;
+        if let Some(content_index) = tool.content_index.take() {
+            out.push(json!({"type":"content_block_stop","index":content_index}));
         }
+        tool.started = false;
         state.active_anthropic_tool = None;
+        if let Some(next) = state.deferred_anthropic_tools.pop_front() {
+            out.extend(encode_anthropic_tool_delta(state, next, None, None, None));
+        }
     }
-
     out
 }
 
@@ -630,12 +654,7 @@ fn encode_anthropic_tool_delta(
 ) -> Vec<Value> {
     let mut out = Vec::new();
     out.extend(close_anthropic_reasoning_block(state));
-    if state.text_block_started {
-        if let Some(index) = state.text_block_index {
-            out.push(json!({"type": "content_block_stop", "index": index}));
-        }
-        state.text_block_started = false;
-    }
+    out.extend(close_anthropic_text_block(state));
 
     // Reserve the first call even while its name is still being assembled.
     let other_tool_started = *state.active_anthropic_tool.get_or_insert(index) != index;
@@ -654,7 +673,7 @@ fn encode_anthropic_tool_delta(
     // Chat can interleave calls until EOF; Anthropic callbacks require one open block.
     if other_tool_started {
         if !state.deferred_anthropic_tools.contains(&index) {
-            state.deferred_anthropic_tools.push(index);
+            state.deferred_anthropic_tools.push_back(index);
         }
         return out;
     }

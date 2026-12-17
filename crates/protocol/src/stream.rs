@@ -294,6 +294,17 @@ fn push_checked_chunk(
     }
 }
 
+/// The kind of content identified by a streaming block boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentBlockKind {
+    /// Assistant text.
+    Text,
+    /// Reasoning text, signature, or encrypted data.
+    Reasoning,
+    /// A client tool call and its arguments.
+    ToolCall,
+}
+
 /// One provider-neutral streaming response chunk.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LlmResponseChunk {
@@ -303,6 +314,20 @@ pub enum LlmResponseChunk {
         id: Option<String>,
         /// Model reported by the provider.
         model: Option<String>,
+    },
+    /// Opens a block when the provider announces it. A delta can also open a block.
+    ContentBlockStart {
+        /// Content carried by the following deltas.
+        kind: ContentBlockKind,
+        /// Source index shared with the block's deltas.
+        index: usize,
+    },
+    /// Closes one block after its last delta. Message end closes any remaining blocks.
+    ContentBlockStop {
+        /// Content kind distinguishes text and tools that share an index.
+        kind: ContentBlockKind,
+        /// Source index shared with the block's deltas.
+        index: usize,
     },
     /// Adds text to one output index.
     TextDelta {
@@ -409,6 +434,8 @@ impl ResponseAccumulator {
                     self.model = model;
                 }
             }
+            LlmResponseChunk::ContentBlockStart { .. }
+            | LlmResponseChunk::ContentBlockStop { .. } => {}
             LlmResponseChunk::TextDelta { text, .. } => self.text.push_str(&text),
             LlmResponseChunk::ReasoningDelta { text, .. } => {
                 self.reasoning

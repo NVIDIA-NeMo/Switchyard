@@ -311,6 +311,9 @@ fn encode_openai_chat_stream(
                 )]
             }
         }
+        LlmResponseChunk::ContentBlockStart { .. } | LlmResponseChunk::ContentBlockStop { .. } => {
+            Vec::new()
+        }
         LlmResponseChunk::TextDelta { text, .. } => {
             vec![openai_stream_chunk(
                 state,

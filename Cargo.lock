@@ -3529,6 +3529,7 @@ dependencies = [
  "aws-smithy-eventstream",
  "aws-smithy-types",
  "base64",
+ "fnv",
  "futures",
  "http",
  "pretty_assertions",
