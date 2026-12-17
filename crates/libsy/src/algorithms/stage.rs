@@ -1479,6 +1479,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn intermediate_pool_hold_lasts_all_hold_turns_and_allows_override() -> Result<()> {
+        let sequences = [
+            // Hold lasts both turns against opposing non-override signals, then expires.
+            vec![
+                (production_request(), "weak", "dimensions"),
+                (turn_request(false), "middle", "dimensions"),
+                (production_request(), "middle", "pool_hold"),
+                (production_request(), "middle", "pool_hold"),
+                (production_request(), "weak", "dimensions"),
+            ],
+            // A hard override still breaks through on the second held turn.
+            vec![
+                (production_request(), "weak", "dimensions"),
+                (turn_request(false), "middle", "dimensions"),
+                (production_request(), "middle", "pool_hold"),
+                (turn_request(true), "strong", "override"),
+            ],
+        ];
+        for turns in sequences {
+            let mut config = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+            config.pool = Some(three_target_pool());
+            config.hold_turns = 2;
+            let router = Arc::new(StageRouter::new(config)?);
+            let recorder = Arc::new(Recorder::default());
+            for (request, expected_target, expected_source) in turns {
+                let outcome = crate::core::testing::test_drive_with_state(
+                    router.clone(),
+                    request,
+                    pool_models(),
+                    State::default(),
+                    recorder.serve(),
+                )
+                .await?;
+                assert_eq!(outcome.selected_model_id()?.as_str(), expected_target);
+                let source = outcome
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.evidence.as_ref())
+                    .and_then(|evidence| evidence.get("source"))
+                    .and_then(|value| value.as_str());
+                assert_eq!(source, Some(expected_source));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn categorical_fallback_normalizes_endpoints_and_keeps_intermediate_category_none()
     -> Result<()> {
         for (choice, expected_target, expected_prompt) in [
