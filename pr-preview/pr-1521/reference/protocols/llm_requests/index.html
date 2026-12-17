@@ -2832,6 +2832,14 @@ providers apply their own defaults and accepted ranges.</p>
 <td><code>inferenceConfig.maxTokens</code></td>
 </tr>
 <tr>
+<td><a href="../../../rust/switchyard_protocol/llm/struct.OutputParams.html#structfield.stop_sequences"><code>OutputParams.stop_sequences: Option&lt;Vec&lt;String&gt;&gt;</code></a></td>
+<td>Text sequences that stop generation.</td>
+<td><code>stop_sequences</code></td>
+<td>Nonstandard <code>stop</code> (decode only)</td>
+<td><code>stop</code></td>
+<td><code>inferenceConfig.stopSequences</code></td>
+</tr>
+<tr>
 <td><a href="../../../rust/switchyard_protocol/llm/struct.OutputParams.html#structfield.response_format"><code>OutputParams.response_format: Option&lt;Value&gt;</code></a></td>
 <td>Requested structured-output shape.</td>
 <td><code>output_config.format</code></td>
@@ -2865,6 +2873,13 @@ providers apply their own defaults and accepted ranges.</p>
 </tr>
 </tbody>
 </table>
+<p><strong>Stop sequences.</strong> Switchyard decodes the nonstandard <code>stop</code> field in Responses
+requests for compatibility with <a href="https://docs.vllm.ai/en/v0.22.0/api/vllm/entrypoints/openai/responses/protocol/">vLLM</a>.
+As with Chat Completions, it accepts a string or a list of strings.
+When rebuilding requests, Switchyard omits <code>stop</code> for Responses, keeps the first
+four sequences for Chat Completions, and keeps the first 2,500 for Converse.
+Dropping any sequences triggers a warning or an error under the
+<a href="../translation/#policies">lossy-conversion policy</a>.</p>
 <p><strong>Anthropic sampling parameters:</strong> Switchyard omits <code>temperature</code>, <code>top_p</code>, and <code>top_k</code> parameters
 when rebuilding Anthropic requests. Exact preserved Anthropic requests retain these fields.
 Under API version <code>2023-06-01</code>, models released after Claude Opus 4.6 accept only
