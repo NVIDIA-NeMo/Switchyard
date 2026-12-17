@@ -34,7 +34,7 @@ use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
-use switchyard_protocol::{Category, Request, Response};
+use switchyard_protocol::{Category, Request, Response, SessionKey};
 
 /// Telemetry name for a router this module assembles.
 const STAGE_ROUTER: &str = "stage_router";
@@ -309,8 +309,12 @@ impl Algorithm for StageRouter {
         self.route.tracks_calls(request)
     }
 
-    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
-        self.route.observe_call(session_id, call).await;
+    async fn observe_call(
+        &self,
+        session_key: &SessionKey,
+        call: switchyard_costs::session::SessionCall,
+    ) {
+        self.route.observe_call(session_key, call).await;
     }
 
     async fn route(
@@ -701,7 +705,7 @@ mod tests {
             assert_eq!(run("s", None).await?.0.as_str(), pick);
             // The host reports the agent's calls.
             for call in cache_history(current, pick) {
-                router.observe_call("s", call).await;
+                router.observe_call(&SessionKey::new("s", None), call).await;
             }
             assert_eq!(run("s", None).await?.0.as_str(), current);
             // Another agent in the same session and another session have no history.

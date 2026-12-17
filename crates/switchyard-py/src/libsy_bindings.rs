@@ -1174,7 +1174,7 @@ pub(crate) fn outcome_to_python(
         candidate_requests,
         response,
         metadata,
-        state: _,
+        ..
     } = outcome;
     Py::new(
         py,
