@@ -7,7 +7,7 @@
 mod core;
 pub use core::algorithm::{
     Algorithm, AnswerSummary, Call, CallDecision, CallModel, Driver, RoutingOutcome, RuntimeModels,
-    Step, StepStream, drive,
+    SessionGuard, Step, StepStream, drive,
 };
 pub use core::classifier::{Classification, Classifier, Score};
 pub use core::processor::{Event, Processor};

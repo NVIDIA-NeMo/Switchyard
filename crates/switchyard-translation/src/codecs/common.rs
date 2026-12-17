@@ -3,11 +3,43 @@
 
 //! Provider-agnostic helpers shared by wire-format codecs.
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::error::{Result, TranslationError};
 use crate::llm::{ANTHROPIC_REQUEST_KEY, ContentBlock, LlmRequest, Tool, ToolChoice};
+use crate::{TranslationDiagnostic, TranslationPolicy, WireFormat};
+
+pub(crate) fn decode_stop_sequences(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::String(stop) => Some(vec![stop.clone()]),
+        Value::Array(stops) => stops
+            .iter()
+            .map(|s| s.as_str().map(str::to_owned))
+            .collect(),
+        _ => None,
+    }
+}
+
+pub(crate) fn limited_stop_sequences(
+    stops: &[String],
+    target: WireFormat,
+    limit: usize,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Value> {
+    if stops.len() > limit {
+        crate::util::push_lossy(
+            diagnostics,
+            policy,
+            format!(
+                "{target:?} supports at most {limit} stop sequences. Keeping the first {limit} of {}.",
+                stops.len()
+            ),
+        )?;
+    }
+    Ok(json!(&stops[..stops.len().min(limit)]))
+}
 
 /// Scales temperature between ranges with a minimum of zero.
 pub(crate) fn scale_temperature(temperature: f64, source_max: f64, target_max: f64) -> f64 {
@@ -41,6 +73,86 @@ pub fn is_prompt_caching_explicit(request: &LlmRequest) -> bool {
         == Some("explicit")
 }
 
+/// Handles direct names (`claude-*`), slash-prefixed gateway IDs, and
+/// Bedrock dot-prefixed IDs or ARNs.
+pub(crate) fn is_anthropic_model(model: Option<&str>) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    let tail = model
+        .rsplit_once('/')
+        .map_or(model, |(_, tail)| tail)
+        .to_ascii_lowercase();
+    let name = tail
+        .strip_prefix("anthropic.")
+        .or_else(|| tail.split_once(".anthropic.").map(|(_, rest)| rest))
+        .unwrap_or(&tail);
+    name == "claude" || name.starts_with("claude-")
+}
+
+/// OpenAI enables prompt caching by default while Anthropic requires opt-in.
+pub(crate) fn anthropic_cache_control(request: &LlmRequest) -> Option<Value> {
+    if is_anthropic_request(request) {
+        return request.extensions.fields.get("cache_control").cloned();
+    }
+    if !is_openai_request(request) {
+        return None;
+    }
+    if let Some(cache_control) = request.extensions.fields.get("cache_control") {
+        return Some(cache_control.clone());
+    }
+    if is_prompt_caching_explicit(request) {
+        return None;
+    }
+    let ttl = request
+        .extensions
+        .fields
+        .get("prompt_cache_options")
+        .and_then(|options| options.get("ttl"))
+        .and_then(Value::as_str);
+    // Map OpenAI's 12h TTL to Anthropic's 1h TTL: 1h is Anthropic's maximum
+    // and carries a similar write cost multiple (2x vs OpenAI's 2.5x).
+    // OpenAI's 30m default maps to Anthropic's 5m default, the closest available option.
+    if ttl == Some("12h") {
+        Some(json!({"type": "ephemeral", "ttl": "1h"}))
+    } else {
+        Some(json!({"type": "ephemeral"}))
+    }
+}
+
+/// Gateways like OpenRouter accept top-level `cache_control` on OpenAI Chat and
+/// Responses requests to enable Anthropic caching. Existing markers are left alone
+/// so callers managing their own breakpoints stay within Anthropic's 4-block limit.
+pub(crate) fn apply_anthropic_cache_control_if_target(
+    body: &mut Map<String, Value>,
+    request: &LlmRequest,
+) {
+    if !is_anthropic_model(request.model.as_deref()) || map_has_cache_control(body) {
+        return;
+    }
+    if let Some(cache_control) = anthropic_cache_control(request) {
+        body.insert("cache_control".to_string(), cache_control);
+    }
+}
+
+fn map_has_cache_control(map: &Map<String, Value>) -> bool {
+    if map.contains_key("cache_control") {
+        return true;
+    }
+    map.iter().any(|(key, value)| {
+        // Ignore embedded preservation envelopes from earlier hops.
+        key != crate::util::SWITCHYARD_METADATA_KEY && value_has_cache_control(value)
+    })
+}
+
+fn value_has_cache_control(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map_has_cache_control(map),
+        Value::Array(items) => items.iter().any(value_has_cache_control),
+        _ => false,
+    }
+}
+
 /// Converts an OpenAI allowed-tools policy to a restricted function list and mode.
 pub(crate) fn allowed_function_tools(
     request: &LlmRequest,
@@ -51,6 +163,27 @@ pub(crate) fn allowed_function_tools(
     if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
         return Ok(None);
     }
+    let policy = choice.get("allowed_tools").unwrap_or(choice);
+    let (mode, names) = allowed_function_policy(policy, &request.tools)?;
+    // Filter the catalog, rather than rebuilding it from selectors, to retain definitions
+    // and avoid duplicating tools when the allowed list repeats a name.
+    let tools = request
+        .tools
+        .iter()
+        .filter(|tool| {
+            tool.function()
+                .is_some_and(|tool| names.contains(&tool.name))
+        })
+        .cloned()
+        .collect();
+    Ok(Some((tools, mode)))
+}
+
+/// Reads the mode and selected function names from a Chat or Responses allowed-tools policy.
+pub(crate) fn allowed_function_policy(
+    policy: &Value,
+    tools: &[Tool],
+) -> Result<(ToolChoice, Vec<String>)> {
     let error = || {
         TranslationError::LossyConversion(
             "allowed_tools translation requires auto or required mode \
@@ -58,7 +191,6 @@ pub(crate) fn allowed_function_tools(
                 .to_string(),
         )
     };
-    let policy = choice.get("allowed_tools").unwrap_or(choice);
     let mode = match policy.get("mode").and_then(Value::as_str) {
         Some("auto") => ToolChoice::Auto,
         Some("required") => ToolChoice::Required,
@@ -88,8 +220,7 @@ pub(crate) fn allowed_function_tools(
             }
             _ => name.to_string(),
         };
-        if !request
-            .tools
+        if !tools
             .iter()
             .filter_map(Tool::function)
             .any(|tool| tool.name == name)
@@ -98,18 +229,7 @@ pub(crate) fn allowed_function_tools(
         }
         names.push(name);
     }
-    // Filter the catalog, rather than rebuilding it from selectors, to retain definitions
-    // and avoid duplicating tools when the allowed list repeats a name.
-    let tools = request
-        .tools
-        .iter()
-        .filter(|tool| {
-            tool.function()
-                .is_some_and(|tool| names.contains(&tool.name))
-        })
-        .cloned()
-        .collect();
-    Ok(Some((tools, mode)))
+    Ok((mode, names))
 }
 
 /// Returns whether a role name is recognized by a supported provider API.
@@ -398,5 +518,23 @@ mod tests {
             encoded["cost_details"],
             json!({"upstream_inference_cost": 0.0})
         );
+    }
+
+    #[test]
+    fn anthropic_model_detection_matches_direct_gateway_and_bedrock_ids() {
+        for (model, expected) in [
+            (Some("claude-sonnet-4-5"), true),
+            (Some("anthropic/claude-opus-4.6:beta"), true),
+            (Some("us.anthropic.claude-sonnet-5-5"), true),
+            (
+                Some("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-6"),
+                true,
+            ),
+            (Some("openai/gpt-5.6-sol"), false),
+            (Some("claudette"), false),
+            (None, false),
+        ] {
+            assert_eq!(is_anthropic_model(model), expected, "{model:?}");
+        }
     }
 }

@@ -11,7 +11,7 @@ support or compatibility guarantee.
 ## Install and update
 
 Install the app from `experimental/switchyard-desktop` in the repository. That
-directory pins its Rust toolchain (currently Rust 1.99). Install Rust through rustup and keep Cargo on
+directory pins its Rust toolchain (currently Rust 1.100.1). Install Rust through rustup and keep Cargo on
 `PATH`. Native dependencies also need a C compiler and linker: Xcode Command
 Line Tools on macOS, or GCC/Clang and the system development libraries on Linux.
 Cargo downloads dependencies on the first build. The default Codex profile

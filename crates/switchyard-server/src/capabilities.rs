@@ -4,7 +4,7 @@
 //! Reject inputs that the selected route explicitly disables.
 
 use serde_json::Value;
-use switchyard_protocol::{ContentBlock, LlmRequest, ToolChoice};
+use switchyard_protocol::{ContentBlock, LlmRequest, ToolChoice, WireFormat};
 use switchyard_runner::ModelCapabilities;
 
 /// Check a requested reasoning effort against a route's non-empty `reasoning_levels`.
@@ -32,6 +32,7 @@ pub(crate) fn validate_reasoning_effort(
 /// Forwarding can retain provider JSON fields that decoding omits.
 pub(crate) fn unsupported_capability(
     capabilities: &ModelCapabilities,
+    format: WireFormat,
     request: &LlmRequest,
     body: &Value,
 ) -> Option<&'static str> {
@@ -50,7 +51,15 @@ pub(crate) fn unsupported_capability(
                 .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
             || body
                 .pointer("/output_config/effort")
-                .is_some_and(|value| !value.is_null()))
+                .is_some_and(|value| !value.is_null())
+            || (format == WireFormat::AmazonConverse
+                && [
+                    "/additionalModelRequestFields/thinking",
+                    "/additionalModelRequestFields/output_config/effort",
+                    "/additionalModelRequestFields/reasoningConfig",
+                ]
+                .iter()
+                .any(|path| body.pointer(path).is_some_and(|value| !value.is_null()))))
     {
         return Some("reasoning");
     }
@@ -169,7 +178,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use switchyard_translation::WireFormat::{AnthropicMessages, OpenAiChat, OpenAiResponses};
-    use switchyard_translation::{WireFormat, decode_request, encode_request};
+    use switchyard_translation::{decode_request, encode_request};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -194,7 +203,7 @@ mod tests {
             (&enabled, None),
         ] {
             assert_eq!(
-                unsupported_capability(capabilities, &request, body),
+                unsupported_capability(capabilities, format, &request, body),
                 expected,
                 "{body}"
             );
@@ -228,7 +237,10 @@ mod tests {
         }
         let body = json!({"messages": [{"role": "user", "content": "hello"}], "tools": [], "functions": []});
         let request = decode_request(OpenAiChat, &body)?;
-        assert_eq!(unsupported_capability(&capabilities, &request, &body), None);
+        assert_eq!(
+            unsupported_capability(&capabilities, OpenAiChat, &request, &body),
+            None
+        );
         Ok(())
     }
 
@@ -261,6 +273,22 @@ mod tests {
                 encode_request(&request, format)?.pointer(pointer),
                 body.pointer(pointer)
             );
+        }
+        for fields in [
+            json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+            json!({"output_config": {"effort": "high"}}),
+            json!({"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "high"}}),
+        ] {
+            let body = json!({
+                "messages": [{"role": "user", "content": [{"text": "hello"}]}],
+                "additionalModelRequestFields": fields
+            });
+            assert_requires_capability(
+                WireFormat::AmazonConverse,
+                &body,
+                &capabilities,
+                "reasoning",
+            )?;
         }
         Ok(())
     }

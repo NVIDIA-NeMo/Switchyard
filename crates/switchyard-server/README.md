@@ -1,8 +1,8 @@
 # switchyard-server
 
 `switchyard-server` exposes libsy algorithms through OpenAI Chat Completions, OpenAI Responses,
-and Anthropic Messages endpoints. A TOML file explicitly defines the LLM clients, targets, and
-algorithm routes served by the process.
+Anthropic Messages, and Amazon Bedrock Converse endpoints. A TOML file explicitly defines the
+LLM clients, targets, and algorithm routes served by the process.
 
 The standalone binary listens on `127.0.0.1` unless `--host` is set. Pass
 `--host 0.0.0.0` to accept remote clients. The provided Docker image and
@@ -82,8 +82,8 @@ Target and route table names are local references. A target's `id` is the exact 
 upstream, and a route's `id` is the model clients send to select that algorithm.
 
 Each target references an entry under `llm_clients`. All configured clients use
-`TranslatingLlmClient`; supported formats are `openai_chat`, `openai_responses`, and
-`anthropic_messages`. Supported algorithms are `noop`, `random`, `passthrough`,
+`TranslatingLlmClient`; supported formats are `openai_chat`, `openai_responses`,
+`anthropic_messages`, and `amazon_converse`. Supported algorithms are `noop`, `random`, `passthrough`,
 `llm_classifier`, `stage_router`, [`auto`](../../docs/reference/toml_schema.md#auto),
 [`composite`](../../docs/routing_algorithms/composite_routing.md), and
 [`advisor`](../../docs/routing_algorithms/advisor_gate_routing.md).
@@ -95,13 +95,14 @@ secret itself. If omitted, the client sends no authentication.
 A client can set `forward_auth = true` instead of `api_key_env` to send the
 caller's credential to the configured upstream. OpenAI clients forward
 `authorization`, `chatgpt-account-id`, and `x-openai-fedramp`. Anthropic clients
-forward `authorization` or `x-api-key`. Enable this only when every forwarding
-client's `base_url` should receive the caller's login. Other application headers
+forward `authorization` or `x-api-key`. Converse clients forward the caller's bearer token in
+`authorization`. Enable this only when every forwarding client's `base_url` should receive
+the caller's login. Other application headers
 are preserved and may contain provider-specific credentials. A route's
-forwarding clients must use one credential family: all OpenAI formats or all
-`anthropic_messages`. The exception is one host that serves both formats, such
+forwarding clients must use one credential family (OpenAI, Anthropic, or Amazon Bedrock).
+The exception is one host that serves multiple formats, such
 as an LLM gateway that accepts each caller's gateway key on every endpoint: a
-route may mix the two families when all of its forwarding clients use the same
+route may mix families when all of its forwarding clients use the same
 scheme, host, and port. Such a route serves Chat Completions and Responses
 callers and forwards the caller's bearer token to every forwarding client.
 The server returns 400 to a caller whose API the route does not serve.
@@ -328,6 +329,8 @@ hand, then restart the server.
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions |
 | `POST` | `/v1/messages` | Anthropic Messages |
 | `POST` | `/v1/responses` | OpenAI Responses |
+| `POST` | `/model/{modelId}/converse` | Amazon Bedrock Converse |
+| `POST` | `/model/{modelId}/converse-stream` | ConverseStream with binary AWS EventStream framing |
 | `POST` | `/v1/decision` | Resolve selected and fallback targets without a post-routing answer call |
 | `POST` | `/v1/messages/count_tokens` | Token count from a route's Anthropic target |
 | `POST` | `/v1/responses/input_tokens` | Token count from a route's OpenAI Responses target |
@@ -342,6 +345,10 @@ hand, then restart the server.
 Requests name a route by its `id`, so `POST /v1/chat/completions` with `"model": "switchyard/general"`
 routes through the `[routes.general]` entry above. The server translates between request formats
 supported by the selected route and its forwarding clients.
+
+Converse takes the route ID from the URL. Both `/model/switchyard/general/converse`
+and `/model/switchyard%2Fgeneral/converse` select the route `switchyard/general`.
+The server accepts bearer tokens and returns HTTP 400 for ARN model IDs.
 
 Set the top-level `fallback_client` to an entry under `[llm_clients]` to proxy any otherwise
 unmatched method and path through that client. The fallback client does not need a target. Requests

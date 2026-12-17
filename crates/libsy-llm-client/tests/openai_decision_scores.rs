@@ -18,7 +18,7 @@ async fn scores_stay_within_each_requested_rubric() -> Result<(), Box<dyn std::e
     let server = MockServer::start().await;
     let client = OpenAiDecisionClient::new(
         server.uri().parse()?,
-        "test-key".into(),
+        Some("test-key".into()),
         Duration::from_secs(2),
     )?;
     for (level_count, score, valid) in [

@@ -36,8 +36,8 @@ body and that model's map of requested efforts to upstream values.
 
 The method returns a new body dictionary. Map keys are case-sensitive. An omitted
 or unmapped effort stays as supplied. The method accepts openai_chat, openai_responses,
-anthropic_messages, and gemini_generate_content. Other formats return a copy of the
-body as supplied. Gemini support here covers just the thinkingLevel request edit.
+anthropic_messages, amazon_converse, and gemini_generate_content. Other formats return
+a copy of the body as supplied. Gemini support here covers just the thinkingLevel request edit.
 
 To restore Responses tool namespaces and custom tool calls, pass the original
 decoded request's extensions when translating the response::

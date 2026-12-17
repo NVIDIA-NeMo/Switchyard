@@ -9,9 +9,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use switchyard_protocol::{ContentBlock, LlmRequest, Message, Role, ToolResult};
+use switchyard_protocol::{ContentBlock, LlmRequest, Message, Role, ToolCall, ToolResult};
 
-use crate::trajectory::{self, Category, ContentSource, Event, EventKind};
+use crate::trajectory::{self, Category, ContentSource, Event, EventKind, Operation, ToolStatus};
 
 use super::SessionCall;
 
@@ -33,17 +33,32 @@ pub(super) struct TrajectoryHistory {
 
 impl TrajectoryHistory {
     pub(super) fn annotate(&mut self, call: &SessionCall, call_index: usize) -> CallAnnotations {
+        let agent_id = call.agent_id();
         self.agents
-            .entry(call.agent_id().map(str::to_owned))
+            .entry(agent_id.map(str::to_owned))
             .or_default()
             .annotate(call, call_index)
     }
 }
 
+#[derive(Clone)]
+struct PendingTool {
+    call_index: usize,
+    tool: ToolCall,
+    operations: Vec<Operation>,
+}
+
+#[derive(Clone)]
+struct RunningProcess {
+    origin: PendingTool,
+    diff_started: bool,
+}
+
 #[derive(Clone, Default)]
 struct AgentHistory {
     seen_turns: HashSet<String>,
-    pending_tools: HashMap<String, usize>,
+    pending_tools: HashMap<String, PendingTool>,
+    running_processes: HashMap<String, RunningProcess>,
     previous_request: Option<Arc<LlmRequest>>,
 }
 
@@ -70,16 +85,58 @@ fn blocks(messages: &[Message]) -> impl Iterator<Item = (Role, &ContentBlock)> {
 
 impl AgentHistory {
     fn result(&mut self, result: &ToolResult, source: ContentSource, events: &mut Vec<Event>) {
-        if let Some(origin) = self.pending_tools.remove(&result.tool_call_id) {
-            let (status, session_id) = trajectory::result_status(result);
-            events.push(Event {
-                source: Some(source),
-                origin_call_index: Some(origin),
-                status: Some(status),
-                session_id,
-                ..Event::new(EventKind::Result)
+        let Some(tool) = self.pending_tools.remove(&result.tool_call_id) else {
+            return;
+        };
+        let poll_session = (tool.tool.name == "write_stdin")
+            .then(|| tool.tool.arguments.get("session_id"))
+            .flatten()
+            .and_then(|id| {
+                id.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| id.as_u64().map(|id| id.to_string()))
             });
+        let process = poll_session
+            .as_ref()
+            .and_then(|id| self.running_processes.remove(id));
+        let origin = process.as_ref().map_or(&tool, |process| &process.origin);
+        let diff_started = process.as_ref().is_some_and(|process| process.diff_started);
+        let mut event = trajectory::result::event(
+            &origin.tool,
+            &origin.operations,
+            result,
+            process
+                .as_ref()
+                .map(|process| process.origin.tool.id.clone()),
+            diff_started,
+        );
+        event.origin_call_index = Some(tool.call_index);
+        let diff_started = diff_started
+            || event
+                .artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.git_diff.is_some());
+        let active = match event.execution.as_ref().map(|execution| execution.status) {
+            Some(ToolStatus::Running) if tool.tool.name == "exec_command" => Some(tool),
+            Some(ToolStatus::Running | ToolStatus::Unknown) => {
+                process.map(|process| process.origin)
+            }
+            _ => None,
+        };
+        // Only exec_command can start a binding. Polls keep the requested ID,
+        // and a duplicate reported ID cannot replace a live process.
+        let tracked_session = poll_session.as_ref().or(event.session_id.as_ref());
+        if let Some((session_id, origin)) = tracked_session.zip(active) {
+            self.running_processes
+                .entry(session_id.clone())
+                .or_insert(RunningProcess {
+                    origin,
+                    diff_started,
+                });
         }
+        event.session_id = event.session_id.or(poll_session);
+        event.source = Some(source);
+        events.push(event);
     }
 
     fn annotate(&mut self, call: &SessionCall, call_index: usize) -> CallAnnotations {
@@ -187,14 +244,25 @@ impl AgentHistory {
                             | ContentBlock::Refusal { .. },
                         ) => EventKind::Step,
                         (Role::Assistant, ContentBlock::ToolCall(tool)) => {
-                            let operations = trajectory::tool_operations(tool, &observed.request);
+                            let tool = ToolCall {
+                                name: trajectory::tool_name(tool, &observed.request).to_owned(),
+                                ..tool.clone()
+                            };
+                            let operations = trajectory::tool_operations(&tool);
                             for state in operations.iter().filter_map(|op| op.category) {
                                 if !annotations.states.contains(&state) {
                                     annotations.states.push(state);
                                 }
                             }
                             if !tool.id.is_empty() {
-                                self.pending_tools.insert(tool.id.clone(), call_index);
+                                self.pending_tools.insert(
+                                    tool.id.clone(),
+                                    PendingTool {
+                                        call_index,
+                                        tool,
+                                        operations: operations.clone(),
+                                    },
+                                );
                             }
                             annotations.events.push(Event {
                                 source: Some(source),

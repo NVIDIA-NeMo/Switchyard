@@ -3,113 +3,96 @@
 
 //! Target-specific replay policy for OpenAI Responses reasoning items.
 
-use serde::Deserialize;
 use serde_json::{Map, Value};
+use switchyard_protocol::ResponsesReasoningPolicy;
 
-/// Controls which Responses reasoning items are replayed to an upstream.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum ResponsesReasoningPolicy {
-    /// Choose from the target on each request.
-    ///
-    /// OpenAI-hosted targets use [`Self::PreserveEncrypted`]. Every other target uses
-    /// [`Self::PreservePlaintext`].
-    #[default]
-    Auto,
-    /// Keep encrypted reasoning and stored IDs. Remove plaintext reasoning.
-    ///
-    /// OpenAI rejects plaintext reasoning `content` and unresolvable stored IDs.
-    PreserveEncrypted,
-    /// Keep plaintext reasoning. Remove opaque encrypted payloads.
-    ///
-    /// Switchyard cannot tell which provider issued an encrypted payload, so it
-    /// removes the payload and keeps any `summary` or `content` beside it.
-    PreservePlaintext,
-    /// Drop all reasoning items while preserving messages and tool-call history.
-    ///
-    /// Use this for local Responses-compatible servers that cannot consume
-    /// another provider's reasoning representation.
-    Drop,
+/// Normalizes a Responses request body sent to `model` at `base_url`.
+pub(crate) fn normalize(
+    policy: ResponsesReasoningPolicy,
+    body: &mut Value,
+    base_url: &str,
+    model: &str,
+) {
+    let policy = match policy {
+        ResponsesReasoningPolicy::Auto if is_openai_target(base_url, model) => {
+            ResponsesReasoningPolicy::PreserveEncrypted
+        }
+        ResponsesReasoningPolicy::Auto => ResponsesReasoningPolicy::PreservePlaintext,
+        policy => policy,
+    };
+    let has_stored_reasoning = body.get("store").and_then(Value::as_bool) != Some(false);
+    let Some(Value::Array(input)) = body.get_mut("input") else {
+        return;
+    };
+    let mut stats = Stats::default();
+    input.retain_mut(|item| match item.as_object_mut() {
+        Some(item) if item.get("type").and_then(Value::as_str) == Some("reasoning") => {
+            stats.items += 1;
+            let keep = keep(
+                policy,
+                item,
+                has_stored_reasoning,
+                &mut stats.removed_payloads,
+            );
+            stats.removed_items += usize::from(!keep);
+            keep
+        }
+        _ => true,
+    });
+    if stats.items > 0 {
+        tracing::trace!(
+            policy = ?policy,
+            reasoning_items = stats.items,
+            removed_items = stats.removed_items,
+            removed_payloads = stats.removed_payloads,
+            "normalized Responses reasoning"
+        );
+    }
 }
 
-impl ResponsesReasoningPolicy {
-    /// Normalizes a Responses request body sent to `model` at `base_url`.
-    pub(crate) fn normalize(self, body: &mut Value, base_url: &str, model: &str) {
-        let policy = match self {
-            Self::Auto if is_openai_target(base_url, model) => Self::PreserveEncrypted,
-            Self::Auto => Self::PreservePlaintext,
-            policy => policy,
-        };
-        let has_stored_reasoning = body.get("store").and_then(Value::as_bool) != Some(false);
-        let Some(Value::Array(input)) = body.get_mut("input") else {
-            return;
-        };
-        let mut stats = Stats::default();
-        input.retain_mut(|item| match item.as_object_mut() {
-            Some(item) if item.get("type").and_then(Value::as_str) == Some("reasoning") => {
-                stats.items += 1;
-                let keep = policy.keep(item, has_stored_reasoning, &mut stats.removed_payloads);
-                stats.removed_items += usize::from(!keep);
-                keep
-            }
-            _ => true,
-        });
-        if stats.items > 0 {
-            tracing::trace!(
-                policy = ?policy,
-                reasoning_items = stats.items,
-                removed_items = stats.removed_items,
-                removed_payloads = stats.removed_payloads,
-                "normalized Responses reasoning"
-            );
-        }
-    }
-
-    // Returns whether to keep a reasoning item, after removing parts the target cannot use.
-    // Stored reasoning can be replayed by ID without encrypted content.
-    fn keep(
-        self,
-        item: &mut Map<String, Value>,
-        has_stored_reasoning: bool,
-        removed_payloads: &mut usize,
-    ) -> bool {
-        let encrypted_content = item
-            .get("encrypted_content")
+// Returns whether to keep a reasoning item, after removing parts the target cannot use.
+// Stored reasoning can be replayed by ID without encrypted content.
+fn keep(
+    policy: ResponsesReasoningPolicy,
+    item: &mut Map<String, Value>,
+    has_stored_reasoning: bool,
+    removed_payloads: &mut usize,
+) -> bool {
+    let encrypted_content = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|content| !content.is_empty());
+    let has_stored_id = has_stored_reasoning
+        && item
+            .get("id")
             .and_then(Value::as_str)
-            .filter(|content| !content.is_empty());
-        let has_stored_id = has_stored_reasoning
-            && item
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty());
-        match self {
-            Self::PreserveEncrypted => {
-                if encrypted_content
-                    .is_some_and(switchyard_translation::is_anthropic_thinking_envelope)
-                    || (encrypted_content.is_none() && !has_stored_id)
-                {
-                    return false;
-                }
-                item.insert("content".to_string(), Value::Array(Vec::new()));
-                true
+            .is_some_and(|id| !id.is_empty());
+    match policy {
+        ResponsesReasoningPolicy::PreserveEncrypted => {
+            if encrypted_content.is_some_and(switchyard_translation::is_anthropic_thinking_envelope)
+                || (encrypted_content.is_none() && !has_stored_id)
+            {
+                return false;
             }
-            Self::PreservePlaintext => {
-                let has_plaintext = ["summary", "content"].into_iter().any(|field| {
-                    item.get(field)
-                        .and_then(Value::as_array)
-                        .is_some_and(|parts| !parts.is_empty())
-                });
-                if encrypted_content.is_none() {
-                    return has_plaintext || has_stored_id;
-                }
-                // The item ID belongs to the payload's issuer, so it cannot stand alone.
-                item.remove("encrypted_content");
-                *removed_payloads += 1;
-                has_plaintext
-            }
-            // `normalize` resolves `Auto` before calling this.
-            Self::Auto | Self::Drop => false,
+            item.insert("content".to_string(), Value::Array(Vec::new()));
+            true
         }
+        ResponsesReasoningPolicy::PreservePlaintext => {
+            let has_plaintext = ["summary", "content"].into_iter().any(|field| {
+                item.get(field)
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| !parts.is_empty())
+            });
+            if encrypted_content.is_none() {
+                return has_plaintext || has_stored_id;
+            }
+            // The item ID belongs to the payload's issuer, so it cannot stand alone.
+            item.remove("encrypted_content");
+            *removed_payloads += 1;
+            has_plaintext
+        }
+        // `normalize` resolves `Auto` before calling this.
+        ResponsesReasoningPolicy::Auto | ResponsesReasoningPolicy::Drop => false,
     }
 }
 

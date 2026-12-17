@@ -465,16 +465,18 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     if state.finished {
         return Vec::new();
     }
-    let is_truncated = matches!(
-        state.stop_reason.as_deref(),
-        Some("length") | Some("max_tokens")
-    );
-    let (event_type, status) = if is_truncated {
+    // A `refusal` stop is not listed: Responses reports a model refusal as `completed`.
+    let incomplete_reason = match state.stop_reason.as_deref() {
+        Some("length" | "max_tokens") => Some("max_output_tokens"),
+        Some("content_filter") => Some("content_filter"),
+        _ => None,
+    };
+    let (event_type, status) = if incomplete_reason.is_some() {
         ("response.incomplete", "incomplete")
     } else {
         ("response.completed", "completed")
     };
-    let incomplete_details = is_truncated.then(|| json!({ "reason": "max_output_tokens" }));
+    let incomplete_details = incomplete_reason.map(|reason| json!({ "reason": reason }));
     let mut out = open_held_reasoning(state, None);
     out.extend(ensure_responses_created(state));
     if state.stop_reason.as_deref() == Some("refusal") {

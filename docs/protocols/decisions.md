@@ -117,7 +117,7 @@ use switchyard_protocol::RoutedDecisionClient;
 
 let client = SystemOneClient::new(
     std::env::var("SYSTEM_ONE_ENDPOINT")?.parse()?,
-    std::env::var("SYSTEM_ONE_API_KEY")?,
+    Some(std::env::var("SYSTEM_ONE_API_KEY")?),
     Duration::from_secs(30),
 )?;
 let response = client.call(request).await?;

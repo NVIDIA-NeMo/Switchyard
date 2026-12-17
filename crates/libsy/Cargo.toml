@@ -7,7 +7,6 @@ version.workspace = true
 description = "Provider-neutral multi-LLM routing and orchestration for Switchyard"
 authors.workspace = true
 edition.workspace = true
-homepage = "https://github.com/NVIDIA-NeMo/Switchyard"
 license.workspace = true
 readme = "README.md"
 repository.workspace = true

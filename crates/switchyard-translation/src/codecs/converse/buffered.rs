@@ -8,9 +8,12 @@ use std::fmt::Display;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
-use super::{CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, usage_fields};
+use super::{
+    CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, new_response_id, usage_fields,
+};
 use crate::codecs::common::{
-    allowed_function_tools, is_anthropic_request, provider_extensions, scale_temperature,
+    allowed_function_tools, anthropic_cache_control, decode_stop_sequences, is_anthropic_model,
+    limited_stop_sequences, provider_extensions, scale_temperature,
 };
 use crate::codecs::media::{file_payload, image_payload, split_base64_data_uri};
 use crate::codecs::{
@@ -84,17 +87,9 @@ impl FormatCodec for AmazonConverseCodec {
             .as_f64()
             .map(|t| scale_temperature(t, MAX_TEMPERATURE, MAX_IR_TEMPERATURE));
         request.sampling.top_p = inference["topP"].as_f64();
-        if let Some(stop) = inference.get("stopSequences") {
-            // Chat reads the Anthropic spelling and Anthropic reads the Chat spelling.
-            request
-                .extensions
-                .fields
-                .insert("stop_sequences".into(), stop.clone());
-            request
-                .extensions
-                .fields
-                .insert("stop".into(), stop.clone());
-        }
+        request.output.stop_sequences = inference
+            .get("stopSequences")
+            .and_then(decode_stop_sequences);
         // Converse passes additionalModelRequestFields as-is to the underlying model. These
         // attributes are model-specific, so even another model served by Converse may reject them.
         let mut diagnostics = Vec::new();
@@ -226,9 +221,6 @@ impl FormatCodec for AmazonConverseCodec {
                 policy,
             )?);
         }
-        if !system.is_empty() {
-            body.insert("system".into(), system.into());
-        }
         let mut messages: Vec<Value> = Vec::new();
         let mut previous_tool_result = false;
         for (index, message) in request.messages.iter().enumerate() {
@@ -244,7 +236,7 @@ impl FormatCodec for AmazonConverseCodec {
                 Role::Tool => Role::User,
                 other => other,
             };
-            let content = encode_blocks(
+            let mut content = encode_blocks(
                 &message.content,
                 format_args!("$.messages[{index}].content"),
                 role,
@@ -252,6 +244,24 @@ impl FormatCodec for AmazonConverseCodec {
                 &mut diagnostics,
                 policy,
             )?;
+            if role == Role::System {
+                // Some Converse models accept instruction text only in the top-level system
+                // field. Native operations such as toolAddition must stay at their position.
+                let (text, inline): (Vec<_>, Vec<_>) = content
+                    .into_iter()
+                    .partition(|block| block["text"].is_string());
+                if !text.is_empty() && !messages.is_empty() {
+                    push_lossy(
+                        &mut diagnostics,
+                        policy,
+                        format!(
+                            "Moving instruction text from messages[{index}] to the Converse system field makes it apply before earlier turns"
+                        ),
+                    )?;
+                }
+                system.extend(text);
+                content = inline;
+            }
             if content.is_empty() {
                 continue;
             }
@@ -275,6 +285,9 @@ impl FormatCodec for AmazonConverseCodec {
             }
             previous_tool_result = tool_result;
         }
+        if !system.is_empty() {
+            body.insert("system".into(), system.into());
+        }
         if !messages.is_empty() {
             body.insert("messages".into(), messages.into());
         }
@@ -291,22 +304,17 @@ impl FormatCodec for AmazonConverseCodec {
         if let Some(p) = request.sampling.top_p {
             inference_config.insert("topP".into(), p.into());
         }
-        let fields = &request.extensions.fields;
-        let stop = if is_anthropic_request(request) {
-            fields.get("stop_sequences")
-        } else {
-            fields.get("stop")
-        };
-        if let Some(stop) = stop {
-            match stop {
-                Value::Array(_) => {
-                    inference_config.insert("stopSequences".into(), stop.clone());
-                }
-                Value::String(_) => {
-                    inference_config.insert("stopSequences".into(), json!([stop]));
-                }
-                _ => {}
-            }
+        if let Some(stops) = &request.output.stop_sequences {
+            inference_config.insert(
+                "stopSequences".into(),
+                limited_stop_sequences(
+                    stops,
+                    FORMAT,
+                    super::MAX_STOP_SEQUENCES,
+                    &mut diagnostics,
+                    policy,
+                )?,
+            );
         }
         if !inference_config.is_empty() {
             body.insert("inferenceConfig".into(), inference_config.into());
@@ -379,15 +387,21 @@ impl FormatCodec for AmazonConverseCodec {
             }
         }
         if let Some(effort) = &request.reasoning.effort {
-            if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-                body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
-                    effort.clone().into();
-            } else {
-                push_lossy(
-                    &mut diagnostics,
-                    policy,
-                    format!("Unsupported Converse reasoning effort: {effort}"),
-                )?;
+            body.entry("outputConfig").or_insert_with(|| json!({}))["effort"] =
+                effort.clone().into();
+        }
+        // Bedrock Prompt Management rejects `additionalModelRequestFields` alongside `promptVariables`.
+        if is_anthropic_model(request.model.as_deref())
+            && !body.contains_key("promptVariables")
+            && let Some(cache_control) = anthropic_cache_control(request)
+        {
+            let additional = body
+                .entry("additionalModelRequestFields".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(fields) = additional.as_object_mut() {
+                fields
+                    .entry("cache_control".to_string())
+                    .or_insert(cache_control);
             }
         }
         if policy.preservation == crate::PreservationPolicy::Embed {
@@ -412,12 +426,12 @@ impl FormatCodec for AmazonConverseCodec {
             let normalized = decode_stop_reason(reason);
             if encode_stop_reason(normalized) != reason {
                 // Preserve distinctions that the IR stop reason cannot express.
-                // Specifically stop_sequence maps to StopReason::EndTurn, which is indistinguishable from end_turn in the IR.
                 native.insert("stopReason".into(), reason.into());
             }
             normalized
         });
         let mut response = AggLlmResponse {
+            id: Some(new_response_id()),
             outputs: vec![ResponseOutput {
                 role: Role::Assistant,
                 content,
@@ -602,7 +616,8 @@ fn close_structured_output_objects(schema: &mut Value) {
 
 fn decode_stop_reason(reason: &str) -> StopReason {
     match reason {
-        "end_turn" | "stop_sequence" => StopReason::EndTurn,
+        "end_turn" => StopReason::EndTurn,
+        "stop_sequence" => StopReason::StopSequence,
         "tool_use" => StopReason::ToolUse,
         "max_tokens" => StopReason::MaxTokens,
         "content_filtered" | "guardrail_intervened" => StopReason::ContentFilter,
@@ -616,6 +631,7 @@ fn encode_stop_reason(reason: StopReason) -> &'static str {
         // Converse has no generic error or unknown reason. Without a native reason,
         // use end_turn to return the response without guessing why generation stopped.
         StopReason::EndTurn | StopReason::Error | StopReason::Unknown => "end_turn",
+        StopReason::StopSequence => "stop_sequence",
         StopReason::ToolUse => "tool_use",
         StopReason::MaxTokens => "max_tokens",
         StopReason::ContentFilter => "content_filtered",
@@ -1028,6 +1044,12 @@ fn encode_blocks(
             ContentBlock::Unknown { provider, raw } => {
                 if provider.as_str() == FORMAT.as_str() {
                     raw.clone()
+                } else if role == Role::Assistant
+                    && provider.as_str() == WireFormat::AnthropicMessages.as_str()
+                    && raw["type"] == "redacted_thinking"
+                    && let Some(data) = raw["data"].as_str()
+                {
+                    json!({"reasoningContent":{"redactedContent":data}})
                 } else {
                     reject_responses_native_input_item(provider, raw, FORMAT)?;
                     if role == Role::System {

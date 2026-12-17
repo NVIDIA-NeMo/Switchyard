@@ -90,7 +90,12 @@ pub struct StreamTranslationState {
     pub(crate) next_chat_tool_index: usize,
 
     pub(crate) reasoning_block_index: Option<usize>,
+    /// Source content index associated with the open Anthropic thinking block.
+    #[serde(default)]
+    pub(crate) anthropic_reasoning_source_index: Option<usize>,
     pub(crate) reasoning_block_started: bool,
+    #[serde(default)]
+    pub(crate) anthropic_signature_emitted: bool,
 }
 
 // One Responses reasoning output item under construction by the encoder.
@@ -193,6 +198,11 @@ pub trait StreamCodec: Send + Sync {
         event: &Value,
     ) -> Vec<LlmResponseChunk>;
 
+    /// Emits buffered source chunks and any missing stop event after confirmed completion.
+    fn finish_decoding(&self, _state: &mut StreamTranslationState) -> Vec<LlmResponseChunk> {
+        Vec::new()
+    }
+
     /// Encodes one neutral event into zero or more provider events.
     fn encode_event(
         &self,
@@ -213,15 +223,7 @@ pub trait StreamCodec: Send + Sync {
         _raw: &Value,
         normalized: Vec<LlmResponseChunk>,
     ) {
-        let replayed_terminal = normalized
-            .iter()
-            .any(|chunk| matches!(chunk, LlmResponseChunk::MessageStop { .. }));
-        for chunk in normalized {
-            drop(self.encode_event(state, chunk));
-        }
-        if replayed_terminal {
-            state.finished = true;
-        }
+        observe_replayed_chunks(self, state, normalized);
     }
 
     /// Emits any terminal provider events needed after the source stream ends.
@@ -233,6 +235,23 @@ pub trait StreamCodec: Send + Sync {
     /// return an empty vector explicitly so the no-op behavior is a conscious
     /// codec-level choice.
     fn finish(&self, state: &mut StreamTranslationState) -> Vec<Value>;
+}
+
+// Advances normalized state without emitting a second copy of replayed provider events.
+pub(crate) fn observe_replayed_chunks<C: StreamCodec + ?Sized>(
+    codec: &C,
+    state: &mut StreamTranslationState,
+    normalized: Vec<LlmResponseChunk>,
+) {
+    let replayed_terminal = normalized
+        .iter()
+        .any(|chunk| matches!(chunk, LlmResponseChunk::MessageStop { .. }));
+    for chunk in normalized {
+        drop(codec.encode_event(state, chunk));
+    }
+    if replayed_terminal {
+        state.finished = true;
+    }
 }
 
 /// Registry mapping stream wire formats to stream codecs.

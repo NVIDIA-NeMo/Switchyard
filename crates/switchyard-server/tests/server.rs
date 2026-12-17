@@ -51,6 +51,7 @@ impl MockUpstream {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/props", get(upstream_props))
+            .route("/model/provider:1/{operation}", post(upstream_converse))
             .route("/v1/chat/completions", post(upstream_chat))
             .route("/buffered/responses", post(upstream_buffered_responses))
             .route(
@@ -69,7 +70,7 @@ impl MockUpstream {
                 post(upstream_responses_auxiliary),
             )
             .route("/v1/responses/compact", post(upstream_responses_auxiliary))
-            .route("/future/provider/endpoint", post(upstream_fallback))
+            .route("/model/team/route/invoke", post(upstream_fallback))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::clone(&calls));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -117,6 +118,42 @@ fn has_system_prompt(call: &Value, expected: &str) -> bool {
             message["role"] == "system" && message["content"].as_str() == Some(expected)
         })
     })
+}
+
+async fn upstream_converse(
+    State(calls): State<Arc<Mutex<Vec<Value>>>>,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> HttpResponse {
+    calls.lock().await.push(json!({
+        "path": uri.path(), "body": body, "authorization": headers["authorization"].to_str().unwrap()
+    }));
+    if uri.path().ends_with("/converse-stream") {
+        let events = [
+            json!({"messageStart":{"role":"assistant"}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"hello"}}}),
+            json!({"contentBlockStop":{"contentBlockIndex":0}}),
+            json!({"messageStop":{"stopReason":"end_turn"}}),
+            json!({"metadata":{"usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}}}),
+        ];
+        let bytes: Vec<u8> = events
+            .iter()
+            .flat_map(|event| {
+                switchyard_translation::codecs::converse::encode_frame(event).unwrap()
+            })
+            .collect();
+        return (
+            [("content-type", "application/vnd.amazon.eventstream")],
+            bytes,
+        )
+            .into_response();
+    }
+    Json(json!({
+        "output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},
+        "stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}
+    }))
+    .into_response()
 }
 
 async fn upstream_props(State(calls): State<Arc<Mutex<Vec<Value>>>>) -> Json<Value> {
@@ -889,13 +926,19 @@ async fn test_app(routes: &[(&str, &[&str])]) -> TestResult<(MockUpstream, Route
     Ok((upstream, app))
 }
 
-// Embedders expose only the three primary inference endpoints and own every other route.
+// Embedders expose only the primary inference endpoints and own every other route.
 #[tokio::test]
 async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
     let state = random_state("http://127.0.0.1:1/v1", &[(ROUTE_MODEL, &["model/weak"])])?;
     let app = build_llm_router(state);
 
-    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+    for path in [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/model/example/converse",
+        "/model/example/converse-stream",
+    ] {
         assert_eq!(
             send(&app, "GET", path, None).await?.status,
             StatusCode::METHOD_NOT_ALLOWED,
@@ -914,7 +957,7 @@ async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
         "/v1/routing/session-stats",
         "/metrics",
         "/health",
-        "/future/provider/endpoint",
+        "/model/team/route/invoke",
     ] {
         assert_eq!(
             send(&app, "POST", path, None).await?.status,
@@ -922,6 +965,118 @@ async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
             "{path} should not be registered"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn converse_routes_url_model_and_returns_the_requested_wire_format() -> TestResult {
+    use futures_util::TryStreamExt;
+    use switchyard_translation::{LlmResponseChunk, TranslationEngine};
+
+    let upstream = MockUpstream::start().await?;
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+fallback_client = "bedrock"
+[llm_clients.bedrock]
+format = "amazon_converse"
+base_url = "{}"
+forward_auth = true
+max_retries = 0
+[targets.provider]
+id = "provider:1"
+llm_client = "bedrock"
+reasoning_effort_map = {{ xhigh = "max" }}
+[routes.test]
+id = "team/route"
+type = "passthrough"
+target = "provider"
+"#,
+        upstream.base_url
+    ))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/model", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_switchyard_router(state))
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let body = json!({
+        "messages": [{"role":"user","content":[{"text":"hi"}]}],
+        "guardrailConfig": {"guardrailIdentifier":"test123","guardrailVersion":"1"},
+        "outputConfig": {"effort":"xhigh"}
+    });
+    let mut expected_body = body.clone();
+    expected_body["outputConfig"]["effort"] = json!("max");
+    for (route, operation) in [
+        ("team/route", "converse"),
+        ("team%2Froute", "converse-stream"),
+    ] {
+        let response = client
+            .post(format!("{url}/{route}/{operation}"))
+            .bearer_auth("caller")
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(
+            response.headers()["x-model-router-selected-model"],
+            "provider:1"
+        );
+        if operation == "converse" {
+            assert_eq!(
+                response.json::<Value>().await?["output"]["message"]["content"][0]["text"],
+                "hello"
+            );
+        } else {
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/vnd.amazon.eventstream"
+            );
+            let bytes = response.bytes().await?.to_vec();
+            let events: Vec<_> = TranslationEngine::default()
+                .decode_stream(
+                    WireFormat::AmazonConverse,
+                    futures_util::stream::iter([Ok(bytes)]),
+                )?
+                .try_collect()
+                .await?;
+            assert!(
+                events.iter().flat_map(|e| e.normalized()).any(
+                    |e| matches!(e, LlmResponseChunk::TextDelta { text, .. } if text == "hello")
+                )
+            );
+            assert!(
+                matches!(events.last().unwrap().normalized(), [LlmResponseChunk::Usage(u)] if u.total_tokens == Some(3))
+            );
+        }
+        assert_eq!(
+            upstream.calls.lock().await.last(),
+            Some(&json!({
+                "path":format!("/model/provider:1/{operation}"), "body":expected_body, "authorization":"Bearer caller"
+            }))
+        );
+    }
+    for model in [
+        "arn:aws:bedrock:region:account:prompt/prompt:1",
+        "arn%3Aaws%3Abedrock%3Aregion%3Aaccount%3Aprompt%2Fprompt%3A1",
+        "",
+    ] {
+        let response = client
+            .post(format!("{url}/{model}/converse"))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+        assert_eq!(
+            response.headers()["x-amzn-errortype"],
+            "ValidationException"
+        );
+        assert!(response.json::<Value>().await?["message"].is_string());
+    }
+    assert_eq!(upstream.calls.lock().await.len(), 2);
+    server.abort();
     Ok(())
 }
 
@@ -2463,11 +2618,176 @@ async fn responses_continuations_preserve_state_ownership() -> TestResult {
     Ok(())
 }
 
+/// Decision calls are charged once, including when the selected target is cached for a session.
+#[tokio::test]
+async fn decision_accounts_for_classifier_calls_before_an_answer_is_served() -> TestResult {
+    for logging in [false, true] {
+        let upstream = MockUpstream::start().await?;
+        let temp_dir = tempfile::tempdir()?;
+        let log_path = temp_dir.path().join("routing.jsonl");
+        let pricing_path = temp_dir.path().join("pricing.json");
+        std::fs::write(
+            &pricing_path,
+            serde_json::to_vec(&json!({"prices": [
+                {"models": ["model/classifier"], "input": 0, "output": 500, "cache_read": 0, "cache_write": 0},
+                {"models": ["model/weak"], "input": 0, "output": 1000, "cache_read": 0, "cache_write": 0}
+            ]}))?,
+        )?;
+        let mut state = load_test_config(&format!(
+            r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{base_url}"
+[targets]
+judge = {{ id = "model/classifier", llm_client = "upstream" }}
+quality = {{ id = "model/strong", llm_client = "upstream" }}
+economy = {{ id = "model/weak", llm_client = "upstream" }}
+[routes.classify]
+id = "switchyard/classify"
+type = "llm_classifier"
+classifier_target = "judge"
+strong_target = "quality"
+weak_target = "economy"
+base_threshold = 0.5
+classify_trigger = "new_session"
+"#,
+            base_url = upstream.base_url,
+        ))?
+        .with_pricing_file(&pricing_path)?;
+        if logging {
+            state = state.with_routing_log(&log_path)?;
+        }
+        let app = build_switchyard_router(state);
+        let request = json!({
+            "model": "switchyard/classify",
+            "messages": [{"role": "user", "content": "bounded task"}]
+        });
+        for (step, endpoint, session, classifiers, answers) in [
+            (0, "/v1/decision", "decision-accounting", 1, 0),
+            (1, "/v1/decision", "decision-accounting", 1, 0),
+            (2, "/v1/chat/completions", "decision-accounting", 1, 1),
+            (3, "/v1/chat/completions", "serving-control", 2, 2),
+        ] {
+            let response = send_with_headers(
+                &app,
+                "POST",
+                endpoint,
+                Some(if endpoint == "/v1/decision" {
+                    json!({"input_format": "openai_chat", "request": request})
+                } else {
+                    request.clone()
+                }),
+                &[("x-switchyard-session-id", session)],
+            )
+            .await?;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "logging={logging}, step={step}"
+            );
+            if endpoint == "/v1/decision" {
+                let decision = response.json()?;
+                assert_eq!(decision["selected"]["target"], "economy");
+                assert!(decision.get("response").is_none());
+            }
+            let models = upstream.models().await;
+            let expected: &[&str] = match step {
+                0 | 1 => &["model/classifier"],
+                2 => &["model/classifier", "model/weak"],
+                _ => &[
+                    "model/classifier",
+                    "model/weak",
+                    "model/classifier",
+                    "model/weak",
+                ],
+            };
+            assert_eq!(models, expected, "logging={logging}, step={step}");
+            let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+            assert_eq!(stats["total_requests"], answers);
+            assert_eq!(stats["classifier"]["total_requests"], classifiers);
+            assert_eq!(
+                stats["classifier"]["models"]["model/classifier"]["calls"],
+                classifiers
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["prompt"],
+                classifiers * 10
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["completion"],
+                classifiers * 2
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["cached"],
+                classifiers * 7
+            );
+            if !logging {
+                continue;
+            }
+            let session = send(
+                &app,
+                "GET",
+                "/v1/routing/session-stats?session_id=decision-accounting",
+                None,
+            )
+            .await?;
+            assert_eq!(session.status, StatusCode::OK);
+            let session = session.json()?;
+            let answered = step >= 2;
+            assert_eq!(session["total_calls"], if answered { 2 } else { 1 });
+            assert_eq!(
+                session["total_prompt_tokens"],
+                if answered { 20 } else { 10 }
+            );
+            assert_eq!(
+                session["total_completion_tokens"],
+                if answered { 4 } else { 2 }
+            );
+            for (field, expected) in [
+                ("cost", if answered { 0.003 } else { 0.001 }),
+                ("routing_cost", 0.001),
+                ("answer_cost", if answered { 0.002 } else { 0.0 }),
+            ] {
+                assert!(
+                    (session[field]["total_usd"]
+                        .as_f64()
+                        .ok_or("missing session cost")?
+                        - expected)
+                        .abs()
+                        < 1e-12
+                );
+                assert_eq!(session[field]["unknown_calls"], 0);
+            }
+            let records: Vec<Value> = std::fs::read_to_string(&log_path)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
+            let calls: Vec<_> = records
+                .iter()
+                .filter(|record| record.get("outcome").is_none())
+                .collect();
+            assert_eq!(calls.len(), (classifiers + answers) as usize);
+            let classifier = calls[0];
+            assert_eq!(classifier["session_id"], "decision-accounting");
+            assert_eq!(classifier["route_id"], "switchyard/classify");
+            assert_eq!(classifier["target"], "judge");
+            assert_eq!(classifier["model"], "model/classifier");
+            assert_eq!(classifier["tier"], "classifier");
+            assert_eq!(classifier["prompt_tokens"], 10);
+            assert_eq!(classifier["completion_tokens"], 2);
+        }
+    }
+    Ok(())
+}
+
 /// Decision-only routing returns callable metadata and preserves any answer produced while routing.
 #[tokio::test]
 async fn decision_returns_callable_target_and_routing_answer() -> TestResult {
     let judge_upstream = MockUpstream::start().await?;
     let model_upstream = MockUpstream::start().await?;
+    let temp_dir = tempfile::tempdir()?;
+    let log_path = temp_dir.path().join("routing.jsonl");
     let state = load_test_config(&format!(
         r#"
 schema_version = 1
@@ -2515,7 +2835,8 @@ escalation = {{ confirmations = 1 }}
 "#,
         judge_url = judge_upstream.base_url,
         model_url = model_upstream.base_url,
-    ))?;
+    ))?
+    .with_routing_log(&log_path)?;
     let app = build_switchyard_router(state);
 
     let response = send(
@@ -2617,6 +2938,36 @@ escalation = {{ confirmations = 1 }}
         &judge_upstream.calls.lock().await[0],
         "judge target prompt"
     ));
+
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    assert_eq!(stats["classifier"]["total_requests"], 2);
+    assert_eq!(stats["classifier"]["total_tokens"]["prompt"], 20);
+    assert_eq!(stats["total_requests"], 1);
+    assert_eq!(stats["models"]["model/weak"]["calls"], 1);
+    assert_eq!(stats["total_tokens"]["prompt"], 10);
+    let records: Vec<Value> = std::fs::read_to_string(&log_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let calls: Vec<_> = records
+        .iter()
+        .filter(|record| record.get("outcome").is_none())
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["tier"] == "classifier")
+            .count(),
+        2
+    );
+    let answer = calls
+        .iter()
+        .find(|call| call["model"] == "model/weak")
+        .ok_or("missing embedded decision answer")?;
+    assert_eq!(answer["route_id"], "switchyard/escalation");
+    assert_ne!(answer["tier"], "classifier");
+    assert_eq!(answer["prompt_tokens"], 10);
     Ok(())
 }
 
@@ -4272,7 +4623,7 @@ target = "weak"
     let response = send_with_headers(
         &app,
         "POST",
-        "/future/provider/endpoint?mode=raw",
+        "/model/team/route/invoke?mode=raw",
         Some(json!({
             "model": "provider/model",
             "provider_field": {"nested": true}
@@ -4316,7 +4667,7 @@ target = "weak"
 
     let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/weak"])])?;
     let app = build_switchyard_router(state);
-    let response = send(&app, "POST", "/future/provider/endpoint", None).await?;
+    let response = send(&app, "POST", "/model/team/route/invoke", None).await?;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
     Ok(())
 }
@@ -4771,6 +5122,11 @@ target = "shared"
         .collect::<BTreeMap<_, _>>();
     let capabilities = |id: &str| &entries[id]["capabilities"];
 
+    assert!(
+        capabilities("declared")["supported_inbound_formats"]
+            .as_array()
+            .is_some_and(|formats| formats.contains(&json!("amazon-converse")))
+    );
     assert_eq!(entries["declared"]["context_length"], json!(1_000_000));
     assert_eq!(capabilities("declared")["tool_calling"], json!(true));
     assert_eq!(entries["restricted"]["context_length"], json!(262_000));

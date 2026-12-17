@@ -7,7 +7,14 @@ mod cache;
 mod prediction;
 mod trajectory;
 
-use std::{fmt, ops::RangeInclusive};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    ops::RangeInclusive,
+    sync::{Arc, LazyLock},
+};
+
+use serde::Serialize;
 
 pub use crate::{CallCost, CostSource, Pricing, RecordedCost};
 pub use cache::prompt_bytes;
@@ -21,6 +28,7 @@ pub use switchyard_protocol::{
 };
 pub use trajectory::CallAnnotations;
 
+use crate::trajectory::Category;
 use trajectory::TrajectoryHistory;
 
 /// A completed harness call and the evidence retained for it.
@@ -34,6 +42,8 @@ pub struct SessionCall {
     pub response_metadata: Option<Metadata>,
     /// Finalized outcome and the request and response IR supplied by the host.
     pub observed: ObservedCall,
+    // A stripped call can still need a different usage record for catalog pricing.
+    fallback_usage: Option<Box<Usage>>,
     annotations: CallAnnotations,
 }
 
@@ -45,6 +55,7 @@ impl SessionCall {
             request_metadata: None,
             response_metadata: None,
             observed,
+            fallback_usage: None,
             annotations: CallAnnotations::default(),
         }
     }
@@ -112,6 +123,27 @@ impl SessionCall {
         }
     }
 
+    fn priced_spend(&self, pricing: Option<&Pricing>) -> Option<RecordedCost> {
+        self.spend().cost.or_else(|| {
+            let pricing = pricing?;
+            let model = self.observed.outcome.selected_model.as_str();
+            self.observed
+                .outcome
+                .usage
+                .as_ref()
+                .and_then(|usage| pricing.estimate(model, usage))
+                .or_else(|| {
+                    let usage = self
+                        .observed
+                        .response
+                        .as_ref()
+                        .map(|response| &response.usage)
+                        .or(self.fallback_usage.as_deref())?;
+                    pricing.estimate(model, usage)
+                })
+        })
+    }
+
     /// Zero-based append position, assigned when the session records the call.
     pub fn call_index(&self) -> Option<usize> {
         self.call_index
@@ -127,6 +159,113 @@ impl SessionCall {
             .and_then(|metadata| metadata.served_model.as_ref())
             .unwrap_or(&self.observed.outcome.selected_model)
     }
+
+    /// Returns a shared empty request for payload-free call records.
+    pub fn empty_request() -> Arc<LlmRequest> {
+        static EMPTY: LazyLock<Arc<LlmRequest>> = LazyLock::new(|| Arc::new(LlmRequest::default()));
+        Arc::clone(&EMPTY)
+    }
+
+    /// Drops request and response payloads and HTTP headers, keeping the IDs,
+    /// served model, outcome, and recorded prompt size needed for routing.
+    pub fn strip_payload(&mut self) {
+        let prompt_bytes = self.sent_prompt_bytes();
+        if let Some(response) = self.observed.response.take() {
+            self.preserve_usage(&response.usage);
+        }
+        self.observed.request = Self::empty_request();
+        self.annotations = CallAnnotations::default();
+        if let Some(metadata) = &mut self.request_metadata {
+            *metadata = Metadata {
+                session_id: metadata.session_id.take(),
+                agent_id: metadata.agent_id.take(),
+                turn_id: metadata.turn_id.take(),
+                ..Default::default()
+            };
+        }
+        if let Some(bytes) = prompt_bytes {
+            self.record_sent_request(bytes);
+        }
+        if let Some(metadata) = &mut self.response_metadata {
+            *metadata = Metadata {
+                session_id: metadata.session_id.take(),
+                agent_id: metadata.agent_id.take(),
+                turn_id: metadata.turn_id.take(),
+                served_model: metadata.served_model.take(),
+                ..Default::default()
+            };
+        }
+    }
+
+    /// Returns a copy without request or response payloads or HTTP headers.
+    pub fn without_payload(&self) -> Self {
+        let mut stripped = Self {
+            call_index: self.call_index,
+            request_metadata: self.request_metadata.as_ref().map(|metadata| Metadata {
+                session_id: metadata.session_id.clone(),
+                agent_id: metadata.agent_id.clone(),
+                turn_id: metadata.turn_id.clone(),
+                ..Default::default()
+            }),
+            response_metadata: self.response_metadata.as_ref().map(|metadata| Metadata {
+                session_id: metadata.session_id.clone(),
+                agent_id: metadata.agent_id.clone(),
+                turn_id: metadata.turn_id.clone(),
+                served_model: metadata.served_model.clone(),
+                ..Default::default()
+            }),
+            observed: ObservedCall {
+                outcome: self.observed.outcome.clone(),
+                request: Self::empty_request(),
+                response: None,
+            },
+            fallback_usage: self.fallback_usage.clone(),
+            annotations: CallAnnotations::default(),
+        };
+        if let Some(response) = &self.observed.response {
+            stripped.preserve_usage(&response.usage);
+        }
+        if let Some(bytes) = self.sent_prompt_bytes() {
+            stripped.record_sent_request(bytes);
+        }
+        stripped
+    }
+
+    fn preserve_usage(&mut self, response: &Usage) {
+        if *response == Usage::default() {
+            return;
+        }
+        let Some(outcome) = &mut self.observed.outcome.usage else {
+            self.observed.outcome.usage = Some(response.clone());
+            return;
+        };
+        outcome.cost_details = outcome.cost_details.or(response.cost_details);
+        if RecordedCost::from_provider(outcome).is_none() {
+            if RecordedCost::from_provider(response).is_some() {
+                outcome.provider_cost = response.provider_cost;
+            } else if outcome != response {
+                // Only the caller's rate table can tell which usage it can price.
+                self.fallback_usage = Some(Box::new(response.clone()));
+            }
+        }
+    }
+}
+
+/// Spend attributed to one activity category in a session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PhaseSpend {
+    /// The call's highest-priority IR category. `None` covers calls without activity labels.
+    pub phase: Option<Category>,
+    /// Sum of charges supplied by providers, in USD.
+    pub observed_usd: f64,
+    /// Sum priced from recorded token usage when no provider charge was available, in USD.
+    pub estimated_usd: f64,
+    /// Number of calls with a provider charge, including explicit zeroes.
+    pub observed_calls: u64,
+    /// Number of calls priced from the catalog.
+    pub estimated_calls: u64,
+    /// Number of recorded calls with insufficient usage or pricing.
+    pub unknown_calls: u64,
 }
 
 /// The model pool is the ordered list declared by the host at session creation.
@@ -137,7 +276,7 @@ pub struct SessionState {
     /// Models offered to the router.
     pub model_pool: Vec<ModelId>,
     calls: Vec<SessionCall>,
-    trajectory: TrajectoryHistory,
+    trajectory: Option<TrajectoryHistory>,
 }
 
 impl SessionState {
@@ -147,7 +286,18 @@ impl SessionState {
             session_id: session_id.into(),
             model_pool,
             calls: Vec::new(),
-            trajectory: TrajectoryHistory::default(),
+            trajectory: Some(TrajectoryHistory::default()),
+        }
+    }
+
+    /// Start a history that records call metadata and usage without building
+    /// trajectory annotations.
+    pub fn new_without_trajectory(session_id: impl Into<String>, model_pool: Vec<ModelId>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            model_pool,
+            calls: Vec::new(),
+            trajectory: None,
         }
     }
 
@@ -174,7 +324,12 @@ impl SessionState {
         }
         let call_index = self.calls.len();
         call.call_index = Some(call_index);
-        call.annotations = self.trajectory.annotate(&call, call_index);
+        call.annotations = self
+            .trajectory
+            .as_mut()
+            .map_or_else(CallAnnotations::default, |trajectory| {
+                trajectory.annotate(&call, call_index)
+            });
         self.calls.push(call);
         Ok(&self.calls[call_index])
     }
@@ -182,6 +337,38 @@ impl SessionState {
     /// Completed calls in append order.
     pub fn calls(&self) -> &[SessionCall] {
         &self.calls
+    }
+
+    /// Group completed calls by their IR activity category, with one charge per call.
+    /// The existing category priority resolves calls with several activity labels.
+    /// Pass a rate table to estimate charges from recorded usage and provider model IDs.
+    pub fn spend_by_phase(&self, pricing: Option<&Pricing>) -> Vec<PhaseSpend> {
+        let mut phases = BTreeMap::new();
+        for call in self.calls() {
+            let phase = call.annotations().states.iter().copied().min();
+            let spend = phases.entry(phase).or_insert_with(|| PhaseSpend {
+                phase,
+                ..PhaseSpend::default()
+            });
+            match call.priced_spend(pricing) {
+                Some(RecordedCost {
+                    usd,
+                    source: CostSource::ProviderReported,
+                }) => {
+                    spend.observed_usd += usd;
+                    spend.observed_calls += 1;
+                }
+                Some(RecordedCost {
+                    usd,
+                    source: CostSource::Estimated,
+                }) => {
+                    spend.estimated_usd += usd;
+                    spend.estimated_calls += 1;
+                }
+                None => spend.unknown_calls += 1,
+            }
+        }
+        phases.into_values().collect()
     }
 
     /// Index of the latest appended call, if any.

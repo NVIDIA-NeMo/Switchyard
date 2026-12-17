@@ -316,7 +316,7 @@ pub fn exact_preserved_response(
 /// Rewrites a caller-supplied reasoning effort using the selected target's map.
 ///
 /// Apply this to the outgoing provider body after translation. Supported formats
-/// are `openai_chat`, `openai_responses`, `anthropic_messages`, and
+/// are `openai_chat`, `openai_responses`, `anthropic_messages`, `amazon_converse`, and
 /// `gemini_generate_content`. Unknown formats, absent efforts, and efforts with
 /// no matching key leave the body unchanged. Keys are case-sensitive.
 pub fn remap_reasoning_effort(
@@ -333,6 +333,7 @@ pub fn remap_reasoning_effort(
         }
         "openai_chat" | "openai_responses" => "/reasoning/effort",
         "anthropic_messages" => "/output_config/effort",
+        "amazon_converse" => "/outputConfig/effort",
         "gemini_generate_content" => "/generationConfig/thinkingConfig/thinkingLevel",
         _ => return,
     };
@@ -346,12 +347,15 @@ pub fn remap_reasoning_effort(
 
 /// Applies a selected target model.
 ///
-/// Preserved built-in bodies get the new model so exact replay keeps caller fields that are not
-/// represented in the normalized request. Other preserved bodies are removed.
+/// Preserved OpenAI and Anthropic bodies get the new model. Converse carries the model in
+/// the URL, so its preserved body can be replayed unchanged. Other formats are removed.
 pub fn prepare_request_for_target(request: &mut LlmRequest, target: &ModelId) {
     let target = target.to_string();
     request.model = Some(target.clone());
     request.preservation.requests.retain(|format, body| {
+        if format.as_str() == WireFormat::AmazonConverse.as_str() {
+            return body.is_object();
+        }
         if ![
             WireFormat::OpenAiChat.as_str(),
             WireFormat::OpenAiResponses.as_str(),
@@ -451,6 +455,7 @@ pub(crate) fn desanitize_anthropic_tool_use_id(encoded: &str) -> String {
         .decode(payload)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|decoded| sanitize_anthropic_tool_use_id(decoded) == encoded)
         .unwrap_or_else(|| encoded.to_string())
 }
 
@@ -605,13 +610,18 @@ mod tests {
         }
     }
 
-    // Escapes the reserved prefix and leaves malformed encoded values untouched.
+    // Escapes the reserved prefix and leaves non-canonical or malformed values untouched.
     #[test]
     fn anthropic_tool_id_encoding_disambiguates_its_prefix() {
         let raw = "sy64_Zm9v";
         let encoded = sanitize_anthropic_tool_use_id(raw);
         assert_ne!(encoded, raw);
         assert_eq!(desanitize_anthropic_tool_use_id(&encoded), raw);
+        assert_eq!(desanitize_anthropic_tool_use_id(raw), raw);
+        assert_eq!(
+            desanitize_anthropic_tool_use_id("sy64_Y2FsbF8x"),
+            "sy64_Y2FsbF8x"
+        );
         assert_eq!(desanitize_anthropic_tool_use_id("sy64_%%%"), "sy64_%%%");
     }
 }

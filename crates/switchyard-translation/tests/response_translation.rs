@@ -236,7 +236,7 @@ fn responses_native_output_is_preserved_or_rejected() -> TestResult {
 }
 
 #[test]
-fn url_citations_survive_chat_responses_translation() -> TestResult {
+fn url_citations_survive_chat_responses_and_converse_translation() -> TestResult {
     let engine = TranslationEngine::default();
     let citation = json!({
         "start_index": 13, "end_index": 20,
@@ -259,31 +259,52 @@ fn url_citations_survive_chat_responses_translation() -> TestResult {
             "annotations": responses_annotations
         }]}]
     });
+    let converse = json!({
+        "output": {"message": {"role": "assistant", "content": [
+            {"text": "According to "},
+            {"citationsContent": {
+                "content": [{"text": "Example"}],
+                "citations": [{"title": "Example", "location": {
+                    "web": {"url": "https://example.test/source"}
+                }}]
+            }},
+            {"text": "."}
+        ]}},
+        "stopReason": "end_turn"
+    });
     for policy in [TranslationPolicy::default(), normalized_policy()] {
-        let output = engine
-            .translate_response(
-                WireFormat::OpenAiChat,
-                WireFormat::OpenAiResponses,
-                &chat,
-                &policy,
-            )?
-            .body;
-        assert_eq!(
-            output["output"][0]["content"][0]["annotations"],
-            responses_annotations
-        );
-        let output = engine
-            .translate_response(
-                WireFormat::OpenAiResponses,
-                WireFormat::OpenAiChat,
-                &responses,
-                &policy,
-            )?
-            .body;
-        assert_eq!(
-            output["choices"][0]["message"]["annotations"],
-            chat_annotations
-        );
+        for other_format in [WireFormat::OpenAiResponses, WireFormat::AmazonConverse] {
+            let other_body = match other_format {
+                WireFormat::OpenAiResponses => &responses,
+                WireFormat::AmazonConverse => &converse,
+                _ => unreachable!(),
+            };
+            let output = engine
+                .translate_response(WireFormat::OpenAiChat, other_format, &chat, &policy)?
+                .body;
+            match other_format {
+                WireFormat::OpenAiResponses => assert_eq!(
+                    output["output"][0]["content"],
+                    other_body["output"][0]["content"]
+                ),
+                WireFormat::AmazonConverse => assert_eq!(
+                    output["output"]["message"]["content"],
+                    other_body["output"]["message"]["content"]
+                ),
+                _ => unreachable!(),
+            }
+            let output = engine
+                .translate_response(other_format, WireFormat::OpenAiChat, other_body, &policy)?
+                .body;
+            assert_eq!(
+                output["choices"][0]["message"]["annotations"],
+                chat_annotations
+            );
+            assert_eq!(
+                output["choices"][0]["message"]["content"],
+                "According to Example."
+            );
+        }
 
         // Responses text parts and messages are concatenated in Chat.
         let mut multipart = responses.clone();
@@ -490,6 +511,45 @@ fn anthropic_message_response_translates_to_openai_chat_completion() -> TestResu
         output["usage"],
         json!({"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19})
     );
+
+    let tool_ids = [
+        "call_1",
+        "sy64_Y2FsbF8x",
+        "sy64_ZnVuY3Rpb25zLmxpc3Rfc2tpbGxzOjA",
+    ];
+    let tool_body = json!({
+        "id": "msg_tools",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet",
+        "content": tool_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| json!({
+                "type": "tool_use",
+                "id": id,
+                "name": format!("tool_{index}"),
+                "input": {}
+            }))
+            .collect::<Vec<_>>(),
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 3, "output_tokens": 4}
+    });
+    let tool_output = engine
+        .translate_response(
+            WireFormat::AnthropicMessages,
+            WireFormat::OpenAiChat,
+            &tool_body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+    let translated_ids: Vec<&str> = tool_output["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .ok_or("expected tool_calls array")?
+        .iter()
+        .filter_map(|call| call["id"].as_str())
+        .collect();
+    assert_eq!(translated_ids, tool_ids);
     Ok(())
 }
 
@@ -1457,6 +1517,52 @@ fn openai_chat_length_finish_translates_to_incomplete_responses_status() -> Test
         json!({"reason": "max_output_tokens"})
     );
     assert_eq!(output["output"][0]["status"], "incomplete");
+    Ok(())
+}
+
+// Verifies a filter stop is reported as an incomplete Responses result, not a completed one.
+#[test]
+fn openai_chat_content_filter_finish_translates_to_incomplete_responses_status() -> TestResult {
+    let engine = TranslationEngine::default();
+    for (finish_reason, status, incomplete_details) in [
+        ("stop", "completed", Value::Null),
+        (
+            "content_filter",
+            "incomplete",
+            json!({"reason": "content_filter"}),
+        ),
+    ] {
+        let body = json!({
+            "id": "chatcmpl-test",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Partial answer"},
+                "finish_reason": finish_reason
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
+
+        let output = engine
+            .translate_response(
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                &body,
+                &TranslationPolicy::default(),
+            )?
+            .body;
+
+        assert_eq!(output["status"], status, "{finish_reason}");
+        assert_eq!(
+            output["incomplete_details"], incomplete_details,
+            "{finish_reason}"
+        );
+        assert_eq!(output["output"][0]["status"], status, "{finish_reason}");
+        assert_eq!(
+            output["output"][0]["content"][0]["text"], "Partial answer",
+            "{finish_reason}"
+        );
+    }
     Ok(())
 }
 

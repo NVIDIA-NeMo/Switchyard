@@ -7,16 +7,301 @@ pub mod common;
 
 use std::collections::HashMap;
 
+use futures::{StreamExt, executor::block_on, stream};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use switchyard_protocol::{LlmResponseStreamEvent, ResponseAccumulator, StopReason};
 use switchyard_translation::{
-    LlmResponseChunk, StreamTranslationState, TranslationEngine, WireFormat, decode_stream_event,
+    LlmResponseChunk, LlmStreamError, StreamTranslationState, TranslationEngine, WireFormat,
+    decode_stream_event,
 };
 
 use common::{REASONING_MODEL, text_and_encrypted_reasoning_details};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn chat_tool_events() -> [Value; 2] {
+    [
+        json!({"id": "chatcmpl-tool", "model": "m", "choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": 0, "id": "call_weather", "type": "function",
+                "function": {"name": "lookup_", "arguments": "{\"city\":"}}],
+        }}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0,
+            "function": {"name": "weather", "arguments": "\"Paris\"}"},
+        }]}}]}),
+    ]
+}
+
+// Drives the byte decoder and encoder with their separate production stream states.
+fn translate_chat_sse(
+    events: &[Value],
+    ending: &str,
+    target: WireFormat,
+) -> Result<Vec<Result<Value, LlmStreamError>>, Box<dyn std::error::Error + Send + Sync>> {
+    let engine = TranslationEngine::default();
+    let mut bytes: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    bytes.push_str(ending);
+    let decoded = engine.decode_stream(
+        WireFormat::OpenAiChat,
+        stream::iter([Ok(bytes.into_bytes())]),
+    )?;
+    Ok(block_on(
+        engine.encode_stream(target, decoded, None)?.collect(),
+    ))
+}
+
+// Both accepted Chat endings must preserve buffered tools through the async pipeline.
+#[test]
+fn async_chat_stream_preserves_tools_at_either_terminal_signal() -> TestResult {
+    for finish_reason in [Some("tool_calls"), Some("length"), None] {
+        let mut source = chat_tool_events().to_vec();
+        if let Some(reason) = finish_reason {
+            source.push(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}));
+        }
+        let events: Vec<_> =
+            translate_chat_sse(&source, "data: [DONE]\n\n", WireFormat::OpenAiResponses)?
+                .into_iter()
+                .collect::<Result<_, _>>()?;
+        let terminal_type = if finish_reason == Some("length") {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == terminal_type)
+            .collect();
+        assert_eq!(completed.len(), 1);
+        let output = completed[0]["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["type"], "function_call");
+        assert_eq!(output[0]["call_id"], "call_weather");
+        assert_eq!(output[0]["name"], "lookup_weather");
+        assert_eq!(output[0]["arguments"], "{\"city\":\"Paris\"}");
+        let arguments: String = events
+            .iter()
+            .filter(|event| event["type"] == "response.function_call_arguments.delta")
+            .filter_map(|event| event["delta"].as_str())
+            .collect();
+        assert_eq!(arguments, "{\"city\":\"Paris\"}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "response.output_item.added")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "response.output_item.done")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+// Decoder finalization must not replay a full name after its raw fragments were sent.
+#[test]
+fn async_chat_stream_preserves_same_format_fragments() -> TestResult {
+    for explicit_finish in [true, false] {
+        let mut source = chat_tool_events().to_vec();
+        if explicit_finish {
+            source.push(
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            );
+        }
+        let events: Vec<_> =
+            translate_chat_sse(&source, "data: [DONE]\n\n", WireFormat::OpenAiChat)?
+                .into_iter()
+                .collect::<Result<_, _>>()?;
+        assert_eq!(&events[..source.len()], &source);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events.last().unwrap()["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
+        let tools = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array())
+            .flatten()
+            .collect::<Vec<_>>();
+        let name: String = tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        let arguments: String = tools
+            .iter()
+            .filter_map(|tool| tool["function"]["arguments"].as_str())
+            .collect();
+        assert_eq!(name, "lookup_weather");
+        assert_eq!(arguments, "{\"city\":\"Paris\"}");
+    }
+    Ok(())
+}
+
+// Pending tools do not turn transport cutoff or upstream error into successful completion.
+#[test]
+fn async_chat_finalization_keeps_failures_unsuccessful() -> TestResult {
+    for failed in [false, true] {
+        let mut source = chat_tool_events().to_vec();
+        if failed {
+            source.push(json!({"error": {"message": "upstream failed"}}));
+        }
+        let ending = if failed { "data: [DONE]\n\n" } else { "" };
+        let events = translate_chat_sse(&source, ending, WireFormat::OpenAiResponses)?;
+        assert!(events.iter().any(Result::is_err));
+        assert!(
+            !events
+                .iter()
+                .filter_map(|event| event.as_ref().ok())
+                .any(|event| event["type"] == "response.completed"
+                    || event["item"]["type"] == "function_call")
+        );
+    }
+    let text = json!({"choices": [{"index": 0, "delta": {"content": "hello"}}]});
+    let events: Vec<_> =
+        translate_chat_sse(&[text], "data: [DONE]\n\n", WireFormat::OpenAiResponses)?
+            .into_iter()
+            .collect::<Result<_, _>>()?;
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "response.completed")
+        .unwrap();
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "hello"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "response.completed")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+// Finishing flushes buffered Chat tool names without repeating same-format deltas.
+#[test]
+fn chat_tool_names_survive_source_finalization() -> TestResult {
+    let engine = TranslationEngine::default();
+    let source = chat_tool_events();
+    for (target, preserve) in [
+        (WireFormat::AnthropicMessages, false),
+        (WireFormat::AnthropicMessages, true),
+        (WireFormat::OpenAiChat, false),
+        (WireFormat::OpenAiChat, true),
+    ] {
+        let mut state = StreamTranslationState::new(WireFormat::OpenAiChat, target);
+        let mut events = Vec::new();
+        for event in &source {
+            if preserve {
+                let decoded = engine.decode_stream_event(
+                    &mut state,
+                    WireFormat::OpenAiChat,
+                    event.clone(),
+                )?;
+                events.extend(engine.encode_stream_event(&mut state, target, decoded)?);
+            } else {
+                events.extend(engine.translate_event(
+                    &mut state,
+                    WireFormat::OpenAiChat,
+                    target,
+                    event,
+                )?);
+            }
+        }
+        events.extend(engine.finish_stream(&mut state, target)?);
+        assert!(engine.finish_stream(&mut state, target)?.is_empty());
+        if target == WireFormat::OpenAiChat {
+            if preserve {
+                assert_eq!(&events[..source.len()], &source);
+                assert_eq!(events.len(), source.len() + 1);
+            } else {
+                let tools: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array())
+                    .flatten()
+                    .collect();
+                let names: Vec<_> = tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .collect();
+                assert_eq!(names, ["lookup_weather"]);
+                let arguments: String = tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["arguments"].as_str())
+                    .collect();
+                assert_eq!(arguments, r#"{"city":"Paris"}"#);
+            }
+            assert_eq!(
+                events.last().unwrap()["choices"][0]["finish_reason"],
+                "tool_calls"
+            );
+        } else {
+            let tools: Vec<_> = events
+                .iter()
+                .filter(|event| event["content_block"]["type"] == "tool_use")
+                .collect();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["content_block"]["id"], "call_weather");
+            assert_eq!(tools[0]["content_block"]["name"], "lookup_weather");
+            let arguments: String = events
+                .iter()
+                .filter_map(|event| event["delta"]["partial_json"].as_str())
+                .collect();
+            assert_eq!(arguments, r#"{"city":"Paris"}"#);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["delta"]["stop_reason"] == "tool_use")
+            );
+            assert_eq!(events.last().unwrap()["type"], "message_stop");
+        }
+    }
+    Ok(())
+}
+
+// Already-normalized events need only the target codec, even with source preservation.
+#[test]
+fn normalized_custom_source_finishes_without_source_codec() -> TestResult {
+    let engine = TranslationEngine::default();
+    let target = WireFormat::AnthropicMessages;
+    let mut state = StreamTranslationState::default();
+    let event = LlmResponseStreamEvent::preserved(
+        "external_provider",
+        json!({"provider_specific": true}),
+        vec![
+            LlmResponseChunk::MessageStart {
+                id: None,
+                model: None,
+            },
+            LlmResponseChunk::TextDelta {
+                index: 0,
+                text: "hello".to_string(),
+            },
+            LlmResponseChunk::MessageStop {
+                reason: Some("end_turn".to_string()),
+            },
+        ],
+    );
+    let mut events = engine.encode_stream_event(&mut state, target, event)?;
+    assert!(events.iter().any(|event| event["delta"]["text"] == "hello"));
+    events.extend(engine.finish_stream(&mut state, target)?);
+    assert_eq!(events.last().unwrap()["type"], "message_stop");
+    assert!(engine.finish_stream(&mut state, target)?.is_empty());
+    assert!(
+        engine
+            .finish_stream(&mut state, "unregistered_target")
+            .is_err()
+    );
+    Ok(())
+}
 
 #[test]
 fn chat_refusal_tracks_each_choice_and_preserves_finish_reasons() {
@@ -806,35 +1091,44 @@ fn refusal_stream_translates_to_anthropic() -> TestResult {
     Ok(())
 }
 
-// Restores Anthropic-safe IDs before emitting OpenAI tool-call deltas.
+// Preserves native Anthropic response tool IDs verbatim when emitting OpenAI tool-call deltas.
 #[test]
-fn anthropic_stream_tool_id_is_restored_for_openai_chat() -> TestResult {
+fn anthropic_stream_tool_ids_are_preserved_for_openai_chat() -> TestResult {
     let engine = TranslationEngine::default();
     let mut state =
         StreamTranslationState::new(WireFormat::AnthropicMessages, WireFormat::OpenAiChat);
-    let raw_id = "functions.list_skills:0";
-    let event = json!({
-        "type": "content_block_start",
-        "index": 0,
-        "content_block": {
-            "type": "tool_use",
-            "id": "sy64_ZnVuY3Rpb25zLmxpc3Rfc2tpbGxzOjA",
-            "name": "list_skills",
-            "input": {}
-        }
-    });
+    let expected_ids = [
+        "call_1",
+        "sy64_Y2FsbF8x",
+        "sy64_ZnVuY3Rpb25zLmxpc3Rfc2tpbGxzOjA",
+    ];
+    let mut emitted_ids = Vec::new();
+    for (index, id) in expected_ids.iter().enumerate() {
+        let event = json!({
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {
+                "type": "tool_use",
+                "id": id,
+                "name": format!("tool_{index}"),
+                "input": {}
+            }
+        });
+        let chunks = engine.translate_event(
+            &mut state,
+            WireFormat::AnthropicMessages,
+            WireFormat::OpenAiChat,
+            &event,
+        )?;
+        emitted_ids.push(
+            chunks[0]["choices"][0]["delta"]["tool_calls"][0]["id"]
+                .as_str()
+                .ok_or("expected tool call id")?
+                .to_string(),
+        );
+    }
 
-    let chunks = engine.translate_event(
-        &mut state,
-        WireFormat::AnthropicMessages,
-        WireFormat::OpenAiChat,
-        &event,
-    )?;
-
-    assert_eq!(
-        chunks[0]["choices"][0]["delta"]["tool_calls"][0]["id"],
-        raw_id
-    );
+    assert_eq!(emitted_ids, expected_ids);
     Ok(())
 }
 
@@ -1942,6 +2236,10 @@ fn responses_function_call_stream() -> Vec<Value> {
         "name": "get_weather",
         "arguments": "{\"city\":\"Paris\"}"
     });
+    let clock = json!({"type":"function_call", "id":"fc_2", "call_id":"call_2",
+        "name":"clock", "arguments":"{}", "status":"completed"});
+    let message = json!({"type":"message", "role":"assistant", "status":"completed",
+        "content":[{"type":"output_text", "text":"hello"}]});
     vec![
         json!({
             "type": "response.created",
@@ -1973,9 +2271,12 @@ fn responses_function_call_stream() -> Vec<Value> {
             "arguments": "{\"city\":\"Paris\"}"
         }),
         json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": clock}),
+        json!({"type": "response.output_text.delta", "output_index": 2, "delta": "hello"}),
         json!({
             "type": "response.completed",
-            "response": {"id": "resp_1", "model": "gpt-5.6", "status": "completed", "output": [call]}
+            "response": {"id": "resp_1", "model": "gpt-5.6", "status": "completed",
+                "output": [call, clock, message]}
         }),
     ]
 }
@@ -2085,6 +2386,85 @@ fn translate_stream(
 }
 
 #[test]
+fn responses_partial_tool_arguments_stay_in_one_anthropic_block() -> TestResult {
+    let call = |arguments: &str| json!({"type":"function_call", "call_id":"call_1", "name":"lookup", "arguments":arguments});
+    let anthropic = translate_stream(
+        &TranslationEngine::default(),
+        WireFormat::OpenAiResponses,
+        WireFormat::AnthropicMessages,
+        &[
+            json!({"type":"response.output_item.added", "output_index":0, "item":call("{\"x\":")}),
+            json!({"type":"response.output_text.delta", "output_index":1, "delta":"hello"}),
+            json!({"type":"response.completed", "response":{"output":[call("{\"x\":1}")]}}),
+        ],
+    )?;
+    let tool_starts = anthropic
+        .iter()
+        .filter(|event| event["content_block"]["type"] == "tool_use");
+    assert_eq!(tool_starts.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn converse_thinking_signature_streams_to_anthropic_before_tool_use() -> TestResult {
+    let engine = TranslationEngine::default();
+    let source = WireFormat::AmazonConverse;
+    let target = WireFormat::AnthropicMessages;
+    let mut state = StreamTranslationState::new(source, target);
+    let mut translate = |event: Value| engine.translate_event(&mut state, source, target, &event);
+
+    translate(json!({"messageStart":{"role":"assistant"}}))?;
+    for (target_index, source_index) in [2, 5].into_iter().enumerate() {
+        let mut expected = Vec::new();
+        if target_index > 0 {
+            expected.push(json!({"type":"content_block_stop","index":target_index - 1}));
+        }
+        expected.extend([
+            json!({"type":"content_block_start","index":target_index,
+                "content_block":{"type":"thinking","thinking":"","signature":""}}),
+            json!({"type":"content_block_delta","index":target_index,
+                "delta":{"type":"thinking_delta","thinking":"Checking."}}),
+        ]);
+        assert_eq!(
+            translate(
+                json!({"contentBlockDelta":{"contentBlockIndex":source_index,
+                "delta":{"reasoningContent":{"text":"Checking."}}}})
+            )?,
+            expected
+        );
+        assert_eq!(
+            translate(
+                json!({"contentBlockDelta":{"contentBlockIndex":source_index,
+                "delta":{"reasoningContent":{"text":" More."}}}})
+            )?,
+            [json!({"type":"content_block_delta","index":target_index,
+                "delta":{"type":"thinking_delta","thinking":" More."}})]
+        );
+        for fragment in ["sig-".to_owned(), source_index.to_string()] {
+            assert_eq!(
+                translate(
+                    json!({"contentBlockDelta":{"contentBlockIndex":source_index,
+                    "delta":{"reasoningContent":{"signature":fragment}}}})
+                )?,
+                [json!({"type":"content_block_delta","index":target_index,
+                    "delta":{"type":"signature_delta","signature":fragment}})]
+            );
+        }
+        translate(json!({"contentBlockStop":{"contentBlockIndex":source_index}}))?;
+    }
+    assert_eq!(
+        translate(json!({"contentBlockStart":{"contentBlockIndex":6,
+            "start":{"toolUse":{"toolUseId":"tool_1","name":"get_weather"}}}}))?,
+        [
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{
+                "type":"tool_use","id":"tool_1","name":"get_weather","input":{}}}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn encode_converse_interleaves_blocks_and_emits_trailing_usage() -> TestResult {
     let chat = [
         json!({"choices":[{"delta":{"content":"Checking"}}]}),
@@ -2181,17 +2561,37 @@ fn responses_function_call_stream_ends_with_tool_use_on_every_wire() -> TestResu
         WireFormat::AnthropicMessages,
         &stream,
     )?;
-    let stop_reasons: Vec<&Value> = anthropic
-        .iter()
-        .filter(|event| event["type"] == "message_delta")
-        .map(|event| &event["delta"]["stop_reason"])
-        .collect();
-    assert_eq!(stop_reasons, vec![&json!("tool_use")]);
-    assert!(anthropic.iter().any(|event| {
-        event["type"] == "content_block_start"
-            && event["content_block"]["type"] == "tool_use"
-            && event["content_block"]["name"] == "get_weather"
-    }));
+    let [start, blocks @ .., delta, stop] = anthropic.as_slice() else {
+        return Err("missing Anthropic message events".into());
+    };
+    assert_eq!(start["type"], "message_start");
+    assert_eq!(delta["type"], "message_delta");
+    assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+    assert_eq!(stop["type"], "message_stop");
+
+    // Both tool blocks must close before the following text starts.
+    let expected = [
+        ("get_weather", r#"{"city":"Paris"}"#),
+        ("clock", "{}"),
+        ("text", "hello"),
+    ];
+    assert_eq!(blocks.len(), 3 * expected.len());
+    for (index, (block, (name, value))) in
+        blocks.as_chunks::<3>().0.iter().zip(expected).enumerate()
+    {
+        assert_eq!(block[0]["type"], "content_block_start");
+        assert_eq!(block[1]["type"], "content_block_delta");
+        assert_eq!(block[2]["type"], "content_block_stop");
+        assert!(block.iter().all(|event| event["index"] == index));
+        if name == "text" {
+            assert_eq!(block[0]["content_block"]["type"], "text");
+            assert_eq!(block[1]["delta"]["text"], value);
+        } else {
+            assert_eq!(block[0]["content_block"]["type"], "tool_use");
+            assert_eq!(block[0]["content_block"]["name"], name);
+            assert_eq!(block[1]["delta"]["partial_json"], value);
+        }
+    }
 
     let chat = translate_stream(
         &engine,
@@ -2759,6 +3159,57 @@ fn openai_chat_length_finish_translates_to_responses_incomplete_event() -> TestR
         json!({"reason": "max_output_tokens"})
     );
     assert_eq!(terminal["response"]["output"][0]["status"], "incomplete");
+    Ok(())
+}
+
+// Verifies a streamed filter stop terminates with response.incomplete, not response.completed.
+#[test]
+fn openai_chat_content_filter_finish_translates_to_responses_incomplete_event() -> TestResult {
+    let engine = TranslationEngine::default();
+    let mut state =
+        StreamTranslationState::new(WireFormat::OpenAiChat, WireFormat::OpenAiResponses);
+    let mut events = Vec::new();
+    for (delta, finish_reason) in [
+        (json!({"content": "Partial answer"}), Value::Null),
+        (json!({}), json!("content_filter")),
+    ] {
+        events.extend(engine.translate_event(
+            &mut state,
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            &json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+            }),
+        )?);
+    }
+    events.extend(engine.finish_stream(&mut state, WireFormat::OpenAiResponses)?);
+
+    let terminals: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            )
+        })
+        .collect();
+    let [terminal] = terminals.as_slice() else {
+        return Err(format!("expected one terminal Responses event, got {terminals:?}").into());
+    };
+    assert_eq!(terminal["type"], "response.incomplete");
+    assert_eq!(terminal["response"]["status"], "incomplete");
+    assert_eq!(
+        terminal["response"]["incomplete_details"],
+        json!({"reason": "content_filter"})
+    );
+    assert_eq!(terminal["response"]["output"][0]["status"], "incomplete");
+    assert_eq!(
+        terminal["response"]["output"][0]["content"][0]["text"],
+        "Partial answer"
+    );
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use switchyard_translation::codecs::converse::{decode_response, encode_response};
 use switchyard_translation::{
     ContentBlock, LossyConversionPolicy, PreservationPolicy, Result, Role, StopReason,
-    TranslationError, TranslationPolicy, UrlCitation, WireFormat,
+    TranslationEngine, TranslationError, TranslationPolicy, UrlCitation, WireFormat,
 };
 
 fn response(content: Value) -> Value {
@@ -32,7 +32,20 @@ fn decodes_one_ordered_output_including_parallel_tool_calls() -> Result<()> {
     let decoded = decode_response(&body, &TranslationPolicy::default())?;
     assert!(decoded.diagnostics.is_empty());
     let response = decoded.response;
-    assert_eq!((response.id, response.model), (None, None));
+    let uuid = response
+        .id
+        .as_deref()
+        .unwrap()
+        .strip_prefix("converse_id_")
+        .unwrap();
+    assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 7);
+    assert_ne!(
+        response.id,
+        decode_response(&body, &TranslationPolicy::default())?
+            .response
+            .id
+    );
+    assert_eq!(response.model, None);
     assert_eq!(response.outputs.len(), 1);
     let output = &response.outputs[0];
     assert_eq!(output.role, Role::Assistant);
@@ -98,6 +111,41 @@ fn web_citations_span_generated_characters_only() -> Result<()> {
         url: url.into(),
     });
     assert_eq!(decoded.response.outputs[0].url_citations, expected);
+    let encoded = TranslationEngine::default().encode_response(
+        WireFormat::OpenAiResponses,
+        &decoded.response,
+        &TranslationPolicy::default(),
+    )?;
+    assert!(encoded.diagnostics.is_empty());
+    let content = &encoded.body["output"][1]["content"];
+    let expected_content: Vec<_> = [
+        ("🦀 ", vec![]),
+        (
+            "café",
+            vec![("A", "https://a.example"), ("", "https://b.example")],
+        ),
+        (
+            "!",
+            vec![("A", "https://a.example"), ("", "https://b.example")],
+        ),
+        (" — ", vec![]),
+        ("月", vec![("C", "https://c.example")]),
+    ]
+    .into_iter()
+    .map(|(text, sources)| {
+        let annotations: Vec<_> = sources
+            .into_iter()
+            .map(|(title, url)| {
+                json!({
+                    "type": "url_citation", "start_index": 0, "end_index": text.chars().count(),
+                    "title": title, "url": url
+                })
+            })
+            .collect();
+        json!({"type": "output_text", "text": text, "annotations": annotations})
+    })
+    .collect();
+    assert_eq!(*content, json!(expected_content));
     Ok(())
 }
 
@@ -146,7 +194,7 @@ fn normalizes_stop_reasons_and_keeps_native_distinctions_without_preservation() 
     };
     for (wire, reason, keep_native) in [
         ("end_turn", StopReason::EndTurn, false),
-        ("stop_sequence", StopReason::EndTurn, true),
+        ("stop_sequence", StopReason::StopSequence, false),
         ("tool_use", StopReason::ToolUse, false),
         ("max_tokens", StopReason::MaxTokens, false),
         ("content_filtered", StopReason::ContentFilter, false),
@@ -163,6 +211,41 @@ fn normalizes_stop_reasons_and_keeps_native_distinctions_without_preservation() 
         let native = &decoded.extensions.fields["switchyard_converse_fields"];
         assert_eq!(native["stopReason"].as_str(), keep_native.then_some(wire));
         assert!(decoded.preservation.responses.is_empty());
+    }
+    let engine = TranslationEngine::default();
+    let mut body = response(json!([{"text":"PREFIX"}]));
+    body["stopReason"] = json!("stop_sequence");
+    let messages = engine.translate_response(
+        WireFormat::AmazonConverse,
+        WireFormat::AnthropicMessages,
+        &body,
+        &strict_rebuild(),
+    )?;
+    assert_eq!(messages.body["stop_reason"], "stop_sequence");
+    assert_eq!(
+        messages.body["content"],
+        json!([{"type":"text","text":"PREFIX"}])
+    );
+    let ir = engine
+        .decode_response(WireFormat::AnthropicMessages, &messages.body, &policy)?
+        .response;
+    assert_eq!(
+        encode_response(&ir, &strict_rebuild())?.body["stopReason"],
+        "stop_sequence"
+    );
+    for (target, path, expected) in [
+        (WireFormat::OpenAiChat, "/choices/0/finish_reason", "stop"),
+        (WireFormat::OpenAiResponses, "/status", "completed"),
+    ] {
+        let encoded = engine.encode_response(target, &ir, &strict_rebuild())?;
+        assert_eq!(encoded.body.pointer(path), Some(&json!(expected)));
+        assert!(encoded.diagnostics.is_empty());
+        let decoded = engine.decode_response(target, &encoded.body, &policy)?;
+        assert_eq!(decoded.response.outputs[0].content, ir.outputs[0].content);
+        assert_eq!(
+            decoded.response.outputs[0].stop_reason,
+            Some(StopReason::EndTurn)
+        );
     }
     Ok(())
 }
@@ -235,6 +318,16 @@ fn rebuilds_native_response_with_zero_latency_and_specific_stop_reason() -> Resu
     let encoded = encode_response(&ir, &policy)?;
     assert_eq!(encoded.body, body);
     assert!(encoded.diagnostics.is_empty());
+    let anthropic = TranslationEngine::default().encode_response(
+        WireFormat::AnthropicMessages,
+        &ir,
+        &policy,
+    )?;
+    assert_eq!(anthropic.body["stop_reason"], "stop_sequence");
+    assert_eq!(
+        anthropic.body["content"][1],
+        json!({"type":"redacted_thinking","data":"AQID"})
+    );
     ir.outputs[0].stop_reason = Some(StopReason::MaxTokens);
     assert_eq!(
         encode_response(&ir, &policy)?.body["stopReason"],

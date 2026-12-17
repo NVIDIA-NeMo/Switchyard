@@ -10,7 +10,8 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    OPENAI_REQUEST_KEY, collect_responses_reasoning_text, encrypted_reasoning_data,
+    OPENAI_REQUEST_KEY, allowed_function_policy, apply_anthropic_cache_control_if_target,
+    collect_responses_reasoning_text, decode_stop_sequences, encrypted_reasoning_data,
     encrypted_reasoning_item_id, is_anthropic_request, is_known_role_name, provider_extensions,
     reasoning_text_from_blocks, scale_temperature, text_from_blocks,
 };
@@ -56,6 +57,10 @@ impl FormatCodec for OpenAiResponsesCodec {
                 .filter(|model| !model.is_empty())
                 .map(ToOwned::to_owned),
             output: OutputParams {
+                // vLLM supports `stop` as a nonstandard Responses field. Decode it so
+                // requests routed to other formats keep their stop sequences.
+                // https://github.com/vllm-project/vllm/blob/v0.22.0/vllm/entrypoints/openai/responses/protocol.py#L374-L388
+                stop_sequences: body.get("stop").and_then(decode_stop_sequences),
                 max_output_tokens: body.get("max_output_tokens").and_then(Value::as_u64),
                 is_schema_enforced: decode_openai_schema_enforcement(response_format.as_ref()),
                 response_format,
@@ -152,6 +157,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 "tools",
                 "tool_choice",
                 "max_output_tokens",
+                "stop",
                 "text",
                 "reasoning",
                 "temperature",
@@ -184,9 +190,12 @@ impl FormatCodec for OpenAiResponsesCodec {
         request: &LlmRequest,
         policy: &TranslationPolicy,
     ) -> Result<EncodedRequest> {
-        if let Some(body) =
+        if let Some(mut body) =
             exact_preserved_request(&request.preservation, WireFormat::OpenAiResponses, policy)
         {
+            if let Some(object) = body.as_object_mut() {
+                apply_anthropic_cache_control_if_target(object, request);
+            }
             return Ok(EncodedRequest {
                 body,
                 diagnostics: Vec::new(),
@@ -246,17 +255,26 @@ impl FormatCodec for OpenAiResponsesCodec {
                 )?,
             );
         }
-        if let Some(choice) = &request.tool_choice
-            && let Some(choice) = encode_responses_tool_choice(
-                choice,
-                crate::codex_namespaces::tool_namespaces(&request.extensions),
-                crate::codex_custom_tools::custom_tools(&request.extensions),
-            )
-        {
-            body.insert("tool_choice".to_string(), choice);
+        if let Some(choice) = &request.tool_choice {
+            body.insert(
+                "tool_choice".to_string(),
+                encode_responses_tool_choice(choice, request)?,
+            );
         }
         if let Some(max_output_tokens) = request.output.max_output_tokens {
             body.insert("max_output_tokens".to_string(), json!(max_output_tokens));
+        }
+        if request
+            .output
+            .stop_sequences
+            .as_ref()
+            .is_some_and(|stops| !stops.is_empty())
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "OpenAI Responses does not support stop sequences",
+            )?;
         }
         if let Some(response_format) =
             encode_openai_format(&request.output, &mut diagnostics, policy)?
@@ -307,6 +325,7 @@ impl FormatCodec for OpenAiResponsesCodec {
             body.insert("stream".to_string(), Value::Bool(true));
         }
         copy_responses_request_extensions(&mut body, &request.extensions.fields);
+        apply_anthropic_cache_control_if_target(&mut body, request);
 
         let body = embed_preservation(Value::Object(body), &request.preservation, policy);
         Ok(EncodedRequest { body, diagnostics })
@@ -424,28 +443,25 @@ impl FormatCodec for OpenAiResponsesCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         if let Some(body) =
-            exact_preserved_response(&response.preservation, WireFormat::OpenAiResponses, _policy)
+            exact_preserved_response(&response.preservation, WireFormat::OpenAiResponses, policy)
         {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
         }
-        let is_truncated = matches!(
-            response
-                .first_output()
-                .and_then(|output| output.stop_reason),
-            Some(StopReason::MaxTokens)
-        );
-        let status = if is_truncated {
+        let incomplete_reason = response
+            .first_output()
+            .and_then(responses_incomplete_reason);
+        let status = if incomplete_reason.is_some() {
             "incomplete"
         } else {
             "completed"
         };
-        let incomplete_details = is_truncated.then(|| json!({ "reason": "max_output_tokens" }));
+        let incomplete_details = incomplete_reason.map(|reason| json!({ "reason": reason }));
         Ok(EncodedResponse {
             body: embed_preservation(
                 json!({
@@ -462,7 +478,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                     "tools": [],
                 }),
                 &response.preservation,
-                _policy,
+                policy,
             ),
             diagnostics: Vec::new(),
         })
@@ -1765,31 +1781,43 @@ fn encode_responses_tools(
 }
 
 // Encodes normalized tool choice into Responses JSON.
-fn encode_responses_tool_choice(
-    choice: &ToolChoice,
-    namespaces: Option<&Map<String, Value>>,
-    custom_tools: Option<&Map<String, Value>>,
-) -> Option<Value> {
-    match choice {
-        ToolChoice::Auto => Some(Value::String("auto".to_string())),
-        ToolChoice::Required => Some(Value::String("required".to_string())),
-        ToolChoice::None => Some(Value::String("none".to_string())),
-        ToolChoice::Tool { name } if custom_tools.is_some_and(|tools| tools.contains_key(name)) => {
-            Some(json!({"type": "custom", "name": name}))
-        }
+fn encode_responses_tool_choice(choice: &ToolChoice, request: &LlmRequest) -> Result<Value> {
+    Ok(match choice {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::None => json!("none"),
         ToolChoice::Tool { name } => {
+            if crate::codex_custom_tools::custom_tools(&request.extensions)
+                .is_some_and(|tools| tools.contains_key(name))
+            {
+                return Ok(json!({"type": "custom", "name": name}));
+            }
+            let namespaces = crate::codex_namespaces::tool_namespaces(&request.extensions);
             let split = namespaces.and_then(|namespaces| {
                 crate::codex_namespaces::split_qualified_name(namespaces, name)
             });
-            Some(match split {
+            match split {
                 Some((tool, namespace)) => {
                     json!({"type": "function", "name": tool, "namespace": namespace})
                 }
                 None => json!({"type": "function", "name": name}),
-            })
+            }
         }
-        ToolChoice::Raw(value) => Some(value.clone()),
-    }
+        ToolChoice::Raw(value) => {
+            if value["type"] == "allowed_tools"
+                && let Some(policy) = value.get("allowed_tools")
+            {
+                let (_, names) = allowed_function_policy(policy, &request.tools)?;
+                let tools: Vec<_> = names
+                    .into_iter()
+                    .map(|name| json!({"type": "function", "name": name}))
+                    .collect();
+                json!({"type": "allowed_tools", "mode": policy["mode"], "tools": tools})
+            } else {
+                value.clone()
+            }
+        }
+    })
 }
 
 // Decodes one Responses output item into a normalized response output.
@@ -1915,6 +1943,23 @@ fn decode_responses_url_citations(content: Option<&Value>) -> Vec<crate::UrlCita
     citations
 }
 
+// Returns the `incomplete_details.reason` for an output that stopped early. A refusal block
+// means the model declined in its own words, which Responses reports as `completed`.
+fn responses_incomplete_reason(output: &ResponseOutput) -> Option<&'static str> {
+    match output.stop_reason {
+        Some(StopReason::MaxTokens) => Some("max_output_tokens"),
+        Some(StopReason::ContentFilter)
+            if !output
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Refusal { .. })) =>
+        {
+            Some("content_filter")
+        }
+        _ => None,
+    }
+}
+
 // Encodes normalized response outputs into Responses output items.
 fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
     Value::Array(
@@ -1936,18 +1981,22 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                             let annotations = output
                                 .url_citations
                                 .iter()
-                                .filter(|citation| {
-                                    citation.start_index >= text_offset
-                                        && citation.end_index <= text_end
-                                })
-                                .map(|citation| {
-                                    json!({
-                                        "type": "url_citation",
-                                        "start_index": citation.start_index - text_offset,
-                                        "end_index": citation.end_index - text_offset,
-                                        "url": citation.url,
-                                        "title": citation.title,
-                                    })
+                                .filter_map(|citation| {
+                                    let start = citation.start_index.max(text_offset);
+                                    let end = citation.end_index.min(text_end);
+                                    // Keep point citations; split spans only where they cover text.
+                                    (start < end
+                                        || (start == end
+                                            && citation.start_index == citation.end_index))
+                                        .then(|| {
+                                            json!({
+                                                "type": "url_citation",
+                                                "start_index": start - text_offset,
+                                                "end_index": end - text_offset,
+                                                "url": citation.url,
+                                                "title": citation.title,
+                                            })
+                                        })
                                 })
                                 .collect::<Vec<_>>();
                             content.push(json!({
@@ -1965,7 +2014,7 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                     }
                 }
                 let reasoning = reasoning_text_from_blocks(&output.content, "\n");
-                let status = if matches!(output.stop_reason, Some(StopReason::MaxTokens)) {
+                let status = if responses_incomplete_reason(output).is_some() {
                     "incomplete"
                 } else {
                     "completed"

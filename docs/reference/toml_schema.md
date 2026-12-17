@@ -48,7 +48,7 @@ route reaches no upstream. A file without a `[targets]` table is rejected with
 
 | Key | Required | Default | Meaning |
 |---|:---:|---|---|
-| `format` | Yes | — | `openai_chat`, `openai_responses`, or `anthropic_messages`. |
+| `format` | Yes | — | `openai_chat`, `openai_responses`, `anthropic_messages`, or `amazon_converse`. |
 | `base_url` | Yes | — | Upstream base URL. |
 | `context_discovery` | No | unset | Set to `"llama_cpp"` to enable `/props` context discovery for VGR efficient targets. Disabled when unset. An explicit route `context_window` takes precedence. |
 | `api_key_env` | No | unset | Name of the environment variable holding the key. Omit to send no authentication. |
@@ -141,7 +141,7 @@ forward_auth = true
 `authorization`, `chatgpt-account-id`, and `x-openai-fedramp`. Anthropic clients
 forward `authorization` or `x-api-key`; for Claude subscription OAuth, they also
 forward `oauth-*` values from `anthropic-beta` and remove all other inbound beta
-values.
+values. Converse clients forward the caller's `Authorization: Bearer <token>`.
 
 This setting gives `base_url` the caller's login. Enable it only when that
 upstream should receive the credential, and use HTTPS unless the upstream runs
@@ -150,14 +150,13 @@ provider-specific credentials. Forwarding clients do not follow HTTP redirects.
 
 A forwarded credential belongs to the service that issued it. A ChatGPT login,
 for example, must never reach Anthropic. So all forwarding clients in a route,
-including classifier and judge targets, must use one credential family: OpenAI
-(`openai_chat` and `openai_responses` clients, which serve Chat Completions and
-Responses callers) or Anthropic (`anthropic_messages` clients, which serve
-Messages callers).
+including classifier and judge targets, must use one credential family. OpenAI
+clients serve Chat Completions and Responses callers, Anthropic clients serve
+Messages callers, and Amazon Bedrock clients serve Converse callers.
 
-The exception is one host that serves both formats, such as an LLM gateway that
-accepts each caller's gateway key on its OpenAI and Anthropic endpoints. A route
-may mix the two families when all of its forwarding clients use the same scheme,
+The exception is one host that serves multiple formats, such as an LLM gateway that
+accepts each caller's gateway key on every endpoint. A route
+may mix families when all of its forwarding clients use the same scheme,
 host, and port in `base_url`; the path may differ:
 
 ```toml
@@ -180,6 +179,39 @@ These limits apply only to forwarded credentials. A client with `api_key_env`
 sends the server's own key, so a route can mix formats and providers through
 such clients.
 
+### Amazon Bedrock Converse
+
+Set `base_url` to the Bedrock Runtime endpoint for your region, or to your
+gateway's path prefix. Set the target's `id` to a model you can invoke there.
+
+```toml
+schema_version = 1
+
+[llm_clients.bedrock]
+format = "amazon_converse"
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
+api_key_env = "AWS_BEARER_TOKEN_BEDROCK"
+
+[targets.answer]
+id = "amazon.nova-lite-v1:0"
+llm_client = "bedrock"
+
+[routes.general]
+id = "general"
+type = "passthrough"
+target = "answer"
+```
+
+A caller sends `POST /model/general/converse` to Switchyard. With this
+configuration, Switchyard calls `/model/amazon.nova-lite-v1:0/converse` on the
+upstream. For streaming, use `converse-stream` as the final path segment.
+The client accepts a base URL ending in `/model` and replaces a trailing `/v1`
+with `/model`.
+
+The client sends the token from `api_key_env` as `Authorization: Bearer <token>`.
+To use the caller's bearer token, replace `api_key_env` with `forward_auth = true`.
+The client does not sign requests with AWS Signature Version 4 (SigV4).
+
 ## `[targets.<name>]`
 
 | Key | Required | Default | Meaning |
@@ -189,8 +221,8 @@ such clients.
 | `system_prompt` | No | unset | System prompt prepended when this target serves a completion. |
 | `extra_body` | No | `{}` | Values merged into the upstream request when the request does not already set that key. |
 | `omit_body_fields` | No | `[]` | Top-level fields removed from every request body that Switchyard sends to this target. Switchyard removes them after it translates the request to the LLM client's `format`, so use that format's field names, for example `reasoning_effort` on `openai_chat` or `reasoning` on `openai_responses`. Switchyard applies `extra_body` and `reasoning_effort` after the removal, so either can set a removed field again. |
-| `reasoning_effort` | No | unset | Reasoning effort forced on every request to this target, replacing the value the caller sent (`reasoning.effort` on `openai_responses`, `reasoning_effort` on `openai_chat`, `output_config.effort` on `anthropic_messages`, which accepts `low`, `medium`, `high`, `xhigh`, or `max`). Use it to run one target at a different effort than the client asked for, for example a strong tier at `max` behind a client that sends `high`. |
-| `reasoning_effort_map` | No | `{}` | Maps exact effort strings when Switchyard forwards a request to this target. For example, `{ minimal = "low" }` changes `minimal` to `low`. Other values pass through. A missing effort remains unset unless a default supplies one. Use either a nonempty map or `reasoning_effort` on a target. |
+| `reasoning_effort` | No | unset | Replaces the caller's effort on every request to this target. The field is `reasoning.effort` on `openai_responses`, `reasoning_effort` on `openai_chat`, `output_config.effort` on `anthropic_messages`, and `outputConfig.effort` on `amazon_converse`. For Anthropic and Converse targets, configure `low`, `medium`, `high`, `xhigh`, or `max`. Use it to run one target at a different effort than the client asked for, for example a strong tier at `max` behind a client that sends `high`. |
+| `reasoning_effort_map` | No | `{}` | Maps exact effort strings when Switchyard forwards a request to this target. For example, `{ minimal = "low" }` changes `minimal` to `low`. On Anthropic and Converse targets, each map value must be one of the levels listed above. Other caller values pass through. A missing effort remains unset unless a default supplies one. Use either a nonempty map or `reasoning_effort` on a target. |
 | `media` | No | unset | Requires the `media` Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the [media settings](../../crates/libsy-llm-client/MEDIA.md). |
 
 Switchyard routes on target names, so several targets may share one `id`. Each target keeps its
@@ -239,7 +271,7 @@ Decision clients serve typed judgments for routing classifiers.
 |---|:---:|---|
 | `format` | Yes | `system_one` or `openai_decisions`. |
 | `endpoint` | Yes | Full API URL, including the endpoint path. |
-| `api_key_env` | Yes | Environment variable holding a non-empty API key. |
+| `api_key_env` | No | Environment variable holding a non-empty API key. Omit to send no authentication. |
 | `timeout_ms` | Yes | Request and response deadline in milliseconds; must be at least `1`. |
 
 For [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions):
@@ -481,7 +513,7 @@ the signals work and for tuning.
 | `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. `efficient_first_threshold` is accepted as an alias. |
 | `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
-| `cache_aware` | No | `false` | Checks the estimated cost of proposed switches. Holds and hard overrides take precedence. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches). |
+| `cache_aware` | No | `false` | Checks the estimated cost of proposed switches. Holds and hard overrides take precedence. Accepted only on a standalone `stage_router` route. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches) and [Set up the check](../routing_algorithms/stage_router_routing.md#set-up-the-check). |
 | `max_cache_penalty` | No | `2.5` | Maximum cold-cache cost multiplier allowed on a switch to a pricier model (used with `cache_aware = true`). For example, `2.5` blocks a switch when losing cache makes the destination call cost more than 2.5× its warm-cache bill at the destination's rates. Switches that cost no more than staying, or whose penalty equals the limit, always go through. Finite number, `1` or greater. See [Choosing a limit](../routing_algorithms/stage_router_routing.md#choosing-a-limit). |
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
@@ -689,6 +721,8 @@ verification policy, tool turns, handoff behavior, and serving modes.
 | `efficient_turn_budget_seconds` | No | unset | Wall-clock budget for efficient work within one user turn, including tool execution. Must be finite and greater than zero. |
 | `latch_escalation` | No | `false` | Retain escalation across later user turns. In `shadow` mode, the hold ends at the next user turn. |
 | `efficient_supports_attachments` | No | `false` | Allow the efficient tier to attempt requests containing attachments. The model must support the input. |
+| `verifier_reasoning_tokens` | No | `0` | Extra output tokens for the typing call and the scored yes/no checks, for an efficient verifier that always reasons before answering. When greater than zero, the score is read at the token of the visible answer instead of the first token. |
+| `turn_judge_single_message` | No | `false` | Send the turn judge its condensed session as one user message instead of alternating messages, for an efficient verifier that continues the transcript instead of answering. |
 
 Start with the [route configuration](../routing_algorithms/vgr_routing.md#configure-a-route)
 or the [complete local-server example](../../examples/vgr-local-servers.toml).

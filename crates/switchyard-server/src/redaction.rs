@@ -57,7 +57,7 @@ pub(crate) async fn redact_response(
             }
         }
     }
-    // SSE bodies are redacted per event before framing, without buffering the stream.
+    // Streaming responses are redacted per event before framing, without buffering the stream.
     // The fallback proxy passes compressed bodies through without decoding them.
     if is_json && !is_encoded {
         let (mut parts, body) = response.into_parts();
