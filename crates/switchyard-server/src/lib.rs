@@ -1665,10 +1665,10 @@ fn client_error(error: &LlmClientError) -> Response {
         ),
         LlmClientError::ContextWindowExceeded { message, .. } => {
             let body = serde_json::from_str::<Value>(message).unwrap_or_default();
-            let message = body["error"]["message"]
-                .as_str()
-                .or_else(|| body["message"].as_str())
-                .filter(|text| !text.is_empty())
+            let message = [&body["error"]["message"], &body["message"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .find(|text| !text.is_empty())
                 .unwrap_or(message);
             let mut response = error_response(
                 StatusCode::BAD_REQUEST,
@@ -2681,6 +2681,7 @@ target = "judge"
         for message in [
             r#"{"error":{"message":"Input exceeds 8192 tokens","code":400}}"#,
             r#"{"message":"Input exceeds 8192 tokens"}"#,
+            r#"{"error":{"message":""},"message":"Input exceeds 8192 tokens"}"#,
             "Input exceeds 8192 tokens",
         ] {
             let response = client_error(&LlmClientError::ContextWindowExceeded {
