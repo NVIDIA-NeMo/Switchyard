@@ -601,6 +601,10 @@ mod tests {
             r#"{"error":{"message":"the model's context length is only 131072 tokens"}}"#
         ));
         assert!(!backend.is_context_overflow(r#"{"error":{"code":"invalid_api_key"}}"#));
+        // The structured policy code wins over an overflow phrase in the message.
+        assert!(!backend.is_context_overflow(
+            r#"{"error":{"code":"content_policy_violation","message":"flagged text in the context window"}}"#
+        ));
         // Hub GLM (LiteLLM-wrapped): code is "400", detection relies on phrase match.
         assert!(backend.is_context_overflow(
             r#"{"error":{"message":"Input length 877338 exceeds the maximum allowed input length of 639968 tokens","code":"400"}}"#

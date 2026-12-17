@@ -25,6 +25,10 @@ where
     F: Fn(&Value) -> bool,
 {
     if let Ok(value) = serde_json::from_str::<Value>(body) {
+        // A structured policy denial is never an overflow, whatever its message says.
+        if has_policy_code(&value) {
+            return false;
+        }
         if structured_check(&value) {
             return true;
         }
@@ -39,6 +43,15 @@ where
     // Some upstream proxies return plain-text bodies; fall through to a string
     // match on the raw body.
     contains_any(body, phrases)
+}
+
+/// True when the body carries the structured `content_policy_violation` error code.
+pub(crate) fn is_policy_denial(body: &str) -> bool {
+    serde_json::from_str::<Value>(body).is_ok_and(|value| has_policy_code(&value))
+}
+
+fn has_policy_code(value: &Value) -> bool {
+    value["error"]["code"].as_str() == Some("content_policy_violation")
 }
 
 // Case-insensitive substring match of any phrase against the message.

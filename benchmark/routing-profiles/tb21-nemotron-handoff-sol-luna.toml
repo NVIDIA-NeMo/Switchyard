@@ -1,4 +1,5 @@
-# Native vLLM Nemotron Decide checkpoint-300; nemotron-judge must resolve from Switchyard.
+# Native vLLM Nemotron Decide checkpoint-300 on this host. The client sends the API key
+# and the task's tool history, so use an https:// endpoint for a judge on another host.
 schema_version = 1
 
 [llm_clients.inference]
@@ -17,7 +18,7 @@ llm_client = "inference"
 
 [decision_clients.nemotron]
 format = "system_one"
-endpoint = "http://nemotron-judge:8002/v1/systemone"
+endpoint = "http://127.0.0.1:8002/v1/systemone"
 api_key_env = "SWITCHYARD_CLASSIFIER_API_KEY"
 timeout_ms = 120000
 

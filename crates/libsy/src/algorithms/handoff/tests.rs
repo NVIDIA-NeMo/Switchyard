@@ -175,7 +175,8 @@ async fn nemotron_object_preserves_training_history_and_prior_judgments() -> Res
     assert_eq!(outcome.selected_model_ids[0], "efficient");
     let fixture: Value = serde_json::from_str(include_str!("fixture.json")).unwrap();
     let expected: Value = serde_json::from_str(fixture["state"].as_str().unwrap()).unwrap();
-    assert_eq!(calls[1].input, expected);
+    // Compare serialized text: Value equality ignores key order, which training fixes.
+    assert_eq!(calls[1].input.to_string(), expected.to_string());
     assert_eq!(
         calls[1].questions["handoff"].instructions,
         fixture["instructions"]
@@ -390,13 +391,38 @@ async fn finishing_a_child_does_not_erase_the_parents_handoff() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_child_without_an_id_cannot_inherit_the_parents_handoff() -> Result<()> {
+async fn the_judge_budget_spreads_a_long_history_over_requests() -> Result<()> {
+    let router = Arc::new(HandoffRouter::with_judge_budget(
+        0.5,
+        HandoffStateFormat::default(),
+        std::time::Duration::ZERO,
+    )?);
+    // A zero budget allows one judge call per request; judged turns are kept.
+    let (first, _) = run(router.clone(), request(3), &[Some(0.2)]).await?;
+    assert_eq!(first.selected_model_ids, vec!["capable"]);
+    let evidence = first.metadata.unwrap().evidence.unwrap();
+    assert_eq!(evidence["reason_code"], "judge_budget_exhausted");
+    run(router.clone(), request(3), &[Some(0.3)]).await?;
+    let (ready, calls) = run(router, request(3), &[Some(0.8)]).await?;
+    assert_eq!(ready.selected_model_ids[0], "efficient");
+    // The third request judges only turn 3, after the two kept NOT_READY turns.
+    let state: Value = serde_json::from_str(calls[0].input.as_str().unwrap()).unwrap();
+    assert_eq!(state["history"].as_array().unwrap().len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_child_without_an_id_cannot_inherit_or_clear_the_parents_handoff() -> Result<()> {
     let router = router();
     run(router.clone(), request(1), &[Some(0.8)]).await?;
     let mut child = request(1);
-    child.metadata.as_mut().unwrap().is_subagent = true;
-    let (result, _) = run(router, child, &[]).await?;
+    let metadata = child.metadata.as_mut().unwrap();
+    metadata.is_subagent = true;
+    metadata.session_final = Some(true);
+    let (result, _) = run(router.clone(), child, &[]).await?;
     assert_eq!(result.selected_model_ids, vec!["capable"]);
+    let (parent, _) = run(router, request(2), &[]).await?;
+    assert_eq!(parent.selected_model_ids[0], "efficient");
     Ok(())
 }
 

@@ -672,9 +672,7 @@ fn fallback_reason(
             Some(RoutingFallbackReason::Unavailable)
         }
         LlmClientError::UpstreamHttp { status, body, .. } => {
-            let policy_denial = serde_json::from_str::<Value>(body).is_ok_and(|value| {
-                value["error"]["code"].as_str() == Some("content_policy_violation")
-            });
+            let policy_denial = crate::error::is_policy_denial(body);
             if policy_denial && !allow_policy_fallback {
                 return None;
             }

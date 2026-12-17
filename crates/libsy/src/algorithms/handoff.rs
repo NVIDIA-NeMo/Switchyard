@@ -6,13 +6,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use switchyard_protocol::{
     BooleanEstimate, Category, ContentBlock, DecisionKind, DecisionQuestion, DecisionRequest,
-    DecisionValue, Message, Request, Response, Role, ToolCall,
+    DecisionValue, Message, Metadata, Request, Response, Role, ToolCall,
 };
 
 use super::fall_through::{FallThrough, session_from_prompt_cache_key};
@@ -29,6 +30,9 @@ const NOT_READY: &str = r#"{"judgement": "HANDOFF_NOT_READY"}"#;
 const FALSE_DESCRIPTION: &str = "HANDOFF_NOT_READY: pivotal uncertainty remains.";
 const TRUE_DESCRIPTION: &str =
     "HANDOFF_READY: the grounded approach can be executed by a capable smaller agent.";
+/// Time after which one request starts no new judge call. Later requests judge the
+/// remaining tool turns, so a long unjudged history catches up over several requests.
+const JUDGE_BUDGET: Duration = Duration::from_secs(30);
 
 /// How the history reaches the decision model. Use the format it was trained with.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -51,6 +55,14 @@ impl HandoffRouter {
     /// 0.5. Choose any other threshold on development data.
     /// `state_format` selects the state representation the decision model expects.
     pub fn new(ready_threshold: f64, state_format: HandoffStateFormat) -> Result<Self> {
+        Self::with_judge_budget(ready_threshold, state_format, JUDGE_BUDGET)
+    }
+
+    fn with_judge_budget(
+        ready_threshold: f64,
+        state_format: HandoffStateFormat,
+        judge_budget: Duration,
+    ) -> Result<Self> {
         if !(0.0..=1.0).contains(&ready_threshold) {
             return Err(LibsyError::AlgorithmError {
                 message: "handoff ready_threshold must be between 0 and 1".into(),
@@ -62,6 +74,7 @@ impl HandoffRouter {
                 .with_classifier(Arc::new(HandoffClassifier {
                     ready_threshold,
                     state_format,
+                    judge_budget,
                 })),
         })
     }
@@ -84,8 +97,10 @@ impl Algorithm for HandoffRouter {
         if let Some(session) = metadata.session_id.as_deref().filter(|s| !s.is_empty()) {
             // Scope both the lock and session-final cleanup to this task/agent.
             // Restore the public metadata before forwarding the actor request.
-            metadata.session_id =
-                Some(json!([session, metadata.task_id, metadata.agent_id]).to_string());
+            // A child without its own ID gets no retained state, so it cannot
+            // share or clear the parent's.
+            metadata.session_id = (!missing_agent_identity(metadata))
+                .then(|| json!([session, metadata.task_id, metadata.agent_id]).to_string());
         }
         let mut outcome = self.route.execute(driver, request).await?;
         outcome.request.metadata = original_metadata;
@@ -114,6 +129,14 @@ struct HandoffState {
 struct HandoffClassifier {
     ready_threshold: f64,
     state_format: HandoffStateFormat,
+    judge_budget: Duration,
+}
+
+/// Sub-agent work without its own agent ID cannot be told apart from the parent.
+fn missing_agent_identity(metadata: &Metadata) -> bool {
+    metadata.subagent_identity_unsupported
+        || ((metadata.is_subagent || metadata.is_subagent_work())
+            && metadata.agent_id.as_deref().is_none_or(str::is_empty))
 }
 
 fn fingerprint(value: &str) -> u64 {
@@ -182,8 +205,9 @@ fn decision_request(history: &[(&str, &str)], state_format: HandoffStateFormat) 
 }
 
 impl HandoffClassifier {
-    /// Judges each tool turn past `saved.prefix` until one is READY or a call fails.
-    /// Returns the reason code, the last READY probability, and the judge call count.
+    /// Judges each tool turn past `saved.prefix` until one is READY, a call fails, or
+    /// the judge budget runs out. Returns the reason code, the last READY probability,
+    /// and the judge call count.
     async fn judge(
         &self,
         driver: &Driver,
@@ -192,6 +216,7 @@ impl HandoffClassifier {
         fingerprints: &[u64],
     ) -> Result<(&'static str, Option<f64>, usize)> {
         let judge = driver.first_model_for(&Category::Judge)?;
+        let deadline = Instant::now() + self.judge_budget;
         let processed = saved.prefix.len();
         let mut history = Vec::new();
         let mut probability = None;
@@ -199,6 +224,10 @@ impl HandoffClassifier {
         for (index, observation) in observations.iter().enumerate() {
             history.push(("user", observation.as_str()));
             if index >= processed {
+                // Always make one call so every request makes progress.
+                if calls > 0 && Instant::now() >= deadline {
+                    return Ok(("judge_budget_exhausted", probability, calls));
+                }
                 calls += 1;
                 let response = driver
                     .call_decision(decision_request(&history, self.state_format), judge.clone())
@@ -259,11 +288,11 @@ impl Classifier for HandoffClassifier {
             None => Ok(HandoffState::default()),
             _ => Err(serde::de::Error::custom("invalid handoff state")),
         };
-        let view = if request.metadata.as_ref().is_some_and(|m| {
-            m.subagent_identity_unsupported
-                || ((m.is_subagent || m.is_subagent_work())
-                    && m.agent_id.as_deref().is_none_or(|id| id.is_empty()))
-        }) {
+        let view = if request
+            .metadata
+            .as_ref()
+            .is_some_and(missing_agent_identity)
+        {
             Err("missing_agent_identity")
         } else {
             observations(&request.llm_request.messages)

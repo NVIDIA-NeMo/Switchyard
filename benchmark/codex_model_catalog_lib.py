@@ -108,7 +108,11 @@ def _build_codex_model_catalog(
     """Build Codex catalog JSON for Switchyard route ids."""
     # A newer host CLI can omit fields required by the pinned container CLI.
     # Fill missing compatibility fields without overriding bundled capabilities.
-    template = {**_fallback_codex_model_template(), **_load_codex_model_template(codex_bin)}
+    loaded = _load_codex_model_template(codex_bin)
+    template = {**_fallback_codex_model_template(), **loaded}
+    # A cap the loaded model omits would clamp a larger configured context window.
+    if "max_context_window" not in loaded:
+        template.pop("max_context_window", None)
     models: list[dict[str, Any]] = []
     for priority, (model_id, display_name, description) in enumerate(entries):
         model = copy.deepcopy(template)
