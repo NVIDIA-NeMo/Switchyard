@@ -194,7 +194,7 @@ fn normalizes_stop_reasons_and_keeps_native_distinctions_without_preservation() 
     };
     for (wire, reason, keep_native) in [
         ("end_turn", StopReason::EndTurn, false),
-        ("stop_sequence", StopReason::EndTurn, true),
+        ("stop_sequence", StopReason::StopSequence, false),
         ("tool_use", StopReason::ToolUse, false),
         ("max_tokens", StopReason::MaxTokens, false),
         ("content_filtered", StopReason::ContentFilter, false),
@@ -211,6 +211,41 @@ fn normalizes_stop_reasons_and_keeps_native_distinctions_without_preservation() 
         let native = &decoded.extensions.fields["switchyard_converse_fields"];
         assert_eq!(native["stopReason"].as_str(), keep_native.then_some(wire));
         assert!(decoded.preservation.responses.is_empty());
+    }
+    let engine = TranslationEngine::default();
+    let mut body = response(json!([{"text":"PREFIX"}]));
+    body["stopReason"] = json!("stop_sequence");
+    let messages = engine.translate_response(
+        WireFormat::AmazonConverse,
+        WireFormat::AnthropicMessages,
+        &body,
+        &strict_rebuild(),
+    )?;
+    assert_eq!(messages.body["stop_reason"], "stop_sequence");
+    assert_eq!(
+        messages.body["content"],
+        json!([{"type":"text","text":"PREFIX"}])
+    );
+    let ir = engine
+        .decode_response(WireFormat::AnthropicMessages, &messages.body, &policy)?
+        .response;
+    assert_eq!(
+        encode_response(&ir, &strict_rebuild())?.body["stopReason"],
+        "stop_sequence"
+    );
+    for (target, path, expected) in [
+        (WireFormat::OpenAiChat, "/choices/0/finish_reason", "stop"),
+        (WireFormat::OpenAiResponses, "/status", "completed"),
+    ] {
+        let encoded = engine.encode_response(target, &ir, &strict_rebuild())?;
+        assert_eq!(encoded.body.pointer(path), Some(&json!(expected)));
+        assert!(encoded.diagnostics.is_empty());
+        let decoded = engine.decode_response(target, &encoded.body, &policy)?;
+        assert_eq!(decoded.response.outputs[0].content, ir.outputs[0].content);
+        assert_eq!(
+            decoded.response.outputs[0].stop_reason,
+            Some(StopReason::EndTurn)
+        );
     }
     Ok(())
 }
@@ -288,6 +323,7 @@ fn rebuilds_native_response_with_zero_latency_and_specific_stop_reason() -> Resu
         &ir,
         &policy,
     )?;
+    assert_eq!(anthropic.body["stop_reason"], "stop_sequence");
     assert_eq!(
         anthropic.body["content"][1],
         json!({"type":"redacted_thinking","data":"AQID"})

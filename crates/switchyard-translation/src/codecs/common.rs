@@ -8,6 +8,38 @@ use serde_json::{Map, Value, json};
 use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::error::{Result, TranslationError};
 use crate::llm::{ANTHROPIC_REQUEST_KEY, ContentBlock, LlmRequest, Tool, ToolChoice};
+use crate::{TranslationDiagnostic, TranslationPolicy, WireFormat};
+
+pub(crate) fn decode_stop_sequences(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::String(stop) => Some(vec![stop.clone()]),
+        Value::Array(stops) => stops
+            .iter()
+            .map(|s| s.as_str().map(str::to_owned))
+            .collect(),
+        _ => None,
+    }
+}
+
+pub(crate) fn limited_stop_sequences(
+    stops: &[String],
+    target: WireFormat,
+    limit: usize,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Value> {
+    if stops.len() > limit {
+        crate::util::push_lossy(
+            diagnostics,
+            policy,
+            format!(
+                "{target:?} supports at most {limit} stop sequences. Keeping the first {limit} of {}.",
+                stops.len()
+            ),
+        )?;
+    }
+    Ok(json!(&stops[..stops.len().min(limit)]))
+}
 
 /// Scales temperature between ranges with a minimum of zero.
 pub(crate) fn scale_temperature(temperature: f64, source_max: f64, target_max: f64) -> f64 {

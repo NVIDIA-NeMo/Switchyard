@@ -184,8 +184,9 @@ classifier requests reports.
 Custom libsy hosts can check `tracks_answers()` and report
 `AnswerSummary::of(&response)` through `Algorithm::observe_answer` for aggregate
 responses. For streams, report `final_reply = false` when serving begins and
-report the final summary before forwarding the terminal chunk. Use the request's
-session ID; requests without one retain the existing behavior.
+report the final summary before forwarding the terminal chunk. Use
+`Metadata::session_key()` from the request; requests without one retain the
+existing behavior.
 
 Without a recognized `x-initiator` header, reported incomplete answers and
 immediate recovery nudges retain the turn hold and budget. A reply to a complete

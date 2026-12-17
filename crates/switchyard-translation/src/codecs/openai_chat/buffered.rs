@@ -8,9 +8,9 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, first_nonempty_string,
-    is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    reasoning_text_from_details, scale_temperature, text_from_blocks,
+    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, decode_stop_sequences,
+    first_nonempty_string, is_known_role_name, limited_stop_sequences, provider_extensions,
+    reasoning_text_from_blocks, reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -74,6 +74,7 @@ impl FormatCodec for OpenAiChatCodec {
                 top_k: None,
             },
             output: OutputParams {
+                stop_sequences: body.get("stop").and_then(decode_stop_sequences),
                 max_output_tokens: body
                     .get("max_completion_tokens")
                     .or_else(|| body.get("max_tokens"))
@@ -187,6 +188,7 @@ impl FormatCodec for OpenAiChatCodec {
                 "temperature",
                 "top_p",
                 "max_completion_tokens",
+                "stop",
                 "max_tokens",
                 "response_format",
                 "reasoning_effort",
@@ -266,6 +268,18 @@ impl FormatCodec for OpenAiChatCodec {
         }
         if let Some(value) = request.output.max_output_tokens {
             body.insert("max_completion_tokens".to_string(), json!(value));
+        }
+        if let Some(stops) = &request.output.stop_sequences {
+            let stop = limited_stop_sequences(
+                stops,
+                WireFormat::OpenAiChat,
+                super::MAX_STOP_SEQUENCES,
+                &mut diagnostics,
+                policy,
+            )?;
+            if stop.as_array().is_some_and(|values| !values.is_empty()) {
+                body.insert("stop".into(), stop);
+            }
         }
         if let Some(value) = request.sampling.temperature {
             let value = scale_temperature(value, MAX_IR_TEMPERATURE, MAX_TEMPERATURE);
@@ -406,11 +420,11 @@ impl FormatCodec for OpenAiChatCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         super::super::responses::validate_response_output(response, WireFormat::OpenAiChat)?;
         if let Some(body) =
-            exact_preserved_response(&response.preservation, WireFormat::OpenAiChat, _policy)
+            exact_preserved_response(&response.preservation, WireFormat::OpenAiChat, policy)
         {
             return Ok(EncodedResponse {
                 body,
@@ -523,7 +537,7 @@ impl FormatCodec for OpenAiChatCodec {
             "usage": encode_openai_usage(&response.usage),
         });
         Ok(EncodedResponse {
-            body: embed_preservation(body, &response.preservation, _policy),
+            body: embed_preservation(body, &response.preservation, policy),
             diagnostics: Vec::new(),
         })
     }
@@ -1124,9 +1138,6 @@ fn copy_openai_chat_request_extensions(
                 .or_insert_with(|| value.clone());
         }
     }
-    if let Some(stop_sequences) = extensions.get("stop_sequences") {
-        body.entry("stop").or_insert_with(|| stop_sequences.clone());
-    }
 }
 
 // Detects placeholder empty text generated while decoding assistant tool calls.
@@ -1378,6 +1389,10 @@ pub(crate) fn openai_finish_reason(reason: StopReason) -> &'static str {
         StopReason::MaxTokens => "length",
         StopReason::ToolUse => "tool_calls",
         StopReason::ContentFilter => "content_filter",
-        StopReason::EndTurn | StopReason::Unknown | StopReason::Error => "stop",
+        // Chat defines `stop` for both natural completion and a matched stop sequence.
+        StopReason::EndTurn
+        | StopReason::StopSequence
+        | StopReason::Unknown
+        | StopReason::Error => "stop",
     }
 }

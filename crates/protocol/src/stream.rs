@@ -536,7 +536,9 @@ fn stop_reason_from_str(reason: Option<&str>) -> StopReason {
         // Anthropic spells a content-policy stop `refusal`; the buffered codec
         // already maps it (anthropic/buffered.rs, map_anthropic_stop_reason).
         Some("content_filter" | "refusal") => StopReason::ContentFilter,
-        Some("stop" | "end_turn" | "stop_sequence") | None => StopReason::EndTurn,
+        Some("stop" | "end_turn") | None => StopReason::EndTurn,
+        Some("stop_sequence") => StopReason::StopSequence,
+        Some("error") => StopReason::Error,
         Some(_) => StopReason::Unknown,
     }
 }
@@ -606,6 +608,8 @@ mod tests {
             ("refusal", StopReason::ContentFilter),
             ("stop", StopReason::EndTurn),
             ("end_turn", StopReason::EndTurn),
+            ("stop_sequence", StopReason::StopSequence),
+            ("error", StopReason::Error),
         ] {
             let agg = fold(vec![LlmResponseChunk::MessageStop {
                 reason: Some(reason.to_string()),
