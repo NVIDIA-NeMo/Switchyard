@@ -183,4 +183,49 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn unicode_escaped_json_responses_redact_provider_keys()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let ascii_key = "synthetic-uni-abc123";
+        let slash_key = "sk/slash-key";
+        let emoji_key = "key-🔑";
+        let runner = Runner::new(Vec::new()).with_provider_api_keys(vec![
+            ascii_key.into(),
+            slash_key.into(),
+            emoji_key.into(),
+        ]);
+        let state = ServerState::from_runner(runner)?;
+        let payload = concat!(
+            r#"{"debug":"\u0073ynthetic-uni-abc123","#,
+            r#""\u0073ynthetic-uni-abc123":"ok","#,
+            r#""slash":"sk\/slash-key","#,
+            r#""emoji":"key-\uD83D\uDD11","#,
+            r#""lone":"\uD800\u0073ynthetic-uni-abc123","#,
+            r#""msg":"line1\nline2","#,
+            r#""escaped_literal":"\\u0073ynthetic-uni-abc123"}"#,
+        );
+        let router = axum::Router::new().route(
+            "/escaped",
+            get(move || async move { ([(CONTENT_TYPE, "application/json")], payload) }),
+        );
+        let app = crate::finish_router(router, state);
+
+        let response = app
+            .oneshot(Request::builder().uri("/escaped").body(Body::empty())?)
+            .await?;
+        let body = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await?.to_vec())?;
+        let parsed: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(parsed["debug"], "[REDACTED]");
+        assert_eq!(parsed["[REDACTED]"], "ok");
+        assert_eq!(parsed["slash"], "[REDACTED]");
+        assert_eq!(parsed["emoji"], "[REDACTED]");
+        assert_eq!(parsed["lone"], "\u{FFFD}[REDACTED]");
+        assert_eq!(parsed["msg"], "line1\nline2");
+        assert_eq!(parsed["escaped_literal"], r"\u0073ynthetic-uni-abc123");
+        for secret in [ascii_key, slash_key, emoji_key] {
+            assert!(!body.contains(secret), "{body}");
+        }
+        Ok(())
+    }
 }
