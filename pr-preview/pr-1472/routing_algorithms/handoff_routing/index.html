@@ -2599,7 +2599,9 @@ and a probability equal to the threshold stays on capable.</p>
 </ul>
 <p>Use the format your decision model was trained with. The model ID is the name the
 endpoint serves; Switchyard does not download or serve model weights. The endpoint
-must reject overlong inputs rather than truncate them. See the
+must reject overlong inputs rather than truncate them. The decision client sends the
+API key and the task's tool history, so use an <code>https://</code> endpoint unless the decision
+model runs on the same host. See the
 <a href="../../reference/toml_schema/#decision_clientsname">decision client reference</a> and
 <a href="../../protocols/decisions/">decision protocols</a> for the endpoint settings.</p>
 <p>Use a stable session ID, and distinct task and agent IDs where a session contains
@@ -2617,8 +2619,10 @@ The actor receives the full original request, including its instructions and too
 The judge does not see assistant commentary or reasoning.
 Tool arguments use the normalized protocol's JSON representation.</p>
 <p>Switchyard waits for all outstanding tool calls to have results before handoff.
-Repeated requests reuse earlier judgments. A READY decision is kept for the rest of
-the task; the router does not switch the task back to capable.</p>
+Repeated requests reuse earlier judgments. After 30 seconds of judge calls, a request
+starts no new call and goes to capable. Later requests judge the remaining tool turns.
+A READY decision is kept for the rest of the task; the router does not switch the task
+back to capable.</p>
 <p>Judge errors, invalid scores, incomplete history, and detected history changes
 keep the request on capable. Failed judgments do not become synthetic NOT_READY
 labels. If the efficient endpoint rejects the full context, the existing completion
