@@ -8,8 +8,8 @@
 <a href=#8 id=8 data-nosnippet>8</a>
 <a href=#9 id=9 data-nosnippet>9</a><span class="kw">use super</span>::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, MAX_TEMPERATURE};
 <a href=#10 id=10 data-nosnippet>10</a><span class="kw">use </span><span class="kw">crate</span>::codecs::common::{
-<a href=#11 id=11 data-nosnippet>11</a>    anthropic_cache_control, decode_stop_sequences, is_anthropic_request, is_known_role_name,
-<a href=#12 id=12 data-nosnippet>12</a>    provider_extensions, scale_temperature, text_from_blocks,
+<a href=#11 id=11 data-nosnippet>11</a>    anthropic_cache_control, decode_stop_sequences, is_anthropic_model, is_anthropic_request,
+<a href=#12 id=12 data-nosnippet>12</a>    is_known_role_name, provider_extensions, scale_temperature, text_from_blocks,
 <a href=#13 id=13 data-nosnippet>13</a>};
 <a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span><span class="kw">crate</span>::codecs::media::{image_part, split_base64_data_uri};
 <a href=#15 id=15 data-nosnippet>15</a><span class="kw">use </span><span class="kw">crate</span>::codecs::openai_chat::{decode_file_source, decode_image_source};
@@ -324,12 +324,12 @@
 <a href=#324 id=324 data-nosnippet>324</a>                    body.insert(field.to_string(), value.clone());
 <a href=#325 id=325 data-nosnippet>325</a>                }
 <a href=#326 id=326 data-nosnippet>326</a>            }
-<a href=#327 id=327 data-nosnippet>327</a>        }
-<a href=#328 id=328 data-nosnippet>328</a>        <span class="comment">// Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
-<a href=#329 id=329 data-nosnippet>329</a>        // despite older Anthropic docs claiming Bedrock rejects it.
-<a href=#330 id=330 data-nosnippet>330</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(cache_control) = anthropic_cache_control(request) {
-<a href=#331 id=331 data-nosnippet>331</a>            body.entry(<span class="string">"cache_control"</span>.to_string())
-<a href=#332 id=332 data-nosnippet>332</a>                .or_insert(cache_control);
+<a href=#327 id=327 data-nosnippet>327</a>        } <span class="kw">else if </span>is_anthropic_model(request.model.as_deref())
+<a href=#328 id=328 data-nosnippet>328</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(cache_control) = anthropic_cache_control(request)
+<a href=#329 id=329 data-nosnippet>329</a>        {
+<a href=#330 id=330 data-nosnippet>330</a>            <span class="comment">// Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
+<a href=#331 id=331 data-nosnippet>331</a>            // despite older Anthropic docs claiming Bedrock rejects it.
+<a href=#332 id=332 data-nosnippet>332</a>            </span>body.insert(<span class="string">"cache_control"</span>.to_string(), cache_control);
 <a href=#333 id=333 data-nosnippet>333</a>        }
 <a href=#334 id=334 data-nosnippet>334</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(stops) = <span class="kw-2">&amp;</span>request.output.stop_sequences {
 <a href=#335 id=335 data-nosnippet>335</a>            body.insert(<span class="string">"stop_sequences"</span>.into(), <span class="macro">json!</span>(stops));
