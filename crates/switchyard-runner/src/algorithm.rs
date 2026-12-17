@@ -426,7 +426,7 @@ pub enum AlgorithmSpec {
         efficient_target: String,
         /// Native decision target serving the trained handoff model.
         judge_target: String,
-        /// d3 uses json_string (default); Nemotron Decide uses json_object.
+        /// `json_string` (default) or `json_object`, as the decision model was trained.
         #[serde(default)]
         state_format: HandoffStateFormat,
         /// P(READY) must exceed this value. Defaults to 0.5.

@@ -1,48 +1,53 @@
 # Handoff routing
 
-The `handoff` policy starts a coding task on the capable model. A decision model
-checks each completed tool observation. When its READY probability exceeds the
-threshold, the efficient model takes over for the rest of that task.
+The `handoff` policy starts a coding task on the capable model. After each
+completed tool call, a decision model judges whether the task is ready to hand
+off. When its READY probability exceeds the threshold, the efficient model takes
+over for the rest of that task.
 
-This policy supports the d3-nano and Nemotron Decide AgentBaton adapters. Its question contains
-the frozen training rubric. Its state contains the original task, all tool calls
-and results in order, and earlier valid NOT_READY judgments. It uses Switchyard's
-existing native decision transport.
+The decision model can be any model served through a System One endpoint
+(`/v1/systemone`). Switchyard asks it one Boolean question named `handoff`. True
+means READY: the efficient model can finish the remaining work. False means
+NOT_READY. The question carries fixed instructions. The input holds the original
+task, every tool call and result in order, and the earlier NOT_READY judgments.
 
 ## Configuration
 
 Define the capable and efficient completion targets as usual, then add:
 
 ```toml
-[decision_clients.d3]
+[decision_clients.decisions]
 format = "system_one"
 endpoint = "http://127.0.0.1:8001/v1/systemone"
-api_key_env = "D3_API_KEY"
+api_key_env = "DECISION_API_KEY"
 timeout_ms = 30000
 
-[decision_targets.d3_handoff]
-id = "d3-nano-lora-checkpoint-400"
-decision_client = "d3"
+[decision_targets.handoff_judge]
+id = "my-handoff-decision-model"
+decision_client = "decisions"
 
 [routes.handoff]
 id = "switchyard/handoff"
 type = "handoff"
 capable_target = "capable"
 efficient_target = "efficient"
-judge_target = "d3_handoff"
+judge_target = "handoff_judge"
 ready_threshold = 0.5
 ```
 
-For Nemotron Decide, select its decision target and add `state_format = "json_object"`
-to the route. Its native formatter serializes the history object. The default,
-`"json_string"`, sends the JSON text used by d3. Both use the same frozen training
-question and false/true meanings; selecting a model ID alone does not change the format.
-A complete Sol/Luna example is in
-`benchmark/routing-profiles/tb21-nemotron-handoff-sol-luna.toml`.
+`judge_target` must name a decision target. `ready_threshold` defaults to 0.5,
+and a probability equal to the threshold stays on capable.
 
-The endpoint must serve the trained adapter with the same input format and scoring
-used in training. It must reject overlong inputs rather than truncate them. The model ID
-above is a deployment name; the router does not download or serve its weights.
+`state_format` sets how the history reaches the decision model:
+
+- `"json_string"` (default) sends the history as one JSON text string.
+- `"json_object"` sends the history as a JSON object. The endpoint serializes it.
+
+Use the format your decision model was trained with. The model ID is the name the
+endpoint serves; Switchyard does not download or serve model weights. The endpoint
+must reject overlong inputs rather than truncate them. See the
+[decision client reference](../reference/toml_schema.md#decision_clientsname) and
+[decision protocols](../protocols/decisions.md) for the endpoint settings.
 
 Use a stable session ID, and distinct task and agent IDs where a session contains
 multiple tasks or agents. SDK callers without a session must carry the returned
@@ -57,14 +62,14 @@ history again, which adds one judge call per tool turn.
 
 ## Context and fallback
 
-The judge has no recent-message window. Its input retains every tool observation;
-the actor receives the full original request, including its instructions and tools.
-Assistant commentary and private reasoning are not part of the trained judge view.
+The judge has no recent-message window. Its input keeps every tool observation.
+The actor receives the full original request, including its instructions and tools.
+The judge does not see assistant commentary or reasoning.
 Tool arguments use the normalized protocol's JSON representation.
 
 Switchyard waits for all outstanding tool calls to have results before handoff.
-Repeated requests reuse earlier judgments. A valid READY decision is retained;
-there is no ongoing quality judge that switches the task back to capable.
+Repeated requests reuse earlier judgments. A READY decision is kept for the rest of
+the task; the router does not switch the task back to capable.
 
 Judge errors, invalid scores, incomplete history, and detected history changes
 keep the request on capable. Failed judgments do not become synthetic NOT_READY
@@ -78,10 +83,10 @@ User follow-ups after tool execution and unsupported content keep the request on
 
 ## Before using it in a benchmark
 
-Check the serving endpoint's probabilities against the offline checkpoint on the
-same inputs, including long examples. Confirm that the adapter is loaded, the
-false/true options keep their trained meanings, and context overflow is rejected.
-Choose any alternative threshold on development data only.
+Check that the endpoint returns the same probabilities as the decision model gives
+offline on the same inputs, including long ones. Confirm that true still means READY
+and that overlong inputs are rejected. Choose any other threshold on development
+data only.
 
 Measure completed-task success, judge latency and cost, successor input cost,
 handoff timing, and fallback counts. Offline agreement with readiness labels does

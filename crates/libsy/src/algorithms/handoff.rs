@@ -30,14 +30,14 @@ const FALSE_DESCRIPTION: &str = "HANDOFF_NOT_READY: pivotal uncertainty remains.
 const TRUE_DESCRIPTION: &str =
     "HANDOFF_READY: the grounded approach can be executed by a capable smaller agent.";
 
-/// Native formatter input: d3 consumes JSON text; Nemotron serializes an object.
+/// How the history reaches the decision model. Use the format it was trained with.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoffStateFormat {
-    /// Python-compatible JSON text, consumed verbatim by d3.
+    /// Python-compatible JSON text, passed to the decision model verbatim.
     #[default]
     JsonString,
-    /// Structured history, serialized by Nemotron Decide's native formatter.
+    /// Structured history, serialized by the decision model's endpoint.
     JsonObject,
 }
 
@@ -47,9 +47,9 @@ pub struct HandoffRouter {
 }
 
 impl HandoffRouter {
-    /// `ready_threshold` applies to P(READY); ties stay capable. The default d3
-    /// operating point is 0.5. Any other threshold needs development evaluation.
-    /// `state_format` selects the state representation the judge's native formatter expects.
+    /// `ready_threshold` applies to P(READY); ties stay capable. The runner default is
+    /// 0.5. Choose any other threshold on development data.
+    /// `state_format` selects the state representation the decision model expects.
     pub fn new(ready_threshold: f64, state_format: HandoffStateFormat) -> Result<Self> {
         if !(0.0..=1.0).contains(&ready_threshold) {
             return Err(LibsyError::AlgorithmError {
@@ -135,7 +135,7 @@ fn state_key(request: &Request) -> String {
 }
 
 /// Match Python json.dumps(..., ensure_ascii=False), including spacing and key
-/// order. A string state reaches the native d3 formatter verbatim; a Rust JSON
+/// order. A string state reaches the decision model verbatim; a Rust JSON
 /// object would reorder the role/content keys and change the trained prompt.
 fn state_text(history: &[(&str, &str)]) -> String {
     let messages = history
@@ -157,7 +157,7 @@ fn decision_request(history: &[(&str, &str)], state_format: HandoffStateFormat) 
         HandoffStateFormat::JsonString => Value::String(state_text(history)),
         HandoffStateFormat::JsonObject => {
             // Role before content, as in Python's training dictionaries (preserve_order).
-            // Nemotron escapes and serializes this object in its native formatter.
+            // The decision model's endpoint escapes and serializes this object.
             let history: Vec<_> = history
                 .iter()
                 .map(|(role, content)| json!({"role": role, "content": content}))
