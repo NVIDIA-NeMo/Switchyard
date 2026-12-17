@@ -499,22 +499,23 @@ impl FormatCodec for AnthropicMessagesCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         super::super::responses::validate_response_output(response, WireFormat::AnthropicMessages)?;
         if let Some(body) = exact_preserved_response(
             &response.preservation,
             WireFormat::AnthropicMessages,
-            _policy,
+            policy,
         ) {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
         }
+        let mut diagnostics = Vec::new();
         let output = response.first_output();
         let (content, refusal) = output
-            .map(|output| encode_anthropic_content(&output.content))
+            .map(|output| encode_anthropic_content(&output.content, &mut diagnostics, policy))
             .transpose()?
             .unwrap_or_else(|| (vec![json!({"type": "text", "text": ""})], None));
         let normalized_stop_reason = if refusal.is_some() {
@@ -538,8 +539,8 @@ impl FormatCodec for AnthropicMessagesCodec {
             "usage": encode_anthropic_usage(&response.usage),
         });
         Ok(EncodedResponse {
-            body: embed_preservation(body, &response.preservation, _policy),
-            diagnostics: Vec::new(),
+            body: embed_preservation(body, &response.preservation, policy),
+            diagnostics,
         })
     }
 }
@@ -1129,8 +1130,12 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
     }
 }
 
-// Encodes content without producing diagnostics for response paths.
-fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Option<String>)> {
+// Encodes response content while honoring the lossy-conversion policy.
+fn encode_anthropic_content(
+    content: &[ContentBlock],
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<(Vec<Value>, Option<String>)> {
     let mut blocks = Vec::new();
     let mut refusal = None::<String>;
     for block in content {
@@ -1138,7 +1143,11 @@ fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Opt
         if let ContentBlock::Refusal { text } = block {
             refusal.get_or_insert_with(String::new).push_str(text);
         } else {
-            blocks.extend(encode_one_anthropic_response_block(block)?);
+            blocks.extend(encode_one_anthropic_response_block(
+                block,
+                diagnostics,
+                policy,
+            )?);
         }
     }
     if blocks.is_empty() && refusal.is_none() {
@@ -1148,10 +1157,19 @@ fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Opt
 }
 
 // Encodes response content, where synthetic reasoning may be shown to clients.
-fn encode_one_anthropic_response_block(block: &ContentBlock) -> Result<Vec<Value>> {
+fn encode_one_anthropic_response_block(
+    block: &ContentBlock,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Vec<Value>> {
     if let ContentBlock::Unknown { provider, raw } = block
         && super::super::responses::is_hosted_output_block(provider, raw)
     {
+        push_lossy(
+            diagnostics,
+            policy,
+            "Responses hosted output item omitted from Anthropic Messages",
+        )?;
         return Ok(Vec::new());
     }
     if let ContentBlock::Unknown { provider, raw } = block
