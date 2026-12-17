@@ -511,6 +511,7 @@ fn stop_reason_from_str(reason: Option<&str>) -> StopReason {
         Some("content_filter" | "refusal") => StopReason::ContentFilter,
         Some("stop" | "end_turn") | None => StopReason::EndTurn,
         Some("stop_sequence") => StopReason::StopSequence,
+        Some("error") => StopReason::Error,
         Some(_) => StopReason::Unknown,
     }
 }
@@ -581,6 +582,7 @@ mod tests {
             ("stop", StopReason::EndTurn),
             ("end_turn", StopReason::EndTurn),
             ("stop_sequence", StopReason::StopSequence),
+            ("error", StopReason::Error),
         ] {
             let agg = fold(vec![LlmResponseChunk::MessageStop {
                 reason: Some(reason.to_string()),
