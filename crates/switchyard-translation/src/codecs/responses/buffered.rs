@@ -1965,7 +1965,8 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
     Value::Array(
         outputs
             .iter()
-            .flat_map(|output| {
+            .enumerate()
+            .flat_map(|(index, output)| {
                 let has_output_items = output.content.iter().any(|block| {
                     matches!(block, ContentBlock::ToolCall(_))
                         || matches!(block, ContentBlock::Unknown { provider, raw }
@@ -2071,9 +2072,14 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                     content.push(json!({"type": "output_text", "text": "", "annotations": []}));
                 }
                 if !content.is_empty() {
+                    let id = if index == 0 {
+                        "msg_switchyard".to_owned()
+                    } else {
+                        format!("msg_switchyard_{index}")
+                    };
                     items.push(json!({
                         "type": "message",
-                        "id": "msg_switchyard",
+                        "id": id,
                         "status": status,
                         "role": role_to_responses(output.role),
                         "content": content,

@@ -8,6 +8,7 @@ pub mod common;
 use futures::{TryStreamExt, executor::block_on};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
+use switchyard_protocol::text_response;
 use switchyard_translation::{
     ContentBlock, PreservationPolicy, ProviderExtensions, StopReason, TranslationEngine,
     TranslationPolicy, WireFormat, encode_stream,
@@ -18,6 +19,29 @@ use common::{
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[test]
+fn generated_responses_messages_have_distinct_ids() -> TestResult {
+    let mut response = text_response(None, "first");
+    response
+        .outputs
+        .extend(text_response(None, "second").outputs);
+
+    let encoded = TranslationEngine::default().encode_response(
+        WireFormat::OpenAiResponses,
+        &response,
+        &normalized_policy(),
+    )?;
+    let output = &encoded.body["output"];
+    assert_eq!(output[0]["content"][0]["text"], "first");
+    assert_eq!(output[1]["content"][0]["text"], "second");
+    assert_eq!(output[0]["id"], "msg_switchyard");
+    assert_ne!(
+        output[0]["id"],
+        output[1]["id"].as_str().ok_or("missing ID")?
+    );
+    Ok(())
+}
 
 #[test]
 fn responses_tool_arguments_are_not_double_encoded() -> TestResult {
