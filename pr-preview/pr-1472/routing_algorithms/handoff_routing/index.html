@@ -2594,8 +2594,8 @@ to the route. Its native formatter serializes the history object. The default,
 question and false/true meanings; selecting a model ID alone does not change the format.
 A complete Sol/Luna example is in
 <code>benchmark/routing-profiles/tb21-nemotron-handoff-sol-luna.toml</code>.</p>
-<p>The endpoint must serve the trained adapter with the model's native formatter, attention,
-and readout. It must reject overlong inputs rather than truncate them. The model ID
+<p>The endpoint must serve the trained adapter with the same input format and scoring
+used in training. It must reject overlong inputs rather than truncate them. The model ID
 above is a deployment name; the router does not download or serve its weights.</p>
 <p>Use a stable session ID, and distinct task and agent IDs where a session contains
 multiple tasks or agents. SDK callers without a session must carry the returned
@@ -2621,8 +2621,7 @@ fallback retries the unchanged request on capable. Ordinary transport fallback
 does not change the retained handoff phase. If neither endpoint can accept the
 request, the error is returned without shortening history.</p>
 <p>This first version handles a single coding task with text tool observations.
-User follow-ups after tool execution and unsupported content stay on capable,
-rather than being silently omitted from the judge's evidence.</p>
+User follow-ups after tool execution and unsupported content keep the request on capable.</p>
 <h2 id="before-using-it-in-a-benchmark">Before using it in a benchmark<a class="headerlink" href="#before-using-it-in-a-benchmark" title="Permanent link">&para;</a></h2>
 <p>Check the serving endpoint's probabilities against the offline checkpoint on the
 same inputs, including long examples. Confirm that the adapter is loaded, the
