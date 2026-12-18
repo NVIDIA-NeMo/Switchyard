@@ -18,6 +18,7 @@ use crate::algorithms::llm_class::TaskInput;
 use crate::algorithms::util::affinity::ClassifyTrigger;
 use crate::algorithms::util::llm_judge::{ClassifierInput, libsy_error_reason, report_fail_open};
 use crate::algorithms::util::robustness::safe_error_summary;
+use crate::algorithms::util::validate_judge_char_budget;
 use crate::{Classification, Classifier, Driver, LibsyError, Result, Score, State};
 
 /// Trailing turns sent to a decision service when the route sets no window.
@@ -291,6 +292,8 @@ pub struct DirectClassifierConfig {
     pub message_hash_fallback: bool,
     /// Trailing conversation turns sent to the decision service. Defaults to 10.
     pub recent_turn_window: Option<usize>,
+    /// Maximum characters in the messages sent to the decision service.
+    pub judge_char_budget: usize,
 }
 
 pub(super) struct DirectClassifier {
@@ -311,6 +314,7 @@ impl DirectClassifier {
                 message: "direct mode needs at least two options other than judge and any".into(),
             });
         }
+        validate_judge_char_budget(config.judge_char_budget)?;
         let question = choice_question(
             "Select the option that should serve this request.".into(),
             config
@@ -327,6 +331,7 @@ impl DirectClassifier {
                 recent_turn_window: Some(config.recent_turn_window.unwrap_or(DEFAULT_TURN_WINDOW)),
                 judge_max_images: None,
                 omit_inline_instructions: false,
+                judge_char_budget: config.judge_char_budget,
             },
             config,
             question,

@@ -4,12 +4,13 @@
 //! Judge-backed capability, escalation, and custom-policy routing.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use switchyard_protocol::{Category, ContentBlock, Message, Role};
+use switchyard_protocol::{Category, ContentBlock, McpContent, Message, Role};
 
 mod decision;
 pub use decision::{DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig};
@@ -17,7 +18,6 @@ use decision::{DecisionClassifier, DirectClassifier};
 
 use super::escalation;
 use super::fall_through::FallThrough;
-use super::util::DEFAULT_JUDGE_MAX_OUTPUT_TOKENS;
 use super::util::affinity::{AffinityRouter, ClassifyTrigger, is_user_turn};
 use super::util::classifier_contract::{
     ClassifierContract, ClassifierContractConfig, ClassifierResponseFormat,
@@ -28,6 +28,10 @@ use super::util::llm_judge::{
     SerdeDecoder, StructuredJudge,
 };
 use super::util::target_selector::TargetSelectorPolicy;
+use super::util::{
+    DEFAULT_JUDGE_CHAR_BUDGET, DEFAULT_JUDGE_MAX_OUTPUT_TOKENS, default_judge_char_budget,
+    truncate_middle, validate_judge_char_budget,
+};
 use crate::core::algorithm::{Algorithm, Driver};
 use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::state::State;
@@ -49,6 +53,9 @@ const ALGORITHM_NAME: &str = "llm_task_classifier";
 /// the end is what reliably prevents that.
 const TRAILING_ROUTING_INSTRUCTION: &str =
     "Route the conversation above. Output ONLY the routing JSON object, nothing else.";
+
+/// Replacement text used when `judge_max_images = 0` omits an image on the latest user turn.
+const IMAGE_OMITTED_TEXT: &str = "[image omitted]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,51 +99,229 @@ impl TaskClassifierVerdict {
     }
 }
 
-/// Keeps the opening task and the last `recent_turn_window` turns after it. A
-/// window of `0` keeps the task alone.
+/// Counts characters written by `Display` without allocating a buffer.
+struct CharCounter(usize);
+
+impl std::fmt::Write for CharCounter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 = self.0.saturating_add(s.chars().count());
+        Ok(())
+    }
+}
+
+fn json_chars(value: &Value) -> usize {
+    let mut counter = CharCounter(0);
+    let _ = write!(&mut counter, "{value}");
+    counter.0
+}
+
+/// Counts characters a content block contributes to a judge payload.
 ///
-/// Inline system and developer messages are kept, in their original order,
-/// ahead of the task.
+/// Reasoning counts as 0 because it is stripped before calling the judge.
+fn block_chars(block: &ContentBlock) -> usize {
+    match block {
+        ContentBlock::Text { text } | ContentBlock::Refusal { text } => text.chars().count(),
+        ContentBlock::ToolCall(call) => call.name.chars().count() + json_chars(&call.arguments),
+        ContentBlock::ToolResult(result) => result.content.iter().map(block_chars).sum(),
+        ContentBlock::Mcp(McpContent::Call { server_name, call }) => {
+            server_name.chars().count() + call.name.chars().count() + json_chars(&call.arguments)
+        }
+        ContentBlock::Mcp(McpContent::Result(result)) => {
+            result.content.iter().map(block_chars).sum()
+        }
+        ContentBlock::Mcp(McpContent::Listing {
+            server_name,
+            tools,
+            error,
+            ..
+        }) => {
+            server_name.chars().count()
+                + error.as_ref().map_or(0, |text| text.chars().count())
+                + tools
+                    .iter()
+                    .map(|tool| {
+                        tool.name.chars().count()
+                            + tool
+                                .description
+                                .as_ref()
+                                .map_or(0, |text| text.chars().count())
+                            + json_chars(&tool.input_schema)
+                    })
+                    .sum::<usize>()
+        }
+        ContentBlock::Unknown { raw, .. } => json_chars(raw),
+        ContentBlock::Reasoning { .. }
+        | ContentBlock::Image { .. }
+        | ContentBlock::Audio { .. }
+        | ContentBlock::Video { .. }
+        | ContentBlock::File { .. } => 0,
+    }
+}
+
+/// Counts characters a message contributes to a judge payload.
 ///
-/// Selects by reference and clones only what survives — a coding-agent
-/// conversation carries every tool result, so cloning it whole to keep a window
-/// would copy the transcript on each judged turn.
-fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<&Message> {
+/// When `omit_images` is true, image blocks count as the placeholder text that replaces them.
+fn message_chars(message: &Message, omit_images: bool) -> usize {
+    message
+        .content
+        .iter()
+        .map(|block| {
+            if omit_images && matches!(block, ContentBlock::Image { .. }) {
+                IMAGE_OMITTED_TEXT.chars().count()
+            } else {
+                block_chars(block)
+            }
+        })
+        .sum()
+}
+
+/// Counts characters in blocks that [`clip_to_budget`] never clips.
+fn fixed_message_chars(message: &Message) -> usize {
+    message
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { .. } | ContentBlock::Refusal { .. } => 0,
+            _ => block_chars(block),
+        })
+        .sum()
+}
+
+/// Clips `Text` and `Refusal` blocks with [`truncate_middle`] so `messages` fit within `budget`.
+///
+/// Non-clippable blocks (such as tool calls and tool results) are charged first and never clipped.
+/// Remaining space is distributed across clippable blocks via water-filling so short blocks stay
+/// intact while oversized blocks share the remaining budget evenly. Blocks clipped to empty and
+/// messages left with no content are removed.
+fn clip_to_budget(messages: &mut Vec<Message>, budget: usize) {
+    let mut fixed = 0usize;
+    let mut clippable = Vec::new();
+    for message in messages.iter() {
+        for block in &message.content {
+            match block {
+                ContentBlock::Text { text } | ContentBlock::Refusal { text } => {
+                    clippable.push(text.chars().count());
+                }
+                _ => fixed = fixed.saturating_add(block_chars(block)),
+            }
+        }
+    }
+    let text_budget = budget.saturating_sub(fixed);
+    let text_total: usize = clippable.iter().sum();
+    if text_total <= text_budget {
+        return;
+    }
+
+    clippable.sort_unstable();
+    let mut remaining = text_budget;
+    let mut cap = 0usize;
+    for (idx, &len) in clippable.iter().enumerate() {
+        let left = clippable.len() - idx;
+        let share = remaining / left;
+        if len <= share {
+            remaining -= len;
+        } else {
+            cap = share;
+            break;
+        }
+    }
+
+    for message in messages.iter_mut() {
+        message.content.retain_mut(|block| match block {
+            ContentBlock::Text { text } | ContentBlock::Refusal { text } => {
+                if text.len() > cap && text.chars().nth(cap).is_some() {
+                    *text = truncate_middle(text, cap);
+                }
+                !text.is_empty()
+            }
+            _ => true,
+        });
+    }
+    messages.retain(|message| !message.content.is_empty());
+}
+
+/// Keeps the opening task and the last `recent_turn_window` turns after it that fit
+/// within `char_budget`, returning whether [`clip_to_budget`] is needed.
+///
+/// A window of `0` keeps the anchors alone. Inline system and developer messages are
+/// kept ahead of the task when `include_inline_instructions` is true. Selects by
+/// reference and clones only what survives.
+fn trim_messages<'a>(
+    messages: &'a [Message],
+    recent_turn_window: usize,
+    char_budget: usize,
+    include_inline_instructions: bool,
+    omit_images_on: Option<&'a Message>,
+) -> (Vec<&'a Message>, bool) {
     let is_instruction = |message: &Message| matches!(message.role, Role::System | Role::Developer);
-    let mut kept: Vec<&Message> = messages.iter().filter(|m| is_instruction(m)).collect();
+    let mut kept: Vec<&Message> = if include_inline_instructions {
+        messages.iter().filter(|m| is_instruction(m)).collect()
+    } else {
+        Vec::new()
+    };
     let Some(task) = messages.iter().position(is_user_turn) else {
-        return kept;
+        let needs_clip = kept.iter().map(|m| message_chars(m, false)).sum::<usize>() > char_budget;
+        return (kept, needs_clip);
     };
     kept.push(&messages[task]);
 
+    let anchor_chars: usize = kept
+        .iter()
+        .map(|message| {
+            message_chars(
+                message,
+                omit_images_on.is_some_and(|latest| std::ptr::eq(latest, *message)),
+            )
+        })
+        .sum();
     let tail: Vec<&Message> = messages[task + 1..]
         .iter()
         .filter(|m| !is_instruction(m))
         .collect();
-    kept.extend(&tail[window_start(&tail, recent_turn_window)..]);
-    kept
+    let (start, tail_needs_clip) = window_start(
+        &tail,
+        recent_turn_window,
+        char_budget.saturating_sub(anchor_chars),
+        omit_images_on,
+    );
+    kept.extend(&tail[start..]);
+    (kept, anchor_chars > char_budget || tail_needs_clip)
 }
 
-/// The first index of the trailing window.
+/// The first index of the trailing window within both `recent_turn_window` and `char_budget`,
+/// and whether the returned suffix overflows `char_budget` and needs middle-trimming.
 ///
 /// Counting messages alone can start the window between an assistant tool call and the
 /// result answering it, leaving the judge a result whose call id was never introduced. The
 /// start therefore moves back to the nearest one that keeps every tool pair whole.
 ///
-/// One newest-to-oldest pass carries the ids still waiting for a call. Direction is what
-/// makes it correct: ids repeat across a conversation, and in this order a call is only
-/// ever seen after the results it could answer, so a later call — already passed — clears
-/// nothing. A result whose call sits before the opening task, which trimming never reaches,
-/// keeps the set non-empty to the end and falls back to the counted start, so an unpairable
-/// result costs one pass and cannot widen the window to the whole conversation.
-fn window_start(tail: &[&Message], recent_turn_window: usize) -> usize {
+/// One newest-to-oldest pass carries both the running character count and the ids still
+/// waiting for a call. Direction is what makes it correct: ids repeat across a conversation,
+/// and in this order a call is only ever seen after the results it could answer, so a later
+/// call — already passed — clears nothing. If adding a message would exceed `char_budget`,
+/// the pass stops at the earliest complete-pair boundary that fit (dropping an orphaned
+/// result rather than sending it unpaired), except that a single oversized newest turn with
+/// no unpaired tool results and clippable text is kept so [`clip_to_budget`] can middle-trim
+/// it. A result whose call sits before the opening task, which trimming never reaches, keeps
+/// the set non-empty to the end and falls back to the counted start when the tail fits the
+/// budget.
+fn window_start(
+    tail: &[&Message],
+    recent_turn_window: usize,
+    char_budget: usize,
+    omit_images_on: Option<&Message>,
+) -> (usize, bool) {
     let counted = tail.len().saturating_sub(recent_turn_window);
     // An empty window holds no result to pair, and the loop below never visits its start.
     if counted == tail.len() {
-        return counted;
+        return (counted, false);
     }
     let mut unpaired: HashSet<&str> = HashSet::new();
+    let mut chars = 0usize;
+    let mut whole: Option<usize> = None;
     for (start, message) in tail.iter().enumerate().rev() {
+        let omit = omit_images_on.is_some_and(|latest| std::ptr::eq(latest, *message));
+        chars = chars.saturating_add(message_chars(message, omit));
         // Blocks reverse too, so a call answers a result only when it precedes it inside
         // one message as well as across messages.
         for block in message.content.iter().rev() {
@@ -150,11 +335,26 @@ fn window_start(tail: &[&Message], recent_turn_window: usize) -> usize {
                 _ => {}
             }
         }
-        if start <= counted && unpaired.is_empty() {
-            return start;
+        if chars > char_budget {
+            // If even the newest turn overflows, keep it for middle-trimming when it leaves
+            // no orphaned tool results and its non-clippable blocks fit strictly in budget.
+            if whole.is_none()
+                && start == tail.len() - 1
+                && unpaired.is_empty()
+                && fixed_message_chars(message) < char_budget
+            {
+                return (start, true);
+            }
+            return (whole.unwrap_or(tail.len()), false);
+        }
+        if unpaired.is_empty() {
+            whole = Some(start);
+            if start <= counted {
+                return (start, false);
+            }
         }
     }
-    counted
+    (counted, false)
 }
 
 // Tool results can carry the user role, but are not task instructions.
@@ -190,20 +390,10 @@ struct TaskInput {
     recent_turn_window: Option<usize>,
     judge_max_images: Option<usize>,
     omit_inline_instructions: bool,
+    judge_char_budget: usize,
 }
 
 impl TaskInput {
-    fn selected_messages<'a>(&self, request: &'a Request) -> Vec<&'a Message> {
-        let mut messages = match self.recent_turn_window {
-            Some(window) => trim_messages(&request.llm_request.messages, window),
-            None => task_messages(&request.llm_request.messages),
-        };
-        if self.omit_inline_instructions {
-            messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
-        }
-        messages
-    }
-
     fn includes(&self, block: &ContentBlock) -> bool {
         match block {
             ContentBlock::Reasoning { .. } => false,
@@ -212,27 +402,41 @@ impl TaskInput {
         }
     }
 
-    /// Selects conversation content without adding judge instructions.
-    fn messages(&self, request: &Request) -> Vec<Message> {
-        let latest = latest_task_message(&request.llm_request.messages);
-        self.selected_messages(request)
+    fn messages_within_budget(&self, request: &Request, budget: usize) -> Vec<Message> {
+        let omit_images_on = (self.judge_max_images == Some(0))
+            .then(|| latest_task_message(&request.llm_request.messages))
+            .flatten();
+        let (selected, needs_clip) = match self.recent_turn_window {
+            Some(window) => trim_messages(
+                &request.llm_request.messages,
+                window,
+                budget,
+                !self.omit_inline_instructions,
+                omit_images_on,
+            ),
+            None => (task_messages(&request.llm_request.messages), false),
+        };
+        let mut unbudgeted_chars = 0usize;
+        let mut messages: Vec<Message> = selected
             .into_iter()
             .filter_map(|message| {
+                let omit = omit_images_on.is_some_and(|latest| std::ptr::eq(latest, message));
                 let content: Vec<_> = message
                     .content
                     .iter()
                     .filter(|block| self.includes(block))
                     .map(|block| {
-                        if self.judge_max_images == Some(0)
-                            && latest.is_some_and(|latest| std::ptr::eq(latest, message))
-                            && matches!(block, ContentBlock::Image { .. })
-                        {
+                        let block = if omit && matches!(block, ContentBlock::Image { .. }) {
                             ContentBlock::Text {
-                                text: "[image omitted]".into(),
+                                text: IMAGE_OMITTED_TEXT.into(),
                             }
                         } else {
                             block.clone()
+                        };
+                        if self.recent_turn_window.is_none() {
+                            unbudgeted_chars = unbudgeted_chars.saturating_add(block_chars(&block));
                         }
+                        block
                     })
                     .collect();
                 (!content.is_empty()).then_some(Message {
@@ -241,22 +445,43 @@ impl TaskInput {
                     phase: message.phase.clone(),
                 })
             })
-            .collect()
+            .collect();
+        if needs_clip || unbudgeted_chars > budget {
+            clip_to_budget(&mut messages, budget);
+        }
+        messages
+    }
+
+    /// Selects conversation content without adding judge instructions.
+    fn messages(&self, request: &Request) -> Vec<Message> {
+        self.messages_within_budget(request, self.judge_char_budget)
     }
 }
 
 impl ClassifierInput for TaskInput {
     fn validate_request(&self, request: &Request) -> Result<()> {
-        if let Some(limit) = self.judge_max_images.filter(|limit| *limit > 0) {
-            let latest = latest_task_message(&request.llm_request.messages);
-            let count = self
-                .selected_messages(request)
-                .into_iter()
-                .filter(|message| latest.is_some_and(|latest| std::ptr::eq(latest, *message)))
-                .flat_map(|message| &message.content)
+        if let Some(limit) = self.judge_max_images.filter(|limit| *limit > 0)
+            && let Some(latest) = latest_task_message(&request.llm_request.messages)
+        {
+            let count = latest
+                .content
+                .iter()
                 .filter(|block| matches!(block, ContentBlock::Image { .. }))
                 .count();
-            if count > limit {
+            if count > limit
+                && self.recent_turn_window.is_none_or(|window| {
+                    trim_messages(
+                        &request.llm_request.messages,
+                        window,
+                        self.judge_char_budget,
+                        !self.omit_inline_instructions,
+                        None,
+                    )
+                    .0
+                    .iter()
+                    .any(|message| std::ptr::eq(latest, *message))
+                })
+            {
                 return Err(LibsyError::InvalidRequest {
                     message: format!(
                         "latest user instruction message contains {count} images, exceeding judge_max_images = {limit}; sample images before routing"
@@ -268,7 +493,13 @@ impl ClassifierInput for TaskInput {
     }
 
     fn build_messages(&self, _state: &State, request: &Request) -> Vec<Message> {
-        let mut messages = self.messages(request);
+        let budget = if self.recent_turn_window.is_some() {
+            self.judge_char_budget
+                .saturating_sub(TRAILING_ROUTING_INSTRUCTION.chars().count())
+        } else {
+            self.judge_char_budget
+        };
+        let mut messages = self.messages_within_budget(request, budget);
         // Only the windowed path carries assistant turns and tool traffic for the judge
         // to be distracted by. The default path is user task messages only — the anchor
         // and the latest follow-up — so there is nothing there to outrank.
@@ -384,6 +615,8 @@ pub struct TaskClassifierConfig {
     /// `None` is unlimited; `Some(0)` omits those images from the judge input.
     /// Earlier messages, tool results, and the answer request are unchanged.
     pub judge_max_images: Option<usize>,
+    /// Maximum characters in the messages sent to the classifier judge.
+    pub judge_char_budget: usize,
 }
 
 /// Selects how a capability judge obtains and interprets its prediction.
@@ -455,6 +688,8 @@ struct TaskClassifierConfigWire {
     recent_turn_window: Option<usize>,
     #[serde(default)]
     judge_max_images: Option<usize>,
+    #[serde(default = "default_judge_char_budget")]
+    judge_char_budget: usize,
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
@@ -490,6 +725,7 @@ impl<'de> Deserialize<'de> for TaskClassifierConfig {
             message_hash_fallback: wire.message_hash_fallback,
             recent_turn_window: wire.recent_turn_window,
             judge_max_images: wire.judge_max_images,
+            judge_char_budget: wire.judge_char_budget,
         })
     }
 }
@@ -518,6 +754,7 @@ impl Default for TaskClassifierConfig {
             message_hash_fallback: false,
             recent_turn_window: None,
             judge_max_images: None,
+            judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
         }
     }
 }
@@ -571,6 +808,7 @@ impl TaskClassifierConfig {
             CapabilityJudgeConfig::Llm(config) => config.validate()?,
             CapabilityJudgeConfig::Decision(config) => config.validate()?,
         }
+        validate_judge_char_budget(self.judge_char_budget)?;
         // Only `every_request` is rejected: it retains no target, so a fallback identity has nothing to key on. Both retaining triggers can key the retained target on a message hash when the caller sends no session id.
         if self.message_hash_fallback && self.classify_trigger == ClassifyTrigger::EveryRequest {
             return Err(LibsyError::AlgorithmError {
@@ -621,6 +859,8 @@ pub struct CustomClassifierConfig {
     /// `None` is unlimited; `Some(0)` omits those images from the judge input.
     /// Earlier messages, tool results, and the answer request are unchanged.
     pub judge_max_images: Option<usize>,
+    /// Maximum characters in the messages sent to the classifier judge.
+    pub judge_char_budget: usize,
     /// Maximum completion tokens available to the classifier verdict.
     pub max_output_tokens: u64,
     /// Whole-consultation bound on the judge call, in milliseconds. `None` is unbounded.
@@ -642,12 +882,14 @@ impl CustomClassifierConfig {
             message_hash_fallback: false,
             recent_turn_window: None,
             judge_max_images: None,
+            judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
             max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
             judge_deadline_ms: None,
         }
     }
 
     fn validate(&self) -> Result<()> {
+        validate_judge_char_budget(self.judge_char_budget)?;
         if self.max_output_tokens == 0 {
             return Err(LibsyError::AlgorithmError {
                 message: "max_output_tokens must be at least 1".to_string(),
@@ -814,6 +1056,7 @@ impl LlmTaskClassifier {
             recent_turn_window: config.recent_turn_window,
             judge_max_images: config.judge_max_images,
             omit_inline_instructions: false,
+            judge_char_budget: config.judge_char_budget,
         };
         let classifier: Arc<dyn Classifier> = match config.judge {
             CapabilityJudgeConfig::Llm(judge) => Arc::new(
@@ -892,6 +1135,7 @@ impl LlmTaskClassifier {
                     recent_turn_window: config.recent_turn_window,
                     judge_max_images: config.judge_max_images,
                     omit_inline_instructions: false,
+                    judge_char_budget: config.judge_char_budget,
                 },
                 contract,
                 JsonSchemaDecoder::new(),
@@ -1062,6 +1306,7 @@ mod tests {
             recent_turn_window: None,
             judge_max_images: Some(1),
             omit_inline_instructions: false,
+            judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
         };
         input.validate_request(&request)?;
         input.recent_turn_window = Some(10);
@@ -2019,6 +2264,7 @@ mod tests {
                         classify_trigger: ClassifyTrigger::EveryRequest,
                         message_hash_fallback: false,
                         recent_turn_window: None,
+                        judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
                     },
                 })?);
             let serve = |call| async move {
@@ -2306,6 +2552,7 @@ mod tests {
                 recent_turn_window,
                 judge_max_images: None,
                 omit_inline_instructions: false,
+                judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
             },
             LlmTaskClassifier::load_capability_contract(&ClassifierContractConfig::default())?,
             SerdeDecoder::new(),
@@ -2404,6 +2651,7 @@ mod tests {
             recent_turn_window: None,
             judge_max_images: None,
             omit_inline_instructions: false,
+            judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
         };
         let mut request = Request {
             llm_request: LlmRequest {
@@ -2448,7 +2696,11 @@ mod tests {
         ];
 
         // The five-message tail begins exactly on the tool result.
-        let kept: Vec<_> = trim_messages(&messages, 5).into_iter().cloned().collect();
+        let kept: Vec<_> = trim_messages(&messages, 5, DEFAULT_JUDGE_CHAR_BUDGET, true, None)
+            .0
+            .into_iter()
+            .cloned()
+            .collect();
 
         assert_eq!(
             kept,
@@ -2480,7 +2732,11 @@ mod tests {
         ];
 
         // The four-message tail begins on the first result, whose own call sits one earlier.
-        let kept: Vec<_> = trim_messages(&messages, 4).into_iter().cloned().collect();
+        let kept: Vec<_> = trim_messages(&messages, 4, DEFAULT_JUDGE_CHAR_BUDGET, true, None)
+            .0
+            .into_iter()
+            .cloned()
+            .collect();
 
         assert_eq!(
             kept,
@@ -2510,7 +2766,11 @@ mod tests {
             Message::text(Role::User, "recent 2"),
         ];
 
-        let kept: Vec<_> = trim_messages(&messages, 3).into_iter().cloned().collect();
+        let kept: Vec<_> = trim_messages(&messages, 3, DEFAULT_JUDGE_CHAR_BUDGET, true, None)
+            .0
+            .into_iter()
+            .cloned()
+            .collect();
 
         assert_eq!(
             kept,
@@ -2584,6 +2844,7 @@ mod tests {
             recent_turn_window: Some(10),
             judge_max_images: None,
             omit_inline_instructions: false,
+            judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
         }
         .build_messages(&State::default(), &request);
 
@@ -2634,6 +2895,7 @@ mod tests {
             judge_max_images: None,
             omit_inline_instructions: false,
             recent_turn_window: Some(8),
+            judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
         }
         .build_messages(&State::default(), &request);
 
@@ -2664,6 +2926,289 @@ mod tests {
             })
             .any(|text| text.as_str().is_some_and(str::is_empty));
         assert!(!has_empty_text, "{encoded}");
+    }
+
+    fn payload_chars(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .map(|message| message_chars(message, false))
+            .sum()
+    }
+
+    fn messages_request(messages: Vec<Message>) -> Request {
+        Request {
+            llm_request: LlmRequest {
+                messages,
+                ..LlmRequest::default()
+            },
+            ..Request::default()
+        }
+    }
+
+    fn budgeted_input(recent_turn_window: Option<usize>, judge_char_budget: usize) -> TaskInput {
+        TaskInput {
+            recent_turn_window,
+            judge_max_images: None,
+            omit_inline_instructions: false,
+            judge_char_budget,
+        }
+    }
+
+    #[test]
+    fn a_window_caps_payload_to_the_default_char_budget() -> Result<()> {
+        let judge = capability_judge(Some(6))?;
+        let mut messages = vec![Message::text(Role::User, "initial task")];
+        for i in 0..6 {
+            messages.push(Message::text(
+                Role::Assistant,
+                format!("turn-{i} {}", "x".repeat(6_000)),
+            ));
+        }
+
+        let built = judge.build_request(&State::default(), &messages_request(messages));
+        let total_chars = payload_chars(&built.llm_request.messages);
+        assert!(
+            total_chars <= DEFAULT_JUDGE_CHAR_BUDGET,
+            "windowed judge payload was {total_chars} chars, exceeding default {DEFAULT_JUDGE_CHAR_BUDGET} budget"
+        );
+        let texts: Vec<_> = built
+            .llm_request
+            .messages
+            .iter()
+            .filter_map(|message| message.text_content(""))
+            .collect();
+        assert_eq!(texts.first().map(String::as_str), Some("initial task"));
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some(TRAILING_ROUTING_INSTRUCTION)
+        );
+        assert!(texts.iter().any(|text| text.starts_with("turn-5 ")));
+        assert!(!texts.iter().any(|text| text.starts_with("turn-0 ")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_drops_orphaned_tool_result_when_budget_cuts_pair() {
+        let large_call = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: "call-big".to_string(),
+                name: "write_file".to_string(),
+                arguments: serde_json::json!({ "body": "a".repeat(300) }),
+            })],
+        );
+        let request = messages_request(vec![
+            Message::text(Role::User, "initial task"),
+            large_call,
+            tool_result("call-big"),
+            Message::text(Role::Assistant, "newest reply"),
+        ]);
+
+        // Enough for anchor + trailing instruction + newest reply + tool_result,
+        // but not enough to include `large_call` that introduced `call-big`.
+        let built = budgeted_input(Some(6), 300).build_messages(&State::default(), &request);
+
+        assert!(payload_chars(&built) <= 300);
+        assert!(
+            !built.contains(&tool_result("call-big")),
+            "orphaned tool result must be dropped when its call does not fit: {built:?}"
+        );
+        assert!(built.contains(&Message::text(Role::Assistant, "newest reply")));
+        assert_eq!(
+            built.last(),
+            Some(&Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION))
+        );
+    }
+
+    #[test]
+    fn a_window_counts_reasoning_as_zero_and_ignores_omitted_inline_instructions() {
+        let request = messages_request(vec![
+            Message::text(Role::System, "s".repeat(2_000)),
+            Message::text(Role::User, "initial task"),
+            Message::new(
+                Role::Assistant,
+                vec![
+                    ContentBlock::Reasoning {
+                        text: "r".repeat(5_000),
+                        signature: None,
+                        details: Vec::new(),
+                    },
+                    ContentBlock::Text {
+                        text: "visible reply".to_string(),
+                    },
+                ],
+            ),
+        ]);
+
+        let mut input = budgeted_input(Some(4), 300);
+        input.omit_inline_instructions = true;
+        let built = input.build_messages(&State::default(), &request);
+
+        assert!(payload_chars(&built) <= 300);
+        assert!(built.contains(&Message::text(Role::User, "initial task")));
+        assert!(built.contains(&Message::text(Role::Assistant, "visible reply")));
+    }
+
+    #[test]
+    fn oversized_tasks_and_anchors_clip_within_budget() {
+        // Non-windowed path: short opening task stays intact while huge follow-up trims.
+        let non_windowed_request = messages_request(vec![
+            Message::text(Role::User, "short task"),
+            Message::text(Role::Assistant, "ack"),
+            Message::text(Role::User, "a".repeat(250) + &"z".repeat(250)),
+        ]);
+        let built =
+            budgeted_input(None, 256).build_messages(&State::default(), &non_windowed_request);
+        assert!(payload_chars(&built) <= 256);
+        assert_eq!(built[0], Message::text(Role::User, "short task"));
+        let clipped = built[1].text_content("").expect("follow-up text");
+        assert!(clipped.starts_with('a') && clipped.ends_with('z'));
+        assert!(clipped.contains(" ...[trimmed] "));
+
+        // Windowed path with oversized anchors still reserves room for the trailing instruction.
+        let oversized_anchors = messages_request(vec![
+            Message::text(Role::System, "p".repeat(500)),
+            Message::text(Role::User, "t".repeat(500)),
+            Message::text(Role::Assistant, "later turn"),
+        ]);
+        let windowed_input = budgeted_input(Some(4), 256);
+        let built = windowed_input.build_messages(&State::default(), &oversized_anchors);
+        assert!(
+            payload_chars(&built) <= 256,
+            "got {} chars",
+            payload_chars(&built)
+        );
+        assert_eq!(
+            built.last(),
+            Some(&Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION))
+        );
+
+        // Multi-block message: fixed tool block is charged first; empty clipped text is removed.
+        let mut mixed = vec![Message::new(
+            Role::User,
+            vec![
+                ContentBlock::ToolResult(ToolResult {
+                    tool_call_id: "c1".to_string(),
+                    content: vec![ContentBlock::Text {
+                        text: "x".repeat(200),
+                    }],
+                    is_error: None,
+                }),
+                ContentBlock::Text {
+                    text: "extra".to_string(),
+                },
+            ],
+        )];
+        clip_to_budget(&mut mixed, 150);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].content.len(), 1);
+        assert!(matches!(mixed[0].content[0], ContentBlock::ToolResult(_)));
+
+        // Windowed path with a single oversized newest turn keeps and middle-trims it
+        // instead of dropping the entire tail.
+        let oversized_latest = messages_request(vec![
+            Message::text(Role::User, "initial task"),
+            Message::text(Role::Assistant, "earlier reply"),
+            Message::text(Role::User, "a".repeat(250) + &"z".repeat(250)),
+        ]);
+        let built = windowed_input.build_messages(&State::default(), &oversized_latest);
+        assert!(payload_chars(&built) <= 256);
+        assert_eq!(built[0], Message::text(Role::User, "initial task"));
+        let clipped = built[1].text_content("").expect("trimmed latest turn");
+        assert!(clipped.starts_with('a') && clipped.ends_with('z'));
+        assert!(clipped.contains(" ...[trimmed] "));
+        assert_eq!(
+            built.last(),
+            Some(&Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION))
+        );
+
+        // Decision/direct callers use `messages()` without appending the trailing instruction,
+        // so the full `judge_char_budget` goes to conversation messages.
+        let decision_messages = windowed_input.messages(&oversized_latest);
+        assert!(payload_chars(&decision_messages) <= 256);
+        assert!(
+            payload_chars(&decision_messages) > 256 - TRAILING_ROUTING_INSTRUCTION.chars().count()
+        );
+        assert_ne!(
+            decision_messages.last(),
+            Some(&Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION))
+        );
+    }
+
+    #[test]
+    fn judge_char_budget_validation_and_deserialization() {
+        let default_parsed: TaskClassifierConfig = serde_json::from_value(serde_json::json!({
+            "base_threshold": 0.5,
+        }))
+        .expect("default judge_char_budget parses");
+        assert_eq!(default_parsed.judge_char_budget, DEFAULT_JUDGE_CHAR_BUDGET);
+
+        let custom_parsed: TaskClassifierConfig = serde_json::from_value(serde_json::json!({
+            "base_threshold": 0.5,
+            "judge_char_budget": 4096,
+        }))
+        .expect("custom judge_char_budget parses");
+        assert_eq!(custom_parsed.judge_char_budget, 4096);
+
+        assert!(
+            LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                config: TaskClassifierConfig {
+                    judge_char_budget: 256,
+                    ..test_config(TEST_THRESHOLD)
+                },
+            })
+            .is_ok()
+        );
+
+        for config in [
+            LlmClassifierConfig::Capability {
+                config: TaskClassifierConfig {
+                    judge_char_budget: 255,
+                    ..test_config(TEST_THRESHOLD)
+                },
+            },
+            LlmClassifierConfig::Custom {
+                default_target: Category::Capable,
+                config: CustomClassifierConfig {
+                    judge_char_budget: 255,
+                    ..CustomClassifierConfig::new(
+                        "Route by topic.",
+                        serde_json::json!({"type": "object"}),
+                        CustomClassifierPolicy::target_selector("/target"),
+                    )
+                },
+            },
+            LlmClassifierConfig::Escalation {
+                contract: ClassifierContractConfig::default(),
+                config: EscalationJudgeConfig {
+                    judge_char_budget: 255,
+                    ..EscalationJudgeConfig::default()
+                },
+                max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
+                judge_deadline_ms: None,
+            },
+            LlmClassifierConfig::Direct {
+                default_target: Category::Efficient,
+                config: DirectClassifierConfig {
+                    options: vec![Category::Efficient, Category::Capable],
+                    fail_open: true,
+                    classify_trigger: ClassifyTrigger::EveryRequest,
+                    message_hash_fallback: false,
+                    recent_turn_window: None,
+                    judge_char_budget: 255,
+                },
+            },
+        ] {
+            let error = LlmTaskClassifier::new(config)
+                .err()
+                .expect("budget below 256 must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("judge_char_budget must be at least 256"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -2799,6 +3344,7 @@ mod tests {
                 recent_turn_window: None,
                 judge_max_images: None,
                 omit_inline_instructions: false,
+                judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
             },
             contract,
             SerdeDecoder::new(),

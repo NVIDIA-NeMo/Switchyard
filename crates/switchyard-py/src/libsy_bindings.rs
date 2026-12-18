@@ -16,11 +16,11 @@ use serde_json::Value;
 use switchyard_libsy::{
     Algorithm, CallDecision, CallModel, CapabilityJudgeConfig, ClassifierContractConfig,
     ClassifierResponseFormat, ClassifyTrigger, CustomClassifierConfig, CustomClassifierPolicy,
-    DEFAULT_UNMATCHED_STEPS, DecisionJudgeConfig, DeescalationConfig, EscalationJudgeConfig,
-    HandoffNoteConfig, LibsyError as RustLibsyError, LlmCapabilityConfig, LlmClassifierConfig,
-    LlmFallback, LlmTaskClassifier, Noop, PickerMode, Random, RoutingOutcome, RuntimeModels,
-    StageRouter, StageRouterConfig, State, Step as RustStep, StepStream, TaskClassifierConfig,
-    ToolSemantics,
+    DEFAULT_JUDGE_CHAR_BUDGET, DEFAULT_UNMATCHED_STEPS, DecisionJudgeConfig, DeescalationConfig,
+    EscalationJudgeConfig, HandoffNoteConfig, LibsyError as RustLibsyError, LlmCapabilityConfig,
+    LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, PickerMode, Random, RoutingOutcome,
+    RuntimeModels, StageRouter, StageRouterConfig, State, Step as RustStep, StepStream,
+    TaskClassifierConfig, ToolSemantics,
 };
 use switchyard_protocol::{
     Category, DecisionResponse, LlmClientError, LlmResponse, LlmResponseStream,
@@ -156,6 +156,9 @@ impl PyDeescalationConfig {
 }
 
 /// Settings for response-based escalation classification.
+///
+/// `judge_char_budget` caps the rendered trajectory sent to the escalation judge
+/// (default 18000, minimum 256).
 #[pyclass(
     name = "EscalationClassifierConfig",
     module = "switchyard.libsy",
@@ -179,6 +182,7 @@ impl PyEscalationClassifierConfig {
         recent_turn_window=28,
         window_message_chars=500,
         deescalation=None,
+        judge_char_budget=DEFAULT_JUDGE_CHAR_BUDGET,
         max_output_tokens=4096,
         judge_deadline_ms=None,
         prompt=None,
@@ -191,6 +195,7 @@ impl PyEscalationClassifierConfig {
         recent_turn_window: usize,
         window_message_chars: usize,
         deescalation: Option<Py<PyDeescalationConfig>>,
+        judge_char_budget: usize,
         max_output_tokens: u64,
         judge_deadline_ms: Option<u64>,
         prompt: Option<String>,
@@ -205,6 +210,7 @@ impl PyEscalationClassifierConfig {
                 deescalation: deescalation
                     .map(|config| config.bind(py).try_borrow().map(|config| config.inner))
                     .transpose()?,
+                judge_char_budget,
             },
             max_output_tokens,
             judge_deadline_ms,
@@ -213,6 +219,9 @@ impl PyEscalationClassifierConfig {
 }
 
 /// Settings for a classifier with a user-supplied verdict schema.
+///
+/// `judge_char_budget` caps the messages sent to the classifier judge
+/// (default 18000, minimum 256).
 #[pyclass(
     name = "CustomClassifierConfig",
     module = "switchyard.libsy",
@@ -242,6 +251,7 @@ impl PyCustomClassifierConfig {
         message_hash_fallback=false,
         recent_turn_window=None,
         judge_max_images=None,
+        judge_char_budget=DEFAULT_JUDGE_CHAR_BUDGET,
         max_output_tokens=4096,
         judge_deadline_ms=None
     ))]
@@ -254,6 +264,7 @@ impl PyCustomClassifierConfig {
         message_hash_fallback: bool,
         recent_turn_window: Option<usize>,
         judge_max_images: Option<usize>,
+        judge_char_budget: usize,
         max_output_tokens: u64,
         judge_deadline_ms: Option<u64>,
     ) -> PyResult<Self> {
@@ -268,6 +279,7 @@ impl PyCustomClassifierConfig {
         inner.message_hash_fallback = message_hash_fallback;
         inner.recent_turn_window = recent_turn_window;
         inner.judge_max_images = judge_max_images;
+        inner.judge_char_budget = judge_char_budget;
         inner.max_output_tokens = max_output_tokens;
         inner.judge_deadline_ms = judge_deadline_ms;
         Ok(Self { inner })
@@ -368,6 +380,7 @@ impl PyTaskClassifierConfig {
         message_hash_fallback=false,
         recent_turn_window=None,
         judge_max_images=None,
+        judge_char_budget=DEFAULT_JUDGE_CHAR_BUDGET,
         max_output_tokens=4096,
         judge_deadline_ms=None,
         prompt=None,
@@ -381,6 +394,7 @@ impl PyTaskClassifierConfig {
         message_hash_fallback: bool,
         recent_turn_window: Option<usize>,
         judge_max_images: Option<usize>,
+        judge_char_budget: usize,
         max_output_tokens: u64,
         judge_deadline_ms: Option<u64>,
         prompt: Option<String>,
@@ -401,6 +415,7 @@ impl PyTaskClassifierConfig {
                 message_hash_fallback,
                 recent_turn_window,
                 judge_max_images,
+                judge_char_budget,
             },
         })
     }
