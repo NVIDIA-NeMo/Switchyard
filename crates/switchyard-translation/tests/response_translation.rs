@@ -8,6 +8,7 @@ pub mod common;
 use futures::{TryStreamExt, executor::block_on};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
+use switchyard_protocol::text_response;
 use switchyard_translation::{
     ContentBlock, PreservationPolicy, ProviderExtensions, StopReason, TranslationEngine,
     TranslationPolicy, WireFormat, encode_stream,
@@ -18,6 +19,29 @@ use common::{
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[test]
+fn generated_responses_messages_have_distinct_ids() -> TestResult {
+    let mut response = text_response(None, "first");
+    response
+        .outputs
+        .extend(text_response(None, "second").outputs);
+
+    let encoded = TranslationEngine::default().encode_response(
+        WireFormat::OpenAiResponses,
+        &response,
+        &normalized_policy(),
+    )?;
+    let output = &encoded.body["output"];
+    assert_eq!(output[0]["content"][0]["text"], "first");
+    assert_eq!(output[1]["content"][0]["text"], "second");
+    assert_eq!(output[0]["id"], "msg_switchyard");
+    assert_ne!(
+        output[0]["id"],
+        output[1]["id"].as_str().ok_or("missing ID")?
+    );
+    Ok(())
+}
 
 #[test]
 fn responses_tool_arguments_are_not_double_encoded() -> TestResult {
@@ -232,6 +256,141 @@ fn responses_native_output_is_preserved_or_rejected() -> TestResult {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn responses_hosted_output_is_retained_and_unknown_items_report_lossy() -> TestResult {
+    let engine = TranslationEngine::default();
+    let web_search = json!({
+        "id": "ws_731",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {"type": "search", "query": "Switchyard"}
+    });
+    let message = json!({
+        "id": "msg_visible_731",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Visible answer", "annotations": []}]
+    });
+    let usage = json!({"input_tokens": 12, "output_tokens": 3, "total_tokens": 15});
+    let body = json!({
+        "id": "resp_web_731",
+        "model": "provider",
+        "status": "completed",
+        "output": [web_search, message],
+        "usage": usage
+    });
+    let reject = TranslationPolicy {
+        lossy_conversion_policy: switchyard_translation::LossyConversionPolicy::Reject,
+        ..TranslationPolicy::default()
+    };
+
+    let decoded = engine.decode_response(WireFormat::OpenAiResponses, &body, &reject)?;
+    assert!(decoded.diagnostics.is_empty());
+    assert!(
+        decoded
+            .response
+            .outputs
+            .iter()
+            .flat_map(|out| &out.content)
+            .any(|block| matches!(
+                block,
+                ContentBlock::Unknown { raw, .. } if raw["type"] == "web_search_call"
+            ))
+    );
+
+    let mut stripped = decoded.response.clone();
+    stripped.preservation.responses.clear();
+    let reconstructed = engine.encode_response(
+        WireFormat::OpenAiResponses,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(reconstructed.body["output"][0], web_search);
+    assert_eq!(reconstructed.body["output"][1]["type"], "message");
+
+    let chat = engine.encode_response(
+        WireFormat::OpenAiChat,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        chat.body["choices"][0]["message"]["content"],
+        "Visible answer"
+    );
+    assert_eq!(chat.diagnostics.len(), 1);
+    let anthropic = engine.encode_response(
+        WireFormat::AnthropicMessages,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        anthropic.body["content"],
+        json!([{"type": "text", "text": "Visible answer"}])
+    );
+    assert_eq!(anthropic.diagnostics.len(), 1);
+    let converse = engine.encode_response(
+        WireFormat::AmazonConverse,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        converse.body["output"]["message"]["content"],
+        json!([{"text": "Visible answer"}])
+    );
+    assert_eq!(converse.diagnostics.len(), 1);
+    for target in [
+        WireFormat::OpenAiChat,
+        WireFormat::AnthropicMessages,
+        WireFormat::AmazonConverse,
+    ] {
+        assert!(matches!(
+            engine.encode_response(target, &stripped, &reject),
+            Err(switchyard_translation::TranslationError::LossyConversion(_))
+        ));
+    }
+
+    let hosted_only = json!({
+        "id": "resp_hosted_only",
+        "model": "provider",
+        "status": "completed",
+        "output": [web_search],
+        "usage": usage
+    });
+    let mut hosted_ir = engine
+        .decode_response(WireFormat::OpenAiResponses, &hosted_only, &reject)?
+        .response;
+    hosted_ir.preservation.responses.clear();
+    let hosted_converse = engine.encode_response(
+        WireFormat::AmazonConverse,
+        &hosted_ir,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        hosted_converse.body["output"]["message"]["content"],
+        json!([{"text": ""}])
+    );
+    assert_eq!(hosted_converse.diagnostics.len(), 1);
+
+    let unknown_body = json!({
+        "id": "resp_unknown",
+        "model": "provider",
+        "status": "completed",
+        "output": [{"type": "future_item", "id": "fi_1"}, message]
+    });
+    let warned = engine.decode_response(
+        WireFormat::OpenAiResponses,
+        &unknown_body,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(warned.diagnostics.len(), 1);
+    assert!(matches!(
+        engine.decode_response(WireFormat::OpenAiResponses, &unknown_body, &reject),
+        Err(switchyard_translation::TranslationError::LossyConversion(_))
+    ));
     Ok(())
 }
 

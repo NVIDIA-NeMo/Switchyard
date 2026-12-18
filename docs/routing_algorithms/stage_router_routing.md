@@ -430,7 +430,7 @@ reads (a 10× cache discount). Ignoring cache writes and output:
 | Destination cache hit | `switch_cost` | `cache_penalty` (`switch_cost / $0.10`) | Decision at default `2.5` (if `switch_cost > stay_cost`) |
 |---|---:|---:|---|
 | 100% (warm cache) | $0.10 | `1.0` | Allow |
-| 83% | $0.25 | `2.5` | Allow (equal to limit) |
+| 83% | $0.253 | `2.53` | Block (`2.53 > 2.5`) |
 | 50% | $0.55 | `5.5` | Block (`5.5 > 2.5`) |
 | 0% (cold cache) | $1.00 | `10.0` | Block (`10.0 > 2.5`) |
 

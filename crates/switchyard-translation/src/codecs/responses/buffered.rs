@@ -11,9 +11,9 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
     OPENAI_REQUEST_KEY, allowed_function_policy, apply_anthropic_cache_control_if_target,
-    collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
-    is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    scale_temperature, text_from_blocks,
+    collect_responses_reasoning_text, decode_stop_sequences, encrypted_reasoning_data,
+    encrypted_reasoning_item_id, is_anthropic_request, is_known_role_name, provider_extensions,
+    reasoning_text_from_blocks, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, image_part, image_payload, image_source_text, openai_file_part,
@@ -57,6 +57,10 @@ impl FormatCodec for OpenAiResponsesCodec {
                 .filter(|model| !model.is_empty())
                 .map(ToOwned::to_owned),
             output: OutputParams {
+                // vLLM supports `stop` as a nonstandard Responses field. Decode it so
+                // requests routed to other formats keep their stop sequences.
+                // https://github.com/vllm-project/vllm/blob/v0.22.0/vllm/entrypoints/openai/responses/protocol.py#L374-L388
+                stop_sequences: body.get("stop").and_then(decode_stop_sequences),
                 max_output_tokens: body.get("max_output_tokens").and_then(Value::as_u64),
                 is_schema_enforced: decode_openai_schema_enforcement(response_format.as_ref()),
                 response_format,
@@ -153,6 +157,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 "tools",
                 "tool_choice",
                 "max_output_tokens",
+                "stop",
                 "text",
                 "reasoning",
                 "temperature",
@@ -258,6 +263,18 @@ impl FormatCodec for OpenAiResponsesCodec {
         }
         if let Some(max_output_tokens) = request.output.max_output_tokens {
             body.insert("max_output_tokens".to_string(), json!(max_output_tokens));
+        }
+        if request
+            .output
+            .stop_sequences
+            .as_ref()
+            .is_some_and(|stops| !stops.is_empty())
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "OpenAI Responses does not support stop sequences",
+            )?;
         }
         if let Some(response_format) =
             encode_openai_format(&request.output, &mut diagnostics, policy)?
@@ -426,10 +443,10 @@ impl FormatCodec for OpenAiResponsesCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         if let Some(body) =
-            exact_preserved_response(&response.preservation, WireFormat::OpenAiResponses, _policy)
+            exact_preserved_response(&response.preservation, WireFormat::OpenAiResponses, policy)
         {
             return Ok(EncodedResponse {
                 body,
@@ -461,7 +478,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                     "tools": [],
                 }),
                 &response.preservation,
-                _policy,
+                policy,
             ),
             diagnostics: Vec::new(),
         })
@@ -903,9 +920,17 @@ fn decode_responses_reasoning_item(item: &Map<String, Value>) -> Vec<ContentBloc
     if let Some(text) = item.get("text").and_then(Value::as_str) {
         parts.push(text.to_string());
     }
-    // Encrypted reasoning must be replayed under the provider-issued item id;
-    // retain the original item only when it carries that opaque payload.
-    let details = if item.get("encrypted_content").is_some() {
+    // Retain the original item when it carries an encrypted payload or a
+    // provider-issued item id so Responses replay preserves its identity.
+    let has_encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|data| !data.is_empty());
+    let has_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let details = if has_encrypted || has_id {
         vec![Value::Object(item.clone())]
     } else {
         Vec::new()
@@ -1869,7 +1894,7 @@ fn decode_responses_output_item(
             content: decode_responses_reasoning_item(item),
             stop_reason: None,
         })),
-        Some(kind) if super::is_native_output(kind) => Ok(Some(ResponseOutput {
+        Some(kind) if super::is_passthrough_output(kind) => Ok(Some(ResponseOutput {
             url_citations: Vec::new(),
             role: Role::Assistant,
             content: vec![ContentBlock::Unknown {
@@ -1878,7 +1903,15 @@ fn decode_responses_output_item(
             }],
             stop_reason: None,
         })),
-        _ => Ok(None),
+        other => {
+            let kind = other.unwrap_or("<missing>");
+            push_lossy(
+                diagnostics,
+                policy,
+                format!("Unsupported Responses output item type `{kind}` was dropped"),
+            )?;
+            Ok(None)
+        }
     }
 }
 
@@ -1937,12 +1970,13 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
     Value::Array(
         outputs
             .iter()
-            .flat_map(|output| {
+            .enumerate()
+            .flat_map(|(index, output)| {
                 let has_output_items = output.content.iter().any(|block| {
                     matches!(block, ContentBlock::ToolCall(_))
                         || matches!(block, ContentBlock::Unknown { provider, raw }
                             if provider.as_str() == WireFormat::OpenAiResponses.as_str()
-                                && raw["type"].as_str().is_some_and(super::is_native_output))
+                                && raw["type"].as_str().is_some_and(super::is_passthrough_output))
                 });
                 let mut content = Vec::new();
                 let mut text_offset = 0;
@@ -2042,17 +2076,13 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                 if content.is_empty() && !has_output_items && reasoning.is_empty() {
                     content.push(json!({"type": "output_text", "text": "", "annotations": []}));
                 }
-                if !content.is_empty() {
-                    items.push(json!({
-                        "type": "message",
-                        "id": "msg_switchyard",
-                        "status": status,
-                        "role": role_to_responses(output.role),
-                        "content": content,
-                    }));
-                }
-
-                items.extend(output.content.iter().filter_map(|block| match block {
+                let first_message_pos = output.content.iter().position(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Text { .. } | ContentBlock::Refusal { .. }
+                    )
+                });
+                let encode_passthrough = |block: &ContentBlock| match block {
                     ContentBlock::ToolCall(call) => Some(json!({
                         "type": "function_call",
                         "call_id": call.id,
@@ -2061,12 +2091,39 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                     })),
                     ContentBlock::Unknown { provider, raw }
                         if provider.as_str() == WireFormat::OpenAiResponses.as_str()
-                            && raw["type"].as_str().is_some_and(super::is_native_output) =>
+                            && raw["type"]
+                                .as_str()
+                                .is_some_and(super::is_passthrough_output) =>
                     {
                         Some(raw.clone())
                     }
                     _ => None,
-                }));
+                };
+                let split = first_message_pos.unwrap_or(output.content.len());
+                items.extend(
+                    output.content[..split]
+                        .iter()
+                        .filter_map(encode_passthrough),
+                );
+                if !content.is_empty() {
+                    let id = if index == 0 {
+                        "msg_switchyard".to_owned()
+                    } else {
+                        format!("msg_switchyard_{index}")
+                    };
+                    items.push(json!({
+                        "type": "message",
+                        "id": id,
+                        "status": status,
+                        "role": role_to_responses(output.role),
+                        "content": content,
+                    }));
+                }
+                items.extend(
+                    output.content[split..]
+                        .iter()
+                        .filter_map(encode_passthrough),
+                );
 
                 items
             })

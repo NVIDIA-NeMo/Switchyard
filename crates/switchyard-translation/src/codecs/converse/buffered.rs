@@ -12,8 +12,8 @@ use super::{
     CONVERSE_NATIVE_FIELDS_KEY, MAX_TEMPERATURE, decode_usage, new_response_id, usage_fields,
 };
 use crate::codecs::common::{
-    allowed_function_tools, anthropic_cache_control, is_anthropic_model, is_anthropic_request,
-    provider_extensions, scale_temperature,
+    allowed_function_tools, anthropic_cache_control, decode_stop_sequences, is_anthropic_model,
+    limited_stop_sequences, provider_extensions, scale_temperature,
 };
 use crate::codecs::media::{encode_document_options, image_payload, split_base64_data_uri};
 use crate::codecs::{
@@ -87,17 +87,9 @@ impl FormatCodec for AmazonConverseCodec {
             .as_f64()
             .map(|t| scale_temperature(t, MAX_TEMPERATURE, MAX_IR_TEMPERATURE));
         request.sampling.top_p = inference["topP"].as_f64();
-        if let Some(stop) = inference.get("stopSequences") {
-            // Chat reads the Anthropic spelling and Anthropic reads the Chat spelling.
-            request
-                .extensions
-                .fields
-                .insert("stop_sequences".into(), stop.clone());
-            request
-                .extensions
-                .fields
-                .insert("stop".into(), stop.clone());
-        }
+        request.output.stop_sequences = inference
+            .get("stopSequences")
+            .and_then(decode_stop_sequences);
         // Converse passes additionalModelRequestFields as-is to the underlying model. These
         // attributes are model-specific, so even another model served by Converse may reject them.
         let mut diagnostics = Vec::new();
@@ -312,22 +304,17 @@ impl FormatCodec for AmazonConverseCodec {
         if let Some(p) = request.sampling.top_p {
             inference_config.insert("topP".into(), p.into());
         }
-        let fields = &request.extensions.fields;
-        let stop = if is_anthropic_request(request) {
-            fields.get("stop_sequences")
-        } else {
-            fields.get("stop")
-        };
-        if let Some(stop) = stop {
-            match stop {
-                Value::Array(_) => {
-                    inference_config.insert("stopSequences".into(), stop.clone());
-                }
-                Value::String(_) => {
-                    inference_config.insert("stopSequences".into(), json!([stop]));
-                }
-                _ => {}
-            }
+        if let Some(stops) = &request.output.stop_sequences {
+            inference_config.insert(
+                "stopSequences".into(),
+                limited_stop_sequences(
+                    stops,
+                    FORMAT,
+                    super::MAX_STOP_SEQUENCES,
+                    &mut diagnostics,
+                    policy,
+                )?,
+            );
         }
         if !inference_config.is_empty() {
             body.insert("inferenceConfig".into(), inference_config.into());
@@ -439,7 +426,6 @@ impl FormatCodec for AmazonConverseCodec {
             let normalized = decode_stop_reason(reason);
             if encode_stop_reason(normalized) != reason {
                 // Preserve distinctions that the IR stop reason cannot express.
-                // Specifically stop_sequence maps to StopReason::EndTurn, which is indistinguishable from end_turn in the IR.
                 native.insert("stopReason".into(), reason.into());
             }
             normalized
@@ -630,7 +616,8 @@ fn close_structured_output_objects(schema: &mut Value) {
 
 fn decode_stop_reason(reason: &str) -> StopReason {
     match reason {
-        "end_turn" | "stop_sequence" => StopReason::EndTurn,
+        "end_turn" => StopReason::EndTurn,
+        "stop_sequence" => StopReason::StopSequence,
         "tool_use" => StopReason::ToolUse,
         "max_tokens" => StopReason::MaxTokens,
         "content_filtered" | "guardrail_intervened" => StopReason::ContentFilter,
@@ -644,6 +631,7 @@ fn encode_stop_reason(reason: StopReason) -> &'static str {
         // Converse has no generic error or unknown reason. Without a native reason,
         // use end_turn to return the response without guessing why generation stopped.
         StopReason::EndTurn | StopReason::Error | StopReason::Unknown => "end_turn",
+        StopReason::StopSequence => "stop_sequence",
         StopReason::ToolUse => "tool_use",
         StopReason::MaxTokens => "max_tokens",
         StopReason::ContentFilter => "content_filtered",
@@ -1041,6 +1029,7 @@ fn encode_blocks(
 ) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
     let mut visible_indices = Vec::new();
+    let mut omitted_hosted_output = false;
     for (index, block) in content.iter().enumerate() {
         let block_path = format_args!("{path}[{index}]");
         let wire = match block {
@@ -1062,6 +1051,16 @@ fn encode_blocks(
                     && let Some(data) = raw["data"].as_str()
                 {
                     json!({"reasoningContent":{"redactedContent":data}})
+                } else if role == Role::Assistant
+                    && crate::codecs::responses::is_hosted_output_block(provider, raw)
+                {
+                    push_lossy(
+                        diagnostics,
+                        policy,
+                        "Responses hosted output item omitted from Converse",
+                    )?;
+                    omitted_hosted_output = true;
+                    continue;
                 } else {
                     reject_responses_native_input_item(provider, raw, FORMAT)?;
                     if role == Role::System {
@@ -1189,9 +1188,13 @@ fn encode_blocks(
         ));
     }
     if blocks.is_empty() && !content.is_empty() {
-        return Err(TranslationError::LossyConversion(
-            "None of the content blocks could be represented in Converse".into(),
-        ));
+        if omitted_hosted_output {
+            blocks.push(json!({"text": ""}));
+        } else {
+            return Err(TranslationError::LossyConversion(
+                "None of the content blocks could be represented in Converse".into(),
+            ));
+        }
     }
     if !url_citations.is_empty() {
         blocks =

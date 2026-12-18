@@ -79,7 +79,10 @@ pub(super) fn p_yes(response: &AggLlmResponse, after_reasoning: bool) -> Option<
 /// Where the visible verdict was generated, if the reply is one.
 fn answer_position(response: &AggLlmResponse, tokens: &[Value]) -> Option<usize> {
     let output = response.first_output()?;
-    if output.stop_reason != Some(StopReason::EndTurn) {
+    if !matches!(
+        output.stop_reason,
+        Some(StopReason::EndTurn | StopReason::StopSequence)
+    ) {
         return None;
     }
     let mut answer = None;
@@ -263,6 +266,8 @@ mod tests {
         assert_eq!(p_yes(&response, false), None);
         response.outputs[0].stop_reason = Some(StopReason::MaxTokens);
         assert_eq!(p_yes(&response, true), None);
+        response.outputs[0].stop_reason = Some(StopReason::StopSequence);
+        assert!(close(p_yes(&response, true), 0.8));
         response.outputs[0].stop_reason = Some(StopReason::EndTurn);
         assert!(close(p_yes(&response, true), 0.8));
         let format = FormatId::from(WireFormat::OpenAiChat);

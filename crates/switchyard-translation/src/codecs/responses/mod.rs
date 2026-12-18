@@ -20,6 +20,28 @@ pub(crate) fn is_native_output(kind: &str) -> bool {
     )
 }
 
+// Server-hosted tool activity items that belong in Responses IR and replay but do not
+// require client-side execution on cross-format translation.
+pub(crate) fn is_hosted_output(kind: &str) -> bool {
+    matches!(
+        kind,
+        "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "mcp_call"
+            | "mcp_list_tools"
+    )
+}
+
+pub(crate) fn is_passthrough_output(kind: &str) -> bool {
+    is_native_output(kind) || is_hosted_output(kind)
+}
+
+pub(crate) fn is_hosted_output_block(provider: &crate::FormatId, raw: &serde_json::Value) -> bool {
+    provider.as_str() == crate::WireFormat::OpenAiResponses.as_str()
+        && raw["type"].as_str().is_some_and(is_hosted_output)
+}
+
 pub(crate) fn validate_response_output(
     response: &crate::AggLlmResponse,
     target: crate::WireFormat,

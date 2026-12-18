@@ -154,7 +154,7 @@ pub(super) fn build_verdict_request(
         .join("\n");
     let cut_off = output
         .and_then(|output| output.stop_reason)
-        .is_some_and(|reason| reason != StopReason::EndTurn);
+        .is_some_and(|reason| !matches!(reason, StopReason::EndTurn | StopReason::StopSequence));
     let note = if cut_off {
         "\n[analysis cut off at its token budget]"
     } else {
@@ -350,7 +350,7 @@ fn verdict_text(response: &AggLlmResponse) -> Option<String> {
     let output = response.first_output()?;
     if output
         .stop_reason
-        .is_some_and(|reason| reason != StopReason::EndTurn)
+        .is_some_and(|reason| !matches!(reason, StopReason::EndTurn | StopReason::StopSequence))
     {
         return None;
     }
@@ -402,6 +402,10 @@ mod tests {
         ] {
             assert_eq!(parse_verdict(&replied(reply, None)), expected, "{reply:?}");
         }
+        assert_eq!(
+            parse_verdict(&replied("yes", Some(StopReason::StopSequence))),
+            Tri::Yes
+        );
         let truncated = replied("yes", Some(StopReason::MaxTokens));
         assert_eq!(parse_verdict(&truncated), Tri::Unknown);
         assert_eq!(response_text(&truncated).as_deref(), Some("yes"));

@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 use switchyard_protocol::{
     AggLlmResponse, Category, ContentBlock, FormatId, LlmClientError, LlmResponse, Message,
-    Metadata, ModelId, Request, Response, ResponseOutput, Role, StopReason, ToolCall, WireFormat,
+    Metadata, ModelId, Request, Response, ResponseOutput, Role, SessionKey, StopReason, ToolCall,
+    WireFormat,
 };
 
 use super::super::config::{ACTIVE_APPROVAL, ServingMode, VgrConfig};
@@ -1302,7 +1303,10 @@ async fn client_recovery_messages_keep_the_turn_latch() -> Result<()> {
         ),
     ] {
         route
-            .observe_answer("session-1", AnswerSummary { final_reply })
+            .observe_answer(
+                &SessionKey::new("session-1", None),
+                AnswerSummary { final_reply },
+            )
             .await;
         let recovery = session(vec![
             Message::text(Role::User, "fix the build"),
