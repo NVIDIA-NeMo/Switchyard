@@ -13,12 +13,28 @@ pub(crate) fn decode_request(
     engine: &TranslationEngine,
     protocol: WireFormat,
     request: &RelayRequest,
+    streaming: bool,
 ) -> Result<LlmRequest, String> {
     let output = engine
         .decode_request(protocol, &request.content, &policy())
         .map_err(error)?;
     safe(&output.diagnostics)?;
-    Ok(output.request)
+    let mut request = output.request;
+    request.stream = streaming;
+    // The encoder can replay a body saved by an earlier translation.
+    for (format, body) in &mut request.preservation.requests {
+        if [
+            WireFormat::OpenAiChat.as_str(),
+            WireFormat::OpenAiResponses.as_str(),
+            WireFormat::AnthropicMessages.as_str(),
+        ]
+        .contains(&format.as_str())
+            && let Some(fields) = body.as_object_mut()
+        {
+            fields.insert("stream".into(), Json::Bool(streaming));
+        }
+    }
+    Ok(request)
 }
 
 pub(crate) fn encode_response(
