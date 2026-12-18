@@ -60,7 +60,7 @@ impl MirroringClient {
         } else if primary_body["model"].as_str() != request.model.as_deref() {
             Some("model_override")
         } else {
-            None
+            skip_reason(&primary_body)
         };
         let context = primary.context();
         let request = Arc::new(request);
@@ -188,9 +188,6 @@ async fn run_mirror(
     streaming: bool,
     redact_json: Option<TraceContentRedactor>,
 ) -> &'static str {
-    if let Some(reason) = skip_reason(primary_body) {
-        return reason;
-    }
     let format = WireFormat::OpenAiResponses;
     let Some(backend) = client.backend_for(target, format) else {
         return "unsupported_format";
@@ -482,6 +479,25 @@ mod tests {
             .await,
             "ok"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_state_skips_before_mirror_admission() -> Result<()> {
+        let backend = Backend::OpenAiResponses(config("http://localhost"));
+        let transport = Arc::new(TranslatingLlmClient::new(&[ModelConfig::new(
+            "mirror", backend, None,
+        )])?);
+        let client = MirroringClient::new(transport.clone(), transport, "mirror".into());
+        let body = json!({"model":"primary", "previous_response_id":"resp_previous"});
+        let outcome = client.dispatch(
+            WireFormat::OpenAiResponses,
+            request_for(Some("primary"), false).llm_request,
+            Arc::new(body),
+            false,
+        );
+        assert_eq!(outcome, "provider_state");
+        assert_eq!(client.slots.available_permits(), MAX_IN_FLIGHT);
         Ok(())
     }
 

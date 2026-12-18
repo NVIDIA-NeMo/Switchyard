@@ -24,6 +24,7 @@ MAX_PAGE_BYTES = 16 * 1024 * 1024
 MAX_PAGES = 50
 TURN_ID = "switchyard.turn.id"
 SESSION_ID = "gen_ai.conversation.id"
+SCOPE_METADATA = f"attributes.{SESSION_ID},attributes.{TURN_ID}"
 
 
 class TraceError(ValueError):
@@ -283,6 +284,8 @@ def read_langfuse(reference: str, project: str, content_ids: set[str] | None = N
                 ]
             ),
         )
+    else:
+        query["expandMetadata"] = SCOPE_METADATA
     for row in _langfuse_rows(query, project):
         if content_ids is not None and row.get("id") not in content_ids:
             raise TraceError("Langfuse did not honor the content selection.")
@@ -320,7 +323,12 @@ def turn_trace_ids(project: str, session: str, turn_id: str) -> list[str]:
         }
         for key, value in fields.items()
     ]
-    query = {"fields": "core,basic,metadata", "limit": "100", "filter": json.dumps(filters)}
+    query = {
+        "fields": "core,basic,metadata",
+        "expandMetadata": SCOPE_METADATA,
+        "limit": "100",
+        "filter": json.dumps(filters),
+    }
     ids = set()
     for row in _langfuse_rows(query, project):
         attrs = _attrs(row)
@@ -332,9 +340,12 @@ def turn_trace_ids(project: str, session: str, turn_id: str) -> list[str]:
 
 def timestamp(value: str) -> datetime:
     try:
-        parsed = datetime.fromisoformat(
-            value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else "")
+        normalized = value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else "")
+        # Python 3.10 requires three or six digits for fractional seconds.
+        normalized = re.sub(
+            r"(?<=:\d\d)[.,](\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), normalized
         )
+        parsed = datetime.fromisoformat(normalized)
     except (ValueError, AttributeError):
         raise TraceError("Expected an ISO 8601 timestamp with a timezone.") from None
     if parsed.tzinfo is None:

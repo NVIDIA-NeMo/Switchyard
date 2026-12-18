@@ -263,9 +263,9 @@ near the first difference and are marked as truncated. Function arguments are
 compared as parsed JSON. Each selected turn has a `review_question` identifying
 the evidence to check. With permission, add `--context instruction` or
 `--context tool-result` to show at most 1,024 characters from the latest user
-instruction or tool result in the matching request. These flags do not search
-other turns. If the excerpt does not settle the question, report what fact is
-missing for that turn. Judgments belong to the reviewer. Add
+instruction or tool result in the matching request. Tool results before the
+latest user instruction are excluded. If the excerpt does not settle the
+question, report what fact is missing for that turn. Judgments belong to the reviewer. Add
 `--include-input` only if you want to print the full matching request body once.
 Output previews and shared input can contain private code, prompts, and tool
 results. Review sensitive content locally, or use a reviewer approved to see

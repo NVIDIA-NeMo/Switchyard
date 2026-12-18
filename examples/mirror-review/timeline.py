@@ -166,10 +166,6 @@ def _key_ref(key: SpanKey) -> Row:
     return {"trace_id": key[0], "id": key[1]}
 
 
-def _call_ids(items: object, types: tuple[str, ...]) -> list[str]:
-    return [call_id for _, call_id in _tool_keys(items, types)]
-
-
 def call_evidence(primary: Observation, mirror: Observation | None, content: Row) -> Row:
     evidence: Row = {}
     for role, span in (("primary", primary), ("mirror", mirror)):
@@ -182,18 +178,15 @@ def call_evidence(primary: Observation, mirror: Observation | None, content: Row
             "visible_text": bool(output["text"]),
         }
         if role == "primary":
-            evidence["primary_call_ids"] = _call_ids(
-                span.output, ("function_call", "custom_tool_call")
-            )
+            evidence["_primary_calls"] = _tool_keys(span.output, PROPOSALS)
     if (
         isinstance(primary.input, dict)
         and content.get("input_capture", {}).get("primary", {}).get("state") == "captured"
     ):
-        evidence["_history_ids"] = set(
-            _call_ids(
-                primary.input.get("input"), ("function_call_output", "custom_tool_call_output")
-            )
-        )
+        evidence["_history_ids"] = {
+            (kind.removesuffix("_output"), cid)
+            for kind, cid in _tool_keys(primary.input.get("input"), RESULTS)
+        }
     if content.get("input_parity") == "match_except_model" and "tool_proposals" in content:
         evidence["tool_proposals"] = content["tool_proposals"]
         evidence["visible_text"] = content["visible_text"]
@@ -310,23 +303,34 @@ def assemble_timeline(
         ):
             gaps.append("inconsistent_turn_boundary")
 
-    proposals: dict[str, list[Row]] = defaultdict(list)
+    proposals: dict[ToolKey, list[Row]] = defaultdict(list)
+    by_call_id: dict[str, list[Row]] = defaultdict(list)
     for step in steps:
-        for call_id in step.get("primary_call_ids", []):
-            proposals[call_id].append(step)
+        calls = step.pop("_primary_calls", None)
+        if calls is not None:
+            step["primary_call_ids"] = [cid for _, cid in calls]
+            for tool in calls:
+                proposals[tool].append(step)
+                by_call_id[tool[1]].append(step)
     for event in events:
         # A result in repeated conversation history is not another execution.
         history_ids = event.pop("_history_ids", ())
-        for call_id in sorted(history_ids if not proxy else ()):
-            sources = proposals.get(call_id, [])
+        for tool in sorted(history_ids if not proxy else ()):
+            sources = proposals.get(tool, [])
             if len(sources) == 1:
                 source = sources[0]
+                call_id = tool[1]
                 before, after = _instant(source), _instant(event)
-                if before and after and before < after:
+                if (
+                    before
+                    and after
+                    and before < after
+                    and source["primary_call_ids"].count(call_id) == 1
+                ):
                     source.setdefault("result_seen_in", {}).setdefault(call_id, _ref(event))
         if event["kind"] == "tool_execution":
             call_id = event["call_id"]
-            sources = proposals.get(call_id, []) if isinstance(call_id, str) else []
+            sources = by_call_id.get(call_id, []) if isinstance(call_id, str) else []
             if len(sources) == 1:
                 before, after = _instant(sources[0]), _instant(event)
                 if before and after and before <= after:

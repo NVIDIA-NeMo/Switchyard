@@ -99,8 +99,9 @@ def context_excerpt(body: dict[str, Any], source: str) -> dict[str, Any]:
         for item in reversed(history):
             if not isinstance(item, dict):
                 continue
-            if source == "instruction" and item.get("role") == "user":
-                value = item.get("content")
+            if item.get("role") == "user":
+                if source == "instruction":
+                    value = item.get("content")
                 break
             if source == "tool-result" and item.get("type") in (
                 "function_call_output",

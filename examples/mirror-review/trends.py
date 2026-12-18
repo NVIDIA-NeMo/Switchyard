@@ -104,10 +104,14 @@ def _finite_number(value: object) -> float | None:
 
 
 def _latency_and_cost_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    primaries = {(row["trace_id"], row["primary_id"]): row for row in rows}.values()
-    primary_ms = [
-        ms for row in primaries if (ms := _finite_number(row.get("primary_latency_ms"))) is not None
-    ]
+    primary_ms = {}
+    primary_costs = {}
+    for row in rows:
+        key = (row["trace_id"], row["primary_id"])
+        if (ms := _finite_number(row.get("primary_latency_ms"))) is not None:
+            primary_ms[key] = ms
+        if (cost := _finite_number(row.get("primary_cost"))) is not None:
+            primary_costs[key] = cost
     mirror_ms = [
         ms for row in rows if (ms := _finite_number(row.get("mirror_latency_ms"))) is not None
     ]
@@ -117,19 +121,16 @@ def _latency_and_cost_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if (p := _finite_number(row.get("primary_latency_ms"))) is not None
         and (m := _finite_number(row.get("mirror_latency_ms"))) is not None
     ]
-    primary_costs = [
-        c for row in primaries if (c := _finite_number(row.get("primary_cost"))) is not None
-    ]
     mirror_costs = [c for row in rows if (c := _finite_number(row.get("mirror_cost"))) is not None]
     stats: dict[str, Any] = {}
     if primary_ms:
-        stats["primary_median_latency_ms"] = round(statistics.median(primary_ms))
+        stats["primary_median_latency_ms"] = round(statistics.median(primary_ms.values()))
     if mirror_ms:
         stats["mirror_median_latency_ms"] = round(statistics.median(mirror_ms))
     if saved_ms:
         stats["median_latency_saved_ms"] = round(statistics.median(saved_ms))
     if primary_costs:
-        stats["primary_cost_total"] = round(sum(primary_costs), 6)
+        stats["primary_cost_total"] = round(sum(primary_costs.values()), 6)
     if mirror_costs:
         stats["mirror_cost_total"] = round(sum(mirror_costs), 6)
     return stats
@@ -225,8 +226,12 @@ def build_ledger_entry(
 
 
 def append_ledger_entry(path: Path, entry: dict[str, Any]) -> None:
-    line = json.dumps(entry, separators=(",", ":")) + "\n"
-    with path.open("a", encoding="utf-8") as stream:
+    line = (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8")
+    with path.open("a+b") as stream:
+        if stream.tell():
+            stream.seek(-1, 2)
+            if stream.read(1) != b"\n":
+                line = b"\n" + line
         stream.write(line)
 
 

@@ -302,6 +302,21 @@ def test_malformed_message_prevents_comparison(tmp_path, pair, message_fields):
     assert turn["quality_exclusion"] == "outputs_unavailable"
 
 
+@pytest.mark.parametrize("item", [{}, {"type": 1}, {"type": ""}, {"type": " "}])
+def test_invalid_output_type_blocks_agreement_and_verdict(tmp_path, pair, item):
+    pair[0]["output"] = []
+    pair[2]["output"] = [item]
+    file = fixture(tmp_path, pair)
+    turn = report("--json-file", file, "--scan")["turns"][0]
+    assert turn["mirror"]["capture"]["output"]["state"] == "malformed"
+    assert "agreement" not in turn
+    ledger = tmp_path / "reviews.jsonl"
+    selection = ["--json-file", file, "--content-turn", "p1"]
+    rejected = run(*selection, "--ledger", ledger, "--record-verdict", "both_reasonable")
+    assert rejected.returncode == 1 and "insufficient_evidence" in rejected.stderr
+    assert not ledger.exists()
+
+
 @pytest.mark.parametrize(
     "content,visible_text",
     [
@@ -734,6 +749,10 @@ def test_context_requires_consent_parity_and_selects_one_excerpt(tmp_path, pair)
     assert "private" not in str(instruction) and "tail-marker" not in str(instruction)
     tool = report(*opts, "--context", "tool-result")["turns"][0]["content"]["context"]
     assert tool["excerpt"] == "latest-private-result"
+    history.append({"role": "user", "content": "new question"})
+    fixture(tmp_path, pair)
+    tool = report(*opts, "--context", "tool-result")["turns"][0]["content"]["context"]
+    assert tool == {"source": "tool-result", "state": "unavailable"}
     pair[2]["input"]["input"] = "different task"
     fixture(tmp_path, pair)
     selected = report(*opts, "--context", "tool-result")["turns"][0]["content"]
@@ -939,6 +958,7 @@ def test_opt_in_ledger_records_metadata_only_and_summarizes_trends(tmp_path, pai
         "factual_slip",
     )
     assert first["ledger_recorded"] == {"path": str(ledger), "verdict": "primary_preferred"}
+    ledger.write_bytes(ledger.read_bytes().removesuffix(b"\n"))
     report(
         "--json-file",
         file,
@@ -1024,6 +1044,19 @@ def test_rollup_checks_latest_record_without_rewriting_legacy_ledger(tmp_path, p
     assert refreshed["overall"]["acceptable_rate"] == 0
 
 
+def test_primary_metrics_can_come_from_different_alternatives(monkeypatch):
+    monkeypatch.syspath_prepend(str(CLI.parent))
+    from trends import _latency_and_cost_stats
+
+    primary = {"trace_id": "t", "primary_id": "p"}
+    rows = [dict(primary, primary_latency_ms=45), dict(primary, primary_cost=0.03)]
+    for ordered in (rows, rows[::-1]):
+        assert _latency_and_cost_stats(ordered) == {
+            "primary_median_latency_ms": 45,
+            "primary_cost_total": 0.03,
+        }
+
+
 def test_recent_pairs_snapshot_ties_failures_and_filtered_io(langfuse):
     server, requests = langfuse
 
@@ -1066,7 +1099,7 @@ def test_recent_pairs_snapshot_ties_failures_and_filtered_io(langfuse):
         "--latest",
         "2",
         "--as-of",
-        time(9),
+        "2026-12-14T00:00:09.00Z",
         "--project",
         PROJECT,
         "--primary-model",
@@ -1223,18 +1256,21 @@ def test_grouped_turn_keeps_primary_evidence_from_each_alternative(monkeypatch):
             "capture": {"input": {"state": input_state}, "output": {"state": output_state}},
         }
 
-    history = {"primary": primary("captured", "unavailable"), "_history_ids": {"previous"}}
+    history = {
+        "primary": primary("captured", "unavailable"),
+        "_history_ids": {("function_call", "previous")},
+    }
     proposal = {
         "primary": primary("unavailable", "captured"),
         "primary_proposal": {"tool_count": 1, "visible_text": False},
-        "primary_call_ids": ["call1"],
+        "_primary_calls": [("function_call", "call1")],
     }
     for rows in ([history, proposal], [proposal, history]):
         (turn,) = _group_turns(rows)
         assert turn["primary"] == primary("captured", "captured")
         assert turn["primary_proposal"] == proposal["primary_proposal"]
-        assert turn["primary_call_ids"] == ["call1"]
-        assert turn["_history_ids"] == {"previous"}
+        assert turn["_primary_calls"] == proposal["_primary_calls"]
+        assert turn["_history_ids"] == history["_history_ids"]
 
 
 def test_timeline_links_primary_once_with_multiple_alternatives(rc_bundle, langfuse):
@@ -1302,6 +1338,9 @@ def test_whole_turn_rc_and_langfuse_parity(rc_bundle, langfuse):
     assert meta == report(*remote, env=env)
     assert meta["coverage"] == "complete" and meta["boundary"]["end_reason"] == "answer"
     assert all("io" not in q["fields"] for _, q, _ in requests)
+    assert all(
+        "attributes.switchyard.turn.id" in q["expandMetadata"].split(",") for _, q, _ in requests
+    )
     assert "primary_proposal" not in json.dumps(meta) and "first_observed_divergence" not in meta
     result = report(*local, "--scan")
     assert result == report(*remote, "--scan", env=env)
@@ -1322,6 +1361,27 @@ def test_whole_turn_rc_and_langfuse_parity(rc_bundle, langfuse):
     ] == [{p, "m1"} for p in ids]
     server.ignore_filter = True
     assert "metadata filter" in run(*remote, env=env).stderr
+
+
+def test_whole_turn_result_links_match_tool_type(rc_bundle):
+    path, groups, ids = rc_bundle
+    for row in groups[1]["observations"][:2]:
+        row["input"]["input"][0]["type"] = "custom_tool_call_output"
+    path.write_text(json.dumps({"traces": groups}))
+    result = report("--json-file", path, "--whole-turn", "s", "rc", "--scan")
+    assert result["timeline"][0]["result_seen_in"] == {"c0": {"trace_id": "t2", "id": ids[2]}}
+
+
+def test_primary_only_timeline_reports_malformed_output(rc_bundle):
+    path, groups, _ = rc_bundle
+    rows = groups[0]["observations"]
+    rows[1]["output"] = [{"type": "message"}]
+    groups[0]["observations"] = [rows[1], *rows[3:]]
+    path.write_text(json.dumps({"traces": groups}))
+    result = report("--json-file", path, "--whole-turn", "s", "rc", "--scan")
+    first = result["timeline"][0]
+    assert first["primary"]["capture"]["output"] == {"state": "malformed"}
+    assert "primary_proposal" not in first
 
 
 @pytest.fixture

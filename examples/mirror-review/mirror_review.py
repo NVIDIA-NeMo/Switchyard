@@ -232,6 +232,8 @@ def _output(span: Observation) -> dict[str, Any]:
     other: Counter[str] = Counter()
     for item in span.output:
         kind = item.get("type")
+        if not isinstance(kind, str) or not kind.strip():
+            return {"state": "malformed"}
         if kind in ("function_call", "custom_tool_call"):
             if kind == "function_call":
                 arguments, valid = _parse_arguments(item.get("arguments"))
@@ -257,13 +259,17 @@ def _output(span: Observation) -> dict[str, Any]:
                     return {"state": "malformed"}
                 text.append({"type": part["type"], "text": value})
         else:
-            other[kind if isinstance(kind, str) else "unknown"] += 1
+            other[kind] += 1
     return {
         "state": "captured",
         "tool_calls": calls,
         "text": text,
         "other_item_counts": dict(other),
     }
+
+
+def _output_capture(output: dict[str, Any]) -> dict[str, Any]:
+    return {key: output[key] for key in ("state", "reason", "size_bytes") if key in output}
 
 
 def _latency_ms(span: Observation) -> int | None:
@@ -544,7 +550,7 @@ def _group_turns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if len(group) == 1:
             turns.append(group[0])
             continue
-        primary_fields = ("primary", "primary_proposal", "primary_call_ids", "_history_ids")
+        primary_fields = ("primary", "primary_proposal", "_primary_calls", "_history_ids")
         # Separate batches can retrieve different fields of the same primary span.
         primary = group[0]["primary"].copy()
         capture_order = ("not_checked", "unavailable", "malformed", "size_limit", "captured")
@@ -650,16 +656,17 @@ def review(
             turn = turns[pair.key]
             if timeline and pair.mirror is None:
                 primary = pair.primary
+                output = _output(primary)
                 turn["primary"]["capture"] = {
-                    field: _availability(primary, field, checked=True)
-                    for field in ("input", "output")
+                    "input": _availability(primary, "input", checked=True),
+                    "output": _output_capture(output),
                 }
                 turn.update(
                     call_evidence(
                         primary,
                         None,
                         {
-                            "primary_output": _output(primary),
+                            "primary_output": output,
                             "input_capture": {"primary": turn["primary"]["capture"]["input"]},
                         },
                     )
@@ -672,11 +679,7 @@ def review(
                 output = content[f"{role}_output"]
                 turn[role]["capture"] = {
                     "input": content["input_capture"][role],
-                    "output": {
-                        key: output[key]
-                        for key in ("state", "reason", "size_bytes")
-                        if key in output
-                    },
+                    "output": _output_capture(output),
                 }
             turn["input_parity"] = content["input_parity"]
             turn["buckets"] = turn_buckets(turn["primary"], content)
