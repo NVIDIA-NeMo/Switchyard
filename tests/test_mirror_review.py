@@ -370,7 +370,10 @@ def test_does_not_guess_about_missing_or_different_evidence(tmp_path, pair, case
 
 
 @pytest.fixture
-def langfuse(pair):
+def langfuse(pair, monkeypatch):
+    monkeypatch.syspath_prepend(str(CLI.parent))
+    from trace_sources import timestamp
+
     requests = []
     rows = [
         {
@@ -414,12 +417,9 @@ def langfuse(pair):
                 if not query.get("traceId") or row["traceId"] == query["traceId"]
             ]
             if "fromStartTime" in query:
-                from datetime import datetime
-
-                start, end = (
-                    datetime.fromisoformat(query[k]) for k in ("fromStartTime", "toStartTime")
-                )
-                data = [r for r in data if start <= datetime.fromisoformat(r["startTime"]) <= end]
+                start = timestamp(query["fromStartTime"])
+                end = timestamp(query["toStartTime"])
+                data = [r for r in data if start <= timestamp(r["startTime"]) <= end]
             if not query.get("traceId") and "filter" in query and not self.server.ignore_filter:
                 for f in json.loads(query["filter"]):
                     assert (f["type"], f["column"], f["operator"]) == (
