@@ -3,6 +3,7 @@
 
 [package]
 name = "switchyard-costs"
+default-run = "switchyard-costs"
 version.workspace = true
 description = "Shared token pricing and recorded cost totals for Switchyard"
 authors.workspace = true

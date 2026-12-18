@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use humantime::format_rfc3339_millis;
 use libsy::OutcomeMetadata;
@@ -58,6 +59,7 @@ impl RoutingLog {
         model: &str,
         tier: Option<&str>,
         usage: &Usage,
+        duration: Option<Duration>,
     ) -> std::io::Result<()> {
         let cost = self.pricing.cost(model, usage);
         let cache_creation_1h_tokens = usage
@@ -65,11 +67,23 @@ impl RoutingLog {
             .as_ref()
             .and_then(|cache| cache.cache_creation_1h_input_tokens)
             .unwrap_or(0);
+        let usage_complete = usage.input_tokens.is_some() && usage.output_tokens.is_some();
         let usage = token_usage(usage);
+        let finished_at = SystemTime::now();
+        let started_at = duration.and_then(|elapsed| finished_at.checked_sub(elapsed));
         let record = RoutingRecord {
             outcome: None,
             cost,
-            ts: format_rfc3339_millis(SystemTime::now()).to_string().into(),
+            success: Some(context.success),
+            usage_complete: Some(usage_complete),
+            prompt_bytes: if tier.is_none() {
+                context.prompt_bytes
+            } else {
+                None
+            },
+            started_ts: started_at.map(|ts| format_rfc3339_millis(ts).to_string().into()),
+            ts: format_rfc3339_millis(finished_at).to_string().into(),
+            latency_ms: duration.map(|elapsed| elapsed.as_secs_f64() * 1_000.0),
             route_id: context.route_id.into(),
             algorithm: context.algorithm.into(),
             origin: context.origin.map(Cow::Owned),
@@ -195,6 +209,10 @@ pub(crate) struct RoutingLogContext {
     turn_id: Option<String>,
     agent: AgentIdentity,
     reasoning_effort: Option<String>,
+    prompt_bytes: Option<u64>,
+    success: bool,
+    // The dispatch observer and the terminal stream handler share one answer per request.
+    answer: Arc<OnceLock<(Instant, Duration)>>,
 }
 
 impl RoutingLogContext {
@@ -221,7 +239,34 @@ impl RoutingLogContext {
             }),
             agent: AgentIdentity::from_metadata(metadata),
             reasoning_effort: None,
+            prompt_bytes: None,
+            success: true,
+            answer: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_prompt(mut self, request: &switchyard_protocol::LlmRequest) -> Self {
+        let size = switchyard_costs::session::prompt_bytes(request);
+        self.prompt_bytes = (size > 0).then_some(size);
+        self
+    }
+
+    pub(crate) fn with_success(mut self, success: bool) -> Self {
+        self.success = success;
+        self
+    }
+
+    pub(crate) fn dispatched(&self, duration: Duration) {
+        let _ = self.answer.set((Instant::now(), duration));
+    }
+
+    pub(crate) fn answer_duration(&self, streaming: bool) -> Option<Duration> {
+        let &(observed, duration) = self.answer.get()?;
+        Some(if streaming {
+            duration + observed.elapsed()
+        } else {
+            duration
+        })
     }
 
     /// Captures configured effort for this particular target's call.
@@ -248,7 +293,15 @@ struct RoutingRecord<'a> {
     outcome: Option<LoggedOutcome>,
     #[serde(default)]
     cost: Option<RecordedCost>,
+    success: Option<bool>,
+    usage_complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_bytes: Option<u64>,
+    #[serde(borrow, skip_serializing_if = "Option::is_none")]
+    started_ts: Option<Cow<'a, str>>,
     ts: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_ms: Option<f64>,
     route_id: Cow<'a, str>,
     algorithm: Cow<'a, str>,
     #[serde(borrow)]
@@ -310,8 +363,15 @@ pub(crate) struct SessionStatsSnapshot {
     total_cached_tokens: u64,
     total_cache_creation_tokens: u64,
     total_completion_tokens: u64,
+    total_reasoning_tokens: u64,
+    total_llm_latency_ms: f64,
+    calls_with_latency: u64,
     models: BTreeMap<ModelId, SessionModelStats>,
     targets: BTreeMap<ModelId, SessionTargetStats>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    agents: BTreeMap<String, SessionAgentStats>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    agent_roles: BTreeMap<String, SessionModelStats>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     outcomes: Vec<LoggedOutcome>,
 }
@@ -337,12 +397,31 @@ struct SessionModelStats {
     cached_tokens: u64,
     cache_creation_tokens: u64,
     completion_tokens: u64,
+    reasoning_tokens: u64,
+    llm_latency_ms: f64,
+    calls_with_latency: u64,
 }
 
 #[derive(Serialize)]
 struct SessionTargetStats {
     model: String,
     reasoning_effort: Option<String>,
+    #[serde(flatten)]
+    stats: SessionModelStats,
+}
+
+#[derive(Serialize)]
+struct SessionAgentStats {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_kind: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    delegated: bool,
     #[serde(flatten)]
     stats: SessionModelStats,
 }
@@ -359,6 +438,16 @@ impl SessionModelStats {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(record.completion_tokens);
+        self.reasoning_tokens = self
+            .reasoning_tokens
+            .saturating_add(record.reasoning_tokens);
+        if let Some(latency_ms) = record
+            .latency_ms
+            .filter(|value| value.is_finite() && *value >= 0.0)
+        {
+            self.llm_latency_ms += latency_ms;
+            self.calls_with_latency += 1;
+        }
     }
 }
 
@@ -389,6 +478,26 @@ impl SessionStatsSnapshot {
                 .stats
                 .add_record(&record);
         }
+        if let Some(role) = record.agent_role.as_deref().filter(|role| !role.is_empty()) {
+            self.agent_roles
+                .entry(role.to_owned())
+                .or_default()
+                .add_record(&record);
+        }
+        if let Some(id) = record.agent_id.as_deref().filter(|id| !id.is_empty()) {
+            self.agents
+                .entry(id.to_owned())
+                .or_insert_with(|| SessionAgentStats {
+                    agent_id: record.agent_id.as_deref().map(str::to_owned),
+                    parent_agent_id: record.parent_agent_id.as_deref().map(str::to_owned),
+                    agent_role: record.agent_role.as_deref().map(str::to_owned),
+                    agent_kind: record.agent_kind.as_deref().map(str::to_owned),
+                    delegated: record.delegated,
+                    stats: SessionModelStats::default(),
+                })
+                .stats
+                .add_record(&record);
+        }
         self.cost.add(record.cost);
         if record.tier == "classifier" {
             self.routing_cost.add(record.cost);
@@ -410,6 +519,11 @@ impl SessionStatsSnapshot {
             self.total_completion_tokens = self
                 .total_completion_tokens
                 .saturating_add(stats.completion_tokens);
+            self.total_reasoning_tokens = self
+                .total_reasoning_tokens
+                .saturating_add(stats.reasoning_tokens);
+            self.total_llm_latency_ms += stats.llm_latency_ms;
+            self.calls_with_latency += stats.calls_with_latency;
         }
     }
 }
@@ -468,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delegated_call_records_its_agent_lineage() {
+    fn a_delegated_call_records_its_agent_lineage() -> Result<(), Box<dyn std::error::Error>> {
         let metadata = Metadata {
             session_id: Some("session-1".to_string()),
             turn_id: Some("turn-1".to_string()),
@@ -483,12 +597,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("routing.jsonl");
         let mut log = RoutingLog::new(&path).expect("routing log");
+        let usage = Usage {
+            input_tokens: Some(40),
+            output_tokens: Some(15),
+            reasoning_tokens: Some(6),
+            ..Usage::default()
+        };
         log.append(
             RoutingLogContext::from_metadata(&metadata).with_route("model-router", "passthrough"),
             "worker",
             "worker-model",
             None,
-            &Usage::default(),
+            &usage,
+            Some(Duration::from_millis(250)),
         )
         .expect("append");
         let line = fs::read_to_string(&path).expect("read log");
@@ -502,6 +623,21 @@ mod tests {
         assert_eq!(record["agent_kind"], "review");
         assert_eq!(record["agent_role"], "reviewer");
         assert!(record.get("subagent_identity_unsupported").is_none());
+        assert!(record["started_ts"].as_str().is_some());
+        assert_eq!(record["latency_ms"], 250.0);
+
+        let stats = snapshot(&path, "session-1")?.ok_or("missing session stats")?;
+        assert_eq!(stats.total_reasoning_tokens, 6);
+        assert_eq!(stats.total_llm_latency_ms, 250.0);
+        let agent = &stats.agents["child-7"];
+        assert_eq!(agent.agent_role.as_deref(), Some("reviewer"));
+        assert_eq!(agent.parent_agent_id.as_deref(), Some("thread-1"));
+        assert!(agent.delegated);
+        assert_eq!(agent.stats.calls, 1);
+        assert_eq!(agent.stats.reasoning_tokens, 6);
+        assert_eq!(agent.stats.llm_latency_ms, 250.0);
+        assert_eq!(stats.agent_roles["reviewer"].calls, 1);
+        Ok(())
     }
 
     /// Only the requested session is counted, absent fields fall back to zero
@@ -513,12 +649,12 @@ mod tests {
         fs::write(
             &path,
             concat!(
-                r#"{"session_id":"a","model":"m1","fallback_reason":"unavailable","prompt_tokens":10,"completion_tokens":2}"#,
+                r#"{"session_id":"a","model":"m1","agent_id":"role:worker","prompt_tokens":10,"completion_tokens":2}"#,
                 "\n",
                 r#"{"session_id":"b","model":"m1","prompt_tokens":99,"completion_tokens":99}"#,
                 "\n",
                 "not json\n",
-                r#"{"session_id":"a","origin":"custom-agent","prompt_tokens":5}"#,
+                r#"{"session_id":"a","agent_role":"worker","prompt_tokens":5}"#,
                 "\n",
             ),
         )
@@ -529,6 +665,9 @@ mod tests {
         assert_eq!(stats.total_prompt_tokens, 15);
         assert_eq!(stats.total_completion_tokens, 2);
         assert_eq!(stats.models["m1"].calls, 1);
+        assert_eq!(stats.calls_with_latency, 0);
+        assert_eq!(stats.agents["role:worker"].stats.prompt_tokens, 10);
+        assert_eq!(stats.agent_roles["worker"].prompt_tokens, 5);
         assert!(stats.targets.is_empty());
         assert_eq!(stats.models["unknown"].prompt_tokens, 5);
         assert!(snapshot(&path, "missing").expect("read log").is_none());

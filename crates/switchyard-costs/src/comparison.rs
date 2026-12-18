@@ -5,7 +5,7 @@ use crate::Pricing;
 use crate::session::UsagePrediction;
 
 /// Compares two estimates with the same billing components.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct EstimatedCostComparison {
     /// Estimated baseline bill.
     pub baseline_usd: f64,
