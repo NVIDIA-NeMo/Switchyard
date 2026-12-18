@@ -57,15 +57,53 @@ pub(crate) fn record_trace_json(
     body: &Value,
     redact_json: &TraceContentRedactor,
 ) {
-    let mut content = BoundedJson(Vec::new());
-    if serde_json::to_writer(&mut content, body).is_ok() {
-        let content = redact_json(String::from_utf8(content.0).expect("JSON is UTF-8"));
+    if let Some(content) = bounded_json(body) {
+        let content = redact_json(content);
         if content.len() <= MAX_CONTENT_BYTES {
             span.set_attribute(field, content);
             return;
         }
     }
     span.set_attribute(format!("switchyard.{field}.omitted"), "size_limit");
+}
+
+pub(crate) fn record_trace_output(span: &Span, output: &Value, redact_json: &TraceContentRedactor) {
+    // Check the wire size before copying or parsing any encoded arguments.
+    if bounded_json(output).is_none() {
+        span.set_attribute("switchyard.output.value.omitted", "size_limit");
+        return;
+    }
+    let mut output = output.clone();
+    let Some(items) = output.as_array_mut() else {
+        return;
+    };
+    let mut remaining = MAX_CONTENT_BYTES;
+    for fields in items.iter_mut().filter_map(Value::as_object_mut) {
+        if fields.get("type").and_then(Value::as_str) != Some("function_call") {
+            continue;
+        }
+        if let Some(Value::String(arguments)) = fields.remove("arguments")
+            && let Ok(Value::Object(arguments)) = serde_json::from_str(&arguments)
+        {
+            // Canonicalize inner escapes before applying the host's JSON redactor.
+            let safe = redact_json(Value::Object(arguments).to_string());
+            let Some(left) = remaining.checked_sub(safe.len()) else {
+                span.set_attribute("switchyard.output.value.omitted", "size_limit");
+                return;
+            };
+            remaining = left;
+            if matches!(serde_json::from_str(&safe), Ok(Value::Object(_))) {
+                fields.insert("arguments".into(), Value::String(safe));
+            }
+        }
+    }
+    record_trace_json(span, "output.value", &output, redact_json);
+}
+
+fn bounded_json(body: &Value) -> Option<String> {
+    let mut content = BoundedJson(Vec::new());
+    serde_json::to_writer(&mut content, body).ok()?;
+    Some(String::from_utf8(content.0).expect("JSON is UTF-8"))
 }
 
 // Keep exported attributes bounded and avoid storing partial, invalid JSON.

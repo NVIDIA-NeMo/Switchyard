@@ -833,7 +833,10 @@ async fn check_responses_passthrough_mirrors(targets: &[&str]) -> TestResult {
                 response["output"] = json!([{
                     "type": "function_call", "id": format!("fc_{target}"),
                     "call_id": format!("call_{target}"), "name": format!("{target}_tool"),
-                    "arguments": json!({"location":target}).to_string(), "status":"completed"
+                    "arguments": format!(r#"{{"location":"{target}","value":"synthetic\u002dtoken"}}"#), "status":"completed"
+                }, {
+                    "type":"function_call", "id":"fc_invalid", "call_id":"call_invalid",
+                    "name":"invalid_tool", "arguments":r#"{"value":"synthetic\u002dtoken""#, "status":"completed"
                 }]);
                 if body["stream"] == true {
                     let event = |kind, body: Value| Ok::<_, Infallible>(Event::default().event(kind).data(body.to_string()));
@@ -915,10 +918,9 @@ mirror_targets = {targets:?}
                        "input":[{"role":"user","content":"Check the location"}], "tools":tools});
     let response = timeout(
         duration,
-        switchyard_llm_client::with_trace_content(
-            send(first.clone(), first_trace),
-            std::convert::identity,
-        ),
+        switchyard_llm_client::with_trace_content(send(first.clone(), first_trace), |json| {
+            json.replace("synthetic-token", "[REDACTED]")
+        }),
     )
     .await
     .expect("primary response headers arrived")?;
@@ -942,6 +944,7 @@ mirror_targets = {targets:?}
         .to_bytes();
     let contents = std::str::from_utf8(&contents)?;
     assert!(contents.contains("response.completed") && contents.contains("primary_tool"));
+    assert!(contents.contains(r"synthetic\\u002dtoken"));
     assert!(!contents.contains("mirror_tool") && !contents.contains("clean_tool"));
 
     let mut assert_pair = async |history: &Value, streaming: bool| {
@@ -1024,11 +1027,21 @@ mirror_targets = {targets:?}
             json!({"model":"agent","store":false,"input":history,"tools":tools}),
             second_trace,
         ),
-        std::convert::identity,
+        |json| json.replace("synthetic-token", "[REDACTED]"),
     )
     .await?;
     assert_eq!(response.status(), StatusCode::OK);
     assert_pair(&history, false).await;
+    let buffered: Value =
+        serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(
+        buffered["output"][0]["arguments"],
+        r#"{"location":"primary","value":"synthetic\u002dtoken"}"#
+    );
+    assert_eq!(
+        buffered["output"][1]["arguments"],
+        r#"{"value":"synthetic\u002dtoken""#
+    );
 
     // Both turns retain distinct trace IDs, including the delayed mirror's final tool arguments.
     let spans = timeout(duration, async {
@@ -1087,6 +1100,9 @@ mirror_targets = {targets:?}
             assert_eq!(output[0]["name"], format!("{target}_tool"));
             let arguments: Value = serde_json::from_str(output[0]["arguments"].as_str().unwrap())?;
             assert_eq!(arguments["location"], target);
+            assert_eq!(arguments["value"], "[REDACTED]");
+            assert_eq!(output[1]["name"], "invalid_tool");
+            assert!(output[1].get("arguments").is_none());
         }
     }
 

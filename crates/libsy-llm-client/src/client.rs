@@ -34,7 +34,9 @@ use crate::error::{LlmClientError, Result};
 use crate::media::{MediaError, MediaProcessor};
 use crate::metrics;
 use crate::observed_translation;
-use crate::payload_capture::{TraceContentRedactor, record_trace_json, trace_content_redactor};
+use crate::payload_capture::{
+    TraceContentRedactor, record_trace_json, record_trace_output, trace_content_redactor,
+};
 
 mod mirror;
 pub use mirror::MirroringClient;
@@ -924,7 +926,7 @@ fn decode_completion(
                                     && let Some(redact_json) = &redact_json
                                     && let Some(output) = raw["response"].get("output")
                                 {
-                                    record_trace_json(span, "output.value", output, redact_json);
+                                    record_trace_output(span, output, redact_json);
                                 }
                                 observe = None;
                             } else if item.as_ref().map_or(true, |event| {
@@ -989,7 +991,7 @@ fn decode_completion(
                 && let Some(redact_json) = redact_json
                 && let Some(output) = body.get("output")
             {
-                record_trace_json(&Span::current(), "output.value", output, &redact_json);
+                record_trace_output(&Span::current(), output, &redact_json);
             }
             (LlmResponse::Agg(agg), upstream_headers)
         }
