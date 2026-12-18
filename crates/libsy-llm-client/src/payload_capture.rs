@@ -51,13 +51,34 @@ pub(crate) fn trace_content_redactor() -> Option<TraceContentRedactor> {
 
 const MAX_CONTENT_BYTES: usize = 128 * 1024;
 
-pub(crate) fn record_trace_json(
+pub(crate) fn record_trace_input(span: &Span, body: &Value, redact_json: &TraceContentRedactor) {
+    record_trace_items(span, "input.value", body, "/input", redact_json);
+}
+
+pub(crate) fn record_trace_output(span: &Span, output: &Value, redact_json: &TraceContentRedactor) {
+    if output.is_array() {
+        record_trace_items(span, "output.value", output, "", redact_json);
+    }
+}
+
+fn record_trace_items(
     span: &Span,
     field: &'static str,
     body: &Value,
+    items_pointer: &str,
     redact_json: &TraceContentRedactor,
 ) {
-    if let Some(content) = bounded_json(body) {
+    let content = bounded_json(body).and_then(|wire_json| {
+        let items = body.pointer(items_pointer).and_then(Value::as_array);
+        if !items.is_some_and(|items| items.iter().any(|item| item["type"] == "function_call")) {
+            return Some(wire_json);
+        }
+        let mut capture = body.clone();
+        let items = capture.pointer_mut(items_pointer)?.as_array_mut()?;
+        redact_arguments(items, redact_json)?;
+        bounded_json(&capture)
+    });
+    if let Some(content) = content {
         let content = redact_json(content);
         if content.len() <= MAX_CONTENT_BYTES {
             span.set_attribute(field, content);
@@ -67,16 +88,7 @@ pub(crate) fn record_trace_json(
     span.set_attribute(format!("switchyard.{field}.omitted"), "size_limit");
 }
 
-pub(crate) fn record_trace_output(span: &Span, output: &Value, redact_json: &TraceContentRedactor) {
-    // Check the wire size before copying or parsing any encoded arguments.
-    if bounded_json(output).is_none() {
-        span.set_attribute("switchyard.output.value.omitted", "size_limit");
-        return;
-    }
-    let mut output = output.clone();
-    let Some(items) = output.as_array_mut() else {
-        return;
-    };
+fn redact_arguments(items: &mut [Value], redact_json: &TraceContentRedactor) -> Option<()> {
     let mut remaining = MAX_CONTENT_BYTES;
     for fields in items.iter_mut().filter_map(Value::as_object_mut) {
         if fields.get("type").and_then(Value::as_str) != Some("function_call") {
@@ -87,17 +99,13 @@ pub(crate) fn record_trace_output(span: &Span, output: &Value, redact_json: &Tra
         {
             // Canonicalize inner escapes before applying the host's JSON redactor.
             let safe = redact_json(Value::Object(arguments).to_string());
-            let Some(left) = remaining.checked_sub(safe.len()) else {
-                span.set_attribute("switchyard.output.value.omitted", "size_limit");
-                return;
-            };
-            remaining = left;
+            remaining = remaining.checked_sub(safe.len())?;
             if matches!(serde_json::from_str(&safe), Ok(Value::Object(_))) {
                 fields.insert("arguments".into(), Value::String(safe));
             }
         }
     }
-    record_trace_json(span, "output.value", &output, redact_json);
+    Some(())
 }
 
 fn bounded_json(body: &Value) -> Option<String> {

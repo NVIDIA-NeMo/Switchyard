@@ -235,7 +235,7 @@ async fn run_mirror(
         observability::record_gen_ai_request(&span, &request);
         record_gen_ai_request(&url, provider_model, streaming);
         if let Some(redact_json) = &redact_json {
-            record_trace_json(&span, "input.value", &body, redact_json);
+            record_trace_input(&span, &body, redact_json);
         }
         // The mirror uses its configured transport only, without inbound headers or credentials.
         let result = TranslatingLlmClient::send_with_retries(

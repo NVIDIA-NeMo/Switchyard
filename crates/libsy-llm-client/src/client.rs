@@ -35,7 +35,7 @@ use crate::media::{MediaError, MediaProcessor};
 use crate::metrics;
 use crate::observed_translation;
 use crate::payload_capture::{
-    TraceContentRedactor, record_trace_json, record_trace_output, trace_content_redactor,
+    TraceContentRedactor, record_trace_input, record_trace_output, trace_content_redactor,
 };
 
 mod mirror;
@@ -429,7 +429,7 @@ impl TranslatingLlmClient {
             && wire_format == WireFormat::OpenAiResponses
             && let Some(redact_json) = trace_content_redactor()
         {
-            record_trace_json(&Span::current(), "input.value", &body, &redact_json);
+            record_trace_input(&Span::current(), &body, &redact_json);
         }
 
         let shared_body;

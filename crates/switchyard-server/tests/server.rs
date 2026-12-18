@@ -1019,7 +1019,8 @@ mirror_targets = {targets:?}
 
     let history = json!([
         {"role":"user","content":"Check the location"},
-        {"type":"function_call","call_id":"call_primary","name":"primary_tool","arguments":"{\"location\":\"primary\"}"},
+        {"type":"function_call","call_id":"call_primary","name":"primary_tool","arguments":r#"{"location":"primary","value":"synthetic\u002dtoken"}"#},
+        {"type":"function_call","call_id":"call_invalid","name":"invalid_tool","arguments":"not JSON"},
         {"type":"function_call_output","call_id":"call_primary","output":"Primary tool result"}
     ]);
     let response = switchyard_llm_client::with_trace_content(
@@ -1095,6 +1096,14 @@ mirror_targets = {targets:?}
                 assert_eq!(span.parent_span_id, attempt.span_context.span_id());
             } else {
                 assert_eq!(attr("switchyard.mirror.outcome"), "admitted");
+            }
+            if trace == second_trace {
+                let input: Value = serde_json::from_str(&attr("input.value"))?;
+                let items = &input["input"];
+                let args: Value = serde_json::from_str(items[1]["arguments"].as_str().unwrap())?;
+                assert_eq!(args, json!({"location":"primary","value":"[REDACTED]"}));
+                assert_eq!(items[2]["call_id"], "call_invalid");
+                assert!(items[2].get("arguments").is_none());
             }
             let output: Value = serde_json::from_str(&attr("output.value"))?;
             assert_eq!(output[0]["name"], format!("{target}_tool"));
