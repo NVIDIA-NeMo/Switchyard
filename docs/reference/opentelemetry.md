@@ -106,8 +106,9 @@ Metrics use the `switchyard` meter scope. The tables use OTel instrument names.
 Algorithm/call `outcome` is `ok` or `error`. HTTP attempt `outcome` is `ok` for
 2xx, `retryable_error` for 408/429/5xx or failures without a status, and
 `other_error` otherwise. `code` is an allowlisted status, a status-class bucket,
-or `none`. Classifier `reason` is `timeout`, `transport`, `upstream_5xx`,
-`upstream_non_5xx`, `invalid_response`, `parse_error`, `client_error`, or `call_error`.
+or `none`. Classifier `reason` is `timeout`, `deadline`, `transport`, `upstream_5xx`,
+`upstream_non_5xx`, `invalid_response`, `parse_error`, `invalid_verdict`, `client_error`,
+or `call_error`.
 
 Client requests, routing decisions, model calls, and HTTP attempts have separate
 counts. For `switchyard.llm_calls` and `switchyard.llm_call_duration_ms`, each
