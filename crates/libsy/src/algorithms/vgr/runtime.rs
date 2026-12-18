@@ -38,7 +38,7 @@ const SHADOW_HELD_KEY: &str = "vgr_shadow_held";
 const LAST_ANSWER_FINAL_KEY: &str = "vgr_last_answer_final";
 const FOLLOW_UP_QUIET_SECS: u32 = 2;
 pub(super) const TURN_STREAK_KEY: &str = "vgr_turn_streak";
-/// Unix seconds at the first request of the current user turn.
+/// Unix nanoseconds at the first request of the current user turn.
 const TURN_STARTED_KEY: &str = "vgr_turn_started";
 /// Set once the handoff note was sent in the current user turn.
 const HANDOFF_SENT_KEY: &str = "vgr_handoff_sent";
@@ -385,10 +385,26 @@ impl VgrClassifier {
         let Some(budget) = self.config.efficient_turn_budget else {
             return false;
         };
-        let now = unix_seconds();
-        let started = count(state, TURN_STARTED_KEY).unwrap_or(now);
-        set_count(state, TURN_STARTED_KEY, started);
-        u64::from(now.saturating_sub(started)) >= budget.as_secs()
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let started = match state.extra.get(TURN_STARTED_KEY) {
+            Some(StateValue::String(value)) => value.parse::<u128>().ok(),
+            // Persisted sessions may still carry the timestamp in whole seconds.
+            Some(StateValue::Count(seconds)) => {
+                Some(Duration::from_secs(u64::from(*seconds)).as_nanos())
+            }
+            _ => None,
+        }
+        .unwrap_or_else(|| {
+            state.extra.insert(
+                TURN_STARTED_KEY.to_string(),
+                StateValue::String(now.to_string()),
+            );
+            now
+        });
+        now.saturating_sub(started) >= budget.as_nanos()
     }
 
     /// Tells the capable tier it is inheriting unverified tool-using work.

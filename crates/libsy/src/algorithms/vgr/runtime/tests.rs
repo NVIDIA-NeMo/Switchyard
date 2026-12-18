@@ -754,15 +754,22 @@ async fn an_escalated_agentic_run_hands_off_once_with_the_unverified_claim() -> 
 }
 
 #[tokio::test]
-async fn a_spent_efficient_turn_budget_skips_the_efficient_attempt() -> Result<()> {
-    let route = route(|config| config.efficient_turn_budget = Some(std::time::Duration::ZERO))?;
-    let calls = Arc::new(Calls::default());
-    let task = session(vec![Message::text(Role::User, "fix the build")]);
-    assert_eq!(
-        drive(&route, task, calls.clone(), complete_call, 0.0).await?,
-        "capable"
-    );
-    assert_eq!(calls.0.load(Ordering::Relaxed), 0);
+async fn efficient_turn_budget_controls_the_first_attempt() -> Result<()> {
+    use std::time::Duration;
+
+    for (budget, model, efficient_calls) in [
+        (Duration::ZERO, "capable", 0),
+        (Duration::from_millis(500), "efficient", 1),
+    ] {
+        let route = route(|config| config.efficient_turn_budget = Some(budget))?;
+        let calls = Arc::new(Calls::default());
+        let task = session(vec![Message::text(Role::User, "fix the build")]);
+        assert_eq!(
+            drive(&route, task, calls.clone(), complete_call, 0.0).await?,
+            model
+        );
+        assert_eq!(calls.0.load(Ordering::Relaxed), efficient_calls);
+    }
     Ok(())
 }
 
