@@ -54,6 +54,8 @@ one parsed provider event for same-format replay.
 | Protocol variant | Meaning | Anthropic Messages | OpenAI Responses | Chat Completions | Amazon Bedrock Converse |
 |---|---|---|---|---| --- |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.MessageStart"><code>LlmResponseChunk::MessageStart</code></a> | Establish or update response identity. | `message_start` | Response creation/start events | Initial model and response fields | `messageStart` |
+| <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.ContentBlockStart"><code>LlmResponseChunk::ContentBlockStart</code></a> | Announce a block by kind and source index. | `content_block_start` | `response.output_item.added` | Implicit | `contentBlockStart` for client tools |
+| <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.ContentBlockStop"><code>LlmResponseChunk::ContentBlockStop</code></a> | Close one block after its last delta. | `content_block_stop` | `response.output_item.done` for messages and tools | Implicit at message end | `contentBlockStop` |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.TextDelta"><code>LlmResponseChunk::TextDelta</code></a> | Append text at an output index. | Text `content_block_delta` | Output text delta events | `choices[].delta.content` | `delta.text` |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.ReasoningDelta"><code>LlmResponseChunk::ReasoningDelta</code></a> | Append reasoning text. | Thinking deltas | Reasoning summary deltas | Provider-specific reasoning deltas | `delta.reasoningContent.text` |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.ReasoningDetailsDelta"><code>LlmResponseChunk::ReasoningDetailsDelta</code></a> | Retain structured or encrypted reasoning detail. | Reasoning signatures and related detail | Encrypted reasoning items | Provider-specific structured reasoning fields | `delta.reasoningContent.signature` |
@@ -65,6 +67,16 @@ one parsed provider event for same-format replay.
 These are semantic mappings. One provider event can produce several chunks,
 and some events have no normalized chunks. Raw replay can still retain those
 events. Algorithms read neutral chunks through <a href="../../../rust/switchyard_protocol/stream/struct.LlmResponseStreamEvent.html#method.normalized"><code>normalized()</code></a>.
+
+Use both the block kind (`Text`, `Reasoning`, or `ToolCall`) and source index to
+match a stop to its block. A delta can open a block without an explicit start.
+Several tool calls can be open at once. Message end closes any remaining blocks.
+Chat Completions carries text in one field per choice, so assembling a Chat
+message can join text that appeared on either side of a tool call.
+
+The Responses decoder tracks output items. It keeps reasoning open until
+`response.completed` or `response.incomplete` because the final response can
+include encrypted reasoning that was absent from `response.output_item.done`.
 
 ## Stream lifetime and preservation
 

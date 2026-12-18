@@ -271,7 +271,7 @@ Decision clients serve typed judgments for routing classifiers.
 |---|:---:|---|
 | `format` | Yes | `system_one` or `openai_decisions`. |
 | `endpoint` | Yes | Full API URL, including the endpoint path. |
-| `api_key_env` | Yes | Environment variable holding a non-empty API key. |
+| `api_key_env` | No | Environment variable holding a non-empty API key. Omit to send no authentication. |
 | `timeout_ms` | Yes | Request and response deadline in milliseconds; must be at least `1`. |
 
 For [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions):
@@ -541,7 +541,7 @@ the signals work and for tuning.
 | `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. `efficient_first_threshold` is accepted as an alias. |
 | `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
-| `cache_aware` | No | `false` | Checks the estimated cost of proposed switches. Holds and hard overrides take precedence. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches). |
+| `cache_aware` | No | `false` | Checks the estimated cost of proposed switches. Holds and hard overrides take precedence. Accepted only on a standalone `stage_router` route. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches) and [Set up the check](../routing_algorithms/stage_router_routing.md#set-up-the-check). |
 | `max_cache_penalty` | No | `2.5` | Maximum cold-cache cost multiplier allowed on a switch to a pricier model (used with `cache_aware = true`). For example, `2.5` blocks a switch when losing cache makes the destination call cost more than 2.5× its warm-cache bill at the destination's rates. Switches that cost no more than staying, or whose penalty equals the limit, always go through. Finite number, `1` or greater. See [Choosing a limit](../routing_algorithms/stage_router_routing.md#choosing-a-limit). |
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
@@ -749,6 +749,8 @@ verification policy, tool turns, handoff behavior, and serving modes.
 | `efficient_turn_budget_seconds` | No | unset | Wall-clock budget for efficient work within one user turn, including tool execution. Must be finite and greater than zero. |
 | `latch_escalation` | No | `false` | Retain escalation across later user turns. In `shadow` mode, the hold ends at the next user turn. |
 | `efficient_supports_attachments` | No | `false` | Allow the efficient tier to attempt requests containing attachments. The model must support the input. |
+| `verifier_reasoning_tokens` | No | `0` | Extra output tokens for the typing call and the scored yes/no checks, for an efficient verifier that always reasons before answering. When greater than zero, the score is read at the token of the visible answer instead of the first token. |
+| `turn_judge_single_message` | No | `false` | Send the turn judge its condensed session as one user message instead of alternating messages, for an efficient verifier that continues the transcript instead of answering. |
 
 Start with the [route configuration](../routing_algorithms/vgr_routing.md#configure-a-route)
 or the [complete local-server example](../../examples/vgr-local-servers.toml).

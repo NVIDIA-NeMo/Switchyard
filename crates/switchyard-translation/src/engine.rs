@@ -377,7 +377,7 @@ impl TranslationEngine {
         ))
     }
 
-    /// Finishes target-provider stream emission after the source stream closes.
+    /// Flushes buffered source chunks and finishes target emission after stream completion.
     pub fn finish_stream(
         &self,
         state: &mut StreamTranslationState,
@@ -385,7 +385,19 @@ impl TranslationEngine {
     ) -> Result<Vec<Value>> {
         let target = target.into();
         let target_codec = self.stream_registry.codec(target)?;
-        Ok(target_codec.finish(state))
+        let mut events = Vec::new();
+        // Already-normalized events can come from a separately registered source codec.
+        if !state.finished
+            && !state.errored
+            && let Some(source) = state.source.as_ref()
+            && let Ok(source_codec) = self.stream_registry.codec(source.clone())
+        {
+            for chunk in source_codec.finish_decoding(state) {
+                events.extend(target_codec.encode_event(state, chunk));
+            }
+        }
+        events.extend(target_codec.finish(state));
+        Ok(events)
     }
 
     /// Encodes a stream of IR chunks into a stream of target-format wire events.
@@ -505,6 +517,7 @@ impl TranslationEngine {
     /// Other codecs keep reading to include trailing events before `[DONE]` or EOF.
     /// If EOF arrives without a required terminal event, the stream yields a deferred
     /// [`LlmClientError::ResponseTranslation`] error after any valid decoded events.
+    /// Successful completion can yield a final normalized-only event for buffered chunks.
     pub fn decode_stream<S>(
         &self,
         source: impl Into<FormatId>,
@@ -556,6 +569,12 @@ impl TranslationEngine {
                 Err(LlmClientError::ResponseTranslation(format!(
                     "{source_format} stream ended before a terminal event"
                 )))?;
+            }
+            if !saw_error {
+                let normalized = codec.finish_decoding(&mut state);
+                if !normalized.is_empty() {
+                    yield LlmResponseStreamEvent::new(normalized);
+                }
             }
         });
         Ok(stream)

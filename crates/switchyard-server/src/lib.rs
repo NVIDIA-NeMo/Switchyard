@@ -954,18 +954,22 @@ struct DecisionEndpointRequest {
 
 /// Selects a target while still allowing the algorithm's classifier and judge calls.
 async fn decision(
+    State(state): State<ServerState>,
+    Extension(started): Extension<RequestStart>,
     Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
 ) -> Response {
     let span = observability::request_span(&headers);
-    decision_inner(deployment.runner, headers, body)
+    decision_inner(state, deployment.runner, started, headers, body)
         .instrument(span)
         .await
 }
 
 async fn decision_inner(
+    state: ServerState,
     runner: Arc<Runner>,
+    started: RequestStart,
     headers: HeaderMap,
     body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
 ) -> Response {
@@ -998,12 +1002,47 @@ async fn decision_inner(
         .map(ModelId::from)
         .unwrap_or_default();
 
-    let mut outcome = match route.decide(request).await {
+    let routing_log = state.routing_log.as_ref().map(|log| {
+        let context = routing_log::RoutingLogContext::from_metadata(
+            request.metadata.as_ref().unwrap_or(&Metadata::default()),
+        )
+        .with_route(route_model.to_string(), route.algorithm_name());
+        (log.clone(), context)
+    });
+    let stats = state.stats.for_route(route.clone());
+    let observer = stats_observer(stats.clone(), routing_log.clone(), route.clone());
+    let mut outcome = match route.decide_with_observer(request, Some(observer)).await {
         Ok(outcome) => outcome,
         Err(error) => return runner_error(error),
     };
     let response = match outcome.response.take() {
         Some(response) => {
+            // Routing can produce an answer; finalize it separately from classifier calls.
+            let served_model = response
+                .served_model()
+                .or_else(|| outcome.selected_model_id().ok())
+                .cloned();
+            let response = if let Some(model) = served_model {
+                let routing_log = routing_log.map(|(log, context)| {
+                    let context = context.with_reasoning_effort(
+                        route
+                            .target(&model)
+                            .and_then(|target| target.reasoning_effort.as_deref()),
+                    );
+                    (log, context)
+                });
+                usage_metrics::observe(
+                    response,
+                    model.as_str(),
+                    route.provider_model(&model).as_str(),
+                    started.0,
+                    stats,
+                    0.0,
+                    routing_log,
+                )
+            } else {
+                response
+            };
             let aggregate = match response.llm_response.into_agg().await {
                 Ok(aggregate) => aggregate,
                 Err(error) => return client_error(&error),
@@ -1632,6 +1671,12 @@ fn client_error(error: &LlmClientError) -> Response {
             "upstream_configuration_error",
         ),
         LlmClientError::ContextWindowExceeded { message, .. } => {
+            let body = serde_json::from_str::<Value>(message).unwrap_or_default();
+            let message = [&body["error"]["message"], &body["message"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .find(|text| !text.is_empty())
+                .unwrap_or(message);
             let mut response = error_response(
                 StatusCode::BAD_REQUEST,
                 message,
@@ -2636,6 +2681,26 @@ target = "judge"
                 .map(|error| error.0.as_str()),
             Some("invalid request")
         );
+    }
+
+    #[test]
+    fn context_overflow_returns_the_provider_message() {
+        for message in [
+            r#"{"error":{"message":"Input exceeds 8192 tokens","code":400}}"#,
+            r#"{"message":"Input exceeds 8192 tokens"}"#,
+            r#"{"error":{"message":""},"message":"Input exceeds 8192 tokens"}"#,
+            "Input exceeds 8192 tokens",
+        ] {
+            let response = client_error(&LlmClientError::ContextWindowExceeded {
+                model: ModelId::from("strong"),
+                message: message.into(),
+            });
+            let error = response.extensions().get::<ApiError>().unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(error.error_type, "invalid_request_error");
+            assert_eq!(error.code, "context_length_exceeded");
+            assert_eq!(error.message, "Input exceeds 8192 tokens");
+        }
     }
 
     // The provider's message can quote request content, so the request log

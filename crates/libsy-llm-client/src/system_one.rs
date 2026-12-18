@@ -23,14 +23,17 @@ use crate::{LlmClientError, Result, metrics};
 pub struct SystemOneClient {
     client: reqwest::Client,
     endpoint: Url,
-    api_key: String,
+    /// Sent as a bearer token. `None` sends no `Authorization` header.
+    api_key: Option<String>,
 }
 
 impl SystemOneClient {
     /// `endpoint` is the full URL, including `/v1/systemone`. Each call makes one
     /// attempt; `timeout` covers sending the request and reading the response body.
-    pub fn new(endpoint: Url, api_key: String, timeout: Duration) -> Result<Self> {
-        if HeaderValue::try_from(format!("Bearer {api_key}")).is_err() {
+    pub fn new(endpoint: Url, api_key: Option<String>, timeout: Duration) -> Result<Self> {
+        if let Some(api_key) = &api_key
+            && HeaderValue::try_from(format!("Bearer {api_key}")).is_err()
+        {
             return Err(LlmClientError::Configuration {
                 message: "System One API key cannot be encoded as an HTTP header".into(),
             });
@@ -51,11 +54,11 @@ impl SystemOneClient {
 #[async_trait]
 impl RoutedDecisionClient for SystemOneClient {
     async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
-        let builder = self
-            .client
-            .post(self.endpoint.clone())
-            .bearer_auth(&self.api_key)
-            .json(&encode(&request)?);
+        let mut builder = self.client.post(self.endpoint.clone());
+        if let Some(api_key) = &self.api_key {
+            builder = builder.bearer_auth(api_key);
+        }
+        let builder = builder.json(&encode(&request)?);
         let mut response = async {
             let request = builder.build()?;
             if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
@@ -75,9 +78,13 @@ impl RoutedDecisionClient for SystemOneClient {
             .map_err(convert_reqwest_error)?;
         metrics::record_upstream_attempt(Some(status.as_u16()));
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             return Err(LlmClientError::UpstreamHttp {
                 status,
-                body: String::from_utf8_lossy(&body).replace(&self.api_key, "[REDACTED]"),
+                body: match &self.api_key {
+                    Some(api_key) => body.replace(api_key, "[REDACTED]"),
+                    None => body.into_owned(),
+                },
                 headers: Box::new(headers),
             });
         }

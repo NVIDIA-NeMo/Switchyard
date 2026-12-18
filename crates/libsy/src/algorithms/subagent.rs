@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use switchyard_protocol::{Category, Metadata, Request};
+use switchyard_protocol::{Category, Metadata, Request, SessionKey};
 
 use super::fall_through::FallThrough;
 use super::util::affinity::{AffinityRouter, ClassifyTrigger};
@@ -126,8 +126,12 @@ impl Algorithm for SubagentRouter {
     }
 
     /// Forwards feedback for the parent calls admitted by `tracks_calls`.
-    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
-        self.parent.observe_call(session_id, call).await;
+    async fn observe_call(
+        &self,
+        session_key: &SessionKey,
+        call: switchyard_costs::session::SessionCall,
+    ) {
+        self.parent.observe_call(session_key, call).await;
     }
 
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {

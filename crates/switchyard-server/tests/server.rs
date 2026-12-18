@@ -3063,11 +3063,176 @@ async fn responses_continuations_preserve_state_ownership() -> TestResult {
     Ok(())
 }
 
+/// Decision calls are charged once, including when the selected target is cached for a session.
+#[tokio::test]
+async fn decision_accounts_for_classifier_calls_before_an_answer_is_served() -> TestResult {
+    for logging in [false, true] {
+        let upstream = MockUpstream::start().await?;
+        let temp_dir = tempfile::tempdir()?;
+        let log_path = temp_dir.path().join("routing.jsonl");
+        let pricing_path = temp_dir.path().join("pricing.json");
+        std::fs::write(
+            &pricing_path,
+            serde_json::to_vec(&json!({"prices": [
+                {"models": ["model/classifier"], "input": 0, "output": 500, "cache_read": 0, "cache_write": 0},
+                {"models": ["model/weak"], "input": 0, "output": 1000, "cache_read": 0, "cache_write": 0}
+            ]}))?,
+        )?;
+        let mut state = load_test_config(&format!(
+            r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{base_url}"
+[targets]
+judge = {{ id = "model/classifier", llm_client = "upstream" }}
+quality = {{ id = "model/strong", llm_client = "upstream" }}
+economy = {{ id = "model/weak", llm_client = "upstream" }}
+[routes.classify]
+id = "switchyard/classify"
+type = "llm_classifier"
+classifier_target = "judge"
+strong_target = "quality"
+weak_target = "economy"
+base_threshold = 0.5
+classify_trigger = "new_session"
+"#,
+            base_url = upstream.base_url,
+        ))?
+        .with_pricing_file(&pricing_path)?;
+        if logging {
+            state = state.with_routing_log(&log_path)?;
+        }
+        let app = build_switchyard_router(state);
+        let request = json!({
+            "model": "switchyard/classify",
+            "messages": [{"role": "user", "content": "bounded task"}]
+        });
+        for (step, endpoint, session, classifiers, answers) in [
+            (0, "/v1/decision", "decision-accounting", 1, 0),
+            (1, "/v1/decision", "decision-accounting", 1, 0),
+            (2, "/v1/chat/completions", "decision-accounting", 1, 1),
+            (3, "/v1/chat/completions", "serving-control", 2, 2),
+        ] {
+            let response = send_with_headers(
+                &app,
+                "POST",
+                endpoint,
+                Some(if endpoint == "/v1/decision" {
+                    json!({"input_format": "openai_chat", "request": request})
+                } else {
+                    request.clone()
+                }),
+                &[("x-switchyard-session-id", session)],
+            )
+            .await?;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "logging={logging}, step={step}"
+            );
+            if endpoint == "/v1/decision" {
+                let decision = response.json()?;
+                assert_eq!(decision["selected"]["target"], "economy");
+                assert!(decision.get("response").is_none());
+            }
+            let models = upstream.models().await;
+            let expected: &[&str] = match step {
+                0 | 1 => &["model/classifier"],
+                2 => &["model/classifier", "model/weak"],
+                _ => &[
+                    "model/classifier",
+                    "model/weak",
+                    "model/classifier",
+                    "model/weak",
+                ],
+            };
+            assert_eq!(models, expected, "logging={logging}, step={step}");
+            let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+            assert_eq!(stats["total_requests"], answers);
+            assert_eq!(stats["classifier"]["total_requests"], classifiers);
+            assert_eq!(
+                stats["classifier"]["models"]["model/classifier"]["calls"],
+                classifiers
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["prompt"],
+                classifiers * 10
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["completion"],
+                classifiers * 2
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["cached"],
+                classifiers * 7
+            );
+            if !logging {
+                continue;
+            }
+            let session = send(
+                &app,
+                "GET",
+                "/v1/routing/session-stats?session_id=decision-accounting",
+                None,
+            )
+            .await?;
+            assert_eq!(session.status, StatusCode::OK);
+            let session = session.json()?;
+            let answered = step >= 2;
+            assert_eq!(session["total_calls"], if answered { 2 } else { 1 });
+            assert_eq!(
+                session["total_prompt_tokens"],
+                if answered { 20 } else { 10 }
+            );
+            assert_eq!(
+                session["total_completion_tokens"],
+                if answered { 4 } else { 2 }
+            );
+            for (field, expected) in [
+                ("cost", if answered { 0.003 } else { 0.001 }),
+                ("routing_cost", 0.001),
+                ("answer_cost", if answered { 0.002 } else { 0.0 }),
+            ] {
+                assert!(
+                    (session[field]["total_usd"]
+                        .as_f64()
+                        .ok_or("missing session cost")?
+                        - expected)
+                        .abs()
+                        < 1e-12
+                );
+                assert_eq!(session[field]["unknown_calls"], 0);
+            }
+            let records: Vec<Value> = std::fs::read_to_string(&log_path)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
+            let calls: Vec<_> = records
+                .iter()
+                .filter(|record| record.get("outcome").is_none())
+                .collect();
+            assert_eq!(calls.len(), (classifiers + answers) as usize);
+            let classifier = calls[0];
+            assert_eq!(classifier["session_id"], "decision-accounting");
+            assert_eq!(classifier["route_id"], "switchyard/classify");
+            assert_eq!(classifier["target"], "judge");
+            assert_eq!(classifier["model"], "model/classifier");
+            assert_eq!(classifier["tier"], "classifier");
+            assert_eq!(classifier["prompt_tokens"], 10);
+            assert_eq!(classifier["completion_tokens"], 2);
+        }
+    }
+    Ok(())
+}
+
 /// Decision-only routing returns callable metadata and preserves any answer produced while routing.
 #[tokio::test]
 async fn decision_returns_callable_target_and_routing_answer() -> TestResult {
     let judge_upstream = MockUpstream::start().await?;
     let model_upstream = MockUpstream::start().await?;
+    let temp_dir = tempfile::tempdir()?;
+    let log_path = temp_dir.path().join("routing.jsonl");
     let state = load_test_config(&format!(
         r#"
 schema_version = 1
@@ -3115,7 +3280,8 @@ escalation = {{ confirmations = 1 }}
 "#,
         judge_url = judge_upstream.base_url,
         model_url = model_upstream.base_url,
-    ))?;
+    ))?
+    .with_routing_log(&log_path)?;
     let app = build_switchyard_router(state);
 
     let response = send(
@@ -3217,6 +3383,36 @@ escalation = {{ confirmations = 1 }}
         &judge_upstream.calls.lock().await[0],
         "judge target prompt"
     ));
+
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    assert_eq!(stats["classifier"]["total_requests"], 2);
+    assert_eq!(stats["classifier"]["total_tokens"]["prompt"], 20);
+    assert_eq!(stats["total_requests"], 1);
+    assert_eq!(stats["models"]["model/weak"]["calls"], 1);
+    assert_eq!(stats["total_tokens"]["prompt"], 10);
+    let records: Vec<Value> = std::fs::read_to_string(&log_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let calls: Vec<_> = records
+        .iter()
+        .filter(|record| record.get("outcome").is_none())
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["tier"] == "classifier")
+            .count(),
+        2
+    );
+    let answer = calls
+        .iter()
+        .find(|call| call["model"] == "model/weak")
+        .ok_or("missing embedded decision answer")?;
+    assert_eq!(answer["route_id"], "switchyard/escalation");
+    assert_ne!(answer["tier"], "classifier");
+    assert_eq!(answer["prompt_tokens"], 10);
     Ok(())
 }
 
@@ -7322,12 +7518,19 @@ async fn advisor_route_redo_client_error_and_stats_projection() -> TestResult {
 
     // REDO: the gated turn is discarded, the advisor plan is fed back, and
     // the executor continues. Each flow gets its own budget scope so the
-    // second one is still reviewable.
+    // second one is still reviewable. The caller's generation settings must
+    // survive the rebuilt continuation request, stop sequences included.
+    let stops = json!(["<END_LEDGER>", "<DONE>"]);
+    let mut redo_body = advisor_chat_body("please-redo");
+    redo_body["max_tokens"] = json!(64);
+    redo_body["temperature"] = json!(0.2);
+    redo_body["top_p"] = json!(0.9);
+    redo_body["stop"] = stops.clone();
     let response = send_with_headers(
         &app,
         "POST",
         "/v1/chat/completions",
-        Some(advisor_chat_body("please-redo")),
+        Some(redo_body),
         &[("proxy_x_session_id", "redo-flow")],
     )
     .await?;
@@ -7342,6 +7545,11 @@ async fn advisor_route_redo_client_error_and_stats_projection() -> TestResult {
         .as_array()
         .ok_or("redo call has messages")?
         .clone();
+    assert_eq!(calls[0]["stop"], stops);
+    assert_eq!(calls[2]["stop"], stops);
+    assert_eq!(calls[2]["max_completion_tokens"], 64);
+    assert_eq!(calls[2]["temperature"], 0.2);
+    assert_eq!(calls[2]["top_p"], 0.9);
     drop(calls);
     assert_eq!(redo_messages.len(), 3);
     assert_eq!(redo_messages[1]["role"], "assistant");

@@ -69,6 +69,9 @@ signals and known summary wrappers, then sets `is_compaction` in the IR. Stage r
 `has_compaction` for its existing history check. Direct IR callers can set these flags.
 `[routes.switchyard.stage]` takes the stage settings, but accepts neither `picker`
 nor a second `classifier`. The outer classifier supplies the default tier.
+The stage table and both profiles also reject `cache_aware` and `max_cache_penalty`.
+The [cache-aware check](stage_router_routing.md#cache-aware-switches) runs only on
+a standalone `stage_router` route.
 `confidence_threshold` remains an alias for `efficient_first_threshold`.
 Custom `tool_semantics` remain stage-local and have the same additive behavior as
 on a standalone stage route. You can also add an optional
