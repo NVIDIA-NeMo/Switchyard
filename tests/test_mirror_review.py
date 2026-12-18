@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Thread
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import ProxyHandler
 
 import pytest
 
@@ -422,6 +423,34 @@ def langfuse_env(server):
         LANGFUSE_PUBLIC_KEY="public",
         LANGFUSE_SECRET_KEY="secret",
     )
+
+
+@pytest.mark.parametrize(
+    "base_url, bypass_proxy",
+    [
+        ("http://localhost", True),
+        ("http://127.0.0.1", True),
+        ("http://[::1]", True),
+        ("https://langfuse.example.invalid", False),
+    ],
+)
+def test_langfuse_opener_policy(monkeypatch, base_url, bypass_proxy):
+    monkeypatch.syspath_prepend(str(CLI.parent))
+    import trace_sources
+
+    monkeypatch.setenv("LANGFUSE_BASE_URL", base_url)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "test-public")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "test-secret")
+    build = MagicMock()
+    monkeypatch.setattr(trace_sources, "build_opener", build)
+    response = build.return_value.open.return_value.__enter__.return_value
+    response.read.return_value = b'{"data": [], "meta": {}}'
+
+    assert trace_sources.turn_trace_ids(PROJECT, "session", "turn") == []
+    handlers = build.call_args.args
+    assert any(isinstance(handler, trace_sources._NoRedirect) for handler in handlers)
+    proxies = [handler.proxies for handler in handlers if isinstance(handler, ProxyHandler)]
+    assert proxies == ([{}] if bypass_proxy else [])
 
 
 def test_adapter_matches_local_file_and_only_fetches_selected_io(tmp_path, pair, langfuse):

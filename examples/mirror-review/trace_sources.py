@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import IO, Any
 from urllib.error import URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 MAX_PAGE_BYTES = 16 * 1024 * 1024
 MAX_PAGES = 50
@@ -207,7 +207,11 @@ def _langfuse_rows(
             "Set LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY for the configured project."
         )
     token = base64.b64encode(f"{public}:{secret}".encode()).decode("ascii")
-    opener = build_opener(_NoRedirect())
+    if url.scheme == "http":
+        # Keep loopback HTTP credentials off ambient proxies.
+        opener = build_opener(_NoRedirect(), ProxyHandler({}))
+    else:
+        opener = build_opener(_NoRedirect())
     cursor: str | None = None
     seen_cursors: set[str] = set()
     for _ in range(MAX_PAGES):
