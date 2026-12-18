@@ -36,6 +36,12 @@ rust-version = "1.96.1"
 [workspace.dependencies]
 async-stream = "0.3"
 async-trait = "0.1.92"
+# SigV4 signing for Amazon Bedrock. aws-config needs `rt-tokio`: its credential providers
+# panic when they retry without an async sleep.
+aws-config = { version = "1", default-features = false, features = ["rustls", "rt-tokio", "behavior-version-latest"] }
+aws-credential-types = "1"
+aws-sigv4 = { version = "1", default-features = false, features = ["http1", "sign-http"] }
+aws-smithy-async = "1"
 aws-smithy-eventstream = "0.61.6"
 aws-smithy-types = "1.9.5"
 axum = "0.8"
