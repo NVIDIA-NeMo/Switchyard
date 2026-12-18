@@ -726,20 +726,17 @@ ordinary conversation text so the executor receives it.
 
 ### Optional: more than two targets
 
-Add a `[routes.<name>.pool]` table to route across two or more ordered targets
-using the same tool-signal score:
+To add a third target, append these tables to the
+[minimal configuration](#minimal-route). Keep its existing `capable` and
+`efficient` targets and the `[routes.stage]` table.
 
 ```toml
-[routes.stage]
-id = "switchyard/stage"
-type = "stage_router"
-efficient_target = "small"
-capable_target = "large"
-picker = "efficient_first"
-confidence_threshold = 0.5
+[targets.medium]
+id = "openai/gpt-4.1-mini"
+llm_client = "openrouter"
 
 [routes.stage.pool]
-targets = ["small", "medium", "large"]
+targets = ["efficient", "medium", "capable"]
 positions = [0.0, 0.4, 1.0]   # optional; omit for even spacing
 ```
 
@@ -759,8 +756,8 @@ Worked example for `positions = [0.0, 0.4, 1.0]` and `confidence_threshold = 0.5
 
 | Interval | Midpoint | Ambiguity band | Clear scores route to |
 |---|---|---|---|
-| `small` (`0.0`) to `medium` (`0.4`) | `0.2` | `[0.1, 0.3]` | `< 0.1` -> `small`; `(0.3, 0.55)` -> `medium` |
-| `medium` (`0.4`) to `large` (`1.0`) | `0.7` | `[0.55, 0.85]` | `(0.3, 0.55)` -> `medium`; `> 0.85` -> `large` |
+| `efficient` (`0.0`) to `medium` (`0.4`) | `0.2` | `[0.1, 0.3]` | `< 0.1` -> `efficient`; `(0.3, 0.55)` -> `medium` |
+| `medium` (`0.4`) to `capable` (`1.0`) | `0.7` | `[0.55, 0.85]` | `(0.3, 0.55)` -> `medium`; `> 0.85` -> `capable` |
 
 A neutral tool signal scores `0.5`. In an evenly spaced three-target pool, `0.5`
 lands on the middle anchor, so neutral turns resolve straight to the middle
@@ -768,10 +765,10 @@ target. Reaching the efficient target requires a clearly low score, and the
 fallback classifier and `picker` default see fewer turns. Shift `positions` if
 you want `0.5` to land inside an ambiguity band instead.
 
-Holds, hard overrides, handoff notes, endpoint system prompts, and the fall-open
-picker keep working on the two endpoints. Intermediate targets receive no hold
-and no endpoint prompt. Moving to an intermediate target clears active holds;
-switching from an intermediate target to an endpoint arms that endpoint's hold.
+With a positive `hold_turns`, switching to an intermediate target holds that
+target for the configured number of subsequent requests. Hard overrides can
+still switch to capable during the hold. Intermediate targets do not receive
+endpoint system prompts. See [How it works](#how-it-works).
 
 When `pool.targets` has more than two targets and a `[routes.<name>.classifier]`
 table is present, Stage generates an N-choice JSON Schema judge over the pool
