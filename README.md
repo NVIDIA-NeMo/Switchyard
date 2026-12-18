@@ -93,7 +93,7 @@ Run the [Rust quickstart](docs/getting_started.md) to see how a tool failure cha
 
 #### Route requests in Python
 
-Run `pip install nemo-switchyard==0.4.0`. Replace `fast` and `strong` with model IDs your async OpenAI-compatible client supports.
+Run `pip install nemo-switchyard==0.5.0`. Replace `fast` and `strong` with model IDs your async OpenAI-compatible client supports.
 
 ```python
 from switchyard.libsy import Step, algorithms

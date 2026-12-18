@@ -325,27 +325,26 @@ publish Go bindings. No separate Go approval is required.
 To publish an existing stable release manually, or retry separately from the Python workflow, run:
 
 ```sh
-gh workflow run go-packaging.yml --ref v0.4.0 \
+gh workflow run go-packaging.yml --ref v0.5.0 \
   -f release_candidate=true -f publish=true
 ```
 
 Both consumer checks must pass before the publishing job runs. It commits the
 exact tested module files, including the WASM guest and Linux amd64/arm64 native
 archives, on a child of the source release.
-Only `bindings/go/v0.4.0` is pushed. Neither `main` nor the root tag changes.
+Only `bindings/go/v0.5.0` is pushed. Neither `main` nor the root tag changes.
 Re-running with identical contents is a no-op; a different package for an
 existing Go tag is rejected. The binaries remain in Git at the release commit.
 After publication, Go's public download path must return the same module
 checksum as the tested candidate.
 
-Users can then install without Rust or a separate download:
+After the Go tag is published, users can install without Rust or a separate download.
 
 ```sh
-go get github.com/NVIDIA-NeMo/Switchyard/bindings/go@v0.4.0
+go get github.com/NVIDIA-NeMo/Switchyard/bindings/go@v0.5.0
 CGO_ENABLED=0 go build ./...
 go mod vendor
 CGO_ENABLED=0 go build -mod=vendor ./...
 ```
 
-`v0.4.0` is an example, not a claim that this Go version is already published.
 Native builds still require cgo, a C compiler, and compatible system libraries.
