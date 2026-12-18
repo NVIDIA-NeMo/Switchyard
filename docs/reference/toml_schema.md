@@ -297,20 +297,24 @@ the choice descriptions.
 Add the `coding` team to the [minimal deployment](#minimal-example) in `routes.toml`.
 
 ```toml
-[targets.fast]
-id = "openai/gpt-4.1-mini"
+[targets.astra]
+id = "openai/gpt-6-astra"
+llm_client = "openrouter"
+
+[targets.nemotron]
+id = "nvidia/nemotron-3-super-120b-a12b"
 llm_client = "openrouter"
 
 [teams.coding]
-lead = "strong"
+lead = "astra"
 
 [teams.coding.roles.review]
-target = "fast"
+target = "nemotron"
 description = "Check a patch for regressions."
 when = "The patch and its tests are ready."
 ```
 
-Switchyard routes `coding.lead` to `strong` and `coding.review` to `fast`.
+Switchyard routes `coding.lead` to `astra` and `coding.review` to `nemotron`.
 Both passthrough aliases appear in `GET /v1/models` and stay the same
 when you change targets and reload Switchyard.
 
