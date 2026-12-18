@@ -16,7 +16,7 @@ use crate::codecs::common::{
     scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
+    ImagePayload, image_part, image_payload, image_source_text, openai_file_part,
 };
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
@@ -27,9 +27,9 @@ use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::{
-    AggLlmResponse, ContentBlock, FileSource, ImageSource, LlmRequest, MediaSource, Message,
-    OutputParams, ProviderExtensions, ReasoningParams, ResponseOutput, Role, SamplingParams,
-    StopReason, Tool, ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
+    AggLlmResponse, ContentBlock, ImageSource, LlmRequest, MediaSource, Message, OutputParams,
+    ProviderExtensions, ReasoningParams, ResponseOutput, Role, SamplingParams, StopReason, Tool,
+    ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
 };
 use crate::policy::{DeterministicIdPolicy, TranslationPolicy};
 use crate::util::{
@@ -1630,17 +1630,12 @@ fn encode_responses_content(
                     "video": {"media_type": media_type, "data": data},
                 }),
             }),
-            ContentBlock::File { source } => match responses_file_part(source) {
-                Some(part) => blocks.push(part),
-                None => {
-                    push_lossy(
-                        diagnostics,
-                        policy,
-                        "Responses codec could not map file content",
-                    )?;
-                    blocks.push(json!({"type": "input_text", "text": file_source_text(source)}));
-                }
-            },
+            ContentBlock::File { source } => blocks.push(openai_file_part(
+                source,
+                WireFormat::OpenAiResponses,
+                diagnostics,
+                policy,
+            )?),
             ContentBlock::Mcp(_) => {
                 return Err(TranslationError::LossyConversion(
                     "MCP history encoding is not implemented".into(),
@@ -1690,12 +1685,6 @@ fn responses_image_part(source: &ImageSource) -> Option<Value> {
     }
     let ImagePayload { url, detail } = image_payload(source)?;
     image_part(WireFormat::OpenAiResponses, &url, detail.as_deref()).ok()
-}
-
-fn responses_file_part(source: &FileSource) -> Option<Value> {
-    let mut part = file_payload(source)?;
-    part.insert("type".to_string(), Value::String("input_file".to_string()));
-    Some(Value::Object(part))
 }
 
 // Encodes normalized tool definitions into Responses tool JSON.

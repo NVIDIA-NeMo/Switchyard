@@ -70,6 +70,24 @@ fn tools_and_explicit_history_translate_in_both_directions() -> Result<()> {
         assert_eq!(rebuilt["toolConfig"], body["toolConfig"], "{target:?}");
     }
 
+    let report = tool_history(json!({"document":{
+        "name":"report","format":"txt","source":{"bytes":"aGVsbG8="},
+        "citations":{"enabled":true},"context":"Quarterly results"
+    }}));
+    let messages = engine.translate_request(
+        WireFormat::AmazonConverse,
+        WireFormat::AnthropicMessages,
+        &report,
+        &policy,
+    )?;
+    let rebuilt = engine.translate_request(
+        WireFormat::AnthropicMessages,
+        WireFormat::AmazonConverse,
+        &messages.body,
+        &policy,
+    )?;
+    assert_eq!(rebuilt.body["messages"], report["messages"]);
+
     let mut anthropic = engine
         .encode_request(WireFormat::AnthropicMessages, &request, &policy)?
         .body;
@@ -337,35 +355,76 @@ fn rebuilding_closes_nested_output_schemas_and_preserves_literal_data() -> Resul
 }
 
 #[test]
-fn inline_documents_keep_enabled_citations_on_rebuild() -> Result<()> {
-    let policy = normalized();
-    let plain = json!({"document":{"name":"report","format":"pdf","source":{"bytes":"JVBERg=="}}});
-    for enabled in [None, Some(false), Some(true)] {
-        let mut block = plain.clone();
-        if let Some(enabled) = enabled {
-            block["document"]["citations"] = json!({"enabled": enabled});
+fn inline_documents_preserve_citations_and_context() -> Result<()> {
+    let engine = TranslationEngine::default();
+    for (citations, context) in [
+        (None, None),
+        (Some(false), None),
+        (Some(true), None),
+        (None, Some("Quarterly results")),
+        (Some(false), Some("")),
+        (Some(true), Some("Quarterly results")),
+    ] {
+        let mut doc = json!({"name":"report","format":"pdf","source":{"bytes":"JVBERg=="}});
+        if let Some(enabled) = citations {
+            doc["citations"] = json!({"enabled": enabled});
         }
-        let request =
-            decode_request(&user(json!([{"text":"Read the report."}, block])), &policy)?.request;
-        let content = &request.messages[0].content[1];
-        let expected = if enabled == Some(true) {
-            assert!(
-                matches!(content, ContentBlock::File { source: FileSource::Raw(raw) } if raw == &block)
-            );
-            &block
-        } else {
-            assert!(matches!(
-                content,
-                ContentBlock::File {
-                    source: FileSource::FileData { .. }
-                }
-            ));
-            &plain
-        };
+        if let Some(context) = context {
+            doc["context"] = context.into();
+        }
+        let body = user(json!([{"text":"Read the report."}, {"document":doc}]));
+        let request = decode_request(&body, &strict())?.request;
         assert_eq!(
-            &encode_request(&request, &policy)?.body["messages"][0]["content"][1],
-            expected
+            request.messages[0].content[1],
+            ContentBlock::File {
+                source: FileSource::FileData {
+                    data: "data:application/pdf;base64,JVBERg==".into(),
+                    filename: Some("report.pdf".into()),
+                    citations,
+                    context: context.map(str::to_owned),
+                }
+            }
         );
+        assert_eq!(encode_request(&request, &strict())?.body, body);
+        let anthropic =
+            engine.encode_request(WireFormat::AnthropicMessages, &request, &strict())?;
+        let block = &anthropic.body["messages"][0]["content"][1];
+        assert_eq!(block.get("citations"), doc.get("citations"));
+        assert_eq!(block.get("context"), doc.get("context"));
+        let decoded =
+            engine.decode_request(WireFormat::AnthropicMessages, &anthropic.body, &strict())?;
+        assert_eq!(
+            decoded.request.messages[0].content,
+            request.messages[0].content
+        );
+
+        let losses = usize::from(citations == Some(true)) + usize::from(context.is_some());
+        for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+            let output = engine.encode_request(target, &request, &normalized())?;
+            assert_eq!(output.diagnostics.len(), losses, "{target:?}");
+            assert!(
+                output
+                    .diagnostics
+                    .iter()
+                    .all(|d| d.code == "lossy_conversion")
+            );
+            let part = if target == WireFormat::OpenAiChat {
+                &output.body["messages"][0]["content"][1]["file"]
+            } else {
+                &output.body["input"][0]["content"][1]
+            };
+            assert_eq!(part["file_data"], "data:application/pdf;base64,JVBERg==");
+            assert!(part.get("citations").is_none() && part.get("context").is_none());
+            let result = engine.encode_request(target, &request, &strict());
+            if losses == 0 {
+                assert_eq!(result?.body, output.body);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(switchyard_translation::TranslationError::LossyConversion(_))
+                ));
+            }
+        }
     }
     Ok(())
 }

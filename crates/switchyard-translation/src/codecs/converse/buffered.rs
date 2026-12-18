@@ -15,7 +15,7 @@ use crate::codecs::common::{
     allowed_function_tools, anthropic_cache_control, is_anthropic_model, is_anthropic_request,
     provider_extensions, scale_temperature,
 };
-use crate::codecs::media::{file_payload, image_payload, split_base64_data_uri};
+use crate::codecs::media::{encode_document_options, image_payload, split_base64_data_uri};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
 };
@@ -1325,10 +1325,8 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
         let format = doc["format"]
             .as_str()
             .or_else(|| source.get("text").map(|_| "txt"));
-        // Keep citation-enabled documents raw until FileData can carry per-document metadata.
-        let citations_enabled = doc["citations"]["enabled"].as_bool() == Some(true);
-        let file = if !citations_enabled
-            && let Some((format, mime)) = format.and_then(|f| mime(DOCUMENTS, f).map(|m| (f, m)))
+        let file = if let Some((format, mime)) =
+            format.and_then(|f| mime(DOCUMENTS, f).map(|m| (f, m)))
             && let Some(data) = source["bytes"].as_str().map(Cow::Borrowed).or_else(|| {
                 source["text"]
                     .as_str()
@@ -1336,6 +1334,8 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
             }) {
             FileSource::FileData {
                 filename: Some(format!("{name}.{format}")),
+                citations: doc["citations"]["enabled"].as_bool(),
+                context: doc["context"].as_str().map(str::to_owned),
                 data: format!("data:{mime};base64,{data}"),
             }
         } else {
@@ -1375,25 +1375,31 @@ fn encode_media(
         ContentBlock::File {
             source: FileSource::Raw(raw),
         } if raw.get("document").is_some() => Ok(raw.clone()),
-        ContentBlock::File { source } => {
-            let file = file_payload(source).ok_or_else(|| unsupported_media_source("document"))?;
-            let data = file
-                .get("file_data")
-                .and_then(Value::as_str)
-                .ok_or_else(|| unsupported_media_source("document"))?;
-            let filename = file
-                .get("filename")
-                .and_then(Value::as_str)
-                .unwrap_or("document");
+        ContentBlock::File {
+            source:
+                FileSource::FileData {
+                    data,
+                    filename,
+                    citations,
+                    context,
+                },
+        } => {
+            let filename = filename.as_deref().unwrap_or("document");
             let (stem, ext) = filename.rsplit_once('.').unwrap_or((filename, ""));
             let (format, bytes) = if let Some((mime, data)) = split_base64_data_uri(data) {
                 (format_for(DOCUMENTS, mime)?, data)
             } else if !data.starts_with("data:")
                 && let Some((f, _)) = DOCUMENTS.iter().find(|(f, _)| f.eq_ignore_ascii_case(ext))
             {
-                (*f, data)
+                (*f, data.as_str())
             } else {
                 return Err(unsupported_media_source("document"));
+            };
+            // A document title may contain periods without a matching file extension.
+            let stem = if ext.eq_ignore_ascii_case(format) {
+                stem
+            } else {
+                filename
             };
             let name: String = stem
                 .chars()
@@ -1407,10 +1413,15 @@ fn encode_media(
                 .collect();
             let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
             let name: String = name.chars().take(200).collect();
-            Ok(
-                json!({"document":{"name":if name.is_empty() {"document"} else {name.trim_end()},"format":format,"source":{"bytes":bytes}}}),
-            )
+            let mut block = json!({"document": {
+                "name": if name.is_empty() { "document" } else { name.trim_end() },
+                "format": format,
+                "source": {"bytes": bytes},
+            }});
+            encode_document_options(&mut block["document"], *citations, context.as_deref());
+            Ok(block)
         }
+        ContentBlock::File { .. } => Err(unsupported_media_source("document")),
         _ => unreachable!("expected a media block"),
     }
 }

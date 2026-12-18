@@ -11,7 +11,7 @@ use crate::codecs::common::{
     anthropic_cache_control, is_anthropic_request, is_known_role_name, provider_extensions,
     scale_temperature, text_from_blocks,
 };
-use crate::codecs::media::{image_part, split_base64_data_uri};
+use crate::codecs::media::{encode_document_options, image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
 use crate::codecs::{
@@ -900,9 +900,27 @@ fn decode_tool_result_content(value: &Value) -> Vec<ContentBlock> {
     }
 }
 
-// Keeps Anthropic document fields together for same-format re-encoding.
 fn decode_anthropic_file_source(block: &Map<String, Value>) -> FileSource {
-    FileSource::Raw(Value::Object(block.clone()))
+    let source = block.get("source").unwrap_or(&Value::Null);
+    let data = match (source["type"].as_str(), source["data"].as_str()) {
+        (Some("text"), Some(data)) => format!("data:text/plain;base64,{}", STANDARD.encode(data)),
+        (Some("base64"), Some(data)) if source["media_type"] == "application/pdf" => {
+            format!("data:application/pdf;base64,{data}")
+        }
+        _ => return FileSource::Raw(Value::Object(block.clone())),
+    };
+    FileSource::FileData {
+        data,
+        filename: block
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        citations: block.get("citations").and_then(|c| c["enabled"].as_bool()),
+        context: block
+            .get("context")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
 }
 
 // Decodes Anthropic tool definitions into normalized tool definitions.
@@ -1088,7 +1106,12 @@ fn encode_anthropic_content_with_policy(
 
 fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
     match source {
-        FileSource::FileData { data, filename } => {
+        FileSource::FileData {
+            data,
+            filename,
+            citations,
+            context,
+        } => {
             let (media_type, data) = split_base64_data_uri(data)
                 .unwrap_or_else(|| (document_media_type(filename.as_deref()), data.as_str()));
             let source = match media_type {
@@ -1117,6 +1140,7 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
                 }
             };
             let mut block = json!({"type": "document", "source": source});
+            encode_document_options(&mut block, *citations, context.as_deref());
             if let Some(filename) = filename {
                 block["title"] = filename.clone().into();
             }

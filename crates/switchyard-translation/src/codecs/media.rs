@@ -3,14 +3,14 @@
 
 //! Media source parsing and content blocks shared by codecs and outgoing request preparation.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
 use crate::codecs::openai_chat::decode_image_source;
 use crate::error::{Result, TranslationError};
 use crate::format::WireFormat;
 use crate::llm::{ContentBlock, FileSource, ImageSource, MediaSource};
-use crate::util::json_string;
+use crate::util::{json_string, push_lossy};
+use crate::{TranslationDiagnostic, TranslationPolicy};
 
 pub(super) struct ImagePayload {
     pub(super) url: String,
@@ -128,75 +128,98 @@ pub(super) fn image_source_text(source: &ImageSource) -> String {
     }
 }
 
-pub(super) fn file_payload(source: &FileSource) -> Option<Map<String, Value>> {
+// Anthropic and Converse use the same JSON representation for document citations and context.
+pub(super) fn encode_document_options(
+    document: &mut Value,
+    citations: Option<bool>,
+    context: Option<&str>,
+) {
+    if let Some(enabled) = citations {
+        document["citations"] = json!({"enabled": enabled});
+    }
+    if let Some(context) = context {
+        document["context"] = context.into();
+    }
+}
+
+pub(super) fn openai_file_part(
+    source: &FileSource,
+    target: WireFormat,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Value> {
+    let is_chat = match target {
+        WireFormat::OpenAiChat => true,
+        WireFormat::OpenAiResponses => false,
+        _ => unreachable!("expected an OpenAI file target"),
+    };
+    let mut payload = Map::new();
     match source {
         FileSource::FileId(file_id) => {
-            let mut payload = Map::new();
-            payload.insert("file_id".to_string(), Value::String(file_id.to_string()));
-            Some(payload)
+            payload.insert("file_id".into(), file_id.clone().into());
         }
-        FileSource::FileData { data, filename } => {
-            Some(file_data_payload(data, filename.as_deref()))
-        }
-        FileSource::Raw(raw) => raw_file_payload(raw),
-    }
-}
-
-fn file_data_payload(data: &str, filename: Option<&str>) -> Map<String, Value> {
-    let mut payload = Map::new();
-    payload.insert("file_data".to_string(), Value::String(data.to_string()));
-    if let Some(filename) = filename {
-        payload.insert("filename".to_string(), Value::String(filename.to_string()));
-    }
-    payload
-}
-
-// Maps portable fields from raw Anthropic documents without forwarding provider-managed IDs.
-fn raw_file_payload(raw: &Value) -> Option<Map<String, Value>> {
-    let block = raw.as_object()?;
-    if block.get("type").and_then(Value::as_str) == Some("input_file") {
-        let mut payload = block.clone();
-        payload.remove("type");
-        if payload.contains_key("file_url") {
-            payload.remove("filename");
-        }
-        return Some(payload);
-    }
-    if block.get("type").and_then(Value::as_str) != Some("document") {
-        return None;
-    }
-    let source = block.get("source").and_then(Value::as_object)?;
-    let filename = block.get("title").and_then(Value::as_str);
-    match source.get("type").and_then(Value::as_str)? {
-        "url" => {
-            let mut payload = Map::new();
-            payload.insert("file_url".into(), source.get("url")?.clone());
-            Some(payload)
-        }
-        "text" => Some(file_data_payload(
-            &format!(
-                "data:text/plain;base64,{}",
-                STANDARD.encode(source.get("data")?.as_str()?)
-            ),
+        FileSource::FileData {
+            data,
             filename,
-        )),
-        "base64" => {
-            let media_type = source.get("media_type")?.as_str()?;
-            // Anthropic titles are optional display labels; OpenAI uses the filename
-            // extension to identify inline PDFs.
-            let pdf_filename = (media_type == "application/pdf").then(|| {
-                match filename.filter(|name| !name.trim().is_empty()) {
+            citations,
+            context,
+        } => {
+            if *citations == Some(true) {
+                push_lossy(
+                    diagnostics,
+                    policy,
+                    "OpenAI file inputs do not support document citations",
+                )?;
+            }
+            if context.is_some() {
+                push_lossy(
+                    diagnostics,
+                    policy,
+                    "OpenAI file inputs do not support document context",
+                )?;
+            }
+            payload.insert("file_data".into(), data.clone().into());
+            // OpenAI uses the filename extension to identify inline PDFs.
+            if data.starts_with("data:application/pdf;base64,") {
+                let name = match filename.as_deref().filter(|name| !name.trim().is_empty()) {
                     Some(name) if name.to_ascii_lowercase().ends_with(".pdf") => name.to_owned(),
                     Some(name) => format!("{name}.pdf"),
                     None => "document.pdf".to_owned(),
-                }
-            });
-            Some(file_data_payload(
-                &format!("data:{media_type};base64,{}", source.get("data")?.as_str()?),
-                pdf_filename.as_deref().or(filename),
-            ))
+                };
+                payload.insert("filename".into(), name.into());
+            } else if let Some(name) = filename {
+                payload.insert("filename".into(), name.clone().into());
+            }
         }
-        _ => None,
+        FileSource::Raw(Value::Object(block))
+            if block.get("type").and_then(Value::as_str) == Some("input_file") =>
+        {
+            payload = block.clone();
+            payload.remove("type");
+            if payload.contains_key("file_url") {
+                payload.remove("filename");
+            }
+        }
+        FileSource::Raw(raw) if raw["type"] == "document" && raw["source"]["type"] == "url" => {
+            payload.insert("file_url".into(), raw["source"]["url"].clone());
+        }
+        FileSource::Raw(raw) => {
+            let (text_type, warning) = if is_chat {
+                ("text", "OpenAI Chat codec could not map file content")
+            } else {
+                ("input_text", "Responses codec could not map file content")
+            };
+            push_lossy(diagnostics, policy, warning)?;
+            return Ok(json!({"type": text_type, "text": json_string(raw)}));
+        }
+    }
+    if is_chat {
+        let mut part = json!({"type": "file"});
+        part["file"] = Value::Object(payload);
+        Ok(part)
+    } else {
+        payload.insert("type".into(), "input_file".into());
+        Ok(Value::Object(payload))
     }
 }
 
@@ -264,17 +287,6 @@ pub(super) fn validate_media(block: &ContentBlock, target: WireFormat) -> Result
         )));
     }
     Ok(())
-}
-
-pub(super) fn file_source_text(source: &FileSource) -> String {
-    match source {
-        FileSource::FileId(file_id) => json_string(&json!({"file_id": file_id})),
-        FileSource::FileData { data, filename } => json_string(&json!({
-            "file_data": data,
-            "filename": filename,
-        })),
-        FileSource::Raw(raw) => json_string(raw),
-    }
 }
 
 /// Normalize a video block into a URL, inline data, or an unrecognized raw source.

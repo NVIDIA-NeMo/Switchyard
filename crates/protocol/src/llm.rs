@@ -182,8 +182,14 @@ pub enum FileSource {
     FileData {
         /// Encoded or textual file data as supplied by the provider format.
         data: String,
-        /// Original filename, when supplied.
+        /// Original filename, document title, or filename derived from a document name and format.
         filename: Option<String>,
+        /// Whether to enable structured document citations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        citations: Option<bool>,
+        /// Additional context describing the document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
     },
     /// Provider file source with no normalized representation.
     Raw(Value),
@@ -782,6 +788,10 @@ mod tests {
             }]
         }))?;
         assert_eq!(request.messages[0], Message::text(Role::User, "hello"));
+
+        let file = json!({"type": "file_data", "data": {"data": "aGk=", "filename": "hi.txt"}});
+        let source: FileSource = serde_json::from_value(file.clone())?;
+        assert_eq!(serde_json::to_value(source)?, file);
 
         let tool_call = ContentBlock::ToolCall(ToolCall {
             id: "call-1".to_string(),

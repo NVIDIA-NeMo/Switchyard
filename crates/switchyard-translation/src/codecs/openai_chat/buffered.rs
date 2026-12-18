@@ -13,7 +13,7 @@ use crate::codecs::common::{
     reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
+    ImagePayload, image_part, image_payload, image_source_text, openai_file_part,
 };
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
@@ -741,23 +741,10 @@ pub(crate) fn decode_image_source(block: &Map<String, Value>) -> Option<ImageSou
 /// directly on the block. Returns `FileSource::Raw` when neither shape carries a
 /// field this can normalize.
 pub(crate) fn decode_file_source(block: &Map<String, Value>) -> FileSource {
-    if let Some(file) = block.get("file").and_then(Value::as_object) {
-        if let Some(file_id) = file.get("file_id").and_then(Value::as_str) {
-            return FileSource::FileId(file_id.to_string());
-        }
-        if let Some(file_data) = file.get("file_data").and_then(Value::as_str) {
-            return FileSource::FileData {
-                data: file_data.to_string(),
-                filename: file
-                    .get("filename")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            };
-        }
-        return FileSource::Raw(Value::Object(file.clone()));
-    }
-    // A Chat block never reaches here with these keys, having matched the nested
-    // branch above.
+    let block = block
+        .get("file")
+        .and_then(Value::as_object)
+        .unwrap_or(block);
     if let Some(file_id) = block.get("file_id").and_then(Value::as_str) {
         return FileSource::FileId(file_id.to_string());
     }
@@ -768,6 +755,8 @@ pub(crate) fn decode_file_source(block: &Map<String, Value>) -> FileSource {
                 .get("filename")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            citations: None,
+            context: None,
         };
     }
     FileSource::Raw(Value::Object(block.clone()))
@@ -1192,17 +1181,12 @@ pub(crate) fn encode_openai_content(
                     blocks.push(openai_text_part(&image_source_text(source)));
                 }
             },
-            ContentBlock::File { source } => match openai_file_part(source) {
-                Some(part) => blocks.push(part),
-                None => {
-                    push_lossy(
-                        diagnostics,
-                        policy,
-                        "OpenAI Chat codec could not map file content",
-                    )?;
-                    blocks.push(openai_text_part(&file_source_text(source)));
-                }
-            },
+            ContentBlock::File { source } => blocks.push(openai_file_part(
+                source,
+                WireFormat::OpenAiChat,
+                diagnostics,
+                policy,
+            )?),
             ContentBlock::Audio { source } => {
                 blocks.push(crate::codecs::media::audio_part(source)?);
             }
@@ -1239,12 +1223,6 @@ fn openai_text_part(text: &str) -> Value {
 fn openai_image_part(source: &ImageSource) -> Option<Value> {
     let ImagePayload { url, detail } = image_payload(source)?;
     image_part(WireFormat::OpenAiChat, &url, detail.as_deref()).ok()
-}
-
-fn openai_file_part(source: &FileSource) -> Option<Value> {
-    let mut part = json!({"type": "file"});
-    part["file"] = Value::Object(file_payload(source)?);
-    Some(part)
 }
 
 /// Encodes normalized tool definitions into OpenAI tool JSON.
