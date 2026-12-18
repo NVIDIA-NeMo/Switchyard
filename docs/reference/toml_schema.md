@@ -294,8 +294,7 @@ the choice descriptions.
 
 ## Teams
 
-Use a team when the harness can set a model ID for each worker. Add this
-example to the [minimal deployment](#minimal-example).
+Add the `coding` team to the [minimal deployment](#minimal-example) in `routes.toml`.
 
 ```toml
 [targets.fast]
@@ -311,21 +310,14 @@ description = "Check a patch for regressions."
 when = "The patch and its tests are ready."
 ```
 
-Switchyard creates two ordinary passthrough routes at load time. The lead
-requests `coding.lead`, which uses `strong`. The reviewer requests
-`coding.review`, which uses `fast`. Both aliases appear in `GET /v1/models`.
-Changing the review target and reloading the deployment keeps the aliases
-and guidance stable.
+Switchyard routes `coding.lead` to `strong` and `coding.review` to `fast`.
+Both passthrough aliases appear in `GET /v1/models` and stay the same
+when you change targets and reload Switchyard.
 
-Team and role names must match `[a-z][a-z0-9_]*`. Each team needs a `lead`
-target and at least one worker. Each worker needs a `target` and nonempty
-`description` and `when` strings. Targets must exist in `[targets]`. The name
-`lead` is reserved. Generated aliases must be unique across route names and IDs.
+Team and role names must match `[a-z][a-z0-9_]*`. `lead` is reserved.
+Aliases must be distinct from existing route names and IDs.
 
-### Connect a harness
-
-Read the full deployment at startup. Pass only worker names and guidance to
-the lead's delegation tool. Keep the model IDs for the harness to use.
+### Python bindings
 
 ```python
 from pathlib import Path
@@ -334,36 +326,23 @@ from switchyard.libsy import AlgorithmFactory
 
 factory = AlgorithmFactory.from_toml(Path("routes.toml").read_text())
 team = factory.team("coding")
-lead_model = team["lead"]["model"]
-workers = {
-    name: {"description": member["description"], "when": member["when"]}
-    for name, member in team.items()
-    if name != "lead"
-}
-
-
-def worker_model(role: str) -> str:
-    if role not in workers:
-        raise ValueError(f"Unknown worker role {role!r}")
-    return team[role]["model"]
+lead_model = team["lead"]["model"]  # "coding.lead"
+workers = {name: entry for name, entry in team.items() if name != "lead"}
+review_model = workers["review"]["model"]  # "coding.review"
 ```
 
-For example, the lead receives “Fix the retry loop” and asks `review` to
-check whether retries stop after three attempts. The harness starts the
-worker with `worker_model("review")`, uses that ID on each follow-up, and
-returns the result to the lead. No role header is required. An embedded
-host can use the same IDs as keys in `factory.build_configured()`.
+Expose only worker names, `description` and `when` in the lead's delegation tool.
+Use `workers[role]["model"]` for every worker request, including tool follow-ups.
+Embedded hosts can use the same aliases in `factory.build_configured()`.
 
 ### Harness examples
 
-Both examples use the `coding` team above with Switchyard on port 4123.
-Ask the lead to fix the retry loop and delegate the regression check to `review`.
+Run Switchyard on port 4123 with the [coding team](#teams).
 
-#### Codex
-
-Set the provider and lead in `~/.codex/config.toml`.
+#### Codex lead and provider
 
 ```toml
+# ~/.codex/config.toml
 model = "coding.lead"
 model_provider = "switchyard"
 features.multi_agent_v2 = true
@@ -374,21 +353,23 @@ base_url = "http://127.0.0.1:4123/v1"
 wire_api = "responses"
 ```
 
-Save `~/.codex/agents/review.toml` to expose `review` in `spawn_agent`.
+#### Codex reviewer for `spawn_agent`
 
 ```toml
+# ~/.codex/agents/review.toml
 name = "review"
 description = "Check a patch for regressions once the tests are ready."
 developer_instructions = "Review the patch and report any regressions."
 model = "coding.review"
 ```
 
-#### NOOA Atom
+#### NOOA Atom model aliases
 
-Add these aliases to `~/.config/nooa/llm_config.yaml`. Set `NOOA_MODEL=lead`
-and use `Subagent(..., model="review")` for the reviewer.
+`NOOA_MODEL=lead` selects `coding.lead`.
+`Subagent(..., model="review")` selects `coding.review`.
 
 ```yaml
+# ~/.config/nooa/llm_config.yaml
 models:
   lead: &lead
     model_name: openai/coding.lead
