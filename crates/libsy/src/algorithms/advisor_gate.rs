@@ -34,8 +34,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use switchyard_protocol::{
-    Category, ContentBlock, InstructionBlock, LlmRequest, Message, ModelId, OutputParams, Request,
-    Role, SamplingParams,
+    CallPurpose, Category, ContentBlock, InstructionBlock, LlmRequest, Message, ModelId,
+    OutputParams, Request, Role, SamplingParams,
 };
 
 use crate::core::algorithm::{Algorithm, Driver, RoutingOutcome};
@@ -234,7 +234,12 @@ impl AdvisorGate {
         // Gated phase: generate the turn once, fully buffered, so the gate
         // can inspect it before the client sees anything.
         let response = driver
-            .call_model(request.clone(), executor_models.clone())
+            .call_model_with_purpose(
+                request.clone(),
+                executor_models.clone(),
+                false,
+                CallPurpose::Answer,
+            )
             .await?;
         let served_executor = response
             .served_model()
