@@ -11,7 +11,9 @@ attributes and how to enable upstream content capture.
 Set `LANGFUSE_BASE_URL` to your Langfuse instance (HTTPS, or HTTP on loopback).
 Provide `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` in the environment using
 your usual secret manager. Use keys for the project you want to review. The
-adapter uses the Langfuse v2 observations API with cursor pagination and checks
+adapter requires Langfuse Cloud or a self-hosted Langfuse v4 deployment with the
+[v2 observations API](https://langfuse.com/docs/api-and-data-platform/features/public-api#v2)
+enabled in v4 write mode. It uses cursor pagination and checks
 that every observation belongs to that trace and project.
 
 ```sh

@@ -57,7 +57,9 @@ TRACE:PRIMARY` selections. For excerpts use the individual primary selector belo
    size (`small`/`medium`/`large`), turn stage (`initial`/`tool_followup`), and
    action shape (`text_only`, `read_only_tools`, `file_edit`, `shell_or_exec`,
    `other_tools`).
-4. For each turn the user selects, use `--langfuse TRACE --project PROJECT_ID
+4. Before using `--content-turn`, tell the user it can print model replies and
+   tool arguments even when the evidence is insufficient for a comparison.
+   For each turn the user selects, use `--langfuse TRACE --project PROJECT_ID
    --content-turn PRIMARY_SPAN_ID` (or the JSON source). If the primary has
    multiple alternatives, add `--mirror-attempt SPAN_ID` from the selected
    alternative's `mirror_attempt_id`. It previews differences without printing
