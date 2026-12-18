@@ -21,8 +21,8 @@ A tool-using agent's run moves through stages that call for different amounts of
 model capability. The built-in vocabulary is calibrated for coding agents: it
 recognizes file observation, mutation, planning, shell activity, and test results.
 
-For each LLM call without an active hold, stage-router estimates the agent's state from the
-conversation's **tool-result history**, scoring signals in two directions:
+When no hold applies, Stage estimates the agent's state from the conversation's
+**tool-result history**, scoring signals in two directions:
 
 - **RECOVERY → capable**: `severity` (windowed error severity), `spinning` (deep
   churn with no reads or writes), and `exploring` (reading or planning without
@@ -39,7 +39,9 @@ confidence in `[0, 1]`. One maxed scoring dimension produces about `0.46`;
 corroborating evidence pushes confidence decisively past a `0.5` threshold.
 Repeated failures, critical-error severity, and context compaction are hard
 overrides to the capable tier. Set `compaction_override = false` to disable the
-compaction override in either picker. Active holds bypass signal extraction and scoring.
+compaction override in either picker. Active holds on the capable or efficient
+endpoint return that target before signal extraction. An intermediate hold
+checks tool-result signals for hard overrides before keeping its target.
 Severity and test results come from tool output that ran something. The contents
 returned by the built-in read and search tools do not count, unless the tool
 reports a failure. Reading a missing file does not add error severity, even
@@ -56,10 +58,11 @@ The routing decision for one turn:
 %%{init: {"flowchart": {"curve": "linear", "nodeSpacing": 36, "rankSpacing": 38}}}%%
 flowchart TB
     start(["New turn"])
-    hold{"Active hold?"}
-    heldRoute(["Route to held tier<br/>confidence = 1.0"])
+    hold{"Active endpoint hold?"}
+    heldRoute(["Route to held target<br/>confidence = 1.0"])
     history[/"Read tool-result history"/]
-    recovery{"Hard recovery signal?"}
+    recovery{"Hard override?"}
+    poolHold{"Active intermediate hold?"}
     scorer["Compute signed tool-signal score"]
     band{"Outside the<br/>ambiguous band?"}
     classifier{"Usable classifier verdict?"}
@@ -73,7 +76,9 @@ flowchart TB
     hold -->|No| history
     history --> recovery
     recovery -->|Yes| capable
-    recovery -->|No| scorer
+    recovery -->|No| poolHold
+    poolHold -->|Yes| heldRoute
+    poolHold -->|No| scorer
     scorer --> band
     band -->|Yes| signalRoute
     band -->|No · ambiguous| classifier
@@ -88,7 +93,7 @@ flowchart TB
 
     class start,history input;
     class scorer process;
-    class hold,recovery,band,classifier decision;
+    class hold,recovery,poolHold,band,classifier decision;
     class capable capable;
     class heldRoute,signalRoute,classifierRoute,defaultRoute outcome;
 ```
