@@ -233,6 +233,11 @@ fn direct_mode_rejects_invalid_configuration() {
             "mode direct cannot use",
         ),
         (
+            r#"mode = "direct""#,
+            "mode = \"direct\"\ntask_anchor = \"latest_user_turn\"",
+            "mode direct cannot use",
+        ),
+        (
             r#"judge = ["router"]"#,
             r#"judge = ["fast"]"#,
             "requires target kind decision",

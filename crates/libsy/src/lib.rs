@@ -24,7 +24,7 @@ pub use algorithms::infra::InfraPolicy;
 pub use algorithms::llm_class::{
     CapabilityJudgeConfig, CustomClassifierConfig, CustomClassifierPolicy, DEFAULT_UNMATCHED_STEPS,
     DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig, LlmCapabilityConfig,
-    LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig,
+    LlmClassifierConfig, LlmTaskClassifier, TaskAnchor, TaskClassifierConfig,
 };
 pub use algorithms::noop::Noop;
 pub use algorithms::passthrough::Passthrough;

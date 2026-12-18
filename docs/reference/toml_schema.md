@@ -429,7 +429,8 @@ Capability mode classifies before serving. See
 | `unmatched_steps` | No | `1` | Threshold steps applied to an unmatched verdict (no capability rule applies). `0`, `1`, or `2`; `2` treats it like an unsupported verdict. |
 | `classify_trigger` | No | `every_request` | When the judge runs. `every_request` judges every request, tool continuations included. `user_turn` judges each new user message and retains that target across intervening tool calls only when requests carry a session ID; without a session ID, it behaves like `every_request`. `new_session` judges once and reuses that target for the session. |
 | `message_hash_fallback` | No | `false` | Retains the target against a hash of the first user message when a request carries no session ID. Requires `classify_trigger = "new_session"` or `"user_turn"`. |
-| `recent_turn_window` | No | unset | LLM judges default to the opening task and latest user follow-up. Decision judges default to the opening task plus 10 recent messages. An explicit value sets the trailing message window. |
+| `task_anchor` | No | `opening_task` | Which user message anchors the judge's task. `opening_task` anchors on the opening ordinary user message; `latest_user_turn` anchors on the newest ordinary user message instead (useful with `classify_trigger = "user_turn"` in multi-job sessions). |
+| `recent_turn_window` | No | unset | With `task_anchor = "opening_task"`, LLM judges default to the opening task and latest user follow-up, decision judges default to the opening task plus 10 recent messages, and an explicit `N` keeps the opening task plus the last `N` messages after it. With `task_anchor = "latest_user_turn"`, LLM judges default to the newest ordinary user message alone, decision judges default to up to 10 messages before it plus that message last, and an explicit `N` sends the `N` messages before it, then that message last. |
 | `prompt` | No | packaged prompt | Replaces the capability prompt. The packaged schema is sent separately as structured-output configuration. |
 
 Escalation mode serves the weak target first and judges the completed turn. See
@@ -477,7 +478,8 @@ how one route chooses between more than two models.
 | `policy` | Yes | — | Policy table. `target_selector` accepts a JSON Pointer such as `/decision/target`. |
 | `classify_trigger` | No | `every_request` | When the judge runs. `every_request` judges every request, tool continuations included. `user_turn` judges each new user message and retains that target across intervening tool calls only when requests carry a session ID; without a session ID, it behaves like `every_request`. `new_session` judges once and reuses that target for the session. |
 | `message_hash_fallback` | No | `false` | Retains the target against a hash of the first user message when a request carries no session ID. Requires `classify_trigger = "new_session"` or `"user_turn"`. |
-| `recent_turn_window` | No | unset | When unset, the judge sees the opening task and latest user follow-up, when present. When set, it also sees trailing turns. |
+| `task_anchor` | No | `opening_task` | Which user message anchors the judge's task. `opening_task` anchors on the opening ordinary user message; `latest_user_turn` anchors on the newest ordinary user message instead. |
+| `recent_turn_window` | No | unset | With `task_anchor = "opening_task"`, unset sends the opening task and latest user follow-up when present, and `N` adds the last `N` trailing turns. With `task_anchor = "latest_user_turn"`, unset sends only the newest ordinary user message, and `N` sends the `N` turns before it, then that message last. |
 
 The selected JSON label must name a configured group. A label naming a target
 rather than a group, or a group you did not configure, falls back to

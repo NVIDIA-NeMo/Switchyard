@@ -14,7 +14,7 @@ use switchyard_protocol::{
     DecisionValue, Message, ModelId, Request, Response,
 };
 
-use crate::algorithms::llm_class::TaskInput;
+use crate::algorithms::llm_class::{TaskAnchor, TaskInput};
 use crate::algorithms::util::affinity::ClassifyTrigger;
 use crate::algorithms::util::llm_judge::{ClassifierInput, libsy_error_reason, report_fail_open};
 use crate::algorithms::util::robustness::safe_error_summary;
@@ -324,6 +324,7 @@ impl DirectClassifier {
         );
         Ok(Self {
             input: TaskInput {
+                task_anchor: TaskAnchor::default(),
                 recent_turn_window: Some(config.recent_turn_window.unwrap_or(DEFAULT_TURN_WINDOW)),
                 judge_max_images: None,
                 omit_inline_instructions: false,
