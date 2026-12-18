@@ -318,6 +318,29 @@ fn skip_reason(body: &Value) -> Option<&'static str> {
         return Some("provider_tools");
     }
     let choice = &body["tool_choice"];
+    if choice["type"] == "allowed_tools" {
+        let mut definitions = std::collections::HashSet::new();
+        if let Some(tools) = body["tools"].as_array() {
+            definitions.extend(tools.iter().filter_map(client_tool_key));
+        }
+        if let Some(items) = body["input"].as_array() {
+            for item in items {
+                if item["type"] == "additional_tools"
+                    && let Some(tools) = item["tools"].as_array()
+                {
+                    definitions.extend(tools.iter().filter_map(client_tool_key));
+                }
+            }
+        }
+        let local_choices = choice["tools"].as_array().is_some_and(|tools| {
+            !tools.is_empty()
+                && tools
+                    .iter()
+                    .all(|tool| client_tool_key(tool).is_some_and(|key| definitions.contains(&key)))
+        });
+        return (!local_choices || !matches!(choice["mode"].as_str(), Some("auto" | "required")))
+            .then_some("provider_tools");
+    }
     if !(choice.is_null()
         || matches!(choice.as_str(), Some("auto" | "none" | "required"))
         || matches!(choice["type"].as_str(), Some("function" | "custom")))
@@ -327,9 +350,21 @@ fn skip_reason(body: &Value) -> Option<&'static str> {
     None
 }
 
+fn client_tool_key(tool: &Value) -> Option<(&str, &str)> {
+    let kind = tool["type"].as_str()?;
+    let name = tool["name"].as_str()?;
+    (matches!(kind, "function" | "custom") && !name.is_empty()).then_some((kind, name))
+}
+
 fn references_provider_item(item: &Value) -> bool {
     let self_contained = match item["type"].as_str() {
         None => item["role"].is_string(),
+        Some("additional_tools") => {
+            item["id"].is_null()
+                && item["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().all(|tool| client_tool_key(tool).is_some()))
+        }
         Some(
             "message"
             | "function_call"
@@ -362,6 +397,23 @@ mod tests {
     use crate::client::tests::{config, request_for};
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn mirrors_only_self_contained_tool_choices() {
+        let tools = serde_json::json!([{"type":"function", "name":"lookup"}]);
+        let choice = serde_json::json!({"type":"allowed_tools", "mode":"auto", "tools":tools});
+        let mut body = serde_json::json!({"tools":tools, "tool_choice":choice});
+        assert_eq!(skip_reason(&body), None);
+        body["tools"] = Value::Null;
+        body["input"] =
+            serde_json::json!([{"type":"additional_tools", "role":"developer", "tools":tools}]);
+        assert_eq!(skip_reason(&body), None);
+        body["tool_choice"]["tools"][0]["name"] = Value::from("undefined");
+        assert_eq!(skip_reason(&body), Some("provider_tools"));
+        body["tool_choice"] = Value::Null;
+        body["input"][0]["tools"][0]["type"] = Value::from("web_search");
+        assert!(skip_reason(&body).is_some());
+    }
 
     #[cfg(feature = "media")]
     #[tokio::test]
