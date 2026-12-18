@@ -16,6 +16,8 @@ pub use comparison::EstimatedCostComparison;
 pub mod session;
 pub mod trajectory;
 
+const BUNDLED_PRICES: &str = include_str!("../prices.toml");
+
 /// Pricing maps served model IDs to token rates in USD per million tokens.
 #[derive(Clone, Debug, Default)]
 pub struct Pricing(HashMap<String, Rates>);
@@ -159,12 +161,28 @@ impl Pricing {
 
     /// This method loads the rates shipped with this version of Switchyard.
     pub fn bundled() -> Result<Self, String> {
-        Self::parse_toml(include_str!("../prices.toml"))
+        Self::parse_toml(BUNDLED_PRICES)
+    }
+
+    /// Returns the table and the BLAKE3 digest of the exact bytes used to price calls.
+    /// Omit the path to use the bundled table.
+    pub fn load_with_fingerprint(path: Option<&Path>) -> Result<(Self, blake3::Hash), String> {
+        match path {
+            Some(path) => {
+                let (pricing, bytes) = Self::read_file(path)?;
+                Ok((pricing, blake3::hash(&bytes)))
+            }
+            None => Ok((Self::bundled()?, blake3::hash(BUNDLED_PRICES.as_bytes()))),
+        }
     }
 
     /// This method loads TOML from `.toml` files and JSON from other filenames.
     /// The extension check ignores ASCII case.
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::read_file(path).map(|(pricing, _)| pricing)
+    }
+
+    fn read_file(path: &Path) -> Result<(Self, Vec<u8>), String> {
         let bytes = std::fs::read(path)
             .map_err(|error| format!("read pricing file {}: {error}", path.display()))?;
         let pricing = if path
@@ -177,7 +195,9 @@ impl Pricing {
         } else {
             Self::parse(&bytes)
         };
-        pricing.map_err(|error| format!("invalid pricing file {}: {error}", path.display()))
+        let pricing =
+            pricing.map_err(|error| format!("invalid pricing file {}: {error}", path.display()))?;
+        Ok((pricing, bytes))
     }
 
     /// This function reads JSON with model-keyed rates or a `prices` array of model groups.
@@ -224,18 +244,26 @@ impl Pricing {
 
     /// This method uses token rates alone so baseline estimates exclude provider charges.
     pub fn estimate(&self, model: &str, usage: &Usage) -> Option<RecordedCost> {
+        self.estimate_components(model, usage)?.cost
+    }
+
+    /// Estimates the bill and its components from token rates alone.
+    /// The write charge includes both short and one-hour writes.
+    pub fn estimate_components(&self, model: &str, usage: &Usage) -> Option<CallCost> {
         let rate = self.0.get(model)?;
-        let input = usage.input_tokens?;
-        let output = usage.output_tokens?;
-        let read = usage.cached_input_tokens().unwrap_or(0);
-        let usd = (input as f64 * rate.input
-            + output as f64 * rate.output
-            + read as f64 * rate.cache_read
-            + anthropic::cache_write_cost(usage, rate.cache_write, rate.cache_write_1h)?)
-            / 1_000_000.0;
-        Some(RecordedCost {
-            usd,
-            source: CostSource::Estimated,
+        let input = usage.input_tokens? as f64 * rate.input;
+        let output = usage.output_tokens? as f64 * rate.output;
+        let read = usage.cached_input_tokens().unwrap_or(0) as f64 * rate.cache_read;
+        let write = anthropic::cache_write_cost(usage, rate.cache_write, rate.cache_write_1h)?;
+        Some(CallCost {
+            cost: Some(RecordedCost {
+                usd: (input + output + read + write) / 1_000_000.0,
+                source: CostSource::Estimated,
+            }),
+            input_usd: Some(input / 1_000_000.0),
+            output_usd: Some(output / 1_000_000.0),
+            cache_read_usd: Some(read / 1_000_000.0),
+            cache_write_usd: Some(write / 1_000_000.0),
         })
     }
 }

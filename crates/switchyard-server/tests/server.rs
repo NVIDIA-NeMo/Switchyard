@@ -6253,6 +6253,12 @@ async fn routing_log_keeps_the_canonical_session_id_until_a_stream_drains() -> T
     assert_eq!(record["turn_id"], "streaming-turn");
     assert_eq!(record["algorithm"], "random");
     assert_eq!(record["origin"], "codex-cli");
+    assert_eq!(record["usage_complete"], true);
+    assert!(
+        record["prompt_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0)
+    );
     assert!(record["started_ts"].as_str().is_some());
     assert!(record["latency_ms"].as_f64().is_some_and(|ms| ms >= 0.0));
     assert!(

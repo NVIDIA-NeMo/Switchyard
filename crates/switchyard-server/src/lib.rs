@@ -251,7 +251,7 @@ impl SharedRoutingLog {
         model: &str,
         tier: Option<&str>,
         usage: &Usage,
-        duration: std::time::Duration,
+        duration: Option<std::time::Duration>,
     ) {
         if let Err(error) = self
             .writer
@@ -633,11 +633,14 @@ fn stats_observer(
         RunObservation::AnswerCall(call) => {
             let latency_ms = call.duration.as_secs_f64() * 1_000.0;
             if call.is_success {
+                if let Some((_, context)) = &classifier_log {
+                    context.dispatched(call.duration);
+                }
                 stats.record_success(&call.selected_model, latency_ms);
             } else {
                 if let Some((log, context)) = classifier_log.as_ref() {
                     log.append(
-                        context.clone().with_reasoning_effort(
+                        context.clone().with_success(false).with_reasoning_effort(
                             route
                                 .target(&call.selected_model)
                                 .and_then(|target| target.reasoning_effort.as_deref()),
@@ -646,7 +649,7 @@ fn stats_observer(
                         route.provider_model(&call.selected_model),
                         None,
                         &Usage::default(),
-                        call.duration,
+                        Some(call.duration),
                     );
                 }
                 stats.record_error(&call.selected_model);
@@ -657,16 +660,19 @@ fn stats_observer(
             if let Some((log, context)) = classifier_log.as_ref() {
                 let model = route.provider_model(&call.selected_model);
                 log.append(
-                    context.clone().with_reasoning_effort(
-                        route
-                            .target(&call.selected_model)
-                            .and_then(|target| target.reasoning_effort.as_deref()),
-                    ),
+                    context
+                        .clone()
+                        .with_success(call.is_success)
+                        .with_reasoning_effort(
+                            route
+                                .target(&call.selected_model)
+                                .and_then(|target| target.reasoning_effort.as_deref()),
+                        ),
                     &call.selected_model,
                     model,
                     Some(CLASSIFIER_TIER),
                     call.usage.as_ref().unwrap_or(&Usage::default()),
-                    call.duration,
+                    Some(call.duration),
                 );
             }
             if call.is_success {
@@ -1407,7 +1413,7 @@ async fn handle_llm_request(
         Err(response) => return response,
     };
     let routing_log_context = routing_log_context.map(|context| {
-        context.with_route(
+        context.with_prompt(&request.llm_request).with_route(
             request.llm_request.model.as_deref().unwrap_or_default(),
             route.algorithm_name(),
         )

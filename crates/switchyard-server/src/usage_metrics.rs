@@ -36,14 +36,8 @@ pub(crate) fn observe(
         LlmResponse::Agg(agg) => {
             record_terminal(&stats, &agg.usage, &model, started, cache_eligible);
             if let Some((log, context)) = routing_log {
-                log.append(
-                    context,
-                    &model,
-                    &provider_model,
-                    None,
-                    &agg.usage,
-                    started.elapsed(),
-                );
+                let duration = context.answer_duration(false);
+                log.append(context, &model, &provider_model, None, &agg.usage, duration);
             }
             LlmResponse::Agg(agg)
         }
@@ -79,12 +73,12 @@ pub(crate) fn observe(
                     if failed && !recorded
                         && let Some((log, context)) = routing_log.as_ref() {
                         log.append(
-                            context.clone(),
+                            context.clone().with_success(false),
                             &model,
                             &provider_model,
                             None,
                             &Usage::default(),
-                            started.elapsed(),
+                            context.answer_duration(true),
                         );
                     }
                     if failed {
@@ -103,7 +97,7 @@ pub(crate) fn observe(
                                 &provider_model,
                                 None,
                                 usage,
-                                started.elapsed(),
+                                context.answer_duration(true),
                             );
                         }
                         recorded = true;
@@ -117,14 +111,8 @@ pub(crate) fn observe(
                     let usage = latest_usage.unwrap_or_default();
                     record_terminal(&stats, &usage, &model, started, cache_eligible);
                     if let Some((log, context)) = routing_log {
-                        log.append(
-                            context,
-                            &model,
-                            &provider_model,
-                            None,
-                            &usage,
-                            started.elapsed(),
-                        );
+                        let duration = context.answer_duration(true);
+                        log.append(context, &model, &provider_model, None, &usage, duration);
                     }
                 }
             };
@@ -235,6 +223,7 @@ mod tests {
             session_id: Some("streaming-session".to_string()),
             ..Metadata::default()
         });
+        context.dispatched(Duration::from_millis(50));
         let usage = Usage {
             input_tokens: Some(10),
             output_tokens: Some(3),
@@ -274,6 +263,12 @@ mod tests {
         assert_eq!(routing["models"]["model/worker"]["calls"], 1);
         assert_eq!(routing["models"]["model/worker"]["prompt_tokens"], 10);
         assert_eq!(routing["models"]["model/worker"]["completion_tokens"], 3);
+        assert!(
+            routing["total_llm_latency_ms"]
+                .as_f64()
+                .is_some_and(|ms| ms >= 50.0)
+        );
+        assert_eq!(routing["calls_with_latency"], 1);
 
         let process = stats.snapshot();
         assert_eq!(process.models["model/worker"].prompt_tokens, 10);

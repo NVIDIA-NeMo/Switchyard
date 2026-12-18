@@ -181,9 +181,42 @@ the agent identity from the request metadata: `agent_id`, `parent_agent_id`, `ag
 cannot identify its child agents, the record has `"subagent_identity_unsupported": true`. Each of
 these fields is left out when it is not set, so records without agent identity are unchanged.
 
-Each routing record also writes `started_ts` (RFC 3339 start time) and `latency_ms` (end-to-end call
-duration in milliseconds). `GET /v1/routing/session-stats` rolls up `total_reasoning_tokens`,
-`total_llm_latency_ms`, and per-agent totals under `agents` when records carry `agent_id` or `agent_role`.
+For each observed model call, `latency_ms` measures dispatch through completion, including
+stream consumption. The server estimates `started_ts` by subtracting that duration from
+the log timestamp. Buffered routing decisions can delay logging. Synthesized answers
+without an observed dispatch have no timing. `success` records the outcome and
+`usage_complete` says whether the provider supplied both input and output counts.
+For answer calls, `prompt_bytes` measures the normalized incoming prompt before routing.
+Use comparable prompts for calibration. Tool rewrites or provider-held history can change
+the relationship between this size and the number of tokens billed.
+
+`GET /v1/routing/session-stats` reports `total_reasoning_tokens`, `total_llm_latency_ms`
+and `calls_with_latency`. The latency sum covers timed calls only and can exceed elapsed
+time when calls overlap. `agents` groups calls by ID and `agent_roles` groups them by role.
+A call with both fields contributes to both views, but only once to the session total.
+
+### Quote calls without changing recorded charges
+
+Build `cargo build -p switchyard-costs --bin switchyard-quote`. The command reads one JSON
+object from standard input. It uses bundled rates unless you pass `--pricing-file PATH`.
+
+```bash
+echo '{"calls":[{"model":"claude-haiku-4-5","prompt_tokens":1000,"cached_tokens":200,"completion_tokens":50,"provider_reported_usd":0}],"alternatives":["claude-sonnet-4-5"]}' \
+  | target/debug/switchyard-quote
+```
+
+`prompt_tokens` includes cache reads and writes. `cache_creation_1h_tokens` is part of
+`cache_creation_tokens`. Report unknown counts as `null`. The quote keeps
+`provider_reported_usd` separate from `estimated_usd`, even for a reported zero.
+`no_cache_usd` prices the same prompt without caching. Alternatives hold usage fixed;
+they do not predict a different model's behavior.
+
+To predict a next call, include `session_id`, `target`, `agent_id` (null for the root),
+`success` and `prompt_bytes` on previous calls in order. Add a top-level request such as
+`"next_call":{"session_id":"example","prompt_bytes":4500,"targets":[{"target":"fast","model":"claude-haiku-4-5"}]}`.
+The predictor needs at least three measured prompts and two matching cache samples.
+A comparison uses input only if either output estimate is unavailable. The command
+does not send prompts or make provider requests.
 
 An `llm_classifier` route sends each task to `classifier_target` for a capability verdict, then
 routes to `weak_target` or `strong_target`. Beyond the three targets it accepts these keys; only
