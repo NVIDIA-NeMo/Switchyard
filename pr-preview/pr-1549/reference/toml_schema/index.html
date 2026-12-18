@@ -2213,10 +2213,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#connect-a-harness" class="md-nav__link">
+  <a href="#python-bindings" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Connect a harness
+        Python bindings
       
     </span>
   </a>
@@ -2236,10 +2236,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#codex" class="md-nav__link">
+  <a href="#codex-lead-and-provider" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Codex
+        Codex lead and provider
       
     </span>
   </a>
@@ -2247,10 +2247,21 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#nooa-atom" class="md-nav__link">
+  <a href="#codex-reviewer-for-spawn_agent" class="md-nav__link">
     <span class="md-ellipsis">
       
-        NOOA Atom
+        Codex reviewer for spawn_agent
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#nooa-atom-model-aliases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        NOOA Atom model aliases
       
     </span>
   </a>
@@ -2854,10 +2865,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#connect-a-harness" class="md-nav__link">
+  <a href="#python-bindings" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Connect a harness
+        Python bindings
       
     </span>
   </a>
@@ -2877,10 +2888,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#codex" class="md-nav__link">
+  <a href="#codex-lead-and-provider" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Codex
+        Codex lead and provider
       
     </span>
   </a>
@@ -2888,10 +2899,21 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#nooa-atom" class="md-nav__link">
+  <a href="#codex-reviewer-for-spawn_agent" class="md-nav__link">
     <span class="md-ellipsis">
       
-        NOOA Atom
+        Codex reviewer for spawn_agent
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#nooa-atom-model-aliases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        NOOA Atom model aliases
       
     </span>
   </a>
@@ -3436,7 +3458,7 @@ The client does not sign requests with AWS Signature Version 4 (SigV4).</p>
 <td><code>media</code></td>
 <td style="text-align: center;">No</td>
 <td>unset</td>
-<td>Requires the <code>media</code> Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/1dfce7f01eef96d8d7effe032b814d8594a1d42e/crates/libsy-llm-client/MEDIA.md">media settings</a>.</td>
+<td>Requires the <code>media</code> Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ddde1f4f907039d6de2e75234cf297baa3362f00/crates/libsy-llm-client/MEDIA.md">media settings</a>.</td>
 </tr>
 </tbody>
 </table>
@@ -3519,8 +3541,7 @@ Token-count requests do not apply target system prompts.</p>
 Both formats receive the conversation messages, the question instructions, and
 the choice descriptions.</p>
 <h2 id="teams">Teams<a class="headerlink" href="#teams" title="Permanent link">&para;</a></h2>
-<p>Use a team when the harness can set a model ID for each worker. Add this
-example to the <a href="#minimal-example">minimal deployment</a>.</p>
+<p>Add the <code>coding</code> team to the <a href="#minimal-example">minimal deployment</a> in <code>routes.toml</code>.</p>
 <div class="language-toml highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">[targets.fast]</span>
 </span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;openai/gpt-4.1-mini&quot;</span>
 </span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="n">llm_client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;openrouter&quot;</span>
@@ -3533,74 +3554,58 @@ example to the <a href="#minimal-example">minimal deployment</a>.</p>
 </span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a><span class="n">description</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Check a patch for regressions.&quot;</span>
 </span><span id="__span-7-11"><a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a><span class="n">when</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;The patch and its tests are ready.&quot;</span>
 </span></code></pre></div>
-<p>Switchyard creates two ordinary passthrough routes at load time. The lead
-requests <code>coding.lead</code>, which uses <code>strong</code>. The reviewer requests
-<code>coding.review</code>, which uses <code>fast</code>. Both aliases appear in <code>GET /v1/models</code>.
-Changing the review target and reloading the deployment keeps the aliases
-and guidance stable.</p>
-<p>Team and role names must match <code>[a-z][a-z0-9_]*</code>. Each team needs a <code>lead</code>
-target and at least one worker. Each worker needs a <code>target</code> and nonempty
-<code>description</code> and <code>when</code> strings. Targets must exist in <code>[targets]</code>. The name
-<code>lead</code> is reserved. Generated aliases must be unique across route names and IDs.</p>
-<h3 id="connect-a-harness">Connect a harness<a class="headerlink" href="#connect-a-harness" title="Permanent link">&para;</a></h3>
-<p>Read the full deployment at startup. Pass only worker names and guidance to
-the lead's delegation tool. Keep the model IDs for the harness to use.</p>
+<p>Switchyard routes <code>coding.lead</code> to <code>strong</code> and <code>coding.review</code> to <code>fast</code>.
+Both passthrough aliases appear in <code>GET /v1/models</code> and stay the same
+when you change targets and reload Switchyard.</p>
+<p>Team and role names must match <code>[a-z][a-z0-9_]*</code>. <code>lead</code> is reserved.
+Aliases must be distinct from existing route names and IDs.</p>
+<h3 id="python-bindings">Python bindings<a class="headerlink" href="#python-bindings" title="Permanent link">&para;</a></h3>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
 </span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>
 </span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">switchyard.libsy</span><span class="w"> </span><span class="kn">import</span> <span class="n">AlgorithmFactory</span>
 </span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>
 </span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="n">factory</span> <span class="o">=</span> <span class="n">AlgorithmFactory</span><span class="o">.</span><span class="n">from_toml</span><span class="p">(</span><span class="n">Path</span><span class="p">(</span><span class="s2">&quot;routes.toml&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">read_text</span><span class="p">())</span>
 </span><span id="__span-8-6"><a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a><span class="n">team</span> <span class="o">=</span> <span class="n">factory</span><span class="o">.</span><span class="n">team</span><span class="p">(</span><span class="s2">&quot;coding&quot;</span><span class="p">)</span>
-</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a><span class="n">lead_model</span> <span class="o">=</span> <span class="n">team</span><span class="p">[</span><span class="s2">&quot;lead&quot;</span><span class="p">][</span><span class="s2">&quot;model&quot;</span><span class="p">]</span>
-</span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a><span class="n">workers</span> <span class="o">=</span> <span class="p">{</span>
-</span><span id="__span-8-9"><a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a>    <span class="n">name</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;description&quot;</span><span class="p">:</span> <span class="n">member</span><span class="p">[</span><span class="s2">&quot;description&quot;</span><span class="p">],</span> <span class="s2">&quot;when&quot;</span><span class="p">:</span> <span class="n">member</span><span class="p">[</span><span class="s2">&quot;when&quot;</span><span class="p">]}</span>
-</span><span id="__span-8-10"><a id="__codelineno-8-10" name="__codelineno-8-10" href="#__codelineno-8-10"></a>    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">member</span> <span class="ow">in</span> <span class="n">team</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
-</span><span id="__span-8-11"><a id="__codelineno-8-11" name="__codelineno-8-11" href="#__codelineno-8-11"></a>    <span class="k">if</span> <span class="n">name</span> <span class="o">!=</span> <span class="s2">&quot;lead&quot;</span>
-</span><span id="__span-8-12"><a id="__codelineno-8-12" name="__codelineno-8-12" href="#__codelineno-8-12"></a><span class="p">}</span>
-</span><span id="__span-8-13"><a id="__codelineno-8-13" name="__codelineno-8-13" href="#__codelineno-8-13"></a>
-</span><span id="__span-8-14"><a id="__codelineno-8-14" name="__codelineno-8-14" href="#__codelineno-8-14"></a>
-</span><span id="__span-8-15"><a id="__codelineno-8-15" name="__codelineno-8-15" href="#__codelineno-8-15"></a><span class="k">def</span><span class="w"> </span><span class="nf">worker_model</span><span class="p">(</span><span class="n">role</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-</span><span id="__span-8-16"><a id="__codelineno-8-16" name="__codelineno-8-16" href="#__codelineno-8-16"></a>    <span class="k">if</span> <span class="n">role</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">workers</span><span class="p">:</span>
-</span><span id="__span-8-17"><a id="__codelineno-8-17" name="__codelineno-8-17" href="#__codelineno-8-17"></a>        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Unknown worker role </span><span class="si">{</span><span class="n">role</span><span class="si">!r}</span><span class="s2">&quot;</span><span class="p">)</span>
-</span><span id="__span-8-18"><a id="__codelineno-8-18" name="__codelineno-8-18" href="#__codelineno-8-18"></a>    <span class="k">return</span> <span class="n">team</span><span class="p">[</span><span class="n">role</span><span class="p">][</span><span class="s2">&quot;model&quot;</span><span class="p">]</span>
+</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a><span class="n">lead_model</span> <span class="o">=</span> <span class="n">team</span><span class="p">[</span><span class="s2">&quot;lead&quot;</span><span class="p">][</span><span class="s2">&quot;model&quot;</span><span class="p">]</span>  <span class="c1"># &quot;coding.lead&quot;</span>
+</span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a><span class="n">workers</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="n">entry</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">entry</span> <span class="ow">in</span> <span class="n">team</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">name</span> <span class="o">!=</span> <span class="s2">&quot;lead&quot;</span><span class="p">}</span>
+</span><span id="__span-8-9"><a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a><span class="n">review_model</span> <span class="o">=</span> <span class="n">workers</span><span class="p">[</span><span class="s2">&quot;review&quot;</span><span class="p">][</span><span class="s2">&quot;model&quot;</span><span class="p">]</span>  <span class="c1"># &quot;coding.review&quot;</span>
 </span></code></pre></div>
-<p>For example, the lead receives “Fix the retry loop” and asks <code>review</code> to
-check whether retries stop after three attempts. The harness starts the
-worker with <code>worker_model("review")</code>, uses that ID on each follow-up, and
-returns the result to the lead. No role header is required. An embedded
-host can use the same IDs as keys in <code>factory.build_configured()</code>.</p>
+<p>Expose only worker names, <code>description</code> and <code>when</code> in the lead's delegation tool.
+Use <code>workers[role]["model"]</code> for every worker request, including tool follow-ups.
+Embedded hosts can use the same aliases in <code>factory.build_configured()</code>.</p>
 <h3 id="harness-examples">Harness examples<a class="headerlink" href="#harness-examples" title="Permanent link">&para;</a></h3>
-<p>Both examples use the <code>coding</code> team above with Switchyard on port 4123.
-Ask the lead to fix the retry loop and delegate the regression check to <code>review</code>.</p>
-<h4 id="codex">Codex<a class="headerlink" href="#codex" title="Permanent link">&para;</a></h4>
-<p>Set the provider and lead in <code>~/.codex/config.toml</code>.</p>
-<div class="language-toml highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="n">model</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;coding.lead&quot;</span>
-</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="n">model_provider</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;switchyard&quot;</span>
-</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="n">features</span><span class="p">.</span><span class="n">multi_agent_v2</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a>
-</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="k">[model_providers.switchyard]</span>
-</span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Switchyard&quot;</span>
-</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="n">base_url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;http://127.0.0.1:4123/v1&quot;</span>
-</span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="n">wire_api</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;responses&quot;</span>
+<p>Run Switchyard on port 4123 with the <a href="#teams">coding team</a>.</p>
+<h4 id="codex-lead-and-provider">Codex lead and provider<a class="headerlink" href="#codex-lead-and-provider" title="Permanent link">&para;</a></h4>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="c1"># ~/.codex/config.toml</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="n">model</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;coding.lead&quot;</span>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="n">model_provider</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;switchyard&quot;</span>
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="n">features</span><span class="p">.</span><span class="n">multi_agent_v2</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>
+</span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="k">[model_providers.switchyard]</span>
+</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Switchyard&quot;</span>
+</span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="n">base_url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;http://127.0.0.1:4123/v1&quot;</span>
+</span><span id="__span-9-9"><a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="n">wire_api</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;responses&quot;</span>
 </span></code></pre></div>
-<p>Save <code>~/.codex/agents/review.toml</code> to expose <code>review</code> in <code>spawn_agent</code>.</p>
-<div class="language-toml highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;review&quot;</span>
-</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="n">description</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Check a patch for regressions once the tests are ready.&quot;</span>
-</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="n">developer_instructions</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Review the patch and report any regressions.&quot;</span>
-</span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="n">model</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;coding.review&quot;</span>
+<h4 id="codex-reviewer-for-spawn_agent">Codex reviewer for <code>spawn_agent</code><a class="headerlink" href="#codex-reviewer-for-spawn_agent" title="Permanent link">&para;</a></h4>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="c1"># ~/.codex/agents/review.toml</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;review&quot;</span>
+</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="n">description</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Check a patch for regressions once the tests are ready.&quot;</span>
+</span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="n">developer_instructions</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Review the patch and report any regressions.&quot;</span>
+</span><span id="__span-10-5"><a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a><span class="n">model</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;coding.review&quot;</span>
 </span></code></pre></div>
-<h4 id="nooa-atom">NOOA Atom<a class="headerlink" href="#nooa-atom" title="Permanent link">&para;</a></h4>
-<p>Add these aliases to <code>~/.config/nooa/llm_config.yaml</code>. Set <code>NOOA_MODEL=lead</code>
-and use <code>Subagent(..., model="review")</code> for the reviewer.</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="nt">models</span><span class="p">:</span>
-</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="w">  </span><span class="nt">lead</span><span class="p">:</span><span class="w"> </span><span class="nl">&amp;lead</span>
-</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="w">    </span><span class="nt">model_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai/coding.lead</span>
-</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="w">    </span><span class="nt">client_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">responses</span>
-</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="w">    </span><span class="nt">api_base</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">http://127.0.0.1:4123/v1</span>
-</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a><span class="w">    </span><span class="nt">api_key_env</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;&quot;</span>
-</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a><span class="w">  </span><span class="nt">review</span><span class="p">:</span>
-</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a><span class="w">    </span><span class="nt">&lt;&lt;</span><span class="p">:</span><span class="w"> </span><span class="nv">*lead</span>
-</span><span id="__span-11-9"><a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a><span class="w">    </span><span class="nt">model_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai/coding.review</span>
+<h4 id="nooa-atom-model-aliases">NOOA Atom model aliases<a class="headerlink" href="#nooa-atom-model-aliases" title="Permanent link">&para;</a></h4>
+<p><code>NOOA_MODEL=lead</code> selects <code>coding.lead</code>.
+<code>Subagent(..., model="review")</code> selects <code>coding.review</code>.</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="c1"># ~/.config/nooa/llm_config.yaml</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="nt">models</span><span class="p">:</span>
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="w">  </span><span class="nt">lead</span><span class="p">:</span><span class="w"> </span><span class="nl">&amp;lead</span>
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="w">    </span><span class="nt">model_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai/coding.lead</span>
+</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="w">    </span><span class="nt">client_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">responses</span>
+</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a><span class="w">    </span><span class="nt">api_base</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">http://127.0.0.1:4123/v1</span>
+</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a><span class="w">    </span><span class="nt">api_key_env</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;&quot;</span>
+</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a><span class="w">  </span><span class="nt">review</span><span class="p">:</span>
+</span><span id="__span-11-9"><a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a><span class="w">    </span><span class="nt">&lt;&lt;</span><span class="p">:</span><span class="w"> </span><span class="nv">*lead</span>
+</span><span id="__span-11-10"><a id="__codelineno-11-10" name="__codelineno-11-10" href="#__codelineno-11-10"></a><span class="w">    </span><span class="nt">model_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai/coding.review</span>
 </span></code></pre></div>
 <h2 id="routesname"><code>[routes.&lt;name&gt;]</code><a class="headerlink" href="#routesname" title="Permanent link">&para;</a></h2>
 <p>Every route takes the common keys below, plus the keys for its type.</p>
@@ -3664,7 +3669,7 @@ counts. Plain <code>decide</code> and <code>execute</code> retain task routing. 
 </span></code></pre></div>
 <p>All keys are required. Limits must be positive. Missing or stale observations retain
 the task decision. See the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/1dfce7f01eef96d8d7effe032b814d8594a1d42e/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ddde1f4f907039d6de2e75234cf297baa3362f00/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
 for collection and capacity safeguards.</p>
 <h3 id="noop"><code>noop</code><a class="headerlink" href="#noop" title="Permanent link">&para;</a></h3>
 <p>Returns a buffered assistant response containing <code>OK</code> without calling an
@@ -4962,7 +4967,7 @@ verification policy, tool turns, handoff behavior, and serving modes.</p>
 </tbody>
 </table>
 <p>Start with the <a href="../../routing_algorithms/vgr_routing/#configure-a-route">route configuration</a>
-or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/1dfce7f01eef96d8d7effe032b814d8594a1d42e/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
+or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ddde1f4f907039d6de2e75234cf297baa3362f00/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
 <h2 id="validation-errors">Validation Errors<a class="headerlink" href="#validation-errors" title="Permanent link">&para;</a></h2>
 <p><code>--dry-run</code> prefixes configuration failures with
 <code>invalid server config &lt;path&gt;:</code>. Within that wrapper, TOML deserialization
