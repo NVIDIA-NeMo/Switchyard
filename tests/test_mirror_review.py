@@ -822,6 +822,34 @@ def test_bucket_summary_groups_by_input_stage_and_action(tmp_path, pair):
     assert by_shape["file_edit"]["agreement"] == {"same": 1}
 
 
+@pytest.mark.parametrize("alias", ["same_path", "symlink", "hardlink"])
+def test_ledger_rejects_input_trace_alias(tmp_path, pair, alias):
+    trace = fixture(tmp_path, pair)
+    original = trace.read_bytes()
+    ledger = tmp_path / "reviews.jsonl"
+    if alias == "symlink":
+        ledger.symlink_to(trace)
+    elif alias == "hardlink":
+        ledger.hardlink_to(trace)
+    else:
+        ledger = trace
+
+    result = run(
+        "--json-file",
+        trace,
+        "--content-turn",
+        "p1",
+        "--ledger",
+        ledger,
+        "--record-verdict",
+        "both_reasonable",
+    )
+
+    assert trace.read_bytes() == original
+    assert result.returncode == 2
+    assert "--ledger and --json-file must refer to different files" in result.stderr
+
+
 def test_opt_in_ledger_records_metadata_only_and_summarizes_trends(tmp_path, pair):
     pair[0].update(
         start_time="2026-12-14T00:00:00.000Z",

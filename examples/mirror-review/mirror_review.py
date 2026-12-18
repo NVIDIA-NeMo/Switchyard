@@ -1221,6 +1221,13 @@ def main() -> int:
             "--latest requires a positive count; use --langfuse TRACE to inspect a selected turn"
         )
     try:
+        if (
+            args.ledger
+            and args.json_file
+            and args.ledger.exists()
+            and args.ledger.samefile(args.json_file)
+        ):
+            parser.error("--ledger and --json-file must refer to different files")
         if args.timeline is not None:
             print(
                 json.dumps(
