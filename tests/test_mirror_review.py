@@ -220,7 +220,16 @@ def test_incomplete_mirror_does_not_disqualify_sibling(tmp_path, parallel_pair):
 
 @pytest.mark.parametrize(
     "case",
-    ["overloaded", "failed", "incomplete", "unknown", "mismatched", "missing_output", "bad_tool"],
+    [
+        "overloaded",
+        "failed",
+        "incomplete",
+        "unknown",
+        "mismatched",
+        "missing_output",
+        "bad_tool",
+        "bad_message",
+    ],
 )
 def test_quality_verdict_requires_evidence_for_selected_attempt(tmp_path, parallel_pair, case):
     attempt, mirror = parallel_pair[3:5]
@@ -236,6 +245,8 @@ def test_quality_verdict_requires_evidence_for_selected_attempt(tmp_path, parall
         mirror.pop("output")
     elif case == "bad_tool":
         mirror["output"][0]["arguments"] = "not json"
+    elif case == "bad_message":
+        mirror["output"].append({"type": "message", "content": [{"type": "output_text"}]})
     attempt_id = "a3" if case == "overloaded" else "a2"
     file = fixture(tmp_path, parallel_pair)
     ledger = tmp_path / "reviews.jsonl"
@@ -266,6 +277,46 @@ def test_parallel_attempts_require_distinct_target_identity(tmp_path, parallel_p
     result = report("--json-file", fixture(tmp_path, parallel_pair), "--scan")
     assert result["coverage"] == {"ambiguous": 1}
     assert result["evidence_coverage"]["checked_pairs"] == 0
+
+
+@pytest.mark.parametrize(
+    "message_fields",
+    [
+        {},
+        {"content": ""},
+        {"content": [None]},
+        {"content": [{}]},
+        {"content": [{"type": "output_text"}]},
+        {"content": [{"type": "output_text", "text": 0}]},
+        {"content": [{"type": "refusal"}]},
+        {"content": [{"type": "refusal", "refusal": None}]},
+    ],
+)
+def test_malformed_message_prevents_comparison(tmp_path, pair, message_fields):
+    pair[2]["output"].append({"type": "message", **message_fields})
+    result = report("--json-file", fixture(tmp_path, pair), "--content-turn", "p1")
+    turn = result["turns"][0]
+    assert turn["content"]["mirror_output"]["state"] == "malformed"
+    assert result["evidence_coverage"]["comparable"] == 0
+    assert "agreement" not in turn
+    assert turn["quality_exclusion"] == "outputs_unavailable"
+
+
+@pytest.mark.parametrize(
+    "content,visible_text",
+    [
+        ([], "none"),
+        ([{"type": "output_text", "text": ""}], "same"),
+        ([{"type": "refusal", "refusal": ""}], "same"),
+    ],
+)
+def test_valid_empty_message_is_comparable(tmp_path, pair, content, visible_text):
+    for side in (0, 2):
+        pair[side]["output"] = [{"type": "message", "content": content}]
+    turn = report("--json-file", fixture(tmp_path, pair), "--content-turn", "p1")["turns"][0]
+    assert turn["content"]["visible_text"] == visible_text
+    assert turn["agreement"] == "same"
+    assert turn["quality_exclusion"] is None
 
 
 def test_arguments_compared_as_json_and_history_is_opt_in(tmp_path, pair):

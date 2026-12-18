@@ -245,12 +245,17 @@ def _output(span: Observation) -> dict[str, Any]:
             else:
                 proposal["arguments_unavailable"] = True
             calls.append(proposal)
-        elif kind == "message" and isinstance(item.get("content"), list):
-            for part in item["content"]:
-                if isinstance(part, dict) and part.get("type") in ("output_text", "refusal"):
-                    value = part.get("text" if part["type"] == "output_text" else "refusal")
-                    if isinstance(value, str):
-                        text.append({"type": part["type"], "text": value})
+        elif kind == "message":
+            content = item.get("content")
+            if not isinstance(content, list):
+                return {"state": "malformed"}
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") not in ("output_text", "refusal"):
+                    return {"state": "malformed"}
+                value = part.get("text" if part["type"] == "output_text" else "refusal")
+                if not isinstance(value, str):
+                    return {"state": "malformed"}
+                text.append({"type": part["type"], "text": value})
         else:
             other[kind if isinstance(kind, str) else "unknown"] += 1
     return {
