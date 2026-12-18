@@ -354,6 +354,52 @@ worker with `worker_model("review")`, uses that ID on each follow-up, and
 returns the result to the lead. No role header is required. An embedded
 host can use the same IDs as keys in `factory.build_configured()`.
 
+### Harness examples
+
+Both examples use the `coding` team above with Switchyard on port 4123.
+Ask the lead to fix the retry loop and delegate the regression check to `review`.
+
+#### Codex
+
+Set the provider and lead in `~/.codex/config.toml`.
+
+```toml
+model = "coding.lead"
+model_provider = "switchyard"
+features.multi_agent_v2 = true
+
+[model_providers.switchyard]
+name = "Switchyard"
+base_url = "http://127.0.0.1:4123/v1"
+wire_api = "responses"
+```
+
+Save `~/.codex/agents/review.toml` to expose `review` in `spawn_agent`.
+
+```toml
+name = "review"
+description = "Check a patch for regressions once the tests are ready."
+developer_instructions = "Review the patch and report any regressions."
+model = "coding.review"
+```
+
+#### NOOA Atom
+
+Add these aliases to `~/.config/nooa/llm_config.yaml`. Set `NOOA_MODEL=lead`
+and use `Subagent(..., model="review")` for the reviewer.
+
+```yaml
+models:
+  lead: &lead
+    model_name: openai/coding.lead
+    client_type: responses
+    api_base: http://127.0.0.1:4123/v1
+    api_key_env: ""
+  review:
+    <<: *lead
+    model_name: openai/coding.review
+```
+
 ## `[routes.<name>]`
 
 Every route takes the common keys below, plus the keys for its type.
