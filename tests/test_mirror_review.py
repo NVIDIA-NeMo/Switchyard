@@ -1490,7 +1490,10 @@ def test_host_boundary_and_retry_headers_through_timeline(tmp_path, pair, monkey
     from host_turn import HostTurn
 
     tracer = MagicMock()
-    turn = HostTurn(tracer, "session")
+    with pytest.raises(ValueError):
+        HostTurn(tracer, "session", " \t ")
+    turn = HostTurn(tracer, "session", " turn-7 ")
+    assert turn.turn_id == "turn-7"
     boundary_call = tracer.start_span.call_args
     attrs = dict(boundary_call.kwargs["attributes"])
     assert attrs == {"gen_ai.conversation.id": "session", "switchyard.turn.id": turn.turn_id}
@@ -1528,5 +1531,8 @@ def test_host_boundary_and_retry_headers_through_timeline(tmp_path, pair, monkey
     opts = ["--whole-turn", "session", turn.turn_id]
     result = report("--json-file", fixture(tmp_path, rows), *opts)
     assert result["coverage"] == "complete" and result["boundary"]["end_reason"] == "cancelled"
+    rows[1]["end_time"] = "2026-12-15T10:00:01Z"
+    result = report("--json-file", fixture(tmp_path, rows), *opts)
+    assert "inconsistent_turn_boundary" in result["gaps"]
     result = report("--json-file", fixture(tmp_path, rows[:1] + rows[2:]), *opts)
     assert result["gaps"] == ["tool_count_mismatch"]

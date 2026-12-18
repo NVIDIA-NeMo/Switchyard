@@ -25,7 +25,9 @@ class HostTurn:
 
     def __init__(self, tracer: Any, session_id: str, turn_id: str | None = None) -> None:
         self.session_id = session_id
-        self.turn_id = turn_id or uuid4().hex
+        self.turn_id = uuid4().hex if turn_id is None else turn_id.strip()
+        if not self.turn_id:
+            raise ValueError("Turn ID must not be blank.")
         self._tracer = tracer
         self._attributes = {SESSION_ID: session_id, TURN_ID: self.turn_id}
         self._span = tracer.start_span(TURN_SPAN, attributes=self._attributes)

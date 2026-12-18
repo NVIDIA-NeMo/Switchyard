@@ -296,7 +296,18 @@ def assemble_timeline(
     events.sort(key=lambda row: (_instant(row) or last, row["trace_id"], row["id"]))
     if boundary.get("start_time") and boundary.get("end_time"):
         start, end = timestamp(boundary["start_time"]), timestamp(boundary["end_time"])
-        if start > end or any(not start <= t <= end for r in events if (t := _instant(r))):
+        invalid_tool_interval = any(
+            not tool.start_time
+            or not tool.end_time
+            or not start <= timestamp(tool.start_time) <= timestamp(tool.end_time) <= end
+            for _, tool in host
+            if tool.name == TOOL_SPAN
+        )
+        if (
+            start > end
+            or invalid_tool_interval
+            or any(not start <= t <= end for r in events if (t := _instant(r)))
+        ):
             gaps.append("inconsistent_turn_boundary")
 
     proposals: dict[str, list[Row]] = defaultdict(list)
