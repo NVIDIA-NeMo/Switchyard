@@ -294,9 +294,17 @@ the choice descriptions.
 
 ## Teams
 
-Add the `coding` team to the [minimal deployment](#minimal-example) in `routes.toml`.
+Save this deployment as `routes.toml` and set `OPENROUTER_API_KEY`.
+Both roles use the [Responses API](https://openrouter.ai/docs/api/reference/responses/overview).
 
 ```toml
+schema_version = 1
+
+[llm_clients.openrouter]
+format = "openai_responses"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
 [targets.astra]
 id = "openai/gpt-6-astra"
 llm_client = "openrouter"
@@ -378,6 +386,7 @@ models:
   lead: &lead
     model_name: openai/coding.lead
     client_type: responses
+    store: false
     api_base: http://127.0.0.1:4123/v1
     api_key_env: ""
   review:
