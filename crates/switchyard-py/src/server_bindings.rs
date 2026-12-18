@@ -3,7 +3,6 @@
 
 //! Self-contained Python host for the Rust Switchyard server.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
@@ -13,8 +12,8 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use switchyard_server::config::load_server_state;
 use switchyard_server::{
-    BoundServer, DEFAULT_LISTEN_BACKLOG, ServerResult, ServerRunOptions, flush_observability,
-    initialize_observability,
+    BoundServer, DEFAULT_LISTEN_BACKLOG, ServerResult, ServerRunOptions, ServerState,
+    flush_observability, initialize_observability,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -27,7 +26,7 @@ const DEFAULT_SHUTDOWN_TIMEOUT_SECS: f64 = 2.0;
 #[pyclass(name = "Server", module = "switchyard_rust.server", unsendable)]
 struct PyServer {
     addr: SocketAddr,
-    caller_auth_by_model: HashMap<String, Option<&'static str>>,
+    state: ServerState,
     shutdown: Option<oneshot::Sender<()>>,
     completion: Option<Receiver<ServerResult<()>>>,
     task: Option<JoinHandle<()>>,
@@ -42,15 +41,11 @@ impl PyServer {
         initialize_observability().map_err(server_error)?;
         let state = load_server_state(config)
             .map_err(|error| ServerConfigError::new_err(error.to_string()))?;
-        let caller_auth_by_model = state
-            .models()
-            .map(|model| (model.to_string(), state.caller_auth_kind(model)))
-            .collect::<HashMap<_, _>>();
         let runtime = pyo3_async_runtimes::tokio::get_runtime();
         let server = {
             let _guard = runtime.enter();
             BoundServer::bind(
-                state,
+                state.clone(),
                 ServerRunOptions {
                     addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
                     backlog: DEFAULT_LISTEN_BACKLOG,
@@ -74,7 +69,7 @@ impl PyServer {
         });
         Ok(Self {
             addr,
-            caller_auth_by_model,
+            state,
             shutdown: Some(shutdown),
             completion: Some(completion),
             task: Some(task),
@@ -95,10 +90,9 @@ impl PyServer {
 
     /// Returns which caller credential the route forwards, if any.
     fn caller_auth_kind(&self, model: &str) -> PyResult<Option<&'static str>> {
-        self.caller_auth_by_model
-            .get(model)
-            .copied()
-            .ok_or_else(|| PyValueError::new_err(format!("unknown route model {model:?}")))
+        self.state
+            .caller_auth_kind(model)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// Gracefully stops the server and flushes pending telemetry.

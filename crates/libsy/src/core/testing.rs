@@ -127,14 +127,12 @@ pub(crate) async fn serve_decision(call: CallDecision) -> Result<()> {
 /// Serve one call and fulfill its promise, mapping failures the way a host does so
 /// error-shape assertions match production.
 async fn fulfill(serve: Arc<impl Serve>, call: Call) -> Result<()> {
-    let mut call = match call {
+    let call = match call {
         Call::Model(call) => *call,
         Call::Decision(call) => return serve_decision(*call).await,
     };
     let request = call.request.clone();
     let target = call.models.first().cloned().ok_or(LibsyError::NoTargets)?;
-    // Test clients return failures to routing policies, including policies under test.
-    call.recover_errors = true;
     call.respond(async {
         serve
             .serve(target.clone(), request)

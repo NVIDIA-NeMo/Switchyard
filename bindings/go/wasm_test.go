@@ -89,6 +89,50 @@ func TestBackend(t *testing.T) {
 	}
 }
 
+// Losing a configured guest must not silently clear a task's saved requirements.
+func TestConfiguredWasmTrapFailsClosed(t *testing.T) {
+	router := configuredRouter(t, "switchyard/coding")
+	backend := router.state.backend.(*wasmBackend)
+	if len(backend.slots) != 1 {
+		t.Fatal("configured router must retain task requirements in one guest")
+	}
+	request := Input{
+		Request: input().Request, RequiredLabels: []string{"private", "customer_data"},
+		Metadata: &RequestMetadata{TaskID: "retained"},
+	}
+	outcome, err := router.Route(context.Background(), request, nil)
+	if err != nil || len(outcome.SelectedModelIDs) == 0 || outcome.SelectedModelIDs[0] != "private_fast" {
+		t.Fatalf("initial restricted route: outcome=%+v err=%v", outcome, err)
+	}
+	request.RequiredLabels = []string{}
+	data, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := backend.slots[0]
+	run, err := slot.startRun(context.Background(), data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.close()
+	slot.mu.Lock()
+	_, trap := run.gen.guest.call(context.Background(), "sy_alloc", uint64(^uint32(0)))
+	slot.mu.Unlock()
+	if !isWasmTrap(trap) {
+		t.Fatalf("forced guest allocation panic returned %v", trap)
+	}
+	run.ptr = ^uint32(0)
+	if _, err := run.next(context.Background()); err == nil {
+		t.Fatal("trapped guest returned an outcome")
+	}
+	if _, err := router.Route(context.Background(), request, nil); err == nil || slot.gen != run.gen {
+		t.Fatalf("trapped router recreated task state: %v", err)
+	}
+	if _, err := router.TargetModels(); err == nil {
+		t.Fatal("trapped router returned target models")
+	}
+}
+
 // Parent and child identities must share the guest that owns their session state.
 func TestWasmSessionAffinity(t *testing.T) {
 	backend := &wasmBackend{slots: []*wasmSlot{{}, {}}}
@@ -372,5 +416,57 @@ func TestWasmTranslatorIsReplacedAfterFailure(t *testing.T) {
 	}
 	if _, err := wasmTranslate("sy_decode_request", input); err != nil {
 		t.Fatalf("translator was not replaced: %v", err)
+	}
+}
+
+// A stream fails cleanly after a trap replaces its guest, and Close leaves the new guest alone.
+func TestWasmStreamIsLostAfterGuestFailure(t *testing.T) {
+	request := []byte(`{"format":"openai_chat","body":{"messages":[]}}`)
+	stream, err := NewStreamTranslator("openai_chat", "anthropic_messages", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	translator := defaultWasmTranslator.value
+	translator.mu.Lock()
+	err = translator.guest.module.Close(context.Background())
+	translator.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Translate(json.RawMessage(`{"choices":[]}`)); err == nil {
+		t.Fatal("translation on a closed instance succeeded")
+	}
+	if _, err := wasmTranslate("sy_decode_request", request); err != nil {
+		t.Fatalf("translator was not replaced: %v", err)
+	}
+	if _, err := stream.Translate(json.RawMessage(`{"choices":[]}`)); !errors.Is(err, errStreamLost) {
+		t.Fatalf("err=%v, want errStreamLost", err)
+	}
+	stream.Close()
+	if _, err := wasmTranslate("sy_decode_request", request); err != nil {
+		t.Fatalf("Close disturbed the new guest: %v", err)
+	}
+}
+
+// A call that needs JSON input fails in Go without it, before reaching the guest, so the
+// guest and its streams keep working.
+func TestWasmCallWithoutRequiredInput(t *testing.T) {
+	stream, err := NewStreamTranslator("openai_chat", "anthropic_messages", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	handle := stream.state.handle.(*wasmStream)
+	_, err = handle.call(func(guest *guestModule) ([]byte, error) {
+		return guest.callJSON(context.Background(), "sy_stream_translate", nil, uint64(handle.ptr))
+	})
+	if !errors.Is(err, errWasmInputMissing) {
+		t.Fatalf("err=%v, want errWasmInputMissing", err)
+	}
+	if _, err := stream.Translate(json.RawMessage(`{"id":"1","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`)); err != nil {
+		t.Fatalf("translate after the rejected call: %v", err)
+	}
+	if _, err := stream.Finish(); err != nil {
+		t.Fatalf("finish after the rejected call: %v", err)
 	}
 }

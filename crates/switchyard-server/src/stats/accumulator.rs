@@ -53,6 +53,11 @@ impl StatsAccumulator {
         }
     }
 
+    /// Starts metric baselines for algorithms that a reload added.
+    pub(crate) fn add_algorithms<'a>(&self, algorithms: impl IntoIterator<Item = &'a str>) {
+        self.lock().algorithm_stats.add_algorithms(algorithms);
+    }
+
     /// Shares counters while resolving this route's target names to provider models.
     pub(crate) fn for_route(&self, route: Route) -> Self {
         Self {

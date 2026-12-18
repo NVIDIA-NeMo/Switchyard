@@ -475,6 +475,9 @@ pub struct SamplingParams {
 pub struct OutputParams {
     /// Maximum tokens the model may generate.
     pub max_output_tokens: Option<u64>,
+    /// Text sequences that stop generation, in the caller's order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
     /// Provider-neutral or provider-specific structured-output configuration.
     pub response_format: Option<Value>,
     /// Whether the provider must enforce the response schema, overriding native
@@ -491,6 +494,12 @@ pub struct ReasoningParams {
     /// Provider reasoning controls without a normalized field.
     pub raw: Option<Value>,
 }
+
+/// Request extension key that marks a request decoded from an Anthropic Messages body.
+///
+/// Codecs skip this key when they copy unknown provider fields, so callers cannot set it.
+/// Prompt edits remove it from preserved Anthropic bodies for the same reason.
+pub const ANTHROPIC_REQUEST_KEY: &str = "switchyard_anthropic_request";
 
 /// Provider-specific fields that do not have first-class conversation fields.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -590,6 +599,9 @@ pub struct Usage {
     /// The upstream provider reports this monetary charge in USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_cost: Option<f64>,
+    /// Optional provider-reported cost breakdown in USD, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_details: Option<CostDetails>,
     /// Non-cached input tokens. Provider codecs normalize aggregate OpenAI
     /// input counts by subtracting the cache detail fields.
     pub input_tokens: Option<u64>,
@@ -607,6 +619,14 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
 }
 
+/// Optional provider-reported cost breakdown in USD.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostDetails {
+    /// Underlying model inference cost in USD when billed separately from `provider_cost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_inference_cost: Option<f64>,
+}
+
 /// Optional cache-token detail kept out of the common, cache-free usage allocation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputCacheUsage {
@@ -620,6 +640,20 @@ pub struct InputCacheUsage {
 }
 
 impl Usage {
+    /// Returns the upstream inference cost in USD, when reported.
+    pub fn upstream_inference_cost(&self) -> Option<f64> {
+        self.cost_details
+            .as_ref()
+            .and_then(|details| details.upstream_inference_cost)
+    }
+
+    /// Sets the upstream inference cost in USD.
+    pub fn set_upstream_inference_cost(&mut self, value: f64) {
+        self.cost_details
+            .get_or_insert_with(CostDetails::default)
+            .upstream_inference_cost = Some(value);
+    }
+
     /// Builds cache detail when at least one count is present.
     pub fn cache_details(
         cached_input_tokens: Option<u64>,
@@ -670,6 +704,8 @@ impl Usage {
 pub enum StopReason {
     /// Model completed its turn normally.
     EndTurn,
+    /// Model reached a caller-supplied stop sequence.
+    StopSequence,
     /// Model reached the configured output limit.
     MaxTokens,
     /// Model stopped to request a tool call.

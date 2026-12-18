@@ -18,6 +18,9 @@ pub struct Score {
     /// that category is what the turn falls through on failure. A decision made without
     /// a category leaves this `None`.
     pub category: Option<Category>,
+    /// A hold, recovery override, or assignment requires this target. Processors
+    /// cannot revise a locked pick. The host may still fall back if the call fails.
+    pub target_locked: bool,
 }
 
 /// A classifier's verdict for a request: a set of target [`Score`]s, flagged by how
@@ -113,6 +116,7 @@ mod tests {
             target: ModelId::from(target),
             confidence,
             category: None,
+            target_locked: false,
         }
     }
 
@@ -205,6 +209,7 @@ mod tests {
                     target,
                     confidence: 1.0,
                     category: None,
+                    target_locked: false,
                 }]),
                 None,
             ))
@@ -250,6 +255,7 @@ mod tests {
                     target: ModelId::from("rewritten"),
                     confidence: 1.0,
                     category: None,
+                    target_locked: false,
                 }]),
                 None,
             ))

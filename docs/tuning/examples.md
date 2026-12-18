@@ -37,12 +37,13 @@ of requests each tier serves. Its direction depends on the profile:
 |---|---|---|---|
 | `confidence_threshold` | `efficient_first` | Easier escalation; more capable traffic, tending toward higher model cost. | Harder escalation; more efficient traffic, tending toward lower model cost. |
 | `confidence_threshold` | `capable_first` | Easier offloading; more efficient traffic, tending toward lower model cost. | Harder offloading; more capable traffic, tending toward higher model cost. |
-| `capable_hold_turns` | Both | Fewer forced capable requests; routing can return to efficient sooner. | More requests stay capable after switching, allowing longer recovery at greater capable usage. |
-| `efficient_hold_turns` | Both | Fewer forced efficient requests; routing can escalate sooner. | More requests stay efficient after switching, which can save cost but delay escalation even when errors appear. |
+| `hold_turns` | Both | Fewer forced requests on a tier after switching; routing can switch again sooner. | More requests stay on a tier after switching, preserving context and allowing longer recovery. |
+| `capable_sticky` / `efficient_sticky` | Both | `false` allows switching away after `hold_turns` expires. | `true` pins to that tier after switching to it until the session resets. |
 
 These threshold effects describe signal-based routing without a classifier;
-active holds and hard overrides take precedence. For holds, `0` disables the
-hold; positive values count requests, while `-1` pins the tier after a switch.
+active holds and hard overrides take precedence. For `hold_turns`, `0` disables
+finite holds and positive values count requests. Use `capable_sticky` or
+`efficient_sticky` to pin a tier after a switch.
 Longer holds can reduce switching and preserve cached context, so measure total
 cost, retries, and task success together. See the
 [stage-router guide](../routing_algorithms/stage_router_routing.md#pickers) for
@@ -80,8 +81,8 @@ For this experiment, choose the efficient-first profile and vary only the
 threshold and capable hold. This isolates their effect before trying another
 profile.
 
-Use `stage_router` with `picker = "efficient_first"`, no classifier,
-`recent_turn_window = 5`, and `efficient_hold_turns = 0`. Keep the model pair,
+Use `stage_router` with `picker = "efficient_first"`, no classifier, and
+`recent_turn_window = 5`. Keep the model pair,
 serving settings, agent, task limits, initial cache setup, and all other options
 fixed. Compare all six candidates on the same 100 calibration tasks.
 
@@ -170,7 +171,7 @@ it fails**, then minimize the mean score. Choose that penalty before comparing
 results; it expresses how much failure matters for this example.
 
 Use `stage_router` with `picker = "efficient_first"`, `confidence_threshold = 0.5`,
-`recent_turn_window = 5`, `capable_hold_turns = 2`, `efficient_hold_turns = 0`, and
+`recent_turn_window = 5`, `hold_turns = 2`, and
 no classifier or handoff notes. Keep this profile, all other settings, and the
 evaluation conditions fixed while changing models. Check
 [model compatibility](../routing_algorithms/model_selection.md) before running.

@@ -25,9 +25,11 @@ impl AlgorithmFactory {
     /// Parses deployment TOML without resolving credentials or constructing provider clients.
     /// Invalid TOML returns a configuration error; routing settings are checked when building.
     pub fn from_toml(source: &str) -> Result<Self, RunnerError> {
-        let mut config: DeploymentConfig = toml::from_str(source).map_err(|error| {
+        let parse_error = |error: toml::de::Error| {
             RunnerError::configuration_source(format!("failed to parse TOML: {error}"), error)
-        })?;
+        };
+        let mut config: DeploymentConfig = toml::from_str(source).map_err(parse_error)?;
+        config.source = toml::from_str(source).map_err(parse_error)?;
         config.infer_decision_judges();
         Ok(Self {
             config: Arc::new(config),

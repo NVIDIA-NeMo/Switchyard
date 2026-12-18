@@ -4,12 +4,17 @@
 //! This module prices observed calls and keeps missing usage or rates unknown.
 
 mod anthropic;
+mod comparison;
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use switchyard_protocol::Usage;
+
+pub use comparison::EstimatedCostComparison;
+pub mod session;
+pub mod trajectory;
 
 /// Pricing maps served model IDs to token rates in USD per million tokens.
 #[derive(Clone, Debug, Default)]
@@ -103,6 +108,17 @@ impl PricingFile {
     }
 }
 
+/// Spend on one completed call. The total retains its source. Catalog components
+/// are optional and can differ in sum from the provider's charge.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct CallCost {
+    pub cost: Option<RecordedCost>,
+    pub input_usd: Option<f64>,
+    pub output_usd: Option<f64>,
+    pub cache_read_usd: Option<f64>,
+    pub cache_write_usd: Option<f64>,
+}
+
 /// This value identifies how a saved monetary amount was obtained.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +136,19 @@ pub struct RecordedCost {
     pub usd: f64,
     /// The source distinguishes charges from estimates.
     pub source: CostSource,
+}
+
+impl RecordedCost {
+    /// The charge supplied by the provider, including an explicit zero.
+    pub fn from_provider(usage: &Usage) -> Option<Self> {
+        let usd = usage
+            .provider_cost
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)?;
+        Some(Self {
+            usd,
+            source: CostSource::ProviderReported,
+        })
+    }
 }
 
 impl Pricing {
@@ -190,16 +219,7 @@ impl Pricing {
 
     /// Provider charges take precedence because token rates may omit provider surcharges.
     pub fn cost(&self, model: &str, usage: &Usage) -> Option<RecordedCost> {
-        if let Some(usd) = usage
-            .provider_cost
-            .filter(|value| value.is_finite() && *value >= 0.0)
-        {
-            return Some(RecordedCost {
-                usd,
-                source: CostSource::ProviderReported,
-            });
-        }
-        self.estimate(model, usage)
+        RecordedCost::from_provider(usage).or_else(|| self.estimate(model, usage))
     }
 
     /// This method uses token rates alone so baseline estimates exclude provider charges.

@@ -154,8 +154,10 @@ impl Classifier for VgrClassifier {
             Some("turn_verification_latched")
         } else if turn_budget_spent {
             Some("efficient_turn_budget")
-        } else if !self.config.efficient_supports_attachments && request_has_image(request) {
-            Some("efficient_image_unsupported")
+        } else if !self.config.efficient_supports_attachments
+            && !text::attachments(request).is_empty()
+        {
+            Some("efficient_attachment_unsupported")
         } else if text::newest_prompt_is_blank(request) {
             Some("empty_prompt")
         } else {
@@ -202,10 +204,11 @@ impl Classifier for VgrClassifier {
                 buffered
             }
             Some(Err(error)) => {
+                driver.record_model_failure(efficient.clone());
                 if endpoint_failure(&error) {
                     trial.failure();
                 }
-                if !fallback_eligible(&error) {
+                if !fallback_eligible(&error, !text::attachments(request).is_empty()) {
                     return Err(error);
                 }
                 return Ok(self.escalate(
@@ -218,6 +221,7 @@ impl Classifier for VgrClassifier {
                 ));
             }
             None => {
+                driver.record_model_failure(efficient.clone());
                 trial.failure();
                 return Ok(self.escalate(
                     driver,
@@ -335,7 +339,7 @@ impl VgrClassifier {
                 .as_ref()
                 .is_some_and(|switch| switch.is_engaged())
             && !self.breaker.is_open()
-            && (self.config.efficient_supports_attachments || !request_has_image(request))
+            && (self.config.efficient_supports_attachments || text::attachments(request).is_empty())
     }
 
     fn escalate(
@@ -402,7 +406,7 @@ impl VgrClassifier {
         set_flag(state, EFFICIENT_SERVED_KEY, false);
         let note = handoff_note(unverified_final);
         if !(self.config.compact_handoff && super::compaction::compact(request, state, &note)) {
-            append_note(request, &note);
+            append_note(&mut request.llm_request, &note);
         }
     }
 
@@ -413,16 +417,21 @@ impl VgrClassifier {
         proposed: &AggLlmResponse,
         state: &mut State,
     ) -> bool {
+        let mut view = rungs::turn_view(context.request, proposed);
+        if self.config.turn_judge_single_message {
+            view = rungs::single_message(&view);
+        }
         let mut call = rungs::build_turn_request(
-            rungs::turn_view(context.request, proposed),
+            view,
             readout::MAX_OUTPUT_TOKENS,
             context.request.metadata.clone(),
         );
         readout::request_logprobs(&mut call);
+        self.allow_reasoning(&mut call);
         let judge = self.config.judge();
         let probability = match self.call(context, call, judge).await {
             None => return false,
-            Some(Ok(agg)) => readout::p_yes(&agg),
+            Some(Ok(agg)) => self.verifier_score(&agg),
             // Verification fails open, unless the efficient endpoint itself is down.
             Some(Err(error)) => {
                 if *judge == self.config.targets.efficient && endpoint_failure(&error) {
@@ -453,12 +462,31 @@ impl VgrClassifier {
         if !self.config.task_typing {
             return None;
         }
+        // Without a textual task, keep the default verification regime.
+        if context
+            .request
+            .llm_request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == switchyard_protocol::Role::User)
+            .is_some_and(|message| {
+                message.content.iter().all(|block| match block {
+                    ContentBlock::Text { text } => text.trim().is_empty(),
+                    ContentBlock::Image { .. } => true,
+                    _ => false,
+                })
+            })
+        {
+            return None;
+        }
         let (turns, _) = text::turns(context.request);
         let task = text::user_task_text(&turns);
         if task.trim().is_empty() {
             return None;
         }
-        let call = rungs::build_typing_request(task, context.request.metadata.clone());
+        let mut call = rungs::build_typing_request(task, context.request.metadata.clone());
+        self.allow_reasoning(&mut call);
         let agg = self.call(context, call, self.config.judge()).await?.ok()?;
         rungs::parse_task_type(&agg)
     }
@@ -513,12 +541,13 @@ impl VgrClassifier {
             let metadata = || context.request.metadata.clone();
             let call = rungs::build_deliberation_request(judged, metadata());
             if let Some(Ok(deliberation)) = self.call(context, call, efficient).await {
-                let call = rungs::build_verdict_request(judged, &deliberation, metadata());
+                let mut call = rungs::build_verdict_request(judged, &deliberation, metadata());
+                self.allow_reasoning(&mut call);
                 let verdict = self
                     .call(context, call, efficient)
                     .await
                     .and_then(Result::ok);
-                signals.deliberation = verdict.and_then(|agg| readout::p_yes(&agg));
+                signals.deliberation = verdict.and_then(|agg| self.verifier_score(&agg));
             }
             if settled(&signals) {
                 return signals;
@@ -566,8 +595,23 @@ impl VgrClassifier {
             context.request.metadata.clone(),
         );
         readout::request_logprobs(&mut call);
+        self.allow_reasoning(&mut call);
         let agg = self.call(context, call, self.config.judge()).await?.ok()?;
-        readout::p_yes(&agg)
+        self.verifier_score(&agg)
+    }
+
+    /// Raises the output limit for a verifier that reasons before a short answer.
+    ///
+    /// Reasoning and answer share the raised limit. Only the typing call and the scored
+    /// checks get it. The deliberation has its own budget.
+    fn allow_reasoning(&self, call: &mut Request) {
+        if let Some(tokens) = call.llm_request.output.max_output_tokens.as_mut() {
+            *tokens = tokens.saturating_add(self.config.verifier_reasoning_tokens);
+        }
+    }
+
+    fn verifier_score(&self, reply: &AggLlmResponse) -> Option<f64> {
+        readout::p_yes(reply, self.config.verifier_reasoning_tokens > 0)
     }
 
     async fn ask(
@@ -594,9 +638,20 @@ impl VgrClassifier {
     async fn call(
         &self,
         context: &RequestContext<'_>,
-        call: Request,
+        mut call: Request,
         target: &ModelId,
     ) -> Option<Result<AggLlmResponse>> {
+        if self.config.efficient_supports_attachments
+            && let Some(message) = call.llm_request.messages.last_mut()
+        {
+            let attachments = text::attachments(context.request);
+            if !attachments.is_empty() {
+                message.content.push(ContentBlock::Text {
+                    text: "[request attachments, in conversation order]".into(),
+                });
+                message.content.extend(attachments.into_iter().cloned());
+            }
+        }
         self.within_budget(context.started, async {
             let response = context
                 .driver
@@ -709,23 +764,6 @@ fn tool_use_is_complete(response: &AggLlmResponse) -> bool {
                 !matches!(block, ContentBlock::ToolCall(call) if call.arguments.is_string())
             })
     })
-}
-
-/// Whether a request carries image content directly or inside a tool result.
-fn request_has_image(request: &Request) -> bool {
-    fn has_image(block: &ContentBlock) -> bool {
-        match block {
-            ContentBlock::Image { .. } => true,
-            ContentBlock::ToolResult(result) => result.content.iter().any(has_image),
-            _ => false,
-        }
-    }
-    let llm = &request.llm_request;
-    llm.instructions
-        .iter()
-        .flat_map(|instruction| &instruction.content)
-        .chain(llm.messages.iter().flat_map(|message| &message.content))
-        .any(has_image)
 }
 
 #[cfg(test)]

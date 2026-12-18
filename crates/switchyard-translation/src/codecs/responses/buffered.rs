@@ -10,14 +10,15 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
-    is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    scale_temperature, text_from_blocks,
+    OPENAI_REQUEST_KEY, allowed_function_policy, apply_anthropic_cache_control_if_target,
+    collect_responses_reasoning_text, decode_stop_sequences, encrypted_reasoning_data,
+    encrypted_reasoning_item_id, is_anthropic_request, is_known_role_name, provider_extensions,
+    reasoning_text_from_blocks, scale_temperature, text_from_blocks,
+};
+use crate::codecs::media::{
+    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
 };
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
-use crate::codecs::openai_media::{
-    ImagePayload, file_payload, file_source_text, image_payload, image_source_text,
-};
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
@@ -56,6 +57,10 @@ impl FormatCodec for OpenAiResponsesCodec {
                 .filter(|model| !model.is_empty())
                 .map(ToOwned::to_owned),
             output: OutputParams {
+                // vLLM supports `stop` as a nonstandard Responses field. Decode it so
+                // requests routed to other formats keep their stop sequences.
+                // https://github.com/vllm-project/vllm/blob/v0.22.0/vllm/entrypoints/openai/responses/protocol.py#L374-L388
+                stop_sequences: body.get("stop").and_then(decode_stop_sequences),
                 max_output_tokens: body.get("max_output_tokens").and_then(Value::as_u64),
                 is_schema_enforced: decode_openai_schema_enforcement(response_format.as_ref()),
                 response_format,
@@ -152,6 +157,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 "tools",
                 "tool_choice",
                 "max_output_tokens",
+                "stop",
                 "text",
                 "reasoning",
                 "temperature",
@@ -159,6 +165,10 @@ impl FormatCodec for OpenAiResponsesCodec {
                 "stream",
             ],
         );
+        request
+            .extensions
+            .fields
+            .insert(OPENAI_REQUEST_KEY.to_string(), Value::Bool(true));
         crate::codex_namespaces::attach_tool_namespaces(&mut request.extensions, tool_namespaces);
         crate::codex_custom_tools::attach_custom_tools(&mut request.extensions, custom_tools);
         crate::codex_custom_tools::attach_custom_call_outputs(
@@ -180,9 +190,12 @@ impl FormatCodec for OpenAiResponsesCodec {
         request: &LlmRequest,
         policy: &TranslationPolicy,
     ) -> Result<EncodedRequest> {
-        if let Some(body) =
+        if let Some(mut body) =
             exact_preserved_request(&request.preservation, WireFormat::OpenAiResponses, policy)
         {
+            if let Some(object) = body.as_object_mut() {
+                apply_anthropic_cache_control_if_target(object, request);
+            }
             return Ok(EncodedRequest {
                 body,
                 diagnostics: Vec::new(),
@@ -242,17 +255,26 @@ impl FormatCodec for OpenAiResponsesCodec {
                 )?,
             );
         }
-        if let Some(choice) = &request.tool_choice
-            && let Some(choice) = encode_responses_tool_choice(
-                choice,
-                crate::codex_namespaces::tool_namespaces(&request.extensions),
-                crate::codex_custom_tools::custom_tools(&request.extensions),
-            )
-        {
-            body.insert("tool_choice".to_string(), choice);
+        if let Some(choice) = &request.tool_choice {
+            body.insert(
+                "tool_choice".to_string(),
+                encode_responses_tool_choice(choice, request)?,
+            );
         }
         if let Some(max_output_tokens) = request.output.max_output_tokens {
             body.insert("max_output_tokens".to_string(), json!(max_output_tokens));
+        }
+        if request
+            .output
+            .stop_sequences
+            .as_ref()
+            .is_some_and(|stops| !stops.is_empty())
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                "OpenAI Responses does not support stop sequences",
+            )?;
         }
         if let Some(response_format) =
             encode_openai_format(&request.output, &mut diagnostics, policy)?
@@ -303,6 +325,7 @@ impl FormatCodec for OpenAiResponsesCodec {
             body.insert("stream".to_string(), Value::Bool(true));
         }
         copy_responses_request_extensions(&mut body, &request.extensions.fields);
+        apply_anthropic_cache_control_if_target(&mut body, request);
 
         let body = embed_preservation(Value::Object(body), &request.preservation, policy);
         Ok(EncodedRequest { body, diagnostics })
@@ -420,28 +443,25 @@ impl FormatCodec for OpenAiResponsesCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         if let Some(body) =
-            exact_preserved_response(&response.preservation, WireFormat::OpenAiResponses, _policy)
+            exact_preserved_response(&response.preservation, WireFormat::OpenAiResponses, policy)
         {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
         }
-        let is_truncated = matches!(
-            response
-                .first_output()
-                .and_then(|output| output.stop_reason),
-            Some(StopReason::MaxTokens)
-        );
-        let status = if is_truncated {
+        let incomplete_reason = response
+            .first_output()
+            .and_then(responses_incomplete_reason);
+        let status = if incomplete_reason.is_some() {
             "incomplete"
         } else {
             "completed"
         };
-        let incomplete_details = is_truncated.then(|| json!({ "reason": "max_output_tokens" }));
+        let incomplete_details = incomplete_reason.map(|reason| json!({ "reason": reason }));
         Ok(EncodedResponse {
             body: embed_preservation(
                 json!({
@@ -458,7 +478,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                     "tools": [],
                 }),
                 &response.preservation,
-                _policy,
+                policy,
             ),
             diagnostics: Vec::new(),
         })
@@ -637,7 +657,7 @@ fn decode_responses_input(
                         pending_tool_calls.push(ToolCall {
                             id,
                             name,
-                            arguments: item.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                            arguments: decode_tool_arguments(item),
                         });
                     }
                     kind @ (Some("function_call_output") | Some("custom_tool_call_output")) => {
@@ -900,9 +920,17 @@ fn decode_responses_reasoning_item(item: &Map<String, Value>) -> Vec<ContentBloc
     if let Some(text) = item.get("text").and_then(Value::as_str) {
         parts.push(text.to_string());
     }
-    // Encrypted reasoning must be replayed under the provider-issued item id;
-    // retain the original item only when it carries that opaque payload.
-    let details = if item.get("encrypted_content").is_some() {
+    // Retain the original item when it carries an encrypted payload or a
+    // provider-issued item id so Responses replay preserves its identity.
+    let has_encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|data| !data.is_empty());
+    let has_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let details = if has_encrypted || has_id {
         vec![Value::Object(item.clone())]
     } else {
         Vec::new()
@@ -957,6 +985,9 @@ fn decode_responses_content(value: &Value) -> Vec<ContentBlock> {
                             out.push(ContentBlock::Image { source });
                         }
                     }
+                    Some("input_video" | "video_url") => out.push(ContentBlock::Video {
+                        source: crate::codecs::media::decode_video_source(block),
+                    }),
                     Some("input_audio") => out.push(ContentBlock::Audio {
                         source: MediaSource::Raw(Value::Object(block.clone())),
                     }),
@@ -1610,7 +1641,7 @@ fn encode_responses_content(
                 }
             },
             ContentBlock::Audio { source } => {
-                blocks.push(crate::codecs::openai_media::audio_part(source)?);
+                blocks.push(crate::codecs::media::audio_part(source)?);
             }
             ContentBlock::Video { source } => blocks.push(match source {
                 MediaSource::Raw(raw) => json!({"type": "input_text", "text": json_string(raw)}),
@@ -1683,12 +1714,7 @@ fn responses_image_part(source: &ImageSource) -> Option<Value> {
         return Some(raw.clone());
     }
     let ImagePayload { url, detail } = image_payload(source)?;
-    let mut part = json!({"type": "input_image"});
-    part["image_url"] = Value::String(url);
-    if let Some(detail) = detail {
-        part["detail"] = Value::String(detail);
-    }
-    Some(part)
+    image_part(WireFormat::OpenAiResponses, &url, detail.as_deref()).ok()
 }
 
 fn responses_file_part(source: &FileSource) -> Option<Value> {
@@ -1763,31 +1789,43 @@ fn encode_responses_tools(
 }
 
 // Encodes normalized tool choice into Responses JSON.
-fn encode_responses_tool_choice(
-    choice: &ToolChoice,
-    namespaces: Option<&Map<String, Value>>,
-    custom_tools: Option<&Map<String, Value>>,
-) -> Option<Value> {
-    match choice {
-        ToolChoice::Auto => Some(Value::String("auto".to_string())),
-        ToolChoice::Required => Some(Value::String("required".to_string())),
-        ToolChoice::None => Some(Value::String("none".to_string())),
-        ToolChoice::Tool { name } if custom_tools.is_some_and(|tools| tools.contains_key(name)) => {
-            Some(json!({"type": "custom", "name": name}))
-        }
+fn encode_responses_tool_choice(choice: &ToolChoice, request: &LlmRequest) -> Result<Value> {
+    Ok(match choice {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::None => json!("none"),
         ToolChoice::Tool { name } => {
+            if crate::codex_custom_tools::custom_tools(&request.extensions)
+                .is_some_and(|tools| tools.contains_key(name))
+            {
+                return Ok(json!({"type": "custom", "name": name}));
+            }
+            let namespaces = crate::codex_namespaces::tool_namespaces(&request.extensions);
             let split = namespaces.and_then(|namespaces| {
                 crate::codex_namespaces::split_qualified_name(namespaces, name)
             });
-            Some(match split {
+            match split {
                 Some((tool, namespace)) => {
                     json!({"type": "function", "name": tool, "namespace": namespace})
                 }
                 None => json!({"type": "function", "name": name}),
-            })
+            }
         }
-        ToolChoice::Raw(value) => Some(value.clone()),
-    }
+        ToolChoice::Raw(value) => {
+            if value["type"] == "allowed_tools"
+                && let Some(policy) = value.get("allowed_tools")
+            {
+                let (_, names) = allowed_function_policy(policy, &request.tools)?;
+                let tools: Vec<_> = names
+                    .into_iter()
+                    .map(|name| json!({"type": "function", "name": name}))
+                    .collect();
+                json!({"type": "allowed_tools", "mode": policy["mode"], "tools": tools})
+            } else {
+                value.clone()
+            }
+        }
+    })
 }
 
 // Decodes one Responses output item into a normalized response output.
@@ -1836,15 +1874,7 @@ fn decode_responses_output_item(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                arguments: item
-                    .get("arguments")
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .and_then(|text| serde_json::from_str(text).ok())
-                            .unwrap_or_else(|| value.clone())
-                    })
-                    .unwrap_or_else(|| json!({})),
+                arguments: decode_tool_arguments(item),
             })],
             stop_reason: Some(StopReason::ToolUse),
         })),
@@ -1875,7 +1905,7 @@ fn decode_responses_output_item(
             content: decode_responses_reasoning_item(item),
             stop_reason: None,
         })),
-        Some(kind) if super::is_native_output(kind) => Ok(Some(ResponseOutput {
+        Some(kind) if super::is_passthrough_output(kind) => Ok(Some(ResponseOutput {
             url_citations: Vec::new(),
             role: Role::Assistant,
             content: vec![ContentBlock::Unknown {
@@ -1884,7 +1914,15 @@ fn decode_responses_output_item(
             }],
             stop_reason: None,
         })),
-        _ => Ok(None),
+        other => {
+            let kind = other.unwrap_or("<missing>");
+            push_lossy(
+                diagnostics,
+                policy,
+                format!("Unsupported Responses output item type `{kind}` was dropped"),
+            )?;
+            Ok(None)
+        }
     }
 }
 
@@ -1921,17 +1959,35 @@ fn decode_responses_url_citations(content: Option<&Value>) -> Vec<crate::UrlCita
     citations
 }
 
+// Returns the `incomplete_details.reason` for an output that stopped early. A refusal block
+// means the model declined in its own words, which Responses reports as `completed`.
+fn responses_incomplete_reason(output: &ResponseOutput) -> Option<&'static str> {
+    match output.stop_reason {
+        Some(StopReason::MaxTokens) => Some("max_output_tokens"),
+        Some(StopReason::ContentFilter)
+            if !output
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Refusal { .. })) =>
+        {
+            Some("content_filter")
+        }
+        _ => None,
+    }
+}
+
 // Encodes normalized response outputs into Responses output items.
 fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
     Value::Array(
         outputs
             .iter()
-            .flat_map(|output| {
+            .enumerate()
+            .flat_map(|(index, output)| {
                 let has_output_items = output.content.iter().any(|block| {
                     matches!(block, ContentBlock::ToolCall(_))
                         || matches!(block, ContentBlock::Unknown { provider, raw }
                             if provider.as_str() == WireFormat::OpenAiResponses.as_str()
-                                && raw["type"].as_str().is_some_and(super::is_native_output))
+                                && raw["type"].as_str().is_some_and(super::is_passthrough_output))
                 });
                 let mut content = Vec::new();
                 let mut text_offset = 0;
@@ -1942,18 +1998,22 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                             let annotations = output
                                 .url_citations
                                 .iter()
-                                .filter(|citation| {
-                                    citation.start_index >= text_offset
-                                        && citation.end_index <= text_end
-                                })
-                                .map(|citation| {
-                                    json!({
-                                        "type": "url_citation",
-                                        "start_index": citation.start_index - text_offset,
-                                        "end_index": citation.end_index - text_offset,
-                                        "url": citation.url,
-                                        "title": citation.title,
-                                    })
+                                .filter_map(|citation| {
+                                    let start = citation.start_index.max(text_offset);
+                                    let end = citation.end_index.min(text_end);
+                                    // Keep point citations; split spans only where they cover text.
+                                    (start < end
+                                        || (start == end
+                                            && citation.start_index == citation.end_index))
+                                        .then(|| {
+                                            json!({
+                                                "type": "url_citation",
+                                                "start_index": start - text_offset,
+                                                "end_index": end - text_offset,
+                                                "url": citation.url,
+                                                "title": citation.title,
+                                            })
+                                        })
                                 })
                                 .collect::<Vec<_>>();
                             content.push(json!({
@@ -1971,7 +2031,7 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                     }
                 }
                 let reasoning = reasoning_text_from_blocks(&output.content, "\n");
-                let status = if matches!(output.stop_reason, Some(StopReason::MaxTokens)) {
+                let status = if responses_incomplete_reason(output).is_some() {
                     "incomplete"
                 } else {
                     "completed"
@@ -2027,17 +2087,13 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                 if content.is_empty() && !has_output_items && reasoning.is_empty() {
                     content.push(json!({"type": "output_text", "text": "", "annotations": []}));
                 }
-                if !content.is_empty() {
-                    items.push(json!({
-                        "type": "message",
-                        "id": "msg_switchyard",
-                        "status": status,
-                        "role": role_to_responses(output.role),
-                        "content": content,
-                    }));
-                }
-
-                items.extend(output.content.iter().filter_map(|block| match block {
+                let first_message_pos = output.content.iter().position(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Text { .. } | ContentBlock::Refusal { .. }
+                    )
+                });
+                let encode_passthrough = |block: &ContentBlock| match block {
                     ContentBlock::ToolCall(call) => Some(json!({
                         "type": "function_call",
                         "call_id": call.id,
@@ -2046,12 +2102,39 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                     })),
                     ContentBlock::Unknown { provider, raw }
                         if provider.as_str() == WireFormat::OpenAiResponses.as_str()
-                            && raw["type"].as_str().is_some_and(super::is_native_output) =>
+                            && raw["type"]
+                                .as_str()
+                                .is_some_and(super::is_passthrough_output) =>
                     {
                         Some(raw.clone())
                     }
                     _ => None,
-                }));
+                };
+                let split = first_message_pos.unwrap_or(output.content.len());
+                items.extend(
+                    output.content[..split]
+                        .iter()
+                        .filter_map(encode_passthrough),
+                );
+                if !content.is_empty() {
+                    let id = if index == 0 {
+                        "msg_switchyard".to_owned()
+                    } else {
+                        format!("msg_switchyard_{index}")
+                    };
+                    items.push(json!({
+                        "type": "message",
+                        "id": id,
+                        "status": status,
+                        "role": role_to_responses(output.role),
+                        "content": content,
+                    }));
+                }
+                items.extend(
+                    output.content[split..]
+                        .iter()
+                        .filter_map(encode_passthrough),
+                );
 
                 items
             })
@@ -2082,6 +2165,17 @@ fn encode_responses_reasoning_output(
         item["encrypted_content"] = Value::String(encrypted.to_string());
     }
     item
+}
+
+fn decode_tool_arguments(item: &Map<String, Value>) -> Value {
+    item.get("arguments")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| value.clone())
+        })
+        .unwrap_or_else(|| json!({}))
 }
 
 // Serializes JSON with Python-like spacing to match legacy converter behavior.
@@ -2150,6 +2244,7 @@ fn decode_responses_usage(value: Option<&Value>) -> Usage {
         .and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens,
         cache: crate::codecs::common::cache_usage_details(
             value,
@@ -2190,10 +2285,7 @@ pub(super) fn encode_responses_usage(usage: &Usage) -> Value {
         json!({
             "input_tokens": input_tokens,
             "output_tokens": usage.output_tokens.unwrap_or(0),
-            "total_tokens": usage
-                .total_tokens
-                .or_else(|| Some(input_tokens + usage.output_tokens.unwrap_or(0)))
-                .unwrap_or(0),
+            "total_tokens": crate::codecs::common::total_tokens(usage).unwrap_or(0),
             "input_tokens_details": {
                 "cached_tokens": usage.cached_input_tokens().unwrap_or(0),
                 "cache_write_tokens": usage.cache_creation_input_tokens().unwrap_or(0),

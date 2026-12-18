@@ -8,6 +8,7 @@ pub mod common;
 use futures::{TryStreamExt, executor::block_on};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
+use switchyard_protocol::text_response;
 use switchyard_translation::{
     ContentBlock, PreservationPolicy, ProviderExtensions, StopReason, TranslationEngine,
     TranslationPolicy, WireFormat, encode_stream,
@@ -20,6 +21,29 @@ use common::{
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 #[test]
+fn generated_responses_messages_have_distinct_ids() -> TestResult {
+    let mut response = text_response(None, "first");
+    response
+        .outputs
+        .extend(text_response(None, "second").outputs);
+
+    let encoded = TranslationEngine::default().encode_response(
+        WireFormat::OpenAiResponses,
+        &response,
+        &normalized_policy(),
+    )?;
+    let output = &encoded.body["output"];
+    assert_eq!(output[0]["content"][0]["text"], "first");
+    assert_eq!(output[1]["content"][0]["text"], "second");
+    assert_eq!(output[0]["id"], "msg_switchyard");
+    assert_ne!(
+        output[0]["id"],
+        output[1]["id"].as_str().ok_or("missing ID")?
+    );
+    Ok(())
+}
+
+#[test]
 fn responses_tool_arguments_are_not_double_encoded() -> TestResult {
     let engine = TranslationEngine::default();
     let format = WireFormat::OpenAiResponses;
@@ -29,8 +53,20 @@ fn responses_tool_arguments_are_not_double_encoded() -> TestResult {
         (json!("not JSON"), json!("not JSON")),
         (json!({"city": "Paris"}), json!({"city": "Paris"})),
     ] {
-        let body = json!({"output": [{"type": "function_call", "call_id": "call_1",
-            "name": "lookup", "arguments": arguments}]});
+        let item = json!({"type": "function_call", "call_id": "call_1",
+            "name": "lookup", "arguments": arguments});
+        let body = json!({"model": "fixture", "input": [item]});
+        let request = engine.decode_request(format, &body, &policy)?.request;
+        assert_eq!(engine.encode_request(format, &request, &policy)?.body, body);
+        let output = engine
+            .encode_request(format, &request, &normalized_policy())?
+            .body;
+        let request_wire = expected
+            .as_str()
+            .map_or_else(|| expected.to_string(), str::to_owned);
+        assert_eq!(output["input"][0]["arguments"], request_wire);
+
+        let body = json!({"output": [item]});
         let response = engine.decode_response(format, &body, &policy)?.response;
         assert_eq!(
             engine.encode_response(format, &response, &policy)?.body,
@@ -53,6 +89,51 @@ fn responses_tool_arguments_are_not_double_encoded() -> TestResult {
             .filter_map(|event| event["delta"].as_str())
             .collect();
         assert_eq!(serde_json::from_str::<Value>(&arguments)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_tool_arguments_keep_invalid_json_as_strings() -> TestResult {
+    let engine = TranslationEngine::default();
+    for (arguments, expected) in [
+        ("not JSON", json!("not JSON")),
+        (r#"{"path":"#, json!(r#"{"path":"#)),
+        (r#"{"raw":"not JSON"}"#, json!({"raw": "not JSON"})),
+        (r#"{"path":"README.md"}"#, json!({"path": "README.md"})),
+    ] {
+        let message = json!({"role": "assistant", "content": null, "tool_calls": [{
+            "id": "call_lookup", "type": "function",
+            "function": {"name": "lookup", "arguments": arguments}
+        }]});
+        let body = json!({"choices": [{"message": message, "finish_reason": "tool_calls"}]});
+        for policy in [TranslationPolicy::default(), normalized_policy()] {
+            let response = engine
+                .decode_response(WireFormat::OpenAiChat, &body, &policy)?
+                .response;
+            let ContentBlock::ToolCall(call) = &response.outputs[0].content[0] else {
+                panic!("expected a tool call");
+            };
+            assert_eq!(call.arguments, expected);
+            let encoded = engine
+                .encode_response(WireFormat::OpenAiChat, &response, &policy)?
+                .body;
+            assert_eq!(
+                encoded["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+                arguments
+            );
+            let request = engine
+                .decode_request(
+                    WireFormat::OpenAiChat,
+                    &json!({"messages": [message]}),
+                    &policy,
+                )?
+                .request;
+            let ContentBlock::ToolCall(call) = &request.messages[0].content[0] else {
+                panic!("expected a history tool call");
+            };
+            assert_eq!(call.arguments, expected);
+        }
     }
     Ok(())
 }
@@ -84,7 +165,11 @@ fn responses_native_output_is_preserved_or_rejected() -> TestResult {
             if replay["output"] != body["output"] {
                 failures.push(format!("{kind}: same-format buffered output lost"));
             }
-            for target in [WireFormat::OpenAiChat, WireFormat::AnthropicMessages] {
+            for target in [
+                WireFormat::OpenAiChat,
+                WireFormat::AnthropicMessages,
+                WireFormat::AmazonConverse,
+            ] {
                 for output in [json!([item]), json!([text, item])] {
                     let mut body = body.clone();
                     body["output"] = output;
@@ -175,7 +260,142 @@ fn responses_native_output_is_preserved_or_rejected() -> TestResult {
 }
 
 #[test]
-fn url_citations_survive_chat_responses_translation() -> TestResult {
+fn responses_hosted_output_is_retained_and_unknown_items_report_lossy() -> TestResult {
+    let engine = TranslationEngine::default();
+    let web_search = json!({
+        "id": "ws_731",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {"type": "search", "query": "Switchyard"}
+    });
+    let message = json!({
+        "id": "msg_visible_731",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Visible answer", "annotations": []}]
+    });
+    let usage = json!({"input_tokens": 12, "output_tokens": 3, "total_tokens": 15});
+    let body = json!({
+        "id": "resp_web_731",
+        "model": "provider",
+        "status": "completed",
+        "output": [web_search, message],
+        "usage": usage
+    });
+    let reject = TranslationPolicy {
+        lossy_conversion_policy: switchyard_translation::LossyConversionPolicy::Reject,
+        ..TranslationPolicy::default()
+    };
+
+    let decoded = engine.decode_response(WireFormat::OpenAiResponses, &body, &reject)?;
+    assert!(decoded.diagnostics.is_empty());
+    assert!(
+        decoded
+            .response
+            .outputs
+            .iter()
+            .flat_map(|out| &out.content)
+            .any(|block| matches!(
+                block,
+                ContentBlock::Unknown { raw, .. } if raw["type"] == "web_search_call"
+            ))
+    );
+
+    let mut stripped = decoded.response.clone();
+    stripped.preservation.responses.clear();
+    let reconstructed = engine.encode_response(
+        WireFormat::OpenAiResponses,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(reconstructed.body["output"][0], web_search);
+    assert_eq!(reconstructed.body["output"][1]["type"], "message");
+
+    let chat = engine.encode_response(
+        WireFormat::OpenAiChat,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        chat.body["choices"][0]["message"]["content"],
+        "Visible answer"
+    );
+    assert_eq!(chat.diagnostics.len(), 1);
+    let anthropic = engine.encode_response(
+        WireFormat::AnthropicMessages,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        anthropic.body["content"],
+        json!([{"type": "text", "text": "Visible answer"}])
+    );
+    assert_eq!(anthropic.diagnostics.len(), 1);
+    let converse = engine.encode_response(
+        WireFormat::AmazonConverse,
+        &stripped,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        converse.body["output"]["message"]["content"],
+        json!([{"text": "Visible answer"}])
+    );
+    assert_eq!(converse.diagnostics.len(), 1);
+    for target in [
+        WireFormat::OpenAiChat,
+        WireFormat::AnthropicMessages,
+        WireFormat::AmazonConverse,
+    ] {
+        assert!(matches!(
+            engine.encode_response(target, &stripped, &reject),
+            Err(switchyard_translation::TranslationError::LossyConversion(_))
+        ));
+    }
+
+    let hosted_only = json!({
+        "id": "resp_hosted_only",
+        "model": "provider",
+        "status": "completed",
+        "output": [web_search],
+        "usage": usage
+    });
+    let mut hosted_ir = engine
+        .decode_response(WireFormat::OpenAiResponses, &hosted_only, &reject)?
+        .response;
+    hosted_ir.preservation.responses.clear();
+    let hosted_converse = engine.encode_response(
+        WireFormat::AmazonConverse,
+        &hosted_ir,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(
+        hosted_converse.body["output"]["message"]["content"],
+        json!([{"text": ""}])
+    );
+    assert_eq!(hosted_converse.diagnostics.len(), 1);
+
+    let unknown_body = json!({
+        "id": "resp_unknown",
+        "model": "provider",
+        "status": "completed",
+        "output": [{"type": "future_item", "id": "fi_1"}, message]
+    });
+    let warned = engine.decode_response(
+        WireFormat::OpenAiResponses,
+        &unknown_body,
+        &TranslationPolicy::default(),
+    )?;
+    assert_eq!(warned.diagnostics.len(), 1);
+    assert!(matches!(
+        engine.decode_response(WireFormat::OpenAiResponses, &unknown_body, &reject),
+        Err(switchyard_translation::TranslationError::LossyConversion(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn url_citations_survive_chat_responses_and_converse_translation() -> TestResult {
     let engine = TranslationEngine::default();
     let citation = json!({
         "start_index": 13, "end_index": 20,
@@ -198,31 +418,52 @@ fn url_citations_survive_chat_responses_translation() -> TestResult {
             "annotations": responses_annotations
         }]}]
     });
+    let converse = json!({
+        "output": {"message": {"role": "assistant", "content": [
+            {"text": "According to "},
+            {"citationsContent": {
+                "content": [{"text": "Example"}],
+                "citations": [{"title": "Example", "location": {
+                    "web": {"url": "https://example.test/source"}
+                }}]
+            }},
+            {"text": "."}
+        ]}},
+        "stopReason": "end_turn"
+    });
     for policy in [TranslationPolicy::default(), normalized_policy()] {
-        let output = engine
-            .translate_response(
-                WireFormat::OpenAiChat,
-                WireFormat::OpenAiResponses,
-                &chat,
-                &policy,
-            )?
-            .body;
-        assert_eq!(
-            output["output"][0]["content"][0]["annotations"],
-            responses_annotations
-        );
-        let output = engine
-            .translate_response(
-                WireFormat::OpenAiResponses,
-                WireFormat::OpenAiChat,
-                &responses,
-                &policy,
-            )?
-            .body;
-        assert_eq!(
-            output["choices"][0]["message"]["annotations"],
-            chat_annotations
-        );
+        for other_format in [WireFormat::OpenAiResponses, WireFormat::AmazonConverse] {
+            let other_body = match other_format {
+                WireFormat::OpenAiResponses => &responses,
+                WireFormat::AmazonConverse => &converse,
+                _ => unreachable!(),
+            };
+            let output = engine
+                .translate_response(WireFormat::OpenAiChat, other_format, &chat, &policy)?
+                .body;
+            match other_format {
+                WireFormat::OpenAiResponses => assert_eq!(
+                    output["output"][0]["content"],
+                    other_body["output"][0]["content"]
+                ),
+                WireFormat::AmazonConverse => assert_eq!(
+                    output["output"]["message"]["content"],
+                    other_body["output"]["message"]["content"]
+                ),
+                _ => unreachable!(),
+            }
+            let output = engine
+                .translate_response(other_format, WireFormat::OpenAiChat, other_body, &policy)?
+                .body;
+            assert_eq!(
+                output["choices"][0]["message"]["annotations"],
+                chat_annotations
+            );
+            assert_eq!(
+                output["choices"][0]["message"]["content"],
+                "According to Example."
+            );
+        }
 
         // Responses text parts and messages are concatenated in Chat.
         let mut multipart = responses.clone();
@@ -345,6 +586,26 @@ fn buffered_refusals_survive_translation() -> TestResult {
             "{source:?} decoded stop reason"
         );
 
+        let converse = engine.encode_response(WireFormat::AmazonConverse, &decoded, &policy)?;
+        assert_eq!(converse.body["stopReason"], "content_filtered");
+        assert_eq!(
+            converse.body["output"]["message"]["content"],
+            json!([{"text":refusal}])
+        );
+        assert!(
+            converse
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "lossy_conversion" && d.message.contains("refusal"))
+        );
+        let strict = TranslationPolicy {
+            lossy_conversion_policy: switchyard_translation::LossyConversionPolicy::Reject,
+            ..normalized_policy()
+        };
+        assert!(
+            matches!(engine.encode_response(WireFormat::AmazonConverse, &decoded, &strict),
+            Err(switchyard_translation::TranslationError::LossyConversion(message)) if message.contains("refusal"))
+        );
         let chat = engine
             .encode_response(WireFormat::OpenAiChat, &decoded, &policy)?
             .body;
@@ -409,6 +670,45 @@ fn anthropic_message_response_translates_to_openai_chat_completion() -> TestResu
         output["usage"],
         json!({"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19})
     );
+
+    let tool_ids = [
+        "call_1",
+        "sy64_Y2FsbF8x",
+        "sy64_ZnVuY3Rpb25zLmxpc3Rfc2tpbGxzOjA",
+    ];
+    let tool_body = json!({
+        "id": "msg_tools",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet",
+        "content": tool_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| json!({
+                "type": "tool_use",
+                "id": id,
+                "name": format!("tool_{index}"),
+                "input": {}
+            }))
+            .collect::<Vec<_>>(),
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 3, "output_tokens": 4}
+    });
+    let tool_output = engine
+        .translate_response(
+            WireFormat::AnthropicMessages,
+            WireFormat::OpenAiChat,
+            &tool_body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+    let translated_ids: Vec<&str> = tool_output["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .ok_or("expected tool_calls array")?
+        .iter()
+        .filter_map(|call| call["id"].as_str())
+        .collect();
+    assert_eq!(translated_ids, tool_ids);
     Ok(())
 }
 
@@ -562,6 +862,19 @@ fn responses_reasoning_and_message_preserve_the_final_answer() -> TestResult {
         chat["choices"][0]["message"]["reasoning_content"],
         "private reasoning"
     );
+    let converse = engine.translate_response(
+        WireFormat::OpenAiResponses,
+        WireFormat::AmazonConverse,
+        &body,
+        &normalized_policy(),
+    )?;
+    assert_eq!(
+        converse.body["output"]["message"]["content"],
+        json!([
+            {"reasoningContent":{"reasoningText":{"text":"private reasoning"}}},
+            {"text":"Visible answer"}
+        ])
+    );
     Ok(())
 }
 
@@ -670,6 +983,19 @@ fn anthropic_thinking_response_translates_to_openai_reasoning_content() -> TestR
     let message = &output["choices"][0]["message"];
     assert_eq!(message["content"], "Visible answer");
     assert_eq!(message["reasoning_content"], "private reasoning");
+    let converse = engine.translate_response(
+        WireFormat::AnthropicMessages,
+        WireFormat::AmazonConverse,
+        &body,
+        &normalized_policy(),
+    )?;
+    assert_eq!(
+        converse.body["output"]["message"]["content"],
+        json!([
+            {"reasoningContent":{"reasoningText":{"text":"private reasoning"}}},
+            {"text":"Visible answer"}
+        ])
+    );
     for (details, thinking_tokens) in [
         (json!({"thinking_tokens": 0}), 0),
         (json!({"thinking_tokens": 5}), 5),
@@ -1020,6 +1346,15 @@ fn openai_chat_response_with_tool_call_translates_to_responses_output_item() -> 
             &policy,
         )?
         .body;
+    let converse = json!({
+        "output":{"message":{"role":"assistant","content":[
+            {"toolUse":{"toolUseId":"call_1","name":"search","input":{"q":"rust"}}},
+            {"toolUse":{"toolUseId":"call_2","name":"mcp__docs__search","input":{"query":"streaming"}}},
+            {"toolUse":{"toolUseId":"call_3","name":"exec","input":{"input":"ls -la"}}},
+            {"toolUse":{"toolUseId":"call_4","name":"docs__search","input":{}}}
+        ]}},
+        "stopReason":"tool_use","usage":{"inputTokens":4,"outputTokens":3,"totalTokens":7}
+    });
     let mut preserved = output.clone();
     preserved["output"][2]["id"] = json!("fc_custom");
     let mut restored_preserved = restored.clone();
@@ -1043,6 +1378,14 @@ fn openai_chat_response_with_tool_call_translates_to_responses_output_item() -> 
             &restored,
         ),
         (
+            "Converse tool calls",
+            WireFormat::OpenAiChat,
+            WireFormat::AmazonConverse,
+            &body,
+            extensions,
+            &converse,
+        ),
+        (
             "Anthropic unchanged",
             WireFormat::OpenAiChat,
             WireFormat::AnthropicMessages,
@@ -1064,6 +1407,107 @@ fn openai_chat_response_with_tool_call_translates_to_responses_output_item() -> 
         assert_eq!(&translated.body, expected, "{name}");
         assert!(translated.diagnostics.is_empty(), "{name}");
     }
+    Ok(())
+}
+
+// Custom tools match before namespaces are restored, buffered and streamed.
+#[test]
+fn namespaced_function_sharing_a_custom_tool_name_stays_a_function() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let request = engine.decode_request(
+        WireFormat::OpenAiResponses,
+        &json!({
+            "input": "Patch the file",
+            "tools": [
+                {"type": "custom", "name": "apply_patch", "format": {"type": "text"}},
+                {"type": "namespace", "name": "workspace", "tools": [
+                    {"type": "function", "name": "apply_patch", "parameters": {}}
+                ]}
+            ]
+        }),
+        &policy,
+    )?;
+    let extensions = &request.request.extensions;
+    let calls = [
+        ("call_1", "apply_patch", r#"{"input": "*** Begin Patch"}"#),
+        ("call_2", "workspace__apply_patch", "{}"),
+    ];
+    let expected = [
+        json!(["custom_tool_call", "apply_patch", null]),
+        json!(["function_call", "apply_patch", "workspace"]),
+    ];
+    let items = |output: &[Value]| -> Vec<Value> {
+        output
+            .iter()
+            .map(|item| json!([item["type"], item["name"], item["namespace"]]))
+            .collect()
+    };
+
+    let body = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "model": "m",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": calls.map(|(id, name, arguments)| json!({
+                    "id": id, "type": "function", "function": {"name": name, "arguments": arguments}
+                }))
+            }
+        }],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+    });
+    let buffered = engine
+        .translate_response_with_extensions(
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            &body,
+            extensions,
+            &policy,
+        )?
+        .body;
+    let output = buffered["output"]
+        .as_array()
+        .ok_or("output should be an array")?;
+    assert_eq!(items(output), expected, "buffered");
+
+    let mut sse = String::new();
+    for (index, (id, name, arguments)) in calls.iter().enumerate() {
+        let chunk = json!({"id": "chatcmpl-1", "model": "m", "choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": index, "id": id, "type": "function",
+                "function": {"name": name, "arguments": arguments}}]
+        }}]});
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let finish = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    sse.push_str(&format!("data: {finish}\n\ndata: [DONE]\n\n"));
+    let decoded = engine.decode_stream(
+        WireFormat::OpenAiChat,
+        futures::stream::iter([Ok(sse.into_bytes())]),
+    )?;
+    let events = block_on(
+        engine
+            .encode_stream_with_extensions(WireFormat::OpenAiResponses, decoded, None, extensions)?
+            .try_collect::<Vec<_>>(),
+    )?;
+    let done: Vec<Value> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .map(|event| event["item"].clone())
+        .collect();
+    assert_eq!(items(&done), expected, "streamed items");
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "response.completed")
+        .ok_or("expected response.completed")?;
+    let output = completed["response"]["output"]
+        .as_array()
+        .ok_or("completed output should be an array")?;
+    assert_eq!(items(output), expected, "streamed response.completed");
     Ok(())
 }
 
@@ -1235,6 +1679,52 @@ fn openai_chat_length_finish_translates_to_incomplete_responses_status() -> Test
     Ok(())
 }
 
+// Verifies a filter stop is reported as an incomplete Responses result, not a completed one.
+#[test]
+fn openai_chat_content_filter_finish_translates_to_incomplete_responses_status() -> TestResult {
+    let engine = TranslationEngine::default();
+    for (finish_reason, status, incomplete_details) in [
+        ("stop", "completed", Value::Null),
+        (
+            "content_filter",
+            "incomplete",
+            json!({"reason": "content_filter"}),
+        ),
+    ] {
+        let body = json!({
+            "id": "chatcmpl-test",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Partial answer"},
+                "finish_reason": finish_reason
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
+
+        let output = engine
+            .translate_response(
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                &body,
+                &TranslationPolicy::default(),
+            )?
+            .body;
+
+        assert_eq!(output["status"], status, "{finish_reason}");
+        assert_eq!(
+            output["incomplete_details"], incomplete_details,
+            "{finish_reason}"
+        );
+        assert_eq!(output["output"][0]["status"], status, "{finish_reason}");
+        assert_eq!(
+            output["output"][0]["content"][0]["text"], "Partial answer",
+            "{finish_reason}"
+        );
+    }
+    Ok(())
+}
+
 // Verifies a truncated Responses source keeps its stop reason when re-encoded.
 #[test]
 fn incomplete_responses_source_survives_translation() -> TestResult {
@@ -1266,10 +1756,9 @@ fn incomplete_responses_source_survives_translation() -> TestResult {
     Ok(())
 }
 
-// Verifies an incomplete Responses source reports its reason to Chat and Anthropic
-// clients, including when the response has no output items.
+// Incomplete responses can carry a stop reason even when the output list is empty.
 #[test]
-fn incomplete_responses_reason_reaches_chat_and_anthropic_clients() -> TestResult {
+fn incomplete_responses_reason_reaches_other_clients() -> TestResult {
     let engine = TranslationEngine::default();
     let message = json!({
         "type": "message",
@@ -1277,15 +1766,28 @@ fn incomplete_responses_reason_reaches_chat_and_anthropic_clients() -> TestResul
         "status": "incomplete",
         "content": [{"type": "output_text", "text": "Partial answer", "annotations": []}]
     });
-    for (reason, output, finish_reason, stop_reason) in [
+    for (reason, output, finish_reason, stop_reason, converse_reason) in [
         (
             "content_filter",
             json!([message]),
             "content_filter",
             "refusal",
+            "content_filtered",
         ),
-        ("content_filter", json!([]), "content_filter", "refusal"),
-        ("max_output_tokens", json!([]), "length", "max_tokens"),
+        (
+            "content_filter",
+            json!([]),
+            "content_filter",
+            "refusal",
+            "content_filtered",
+        ),
+        (
+            "max_output_tokens",
+            json!([]),
+            "length",
+            "max_tokens",
+            "max_tokens",
+        ),
     ] {
         let body = json!({
             "id": "resp_1",
@@ -1296,6 +1798,16 @@ fn incomplete_responses_reason_reaches_chat_and_anthropic_clients() -> TestResul
             "output": output,
             "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}
         });
+        let converse = engine.translate_response(
+            WireFormat::OpenAiResponses,
+            WireFormat::AmazonConverse,
+            &body,
+            &normalized_policy(),
+        )?;
+        assert_eq!(
+            converse.body["stopReason"], converse_reason,
+            "{reason} with output {output}"
+        );
         let chat = engine
             .translate_response(
                 WireFormat::OpenAiResponses,
@@ -1592,5 +2104,38 @@ fn responses_custom_tool_call_output_round_trips_with_request_extensions() -> Te
     let call = &chat["choices"][0]["message"]["tool_calls"][0];
     assert_eq!(call["function"]["name"], "exec");
     assert_eq!(call["function"]["arguments"], "{\"input\":\"ls -la\"}");
+    Ok(())
+}
+
+#[test]
+fn buffered_responses_to_chat_preserves_upstream_inference_cost_and_provider_cost() -> TestResult {
+    let engine = TranslationEngine::default();
+    let body = json!({
+        "id": "resp_luna", "object": "response", "model": "openai/gpt-6-luna", "status": "completed",
+        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello"}]}],
+        "usage": {
+            "input_tokens": 9, "output_tokens": 16, "total_tokens": 25,
+            "cost": 0, "is_byok": true,
+            "cost_details": {"upstream_inference_cost": 0.0000089}
+        }
+    });
+
+    let output = engine
+        .translate_response(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+
+    assert_eq!(output["usage"]["prompt_tokens"], 9);
+    assert_eq!(output["usage"]["completion_tokens"], 16);
+    assert_eq!(output["usage"]["total_tokens"], 25);
+    assert_eq!(output["usage"]["cost"], 0.0);
+    assert_eq!(
+        output["usage"]["cost_details"]["upstream_inference_cost"],
+        0.0000089
+    );
     Ok(())
 }

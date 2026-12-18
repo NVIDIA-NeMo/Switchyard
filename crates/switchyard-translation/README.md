@@ -1,10 +1,11 @@
 # switchyard-translation
 
-Pure Rust translation between OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages
-request, response, and streaming formats.
+Pure Rust translation between OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Amazon Bedrock Converse request, response, and streaming formats.
 
 The crate translates through provider-neutral LLM types from `switchyard-protocol` and does not
 depend on provider SDKs, HTTP servers, Python, or FFI bindings.
+
+This is a translation tool, not a validation tool. It assumes each request or response conforms to its source API’s schema. Unless explicitly documented, the library makes no guarantees about how malformed payloads are handled.
 
 ## Translate a request
 

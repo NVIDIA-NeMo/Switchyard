@@ -8,11 +8,12 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    first_nonempty_string, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    reasoning_text_from_details, scale_temperature, text_from_blocks,
+    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, decode_stop_sequences,
+    first_nonempty_string, is_known_role_name, limited_stop_sequences, provider_extensions,
+    reasoning_text_from_blocks, reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
-use crate::codecs::openai_media::{
-    ImagePayload, file_payload, file_source_text, image_payload, image_source_text,
+use crate::codecs::media::{
+    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
 };
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
@@ -43,6 +44,19 @@ impl FormatCodec for OpenAiChatCodec {
 
     fn decode_request(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
         let body = object(body, "$")?;
+        if let Some(n) = body.get("n") {
+            let n = n.as_u64().ok_or_else(|| TranslationError::InvalidValue {
+                path: "$.n".to_string(),
+                message: "expected a non-negative integer".to_string(),
+            })?;
+            if n > 1 {
+                return Err(TranslationError::InvalidValue {
+                    path: "$.n".to_string(),
+                    message: "multiple OpenAI Chat choices are not supported; set `n` to 1"
+                        .to_string(),
+                });
+            }
+        }
         let mut diagnostics = Vec::new();
         let mut request = LlmRequest {
             model: body
@@ -60,6 +74,7 @@ impl FormatCodec for OpenAiChatCodec {
                 top_k: None,
             },
             output: OutputParams {
+                stop_sequences: body.get("stop").and_then(decode_stop_sequences),
                 max_output_tokens: body
                     .get("max_completion_tokens")
                     .or_else(|| body.get("max_tokens"))
@@ -71,6 +86,11 @@ impl FormatCodec for OpenAiChatCodec {
                 effort: body
                     .get("reasoning_effort")
                     .and_then(Value::as_str)
+                    .or_else(|| {
+                        body.get("reasoning")
+                            .and_then(|reasoning| reasoning.get("effort"))
+                            .and_then(Value::as_str)
+                    })
                     .map(ToOwned::to_owned),
                 raw: None,
             },
@@ -127,14 +147,6 @@ impl FormatCodec for OpenAiChatCodec {
                     }
                 }
                 if role == Role::Tool {
-                    let text = content
-                        .iter()
-                        .filter_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
                     let tool_call_id = message
                         .get("tool_call_id")
                         .and_then(Value::as_str)
@@ -144,7 +156,7 @@ impl FormatCodec for OpenAiChatCodec {
                         Role::User,
                         vec![ContentBlock::ToolResult(ToolResult {
                             tool_call_id,
-                            content: vec![ContentBlock::Text { text }],
+                            content,
                             is_error: message.get("is_error").and_then(Value::as_bool),
                         })],
                     ));
@@ -176,6 +188,7 @@ impl FormatCodec for OpenAiChatCodec {
                 "temperature",
                 "top_p",
                 "max_completion_tokens",
+                "stop",
                 "max_tokens",
                 "response_format",
                 "reasoning_effort",
@@ -183,6 +196,11 @@ impl FormatCodec for OpenAiChatCodec {
                 "tool_choice",
             ],
         );
+
+        request
+            .extensions
+            .fields
+            .insert(OPENAI_REQUEST_KEY.to_string(), Value::Bool(true));
 
         Ok(DecodedRequest {
             request,
@@ -195,9 +213,12 @@ impl FormatCodec for OpenAiChatCodec {
         request: &LlmRequest,
         policy: &TranslationPolicy,
     ) -> Result<EncodedRequest> {
-        if let Some(body) =
+        if let Some(mut body) =
             exact_preserved_request(&request.preservation, WireFormat::OpenAiChat, policy)
         {
+            if let Some(object) = body.as_object_mut() {
+                apply_anthropic_cache_control_if_target(object, request);
+            }
             return Ok(EncodedRequest {
                 body,
                 diagnostics: Vec::new(),
@@ -248,6 +269,18 @@ impl FormatCodec for OpenAiChatCodec {
         if let Some(value) = request.output.max_output_tokens {
             body.insert("max_completion_tokens".to_string(), json!(value));
         }
+        if let Some(stops) = &request.output.stop_sequences {
+            let stop = limited_stop_sequences(
+                stops,
+                WireFormat::OpenAiChat,
+                super::MAX_STOP_SEQUENCES,
+                &mut diagnostics,
+                policy,
+            )?;
+            if stop.as_array().is_some_and(|values| !values.is_empty()) {
+                body.insert("stop".into(), stop);
+            }
+        }
         if let Some(value) = request.sampling.temperature {
             let value = scale_temperature(value, MAX_IR_TEMPERATURE, MAX_TEMPERATURE);
             body.insert("temperature".to_string(), json!(value));
@@ -268,6 +301,7 @@ impl FormatCodec for OpenAiChatCodec {
             body.insert("response_format".to_string(), format);
         }
         copy_openai_chat_request_extensions(&mut body, &request.extensions.fields);
+        apply_anthropic_cache_control_if_target(&mut body, request);
 
         let body = embed_preservation(Value::Object(body), &request.preservation, policy);
         Ok(EncodedRequest { body, diagnostics })
@@ -386,17 +420,18 @@ impl FormatCodec for OpenAiChatCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         super::super::responses::validate_response_output(response, WireFormat::OpenAiChat)?;
         if let Some(body) =
-            exact_preserved_response(&response.preservation, WireFormat::OpenAiChat, _policy)
+            exact_preserved_response(&response.preservation, WireFormat::OpenAiChat, policy)
         {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
         }
+        let mut diagnostics = Vec::new();
         let output = response.first_output();
         let mut content = String::new();
         let mut refusal = None::<String>;
@@ -423,8 +458,14 @@ impl FormatCodec for OpenAiChatCodec {
                         }
                         url_citations.retain(|citation| citation.start_index < citation.end_index);
                     }
-                    ContentBlock::Unknown { raw, .. } => {
-                        if let Some(text) = raw.as_str() {
+                    ContentBlock::Unknown { provider, raw } => {
+                        if super::super::responses::is_hosted_output_block(provider, raw) {
+                            push_lossy(
+                                &mut diagnostics,
+                                policy,
+                                "Responses hosted output item omitted from OpenAI Chat",
+                            )?;
+                        } else if let Some(text) = raw.as_str() {
                             content.push_str(text);
                             content_offset += text.chars().count();
                         }
@@ -503,8 +544,8 @@ impl FormatCodec for OpenAiChatCodec {
             "usage": encode_openai_usage(&response.usage),
         });
         Ok(EncodedResponse {
-            body: embed_preservation(body, &response.preservation, _policy),
-            diagnostics: Vec::new(),
+            body: embed_preservation(body, &response.preservation, policy),
+            diagnostics,
         })
     }
 }
@@ -552,7 +593,19 @@ fn prepend_openai_reasoning_blocks(content: &mut Vec<ContentBlock>, object: &Map
     }
 }
 
-// Returns structured reasoning details in their original order.
+// Returns true when a detail is a Responses reasoning item without an opaque encrypted payload.
+fn is_unencrypted_responses_reasoning_item(detail: &Value) -> bool {
+    detail.as_object().is_some_and(|item| {
+        item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && !item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|data| !data.is_empty())
+    })
+}
+
+// Returns structured reasoning details in their original order, omitting Responses-only
+// reasoning items that carry no encrypted payload.
 fn reasoning_details_from_blocks(content: &[ContentBlock]) -> Vec<Value> {
     content
         .iter()
@@ -561,6 +614,7 @@ fn reasoning_details_from_blocks(content: &[ContentBlock]) -> Vec<Value> {
             _ => None,
         })
         .flatten()
+        .filter(|detail| !is_unencrypted_responses_reasoning_item(detail))
         .cloned()
         .collect()
 }
@@ -632,6 +686,21 @@ pub(crate) fn decode_openai_content(
                         if let Some(source) = decode_image_source(block) {
                             content.push(ContentBlock::Image { source });
                         }
+                    }
+                    Some("video_url" | "input_video") => content.push(ContentBlock::Video {
+                        source: crate::codecs::media::decode_video_source(block),
+                    }),
+                    Some("file")
+                        if block
+                            .get("file")
+                            .filter(|file| file.get("file_id").is_none())
+                            .and_then(|file| file.get("format"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|mime| mime.starts_with("video/")) =>
+                    {
+                        content.push(ContentBlock::Video {
+                            source: crate::codecs::media::decode_video_source(block),
+                        })
                     }
                     Some("input_audio") => content.push(ContentBlock::Audio {
                         source: MediaSource::Raw(Value::Object(block.clone())),
@@ -792,7 +861,7 @@ pub(crate) fn decode_openai_tool_call(
 /// Parses stringified tool-call arguments when possible.
 pub(crate) fn parse_arguments(value: &Value) -> Value {
     match value {
-        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({"raw": text})),
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
         other => other.clone(),
     }
 }
@@ -1039,12 +1108,20 @@ fn encode_openai_message_structured_reasoning(
     let fallback = content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Reasoning { text, details, .. }
-                if !details.is_empty()
-                    && reasoning_text_from_details(details).as_deref() != Some(text.as_str())
-                    && !text.is_empty() =>
-            {
-                Some(text.as_str())
+            ContentBlock::Reasoning {
+                text,
+                signature,
+                details,
+            } if !text.is_empty() => {
+                let has_emitted_detail = details
+                    .iter()
+                    .any(|detail| !is_unencrypted_responses_reasoning_item(detail));
+                if has_emitted_detail {
+                    (reasoning_text_from_details(details).as_deref() != Some(text.as_str()))
+                        .then_some(text.as_str())
+                } else {
+                    signature.is_none().then_some(text.as_str())
+                }
             }
             _ => None,
         })
@@ -1088,9 +1165,6 @@ fn copy_openai_chat_request_extensions(
             body.entry(field.to_string())
                 .or_insert_with(|| value.clone());
         }
-    }
-    if let Some(stop_sequences) = extensions.get("stop_sequences") {
-        body.entry("stop").or_insert_with(|| stop_sequences.clone());
     }
 }
 
@@ -1142,7 +1216,7 @@ pub(crate) fn encode_openai_content(
     }
     let mut blocks = Vec::new();
     for block in content {
-        crate::codecs::openai_media::validate_media(block, WireFormat::OpenAiChat)?;
+        crate::codecs::media::validate_media(block, WireFormat::OpenAiChat)?;
         match block {
             ContentBlock::Text { text } => blocks.push(json!({"type": "text", "text": text})),
             ContentBlock::Refusal { text } => blocks.push(json!({"type": "text", "text": text})),
@@ -1169,15 +1243,10 @@ pub(crate) fn encode_openai_content(
                 }
             },
             ContentBlock::Audio { source } => {
-                blocks.push(crate::codecs::openai_media::audio_part(source)?);
+                blocks.push(crate::codecs::media::audio_part(source)?);
             }
             ContentBlock::Video { source } => {
-                push_lossy(
-                    diagnostics,
-                    policy,
-                    "OpenAI Chat codec does not have a stable video request mapping yet",
-                )?;
-                blocks.push(openai_text_part(&media_source_text(source)));
+                blocks.push(crate::codecs::media::video_part(source));
             }
             ContentBlock::Mcp(_) => {
                 return Err(TranslationError::LossyConversion(
@@ -1208,35 +1277,13 @@ fn openai_text_part(text: &str) -> Value {
 
 fn openai_image_part(source: &ImageSource) -> Option<Value> {
     let ImagePayload { url, detail } = image_payload(source)?;
-    let mut image_url = json!({});
-    image_url["url"] = Value::String(url);
-    if let Some(detail) = detail {
-        image_url["detail"] = Value::String(detail);
-    }
-    let mut part = json!({"type": "image_url"});
-    part["image_url"] = image_url;
-    Some(part)
+    image_part(WireFormat::OpenAiChat, &url, detail.as_deref()).ok()
 }
 
 fn openai_file_part(source: &FileSource) -> Option<Value> {
     let mut part = json!({"type": "file"});
     part["file"] = Value::Object(file_payload(source)?);
     Some(part)
-}
-
-// Converts unsupported media sources to deterministic text fallback content.
-fn media_source_text(source: &MediaSource) -> String {
-    match source {
-        MediaSource::Url { url, media_type } => json_string(&json!({
-            "url": url,
-            "media_type": media_type,
-        })),
-        MediaSource::Base64 { media_type, data } => json_string(&json!({
-            "media_type": media_type,
-            "data": data,
-        })),
-        MediaSource::Raw(raw) => json_string(raw),
-    }
 }
 
 /// Encodes normalized tool definitions into OpenAI tool JSON.
@@ -1301,6 +1348,7 @@ pub(crate) fn decode_openai_usage(value: Option<&Value>) -> Usage {
         .and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens: value
             .get("prompt_tokens")
             .and_then(Value::as_u64)
@@ -1336,10 +1384,7 @@ pub(crate) fn encode_openai_usage(usage: &Usage) -> Value {
     let mut value = json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": usage.output_tokens.unwrap_or(0),
-        "total_tokens": usage
-            .total_tokens
-            .or_else(|| Some(prompt_tokens + usage.output_tokens.unwrap_or(0)))
-            .unwrap_or(0),
+        "total_tokens": crate::codecs::common::total_tokens(usage).unwrap_or(0),
     });
     if usage.cached_input_tokens().is_some() || usage.cache_creation_input_tokens().is_some() {
         value["prompt_tokens_details"] = json!({
@@ -1372,6 +1417,10 @@ pub(crate) fn openai_finish_reason(reason: StopReason) -> &'static str {
         StopReason::MaxTokens => "length",
         StopReason::ToolUse => "tool_calls",
         StopReason::ContentFilter => "content_filter",
-        StopReason::EndTurn | StopReason::Unknown | StopReason::Error => "stop",
+        // Chat defines `stop` for both natural completion and a matched stop sequence.
+        StopReason::EndTurn
+        | StopReason::StopSequence
+        | StopReason::Unknown
+        | StopReason::Error => "stop",
     }
 }

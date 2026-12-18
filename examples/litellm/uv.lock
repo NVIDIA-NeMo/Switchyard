@@ -498,7 +498,7 @@ wheels = [
 
 [[package]]
 name = "nemo-switchyard"
-version = "0.4.0a1"
+version = "0.4.0"
 source = { editable = "../../" }
 
 [package.metadata]
@@ -520,6 +520,11 @@ docs = [
     { name = "mkdocs", specifier = ">=1.6.0,<2.0" },
     { name = "mkdocs-material", specifier = ">=9.5.0,<10.0" },
     { name = "watchdog", specifier = ">=4.0.0,<5.0" },
+]
+ssim-prompt = [
+    { name = "gepa", specifier = "==0.1.4" },
+    { name = "litellm", specifier = ">=1.83,<1.92" },
+    { name = "tomlkit", specifier = ">=0.13,<1" },
 ]
 
 [[package]]

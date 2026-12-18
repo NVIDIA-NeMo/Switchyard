@@ -12,11 +12,16 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+blake3 = "1.8"
+regex.workspace = true
+ruff_python_parser = "0.0.12"
+ruff_python_ast = "0.0.12"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+switchyard-observability.workspace = true
 switchyard-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml = "0.9"
+toml.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

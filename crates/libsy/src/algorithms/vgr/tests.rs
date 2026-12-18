@@ -207,6 +207,15 @@ fn trajectory_labels_agree_with_tool_failure_counts() {
         ("done", Some(true), true),
         (r#"{"exit_code":0,"error":"expected failure"}"#, None, false),
         (r#"{"exit_code":0}"#, Some(true), false),
+        // Empty error values alone do not imply failure.
+        (
+            r#"{"output":{"record_id":"alpha","value":"17.30"},"error":null}"#,
+            Some(false),
+            false,
+        ),
+        (r#"{"content":"saved","error":""}"#, None, false),
+        (r#"{"content":"saved","error":false}"#, None, false),
+        (r#"{"error":{"code":404}}"#, Some(false), true),
         ("done", None, false),
     ] {
         let session = request(vec![
@@ -485,4 +494,21 @@ mod decide {
         signals.answer_verifier = Some(Tri::Yes);
         assert_eq!(decide(&answer, &signals, None), Route::Efficient);
     }
+}
+
+#[test]
+fn supported_image_only_request_has_an_attempt_to_verify() {
+    let input = request(vec![Message::new(
+        Role::User,
+        vec![ContentBlock::Image {
+            source: switchyard_protocol::ImageSource::Url {
+                url: "https://example.test/invoice.png".into(),
+                detail: None,
+            },
+        }],
+    )]);
+    assert_eq!(
+        derive_capabilities(&input, "$482.17", None, true).branch,
+        Branch::DefaultVerified
+    );
 }
