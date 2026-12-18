@@ -69,13 +69,17 @@ type Result<T> = std::result::Result<T, MediaError>;
 pub(crate) struct MediaProcessor {
     config: MediaConfig,
     fetcher: MediaFetcher,
-    slots: Arc<Semaphore>,
 }
 
 impl MediaProcessor {
     /// Prepare an outgoing body. On error discard the body; changes may be partial.
     /// Only message content is traversed. Tools, JSON arguments, and other controls are retained.
-    pub(crate) async fn prepare(&self, body: &mut Value, format: WireFormat) -> Result<()> {
+    pub(crate) async fn prepare(
+        &self,
+        body: &mut Value,
+        format: WireFormat,
+        slots: &Arc<Semaphore>,
+    ) -> Result<()> {
         let config = &self.config;
         let body_keys: &[&str] = match format {
             WireFormat::OpenAiChat => &["messages"],
@@ -107,7 +111,8 @@ impl MediaProcessor {
             };
             for &key in body_keys {
                 if let Some(Value::Array(items)) = body.get_mut(key) {
-                    self.prepare_items(items, format, &mut budget).await?;
+                    self.prepare_items(items, format, &mut budget, slots)
+                        .await?;
                 }
             }
             Ok(())
@@ -121,6 +126,7 @@ impl MediaProcessor {
         items: &'a mut Vec<Value>,
         format: WireFormat,
         budget: &'a mut Budget,
+        slots: &'a Arc<Semaphore>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let config = &self.config;
@@ -132,8 +138,7 @@ impl MediaProcessor {
                         continue;
                     }
                     if let Some(edge) = config.image_max_edge {
-                        let permit = self
-                            .slots
+                        let permit = slots
                             .clone()
                             .acquire_owned()
                             .await
@@ -178,8 +183,7 @@ impl MediaProcessor {
                                 continue;
                             }
                             budget.consume_block()?;
-                            let permit = self
-                                .slots
+                            let permit = slots
                                 .clone()
                                 .acquire_owned()
                                 .await
@@ -217,7 +221,7 @@ impl MediaProcessor {
                 if let Some(key) = child_content_key(&item)
                     && let Some(Value::Array(children)) = item.get_mut(key)
                 {
-                    self.prepare_items(children, format, budget).await?;
+                    self.prepare_items(children, format, budget, slots).await?;
                 }
                 output.push(item);
             }
@@ -354,7 +358,11 @@ mod tests {
     use super::*;
 
     fn processor(config: MediaConfig) -> MediaProcessor {
-        MediaProcessor::new(config, Arc::new(Semaphore::new(2))).unwrap()
+        MediaProcessor::new(config).unwrap()
+    }
+
+    fn slots() -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(2))
     }
 
     fn still_image() -> String {
@@ -391,7 +399,7 @@ mod tests {
                 max_images: Some(1),
                 ..Default::default()
             })
-            .prepare(&mut body, format)
+            .prepare(&mut body, format, &slots())
             .await
             .unwrap();
             let item = &body[key][0]["content"][0];
@@ -410,7 +418,7 @@ mod tests {
                 max_output_bytes: 1,
                 ..Default::default()
             })
-            .prepare(&mut body, format)
+            .prepare(&mut body, format, &slots())
             .await;
             assert!(matches!(
                 result,
@@ -435,7 +443,7 @@ mod tests {
                 max_images: limit,
                 ..Default::default()
             })
-            .prepare(&mut body, WireFormat::OpenAiChat)
+            .prepare(&mut body, WireFormat::OpenAiChat, &slots())
             .await;
             assert_eq!(body["input"], original["input"]);
             assert_eq!(body["system"], original["system"]);
@@ -474,7 +482,7 @@ mod tests {
                 image_max_edge: Some(384),
                 ..Default::default()
             })
-            .prepare(&mut body, WireFormat::OpenAiChat)
+            .prepare(&mut body, WireFormat::OpenAiChat, &slots())
             .await
             .unwrap();
             let content = &body["messages"][0]["content"];
@@ -541,7 +549,7 @@ mod tests {
                     video,
                     ..Default::default()
                 })
-                .prepare(&mut body, WireFormat::OpenAiChat)
+                .prepare(&mut body, WireFormat::OpenAiChat, &slots())
                 .await
                 .unwrap();
                 let item = &body["messages"][0]["content"][0];
@@ -565,7 +573,7 @@ mod tests {
                         video,
                         ..Default::default()
                     })
-                    .prepare(&mut body, WireFormat::OpenAiChat)
+                    .prepare(&mut body, WireFormat::OpenAiChat, &slots())
                     .await
                     .unwrap();
                     assert_eq!(body, prepared);
@@ -581,7 +589,7 @@ mod tests {
                 video,
                 ..Default::default()
             })
-            .prepare(&mut body, WireFormat::OpenAiChat)
+            .prepare(&mut body, WireFormat::OpenAiChat, &slots())
             .await;
             if video == VideoMode::File {
                 result.unwrap();
@@ -608,7 +616,7 @@ mod tests {
             video_max_frames: 3,
             ..Default::default()
         })
-        .prepare(&mut body, WireFormat::OpenAiChat)
+        .prepare(&mut body, WireFormat::OpenAiChat, &slots())
         .await;
         assert!(
             matches!(result, Err(MediaError::Invalid(message)) if message.contains("max_images"))
@@ -618,24 +626,14 @@ mod tests {
 
     #[tokio::test]
     async fn preparation_timeout_recovers_after_slots_are_released() {
-        let slots = Arc::new(Semaphore::new(2));
-        let busy_target = MediaProcessor::new(MediaConfig::default(), slots.clone()).unwrap();
-        let permits = busy_target
-            .slots
-            .clone()
-            .acquire_many_owned(2)
-            .await
-            .unwrap();
-        let mut waiting_target = MediaProcessor::new(
-            MediaConfig {
-                image_max_edge: Some(20),
-                video: VideoMode::Frames,
-                timeout_ms: 5,
-                ..Default::default()
-            },
-            slots.clone(),
-        )
-        .unwrap();
+        let slots = slots();
+        let permits = slots.acquire_many(2).await.unwrap();
+        let mut waiting_target = processor(MediaConfig {
+            image_max_edge: Some(20),
+            video: VideoMode::Frames,
+            timeout_ms: 5,
+            ..Default::default()
+        });
         let mut body = json!({"input":[{"role":"user","content":[image_part(WireFormat::OpenAiResponses, &still_image(), None).unwrap()]}]});
         let mut original = body.clone();
         // Source validation must wait for capacity, for both images and video.
@@ -645,7 +643,7 @@ mod tests {
         ] {
             body["input"][0]["content"][0] = block;
             let result = waiting_target
-                .prepare(&mut body, WireFormat::OpenAiResponses)
+                .prepare(&mut body, WireFormat::OpenAiResponses, &slots)
                 .await;
             assert!(matches!(result, Err(MediaError::Timeout)));
             body = original.clone();
@@ -655,7 +653,7 @@ mod tests {
         // A timed-out waiter must not consume a slot needed by the next request.
         waiting_target.config.timeout_ms = 5_000;
         waiting_target
-            .prepare(&mut original, WireFormat::OpenAiResponses)
+            .prepare(&mut original, WireFormat::OpenAiResponses, &slots)
             .await
             .unwrap();
         assert_eq!(slots.available_permits(), 2);

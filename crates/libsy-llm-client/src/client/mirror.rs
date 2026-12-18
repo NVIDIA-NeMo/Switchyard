@@ -199,7 +199,7 @@ async fn run_mirror(
         return "requires_caller_auth";
     }
     let provider_model = client.provider_model(target);
-    let endpoint = UpstreamEndpoint::Completion(None);
+    let endpoint = UpstreamEndpoint::Mirror;
     let mut request = Arc::unwrap_or_clone(request);
     request.model = Some(provider_model.to_string());
     let Ok(body) = client
@@ -362,6 +362,76 @@ mod tests {
     use crate::client::tests::{config, request_for};
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn mirror_and_primary_prepare_images_with_independent_capacity() -> Result<()> {
+        let server = MockServer::start().await;
+        let backend = Backend::OpenAiResponses(config(&server.uri()));
+        let media = MediaConfig {
+            image_max_edge: Some(1),
+            timeout_ms: 1000,
+            ..Default::default()
+        };
+        let client = TranslatingLlmClient::new(&[
+            ModelConfig::new("primary", backend.clone(), None).with_media(media.clone()),
+            ModelConfig::new("mirror", backend.clone(), None).with_media(media),
+            ModelConfig::new("passthrough", backend, None).with_media(MediaConfig::default()),
+        ])?;
+        let body = json!({"model":"primary", "input":[{"role":"user", "content":[{
+            "type":"input_image", "image_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGMQVDJ2AWEABVkBVcCCHroAAAAASUVORK5CYII="
+        }]}]});
+        Mock::given(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"resp_test", "object":"response", "status":"completed", "model":"served", "output":[]
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let format = WireFormat::OpenAiResponses;
+        let request = switchyard_translation::decode_request(format, &body).unwrap();
+        let mirror_permit = client.mirror_media_slots.try_acquire().unwrap();
+        client
+            .call(Request {
+                llm_request: request.clone(),
+                ..Default::default()
+            })
+            .await?;
+        drop(mirror_permit);
+        let sent = server.received_requests().await.unwrap();
+        let primary_body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_ne!(primary_body["input"], body["input"]);
+        let _primary_permits = client.media_slots.try_acquire_many(2).unwrap();
+        let request = Arc::new(request);
+        assert_eq!(
+            run_mirror(
+                &client,
+                &ModelId::from("mirror"),
+                Arc::clone(&request),
+                &primary_body,
+                false,
+                None,
+            )
+            .await,
+            "ok"
+        );
+        let _mirror_permit = client.mirror_media_slots.try_acquire().unwrap();
+        let mut passthrough_body = primary_body;
+        passthrough_body["input"] = body["input"].clone();
+        assert_eq!(
+            run_mirror(
+                &client,
+                &ModelId::from("passthrough"),
+                request,
+                &passthrough_body,
+                false,
+                None,
+            )
+            .await,
+            "ok"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_primary_follows_redirect() -> Result<()> {

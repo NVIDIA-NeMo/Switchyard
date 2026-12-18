@@ -178,6 +178,10 @@ pub struct TranslatingLlmClient {
     is_rate_limit_cooldown_enabled: bool,
     #[cfg(feature = "media")]
     media_processors: HashMap<ModelId, MediaProcessor>,
+    #[cfg(feature = "media")]
+    media_slots: Arc<Semaphore>,
+    #[cfg(feature = "media")]
+    mirror_media_slots: Arc<Semaphore>,
     cooldown_epoch: Instant,
     // Milliseconds since cooldown_epoch. Each atomic is independent, so relaxed ordering suffices.
     unavailable_until: HashMap<ModelId, AtomicU64>,
@@ -191,8 +195,6 @@ impl TranslatingLlmClient {
             .iter()
             .map(|config| (config.target_name.clone(), config.clone()))
             .collect();
-        #[cfg(feature = "media")]
-        let slots = Arc::new(Semaphore::new(2));
         #[cfg(feature = "media")]
         let mut media_processors = HashMap::new();
         // Pre-populate so concurrent calls update only atomics and keep map access lock-free.
@@ -222,8 +224,7 @@ impl TranslatingLlmClient {
             }
             #[cfg(feature = "media")]
             if let Some(media) = &config.media {
-                let processor =
-                    MediaProcessor::new(media.clone(), slots.clone()).map_err(media_error)?;
+                let processor = MediaProcessor::new(media.clone()).map_err(media_error)?;
                 media_processors.insert(config.target_name.clone(), processor);
             }
             unavailable_until.insert(config.target_name.clone(), AtomicU64::new(0));
@@ -241,6 +242,10 @@ impl TranslatingLlmClient {
         Ok(Self {
             #[cfg(feature = "media")]
             media_processors,
+            #[cfg(feature = "media")]
+            media_slots: Arc::new(Semaphore::new(2)),
+            #[cfg(feature = "media")]
+            mirror_media_slots: Arc::new(Semaphore::new(1)),
             configs_by_target,
             client,
             no_redirect_client,
@@ -560,8 +565,13 @@ impl TranslatingLlmClient {
         // for all HTTP retries. The routing request remains available for other targets.
         #[cfg(feature = "media")]
         if let Some(processor) = self.media_processors.get(target_name) {
+            let slots = if matches!(endpoint, UpstreamEndpoint::Mirror) {
+                &self.mirror_media_slots
+            } else {
+                &self.media_slots
+            };
             processor
-                .prepare(&mut body, wire_format)
+                .prepare(&mut body, wire_format, slots)
                 .await
                 .map_err(|error| match error {
                     MediaError::Timeout => LlmClientError::Timeout {
@@ -1053,19 +1063,20 @@ impl RoutedLlmClient for TranslatingLlmClient {
 #[derive(Clone, Copy)]
 enum UpstreamEndpoint<'a> {
     Completion(Option<&'a PrimaryDispatch<'a>>),
+    Mirror,
     Auxiliary(AuxiliaryOperation),
 }
 
 impl UpstreamEndpoint<'_> {
     fn url(self, backend: &Backend, model: &str, streaming: bool) -> Result<String> {
         match self {
-            Self::Completion(_) => backend.completion_url(model, streaming),
+            Self::Completion(_) | Self::Mirror => backend.completion_url(model, streaming),
             Self::Auxiliary(operation) => Ok(operation.url(backend)),
         }
     }
 
     fn allows_streaming(self) -> bool {
-        matches!(self, UpstreamEndpoint::Completion(_))
+        matches!(self, Self::Completion(_) | Self::Mirror)
     }
 }
 
