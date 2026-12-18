@@ -416,10 +416,12 @@ def langfuse(pair, monkeypatch):
                 for row in self.server.rows
                 if not query.get("traceId") or row["traceId"] == query["traceId"]
             ]
+            if "toStartTime" in query:
+                end = timestamp(query["toStartTime"])
+                data = [r for r in data if timestamp(r["startTime"]) < end]
             if "fromStartTime" in query:
                 start = timestamp(query["fromStartTime"])
-                end = timestamp(query["toStartTime"])
-                data = [r for r in data if start <= timestamp(r["startTime"]) <= end]
+                data = [r for r in data if timestamp(r["startTime"]) >= start]
             if not query.get("traceId") and "filter" in query and not self.server.ignore_filter:
                 for f in json.loads(query["filter"]):
                     assert (f["type"], f["column"], f["operator"]) == (
@@ -765,7 +767,7 @@ def test_reports_latency_and_optional_cost_without_fetching_io(tmp_path, pair, l
     pair[0].update(
         start_time="2026-12-14T00:00:00.000Z",
         end_time="2026-12-14T00:00:02.500Z",
-        cost={"input": 0.01, "output": 0.005, "total": 0.015},
+        cost={"input": 10**400, "output": 0.005, "total": 0.015},
     )
     pair[2].update(
         start_time="2026-12-14T00:00:00.010Z",
@@ -774,7 +776,7 @@ def test_reports_latency_and_optional_cost_without_fetching_io(tmp_path, pair, l
     file = fixture(tmp_path, pair)
     local = report("--json-file", file)
     assert local["turns"][0]["primary"]["latency_ms"] == 2500
-    assert local["turns"][0]["primary"]["cost"] == {"input": 0.01, "output": 0.005, "total": 0.015}
+    assert local["turns"][0]["primary"]["cost"] == {"output": 0.005, "total": 0.015}
     assert local["turns"][0]["mirror"]["latency_ms"] == 1000
     assert "cost" not in local["turns"][0]["mirror"]
     assert local["metrics"] == {
@@ -1035,10 +1037,11 @@ def test_recent_pairs_snapshot_ties_failures_and_filtered_io(langfuse):
         ("b", 3, 4, "ok"),
         ("c", 3, 4, "ok"),
         ("timeout", 5, 6, "timeout"),
-        ("pending", 7, 10, "ok"),
+        ("pending", 7, 9, "ok"),
+        ("at_cutoff", 9, 9, "ok"),
         ("skip", 8, 8, "overloaded"),
-        ("partial", 8, 9, "ok"),
-        ("legacy", 8, 9, "ok"),
+        ("partial", 8, 8, "ok"),
+        ("legacy", 8, 8, "ok"),
     ]:
         group = [
             dict(r, startTime=time(start), endTime=time(end), traceId=trace)
@@ -1378,7 +1381,8 @@ def test_proxy_timeline_crosses_traces_with_no_host_ids(proxy_bundle, langfuse):
 
     local_result = report(*local, "--scan")
     result = report(*remote, "--scan", "--window-minutes", "1", env=env)
-    assert result["selection"].pop("from") and result["selection"].pop("to")
+    result_cutoff = result["selection"].pop("to")
+    assert result["selection"].pop("from") and result_cutoff
     assert result == local_result
     assert result["source"] == "proxy_observed" and result["coverage"] == "partial"
     assert result["boundary"] == {}
@@ -1393,6 +1397,14 @@ def test_proxy_timeline_crosses_traces_with_no_host_ids(proxy_bundle, langfuse):
         for _, q, _ in requests
         if q.get("traceId") == "unrelated" and "io" in q["fields"]
     ] == [[ids[2]]]
+
+    # A follow-up starting exactly at the remote window's upper bound is outside it.
+    for row in server.rows:
+        if row["traceId"] == "t2":
+            row["startTime"] = result_cutoff
+    server.rows.sort(key=lambda row: row["startTime"], reverse=True)
+    limited = report(*remote, "--scan", "--window-minutes", "1", env=env)
+    assert [row["id"] for row in limited["timeline"]] == ids[:2]
 
 
 @pytest.mark.parametrize("conflict", ["duplicate", "tied", "session", "missing"])

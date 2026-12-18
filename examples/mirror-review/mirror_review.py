@@ -761,7 +761,7 @@ def latest_review(
         seen.add(key)
         if trace_id not in traces:
             trace = read_langfuse(trace_id, project)
-            trace.observations = [s for s in trace.observations if timestamp(s.start_time) <= as_of]
+            trace.observations = [s for s in trace.observations if timestamp(s.start_time) < as_of]
             pairs, _ = pair_calls(trace)
             by_primary: dict[str, list[Pair]] = defaultdict(list)
             for pair in pairs:
@@ -782,7 +782,7 @@ def latest_review(
             oldest = start
             status = pair.status
             spans = [span for span in (pair.primary, pair.attempt, pair.mirror) if span]
-            if any(not span.end_time or timestamp(span.end_time) > as_of for span in spans):
+            if any(not span.end_time or timestamp(span.end_time) >= as_of for span in spans):
                 status = "not_completed_as_of"
             elif status == "paired" and pair.comparison_status != "completed":
                 status = f"generation_{pair.comparison_status}"

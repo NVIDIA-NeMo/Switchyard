@@ -73,13 +73,14 @@ def _cost(raw: object, mapping: tuple[tuple[str, str], ...]) -> dict[str, float]
     result: dict[str, float] = {}
     for source_key, dest_key in mapping:
         value = raw.get(source_key)
-        if (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value)
-            and value >= 0
-        ):
-            result[dest_key] = float(value)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        try:
+            cost = float(value)
+        except OverflowError:
+            continue
+        if math.isfinite(cost) and cost >= 0:
+            result[dest_key] = cost
     return result or None
 
 
@@ -352,7 +353,7 @@ def recent_observations(
     previous = as_of
     for row in _langfuse_rows(query, project):
         start = timestamp(row.get("startTime", ""))
-        if start > previous or (since is not None and start < since):
+        if start >= as_of or start > previous or (since is not None and start < since):
             raise TraceError(
                 "Cannot verify recency: Langfuse rows are outside the cutoff or out of order."
             )

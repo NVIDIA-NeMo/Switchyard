@@ -34,7 +34,7 @@ python3 examples/mirror-review/mirror_review.py --project "$PROJECT_ID" \
 The model filters are optional. The selector fixes `as_of` once and orders
 completed pairs by primary start time, newest first. Trace, primary, and mirror
 attempt IDs break ties in descending order. More than one pair can share a
-primary. The primary, attempt, and mirror must have finished by the cutoff, and
+primary. The primary, attempt, and mirror must have finished strictly before the cutoff, and
 both model calls must report an explicit `completed` generation. The report
 lists the exact pairs, time window, trace
 count and unsuccessful or incomplete attempts in that window. With a mirror
