@@ -899,20 +899,6 @@ func TestConcurrentRoutesAndClose(t *testing.T) {
 	runtime.GC()
 }
 
-func TestDelegatedRole(t *testing.T) {
-	router := newRouter(t, `{
-		"type":"passthrough","target":"strong",
-		"subagents":{"type":"role","default_target":"weak","targets":{"review":"strong"}}
-	}`)
-	req := input()
-	req.SubagentModels = map[string][]string{"any": {"weak-model", "strong-model"}}
-	req.Metadata = &RequestMetadata{IsSubagent: true, IsDelegatedWork: true, AgentRole: "review"}
-	outcome, err := router.Route(context.Background(), req, nil)
-	if err != nil || !slices.Equal(outcome.SelectedModelIDs, []string{"strong-model"}) {
-		t.Fatalf("outcome=%+v err=%v", outcome, err)
-	}
-}
-
 // Served-target attribution and agent/session metadata survive the bridge.
 func TestReplyAttributionAndMetadata(t *testing.T) {
 	router := newRouter(t, `{"type":"advisor","executor_target":"strong","advisor_target":"judge","gate_trigger":"pattern","gate_trigger_pattern":"NEVER"}`)

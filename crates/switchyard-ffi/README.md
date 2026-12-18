@@ -22,7 +22,7 @@ NUL-terminated JSON strings. Ownership and concurrency rules are in
 
 `request` and model responses use Switchyard's normalized protocol JSON.
 Raw routers require `models`; `models` and `subagent_models` map category names to ordered model-ID lists.
-Optional metadata fields are `session_id`, `agent_id`, `agent_role`, `is_subagent`,
+Optional metadata fields are `session_id`, `agent_id`, `is_subagent`,
 `is_delegated_work`, `session_final`, and `task_id`.
 
 Configured routers load one TOML route through `AlgorithmFactory::build_configured`

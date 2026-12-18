@@ -346,34 +346,8 @@ pub struct LlmClassifierRouteConfig {
     pub policy: Option<ClassifierPolicyConfig>,
 }
 
-/// A role maps to a target name, optionally with guidance for the harness.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum SubagentRoleConfig {
-    Target(String),
-    Detailed {
-        target: String,
-        #[serde(flatten)]
-        guidance: BTreeMap<String, String>,
-    },
-}
-
-impl SubagentRoleConfig {
-    fn target(&self) -> &String {
-        match self {
-            Self::Target(target) | Self::Detailed { target, .. } => target,
-        }
-    }
-
-    fn guidance(&self) -> BTreeMap<String, String> {
-        match self {
-            Self::Target(_) => BTreeMap::new(),
-            Self::Detailed { guidance, .. } => guidance.clone(),
-        }
-    }
-}
-
-/// Routing policy for delegated work on a parent route.
+/// Routing policy applied only to delegated sub-agent work, nested inside a
+/// `passthrough` or `stage_router` route.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubagentRouteConfig {
@@ -381,13 +355,6 @@ pub enum SubagentRouteConfig {
     Passthrough {
         /// Target that serves sub-agent requests.
         target: String,
-    },
-    /// Selects a target by the role supplied by the harness.
-    Role {
-        /// Target for missing or unmapped roles.
-        default_target: String,
-        /// Exact role names mapped to targets and optional guidance.
-        targets: BTreeMap<String, SubagentRoleConfig>,
     },
     /// Judges each sub-agent request. Only [`ClassifierMode::Custom`] is supported here.
     LlmClassifier(Box<LlmClassifierRouteConfig>),
@@ -397,13 +364,6 @@ impl SubagentRouteConfig {
     fn routing_target_names(&self) -> Vec<&str> {
         match self {
             Self::Passthrough { target } => vec![target],
-            Self::Role {
-                default_target,
-                targets,
-            } => CategoryModelConfig::deduped(
-                std::iter::once(default_target)
-                    .chain(targets.values().map(SubagentRoleConfig::target)),
-            ),
             Self::LlmClassifier(classifier) => classifier
                 .models
                 .as_ref()
@@ -414,7 +374,7 @@ impl SubagentRouteConfig {
 
     fn judge_target_names(&self) -> Vec<&str> {
         match self {
-            Self::Passthrough { .. } | Self::Role { .. } => Vec::new(),
+            Self::Passthrough { .. } => Vec::new(),
             Self::LlmClassifier(classifier) => classifier
                 .models
                 .as_ref()
@@ -1066,25 +1026,6 @@ impl StageClassifierConfig {
 }
 
 impl AlgorithmSpec {
-    fn subagents(&self) -> Option<&SubagentRouteConfig> {
-        match self {
-            Self::Passthrough { subagents, .. }
-            | Self::StageRouter { subagents, .. }
-            | Self::Composite { subagents, .. } => subagents.as_ref(),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn subagent_roles(&self) -> BTreeMap<String, BTreeMap<String, String>> {
-        let Some(SubagentRouteConfig::Role { targets, .. }) = self.subagents() else {
-            return BTreeMap::new();
-        };
-        targets
-            .iter()
-            .map(|(role, config)| (role.clone(), config.guidance()))
-            .collect()
-    }
-
     /// Filters configured pools without replacing required targets or changing their roles.
     pub(crate) fn restricted_to(&self, allowed: &BTreeSet<&str>) -> AlgorithmResult<Self> {
         let mut restricted = self.clone();
@@ -1506,7 +1447,12 @@ impl AlgorithmSpec {
             }
         };
 
-        let subagents = self.subagents();
+        let subagents = match self {
+            Self::Passthrough { subagents, .. }
+            | Self::StageRouter { subagents, .. }
+            | Self::Composite { subagents, .. } => subagents.as_ref(),
+            _ => None,
+        };
         // Sub-agent groups stay separate from the parent's. Merging them would let a
         // sub-agent's `capable` resolve to the parent's, and would put models only the
         // sub-agents were given into the parent's `Any` fallback list.
@@ -1627,13 +1573,8 @@ fn subagent_runtime_model_names(
     route_name: &str,
 ) -> AlgorithmResult<HashMap<Category, Vec<String>>> {
     match config {
-        SubagentRouteConfig::Passthrough { .. } | SubagentRouteConfig::Role { .. } => {
-            let names = config
-                .routing_target_names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            Ok(category_models([(Category::Any, names)]))
+        SubagentRouteConfig::Passthrough { target } => {
+            Ok(category_models([(Category::Any, vec![target.clone()])]))
         }
         SubagentRouteConfig::LlmClassifier(config) => {
             let LlmClassifierModeConfig::Custom(config) =
@@ -1977,59 +1918,15 @@ fn required_classifier_field<T: Clone>(
     })
 }
 
-fn attach_subagent_router(
+fn build_subagent_router_config(
     route_name: &str,
-    parent: Arc<dyn Algorithm>,
-    config: Option<&SubagentRouteConfig>,
+    config: &SubagentRouteConfig,
     targets: &BTreeMap<String, ModelId>,
-) -> AlgorithmResult<Arc<dyn Algorithm>> {
-    let Some(config) = config else {
-        return Ok(parent);
-    };
-    let config = match config {
+) -> AlgorithmResult<SubagentRouterConfig> {
+    match config {
         SubagentRouteConfig::Passthrough { target } => {
             resolve_target_model_id(route_name, target, targets)?;
-            SubagentRouterConfig::fixed_target()
-        }
-        SubagentRouteConfig::Role {
-            default_target,
-            targets: roles,
-        } => {
-            if roles.is_empty() {
-                return Err(AlgorithmConfigError::new(format!(
-                    "route {route_name}: subagents role requires at least one target mapping"
-                )));
-            }
-            let default_target = resolve_target_model_id(route_name, default_target, targets)?;
-            let mut by_role = BTreeMap::new();
-            for (role, config) in roles {
-                if role.is_empty()
-                    || role.trim() != role
-                    || !role.bytes().all(|b| (b' '..=b'~').contains(&b))
-                {
-                    return Err(AlgorithmConfigError::new(format!(
-                        "route {route_name}: invalid subagent role {role:?}, expected a nonempty, trimmed printable ASCII header value"
-                    )));
-                }
-                if let SubagentRoleConfig::Detailed { guidance, .. } = config {
-                    for (key, value) in guidance {
-                        if !matches!(key.as_str(), "description" | "when" | "reason" | "review")
-                            || value.trim().is_empty()
-                        {
-                            return Err(AlgorithmConfigError::new(format!(
-                                "route {route_name}: invalid subagent guidance {role}.{key}"
-                            )));
-                        }
-                    }
-                }
-                let target = resolve_target_model_id(route_name, config.target(), targets)?;
-                by_role.insert(role.clone(), target);
-            }
-            return Ok(Arc::new(SubagentRouter::by_role(
-                parent,
-                default_target,
-                by_role,
-            )));
+            Ok(SubagentRouterConfig::fixed_target())
         }
         SubagentRouteConfig::LlmClassifier(config) => {
             let LlmClassifierModeConfig::Custom(config) =
@@ -2079,14 +1976,26 @@ fn attach_subagent_router(
                     )
                 })?,
             );
-            SubagentRouterConfig {
+            Ok(SubagentRouterConfig {
                 classifier,
                 default_target: config.default_target,
                 classify_trigger: config.classify_trigger,
                 message_hash_fallback: config.message_hash_fallback,
-            }
+            })
         }
+    }
+}
+
+fn attach_subagent_router(
+    route_name: &str,
+    parent: Arc<dyn Algorithm>,
+    config: Option<&SubagentRouteConfig>,
+    targets: &BTreeMap<String, ModelId>,
+) -> AlgorithmResult<Arc<dyn Algorithm>> {
+    let Some(config) = config else {
+        return Ok(parent);
     };
+    let config = build_subagent_router_config(route_name, config, targets)?;
     let algorithm = SubagentRouter::new(parent, config).map_err(|error| {
         AlgorithmConfigError::with_source(
             format!("route {route_name}: subagent routing: {error}"),

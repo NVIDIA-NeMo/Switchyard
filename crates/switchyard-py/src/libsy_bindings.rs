@@ -1029,6 +1029,15 @@ impl PyAlgorithmFactory {
         Ok(Self { inner })
     }
 
+    /// Look up a team's public model aliases and worker guidance.
+    fn team(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let members = self
+            .inner
+            .team(name)
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name.to_owned()))?;
+        to_python(py, members)
+    }
+
     /// Build independent configured handles keyed by each route's public ID.
     fn build(&self, py: Python<'_>) -> PyResult<BTreeMap<String, Py<PyConfiguredAlgorithm>>> {
         let algorithms = py
@@ -1100,16 +1109,6 @@ impl PyConfiguredAlgorithm {
             targets.set_item(name.as_str(), model)?;
         }
         Ok(targets)
-    }
-
-    /// Roles and guidance for a harness's existing delegation tool.
-    fn subagent_roles(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let ConfiguredBackend::Governed(algorithm) = &self.inner else {
-            return Err(py_libsy_error(
-                "role discovery requires AlgorithmFactory.build_configured()",
-            ));
-        };
-        to_python(py, algorithm.subagent_roles())
     }
 
     /// Yield host-owned model and decision calls for a normalized request.

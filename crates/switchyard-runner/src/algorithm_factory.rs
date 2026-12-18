@@ -25,15 +25,16 @@ impl AlgorithmFactory {
     /// Parses deployment TOML without resolving credentials or constructing provider clients.
     /// Invalid TOML returns a configuration error; routing settings are checked when building.
     pub fn from_toml(source: &str) -> Result<Self, RunnerError> {
-        let parse_error = |error: toml::de::Error| {
-            RunnerError::configuration_source(format!("failed to parse TOML: {error}"), error)
-        };
-        let mut config: DeploymentConfig = toml::from_str(source).map_err(parse_error)?;
-        config.source = toml::from_str(source).map_err(parse_error)?;
+        let mut config = DeploymentConfig::parse(source)?;
         config.infer_decision_judges();
         Ok(Self {
             config: Arc::new(config),
         })
+    }
+
+    /// Public aliases and delegation guidance keyed by role, including the reserved lead.
+    pub fn team(&self, name: &str) -> Option<&BTreeMap<String, crate::TeamMember>> {
+        self.config.teams.get(name)
     }
 
     /// Builds algorithms and their model groups, keyed by configured route `id`.
@@ -77,7 +78,6 @@ impl AlgorithmFactory {
                     setup.config.id.to_string(),
                     ConfiguredAlgorithm {
                         target_models: self.config.route_target_models(setup.route_name)?,
-                        subagent_roles: setup.config.algorithm.subagent_roles(),
                         standard: AlgorithmSetup {
                             algorithm: setup.algorithm,
                             models: Arc::new(setup.models),
@@ -146,7 +146,6 @@ pub struct ConfiguredAlgorithm {
     standard: AlgorithmSetup,
     eligibility: Option<ConfiguredEligibility>,
     target_models: BTreeMap<ModelId, TargetModel>,
-    subagent_roles: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl ConfiguredAlgorithm {
@@ -155,11 +154,6 @@ impl ConfiguredAlgorithm {
     /// This is a lookup, not an eligible pool; execute only returned call/outcome candidates.
     pub fn target_models(&self) -> &BTreeMap<ModelId, TargetModel> {
         &self.target_models
-    }
-
-    /// Role names and their guidance for the harness, independent of the assigned targets.
-    pub fn subagent_roles(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
-        &self.subagent_roles
     }
 
     /// Checks requirements before yielding model or Decision calls.

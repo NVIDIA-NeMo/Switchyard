@@ -29,8 +29,6 @@ async def test_factory_builds_a_usable_python_handle() -> None:
     with pytest.raises(LibsyError, match="build_configured"):
         route.target_models()
     with pytest.raises(LibsyError, match="build_configured"):
-        route.subagent_roles()
-    with pytest.raises(LibsyError, match="build_configured"):
         route.run_stream(request_body(), required_labels=[])
     outcome = await finish(route.run_stream(request_body()))
     assert outcome.selected_model_ids == ["fast", "capable"]
@@ -116,47 +114,11 @@ async def finish(
     return step.outcome
 
 
-@pytest.mark.parametrize("review_target", ["fast", "capable"])
-async def test_role_guidance_is_independent_of_target_selection(review_target: str) -> None:
-    source = deployment().split("[routes.coding.eligibility]")[0]
-    source += f"""
-[routes.coding.subagents]
-type = "role"
-default_target = "fast"
-[routes.coding.subagents.targets]
-implement = "fast"
-[routes.coding.subagents.targets.review]
-target = "{review_target}"
-description = "Review code"
-when = "After implementation"
-reason = "Check for regressions"
-review = "material"
-"""
-    route = AlgorithmFactory.from_toml(source).build_configured()["switchyard/coding"]
-    roles = route.subagent_roles()
-    assert roles == {
-        "implement": {},
-        "review": {
-            "description": "Review code",
-            "when": "After implementation",
-            "reason": "Check for regressions",
-            "review": "material",
-        },
-    }
-    roles["review"].clear()
-    assert route.subagent_roles()["review"]["description"] == "Review code"
-    for role, expected in [("implement", "fast"), ("review", review_target)]:
-        headers = {"x-switchyard-is-subagent": "true", "x-switchyard-agent-role": role}
-        outcome = await finish(route.run_stream(request_body(), headers=headers))
-        assert outcome.selected_model_ids == [expected]
-
-
 def test_requirements_are_rejected_before_returning_routing_work() -> None:
     factory = AlgorithmFactory.from_toml(deployment())
     with pytest.raises(ValueError, match="Runner admission"):
         factory.build()
     route = factory.build_configured()["switchyard/coding"]
-    assert route.subagent_roles() == {}
     with pytest.raises(LibsyError, match="explicit target requirements"):
         route.run_stream(request_body())
     with pytest.raises(LibsyError, match="required target"):
@@ -239,3 +201,33 @@ async def test_approved_judge_calls_are_executed_by_the_python_host(
     outcome = await finish(stream)
     assert outcome.selected_model_ids == ["both_fast", "both_capable"]
     assert all(targets[key]["client"] == "approved" for key in outcome.selected_model_ids)
+
+
+@pytest.mark.parametrize("target", ["fast", "capable"])
+async def test_team_aliases_keep_guidance_independent_of_targets(target: str) -> None:
+    source = deployment().split("[routes.coding]")[0]
+    source += f"""
+[teams.coding]
+lead = "capable"
+[teams.coding.roles.review]
+target = "{target}"
+description = "Check regressions."
+when = "After implementation."
+"""
+    factory = AlgorithmFactory.from_toml(source)
+    team = factory.team("coding")
+    assert team == {
+        "lead": {"model": "coding.lead"},
+        "review": {
+            "model": "coding.review",
+            "description": "Check regressions.",
+            "when": "After implementation.",
+        },
+    }
+    with pytest.raises(KeyError):
+        factory.team("unknown")
+    algorithms = factory.build_configured()
+    for role, expected in [("lead", "capable"), ("review", target)]:
+        route = algorithms[team[role]["model"]]
+        outcome = await finish(route.run_stream(request_body()))
+        assert outcome.selected_model_ids == [expected]

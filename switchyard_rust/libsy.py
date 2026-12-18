@@ -305,6 +305,13 @@ if TYPE_CHECKING:
             """Parse a full deployment, raising ValueError for invalid configuration."""
             ...
 
+        def team(self, name: str) -> dict[str, dict[str, str]]:
+            """Return each role's model alias and each worker's description and when.
+
+            The lead has only a model alias. An unknown team raises KeyError.
+            """
+            ...
+
         def build(self) -> dict[str, ConfiguredAlgorithm]:
             """Build independent handles keyed by the public route IDs."""
             ...
@@ -325,14 +332,6 @@ if TYPE_CHECKING:
 
             Requires ``build_configured()``. This includes ineligible targets;
             execute only candidates returned by a call or final outcome.
-            """
-            ...
-
-        def subagent_roles(self) -> dict[str, dict[str, str]]:
-            """Map each role to its optional description, when, reason and review strings.
-
-            Requires ``build_configured()``. Roles without guidance map to empty dictionaries.
-            Routes without a role policy return an empty dictionary.
             """
             ...
 

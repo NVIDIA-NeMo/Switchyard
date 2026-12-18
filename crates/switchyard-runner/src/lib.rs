@@ -17,6 +17,7 @@ mod route;
 #[cfg(not(target_os = "wasi"))]
 mod runner;
 mod runner_error;
+mod teams;
 
 pub use config::{ConfiguredTarget, RouteTargets, TargetModel, api_key_variables, route_targets};
 pub use eligibility::require_target_labels;
@@ -24,8 +25,8 @@ pub use eligibility::require_target_labels;
 pub use algorithm::{
     AdvisorTriggerConfig, AlgorithmConfigError, AlgorithmSpec, CategoryModelConfig, ClassifierMode,
     ClassifierPolicyConfig, DecisionJudgeRouteConfig, LlmClassifierRouteConfig,
-    StageClassifierConfig, StageProfileConfig, StageSettingsConfig, SubagentRoleConfig,
-    SubagentRouteConfig, VgrModeConfig, VgrRouteConfig,
+    StageClassifierConfig, StageProfileConfig, StageSettingsConfig, SubagentRouteConfig,
+    VgrModeConfig, VgrRouteConfig,
 };
 pub use algorithm_factory::{AlgorithmFactory, ConfiguredAlgorithm};
 #[cfg(not(target_os = "wasi"))]
@@ -40,3 +41,4 @@ pub use runner::{DecisionDescription, DecisionTarget, ModelInfo, Runner};
 pub use runner_error::{CallerAuthKind, RunnerError};
 #[cfg(not(target_os = "wasi"))]
 pub use switchyard_llm_client::SessionCallObserver;
+pub use teams::TeamMember;

@@ -83,7 +83,6 @@ struct RunInput {
 struct RequestMetadata {
     session_id: Option<String>,
     agent_id: Option<String>,
-    agent_role: Option<String>,
     #[serde(default)]
     is_subagent: bool,
     #[serde(default)]
@@ -761,7 +760,6 @@ pub unsafe extern "C" fn sy_run_new(
             metadata: input.metadata.map(|metadata| Metadata {
                 session_id: metadata.session_id,
                 agent_id: metadata.agent_id,
-                agent_role: metadata.agent_role,
                 is_subagent: metadata.is_subagent,
                 is_delegated_work: metadata.is_delegated_work,
                 session_final: metadata.session_final,

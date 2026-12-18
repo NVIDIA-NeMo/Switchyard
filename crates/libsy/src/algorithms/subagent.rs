@@ -3,17 +3,16 @@
 
 //! Delegated sub-agent routing around an arbitrary parent algorithm.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use switchyard_protocol::{Category, Metadata, ModelId, Request, SessionKey};
+use switchyard_protocol::{Category, Metadata, Request, SessionKey};
 
 use super::fall_through::FallThrough;
 use super::util::affinity::{AffinityRouter, ClassifyTrigger};
 use super::util::subagent::SubagentGate;
 use crate::algorithms::llm_class::DefaultCategoryClassifier;
-use crate::core::algorithm::{Algorithm, Driver, ensure_model_is_target};
+use crate::core::algorithm::{Algorithm, Driver};
 use crate::core::classifier::Classifier;
 use crate::{LibsyError, Result, RoutingOutcome};
 
@@ -41,18 +40,10 @@ impl SubagentRouterConfig {
     }
 }
 
-enum SubagentPolicy {
-    Classified(FallThrough),
-    ByRole {
-        default_target: ModelId,
-        targets: BTreeMap<String, ModelId>,
-    },
-}
-
 /// Routes delegated work independently while preserving the parent algorithm for other traffic.
 pub struct SubagentRouter {
     parent: Arc<dyn Algorithm>,
-    subagent: SubagentPolicy,
+    subagent: FallThrough,
     /// Whether the one-time warning about a harness without sub-agent identity has been emitted.
     identity_warning_emitted: AtomicBool,
 }
@@ -92,26 +83,9 @@ impl SubagentRouter {
 
         Ok(Self {
             parent,
-            subagent: SubagentPolicy::Classified(subagent),
+            subagent,
             identity_warning_emitted: AtomicBool::new(false),
         })
-    }
-
-    /// Selects one child target by the role supplied on each delegated request.
-    /// Missing and unmapped roles use `default_target`.
-    pub fn by_role(
-        parent: Arc<dyn Algorithm>,
-        default_target: ModelId,
-        targets: BTreeMap<String, ModelId>,
-    ) -> Self {
-        Self {
-            parent,
-            subagent: SubagentPolicy::ByRole {
-                default_target,
-                targets,
-            },
-            identity_warning_emitted: AtomicBool::new(false),
-        }
     }
 
     /// Warns once when a harness that cannot identify its children reaches this route.
@@ -161,30 +135,16 @@ impl Algorithm for SubagentRouter {
     }
 
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
-        let Some(child) = request.metadata.as_ref().filter(|m| m.is_subagent_work()) else {
+        if request
+            .metadata
+            .as_ref()
+            .is_some_and(Metadata::is_subagent_work)
+        {
+            // Delegated work routes over the sub-agent's own models, never the parent's.
+            self.subagent.execute(driver.for_subagent()?, request).await
+        } else {
             self.warn_if_subagent_identity_unsupported(&request);
-            return self.parent.clone().route(driver, request).await;
-        };
-        let driver = driver.for_subagent()?;
-        match &self.subagent {
-            SubagentPolicy::Classified(router) => router.execute(driver, request).await,
-            SubagentPolicy::ByRole {
-                default_target,
-                targets,
-            } => {
-                let target = child
-                    .agent_role
-                    .as_deref()
-                    .and_then(|role| targets.get(role))
-                    .unwrap_or(default_target);
-                ensure_model_is_target(driver.models_for(&Category::Any), target)?;
-                // Other roles may have different capabilities and must not be fallbacks.
-                Ok(RoutingOutcome::route_to(
-                    target.clone(),
-                    Vec::new(),
-                    request,
-                ))
-            }
+            self.parent.clone().route(driver, request).await
         }
     }
 }

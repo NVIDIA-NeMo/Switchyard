@@ -39,9 +39,9 @@ target. Only its `base_url` is used: caller end-to-end headers are forwarded, ho
 removed, and configured API keys, extra headers, format, and retries are not applied. When omitted,
 unmatched paths return `404`.
 
-`schema_version`, `[targets]`, and `[routes]` must all be present, even when a
-route reaches no upstream. A file without a `[targets]` table is rejected with
-`missing field targets`; an empty `[targets]` table satisfies it.
+`schema_version` and `[targets]` are required. An empty `[targets]` table
+works for routes that reach no upstream. Define routes with `[routes]`,
+[teams](#teams), or both.
 `[llm_clients]` defaults to empty and may be omitted.
 
 ## `[llm_clients.<name>]`
@@ -292,6 +292,68 @@ Each `decision_targets` entry pairs an upstream model `id` with a `decision_clie
 Both formats receive the conversation messages, the question instructions, and
 the choice descriptions.
 
+## Teams
+
+Use a team when the harness can set a model ID for each worker. Add this
+example to the [minimal deployment](#minimal-example).
+
+```toml
+[targets.fast]
+id = "openai/gpt-4.1-mini"
+llm_client = "openrouter"
+
+[teams.coding]
+lead = "strong"
+
+[teams.coding.roles.review]
+target = "fast"
+description = "Check a patch for regressions."
+when = "The patch and its tests are ready."
+```
+
+Switchyard creates two ordinary passthrough routes at load time. The lead
+requests `coding.lead`, which uses `strong`. The reviewer requests
+`coding.review`, which uses `fast`. Both aliases appear in `GET /v1/models`.
+Changing the review target and reloading the deployment keeps the aliases
+and guidance stable.
+
+Team and role names must match `[a-z][a-z0-9_]*`. Each team needs a `lead`
+target and at least one worker. Each worker needs a `target` and nonempty
+`description` and `when` strings. Targets must exist in `[targets]`. The name
+`lead` is reserved. Generated aliases must be unique across route names and IDs.
+
+### Connect a harness
+
+Read the full deployment at startup. Pass only worker names and guidance to
+the lead's delegation tool. Keep the model IDs for the harness to use.
+
+```python
+from pathlib import Path
+
+from switchyard.libsy import AlgorithmFactory
+
+factory = AlgorithmFactory.from_toml(Path("routes.toml").read_text())
+team = factory.team("coding")
+lead_model = team["lead"]["model"]
+workers = {
+    name: {"description": member["description"], "when": member["when"]}
+    for name, member in team.items()
+    if name != "lead"
+}
+
+
+def worker_model(role: str) -> str:
+    if role not in workers:
+        raise ValueError(f"Unknown worker role {role!r}")
+    return team[role]["model"]
+```
+
+For example, the lead receives “Fix the retry loop” and asks `review` to
+check whether retries stop after three attempts. The harness starts the
+worker with `worker_model("review")`, uses that ID on each follow-up, and
+returns the result to the lead. No role header is required. An embedded
+host can use the same IDs as keys in `factory.build_configured()`.
+
 ## `[routes.<name>]`
 
 Every route takes the common keys below, plus the keys for its type.
@@ -350,21 +412,7 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 | Key | Required | Meaning |
 |---|:---:|---|
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
-| `subagents` | No | Nested `passthrough`, `role`, or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
-
-#### Role-based sub-agent routing
-
-On a `passthrough`, `stage_router`, or `composite` route, set
-`subagents.type = "role"` and provide a `default_target` for missing or
-unmapped roles. Each entry in `subagents.targets` maps an exact role name to
-either a target name or a table with a required `target` name. Both forms can
-appear in the same map. Use nonempty, printable ASCII role names without
-leading or trailing spaces.
-
-The table accepts optional, nonempty strings for `description` (what the worker does),
-`when` (when to delegate), `reason` (why to delegate), and `review` (how to
-check the result). These fields guide the harness. Only the role name and
-target mapping affect routing. See [Route by role](../routing_algorithms/subagent_routing.md#route-by-role).
+| `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
 
 ### `random`
 
@@ -541,7 +589,7 @@ the signals work and for tuning.
 | `tool_semantics.new` | No | `[]` | Exact ASCII case-insensitive domain tool names that demonstrate forward activity without favoring either tier. |
 | `handoff_notes` | No | unset | Table of notes appended to the forwarded request when the signals pick a tier. Keys below. |
 | `classifier` | No | unset | Table for the optional capability judge consulted on ambiguous turns. Keys below. |
-| `subagents` | No | unset | Nested `passthrough`, `role`, or custom `llm_classifier` policy used only for delegated sub-agent work. See [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md). |
+| `subagents` | No | unset | Nested `passthrough` or custom `llm_classifier` policy used only for delegated sub-agent work. See [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md). |
 
 #### `pool` keys
 
