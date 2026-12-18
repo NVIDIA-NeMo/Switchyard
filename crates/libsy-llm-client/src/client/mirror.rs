@@ -238,10 +238,17 @@ async fn run_mirror(
             record_trace_json(&span, "input.value", &body, redact_json);
         }
         // The mirror uses its configured transport only, without inbound headers or credentials.
-        let result = client
-            .send_with_retries(&url, backend, &body, None, target, streaming)
-            .await
-            .and_then(|response| decode_completion(response, backend, format, None, redact_json));
+        let result = TranslatingLlmClient::send_with_retries(
+            &client.no_redirect_client,
+            &url,
+            backend,
+            &body,
+            None,
+            target,
+            streaming,
+        )
+        .await
+        .and_then(|response| decode_completion(response, backend, format, None, redact_json));
         let failure = if matches!(result, Err(LlmClientError::Timeout { .. })) {
             "timeout"
         } else {
@@ -347,4 +354,53 @@ fn references_provider_item(item: &Value) -> bool {
                     .as_array()
                     .is_some_and(|parts| parts.iter().any(|part| !part["file_id"].is_null()))
             })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::tests::{config, request_for};
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn only_primary_follows_redirect() -> Result<()> {
+        let server = MockServer::start().await;
+        let mut configs = Vec::new();
+        for (name, expected_redirects) in [("primary", 1), ("mirror", 0)] {
+            let mut backend = config(&format!("{}/{name}", server.uri()));
+            backend.api_key = None;
+            configs.push(ModelConfig::new(
+                name,
+                Backend::OpenAiResponses(backend),
+                None,
+            ));
+            Mock::given(path(format!("/{name}/responses")))
+                .respond_with(
+                    ResponseTemplate::new(307).insert_header("Location", format!("/{name}/next")),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path(format!("/{name}/next")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "resp_test", "object": "response", "status": "completed", "model": name, "output": []
+                })))
+                .expect(expected_redirects)
+                .mount(&server)
+                .await;
+        }
+        let transport = Arc::new(TranslatingLlmClient::new(&configs)?);
+        let client = MirroringClient::new(transport.clone(), transport, "mirror".into());
+        client.call(request_for(Some("primary"), false)).await?;
+        let _slots = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.slots.acquire_many(MAX_IN_FLIGHT as u32),
+        )
+        .await
+        .expect("mirror finished")
+        .unwrap();
+        server.verify().await;
+        Ok(())
+    }
 }

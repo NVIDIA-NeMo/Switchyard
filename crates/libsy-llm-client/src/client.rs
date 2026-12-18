@@ -172,7 +172,7 @@ impl AuxiliaryOperation {
 pub struct TranslatingLlmClient {
     configs_by_target: HashMap<ModelId, ModelConfig>,
     client: reqwest::Client,
-    forward_auth_client: reqwest::Client,
+    no_redirect_client: reqwest::Client,
     is_rate_limit_cooldown_enabled: bool,
     #[cfg(feature = "media")]
     media_processors: HashMap<ModelId, MediaProcessor>,
@@ -232,9 +232,8 @@ impl TranslatingLlmClient {
             })
         };
         let client = build_client(reqwest::Client::builder())?;
-        // A redirect could move provider-specific headers to another origin.
-        // Forwarded credentials are sent only to the configured URL.
-        let forward_auth_client =
+        // Keep mirrored requests and forwarded credentials at the configured endpoint.
+        let no_redirect_client =
             build_client(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))?;
 
         Ok(Self {
@@ -242,7 +241,7 @@ impl TranslatingLlmClient {
             media_processors,
             configs_by_target,
             client,
-            forward_auth_client,
+            no_redirect_client,
             is_rate_limit_cooldown_enabled: true,
             cooldown_epoch: Instant::now(),
             unavailable_until,
@@ -316,7 +315,7 @@ impl TranslatingLlmClient {
         url.set_path(&path);
         url.set_query(None);
 
-        let builder = self.forward_auth_client.get(url).timeout(timeout);
+        let builder = self.no_redirect_client.get(url).timeout(timeout);
         let builder = apply_extra_headers(builder, backend);
         let response = backend
             .apply_auth(builder)
@@ -440,9 +439,21 @@ impl TranslatingLlmClient {
             &body
         };
 
-        let result = self
-            .send_with_retries(&url, backend, body, metadata, target_name, streaming)
-            .await;
+        let client = if backend.is_forwarding_auth() {
+            &self.no_redirect_client
+        } else {
+            &self.client
+        };
+        let result = Self::send_with_retries(
+            client,
+            &url,
+            backend,
+            body,
+            metadata,
+            target_name,
+            streaming,
+        )
+        .await;
         // Keep quota failures request-local when forwarding auth or returning 429 to callers.
         if let Some(until) = unavailable_until
             && let Err(error) = &result
@@ -574,7 +585,7 @@ impl TranslatingLlmClient {
 
     // Sends the encoded body, retrying retryable failures within the backend's retry budget.
     async fn send_with_retries(
-        &self,
+        client: &reqwest::Client,
         url: &str,
         backend: &Backend,
         body: &Value,
@@ -638,7 +649,7 @@ impl TranslatingLlmClient {
                 }
                 result = async {
                     attempt_started = true;
-                    self.send_once(url, backend, body.as_ref(), metadata, target_name, streaming).await
+                    Self::send_once(client, url, backend, body.as_ref(), metadata, target_name, streaming).await
                 }.instrument(span.clone()) => result,
             };
             // The retained handle updates this same attempt span with its outcome.
@@ -704,7 +715,7 @@ impl TranslatingLlmClient {
 
     // Performs one HTTP attempt and retains the retry metadata alongside any error.
     async fn send_once(
-        &self,
+        client: &reqwest::Client,
         url: &str,
         backend: &Backend,
         body: &Value,
@@ -712,11 +723,6 @@ impl TranslatingLlmClient {
         target_name: &ModelId,
         streaming: bool,
     ) -> std::result::Result<EncodedResponse, AttemptFailure> {
-        let client = if backend.is_forwarding_auth() {
-            &self.forward_auth_client
-        } else {
-            &self.client
-        };
         let builder = client.post(url).json(body);
         let builder = forward_metadata_headers(builder, metadata, backend);
         let builder = backend.apply_forwarded_auth(builder, metadata);
@@ -1775,7 +1781,7 @@ mod tests {
         assert_eq!(call.name, name);
     }
 
-    fn config(base_url: &str) -> HttpBackendConfig {
+    pub(super) fn config(base_url: &str) -> HttpBackendConfig {
         HttpBackendConfig {
             base_url: base_url.to_string(),
             api_key: Some("secret".to_string()),
@@ -2216,7 +2222,7 @@ mod tests {
         )
     }
 
-    fn request_for(model: Option<&str>, stream: bool) -> Request {
+    pub(super) fn request_for(model: Option<&str>, stream: bool) -> Request {
         let mut llm_request = text_request(model.map(str::to_string), "hi");
         llm_request.stream = stream;
         Request {
