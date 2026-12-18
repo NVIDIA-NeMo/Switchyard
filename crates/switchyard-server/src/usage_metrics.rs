@@ -36,7 +36,14 @@ pub(crate) fn observe(
         LlmResponse::Agg(agg) => {
             record_terminal(&stats, &agg.usage, &model, started, cache_eligible);
             if let Some((log, context)) = routing_log {
-                log.append(context, &model, &provider_model, None, &agg.usage);
+                log.append(
+                    context,
+                    &model,
+                    &provider_model,
+                    None,
+                    &agg.usage,
+                    started.elapsed(),
+                );
             }
             LlmResponse::Agg(agg)
         }
@@ -71,7 +78,14 @@ pub(crate) fn observe(
                     }
                     if failed && !recorded
                         && let Some((log, context)) = routing_log.as_ref() {
-                        log.append(context.clone(), &model, &provider_model, None, &Usage::default());
+                        log.append(
+                            context.clone(),
+                            &model,
+                            &provider_model,
+                            None,
+                            &Usage::default(),
+                            started.elapsed(),
+                        );
                     }
                     if failed {
                         record_stream_error(&stats, &model);
@@ -83,7 +97,14 @@ pub(crate) fn observe(
                     {
                         record_terminal(&stats, usage, &model, started, cache_eligible);
                         if let Some((log, context)) = routing_log.as_ref() {
-                            log.append(context.clone(), &model, &provider_model, None, usage);
+                            log.append(
+                                context.clone(),
+                                &model,
+                                &provider_model,
+                                None,
+                                usage,
+                                started.elapsed(),
+                            );
                         }
                         recorded = true;
                     }
@@ -96,7 +117,14 @@ pub(crate) fn observe(
                     let usage = latest_usage.unwrap_or_default();
                     record_terminal(&stats, &usage, &model, started, cache_eligible);
                     if let Some((log, context)) = routing_log {
-                        log.append(context, &model, &provider_model, None, &usage);
+                        log.append(
+                            context,
+                            &model,
+                            &provider_model,
+                            None,
+                            &usage,
+                            started.elapsed(),
+                        );
                     }
                 }
             };

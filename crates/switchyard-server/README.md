@@ -181,6 +181,10 @@ the agent identity from the request metadata: `agent_id`, `parent_agent_id`, `ag
 cannot identify its child agents, the record has `"subagent_identity_unsupported": true`. Each of
 these fields is left out when it is not set, so records without agent identity are unchanged.
 
+Each routing record also writes `started_ts` (RFC 3339 start time) and `latency_ms` (end-to-end call
+duration in milliseconds). `GET /v1/routing/session-stats` rolls up `total_reasoning_tokens`,
+`total_llm_latency_ms`, and per-agent totals under `agents` when records carry `agent_id` or `agent_role`.
+
 An `llm_classifier` route sends each task to `classifier_target` for a capability verdict, then
 routes to `weak_target` or `strong_target`. Beyond the three targets it accepts these keys; only
 `base_threshold` is required, and anything the judge cannot decide routes to `strong_target`:

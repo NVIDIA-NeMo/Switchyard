@@ -251,11 +251,12 @@ impl SharedRoutingLog {
         model: &str,
         tier: Option<&str>,
         usage: &Usage,
+        duration: std::time::Duration,
     ) {
         if let Err(error) = self
             .writer
             .lock()
-            .append(context, target, model, tier, usage)
+            .append(context, target, model, tier, usage, duration)
         {
             tracing::warn!(path = %self.path.display(), %error, "routing log append failed");
         }
@@ -645,6 +646,7 @@ fn stats_observer(
                         route.provider_model(&call.selected_model),
                         None,
                         &Usage::default(),
+                        call.duration,
                     );
                 }
                 stats.record_error(&call.selected_model);
@@ -664,6 +666,7 @@ fn stats_observer(
                     model,
                     Some(CLASSIFIER_TIER),
                     call.usage.as_ref().unwrap_or(&Usage::default()),
+                    call.duration,
                 );
             }
             if call.is_success {

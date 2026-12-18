@@ -6253,6 +6253,48 @@ async fn routing_log_keeps_the_canonical_session_id_until_a_stream_drains() -> T
     assert_eq!(record["turn_id"], "streaming-turn");
     assert_eq!(record["algorithm"], "random");
     assert_eq!(record["origin"], "codex-cli");
+    assert!(record["started_ts"].as_str().is_some());
+    assert!(record["latency_ms"].as_f64().is_some_and(|ms| ms >= 0.0));
+    assert!(
+        stats["total_llm_latency_ms"]
+            .as_f64()
+            .is_some_and(|ms| ms >= 0.0)
+    );
+    assert_eq!(stats["total_reasoning_tokens"], 3);
+    assert!(stats.get("agents").is_none());
+
+    let delegated = send_with_headers(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": ROUTE_MODEL,
+            "messages": [{"role": "user", "content": "subagent work"}],
+            "stream": false
+        })),
+        &[
+            ("x-claude-code-session-id", "streaming-session"),
+            ("x-claude-code-agent-id", "child-agent"),
+        ],
+    )
+    .await?;
+    assert_eq!(delegated.status, StatusCode::OK);
+
+    let stats = send(
+        &app,
+        "GET",
+        "/v1/routing/session-stats?session_id=streaming-session",
+        None,
+    )
+    .await?
+    .json()?;
+    assert_eq!(stats["total_calls"], 2);
+    assert_eq!(stats["agents"]["child-agent"]["calls"], 1);
+    assert!(
+        stats["agents"]["child-agent"]["llm_latency_ms"]
+            .as_f64()
+            .is_some_and(|ms| ms >= 0.0)
+    );
     Ok(())
 }
 
