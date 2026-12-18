@@ -545,20 +545,20 @@ def _group_turns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             turns.append(group[0])
             continue
         primary_fields = ("primary", "primary_proposal", "primary_call_ids", "_history_ids")
-        common = next(
-            (
-                row
-                for row in group
-                if any(
-                    capture["state"] not in {"not_checked", "size_limit"}
-                    for capture in row["primary"]["capture"].values()
-                )
-            ),
-            group[0],
-        )
+        # Separate batches can retrieve different fields of the same primary span.
+        primary = group[0]["primary"].copy()
+        capture_order = ("not_checked", "unavailable", "malformed", "size_limit", "captured")
+        primary["capture"] = {
+            field: max(
+                (row["primary"]["capture"][field] for row in group),
+                key=lambda capture: capture_order.index(capture["state"]),
+            )
+            for field in ("input", "output")
+        }
         turns.append(
             {
-                **{key: common[key] for key in primary_fields if key in common},
+                "primary": primary,
+                **{key: row[key] for row in group for key in primary_fields[1:] if key in row},
                 "mirror_alternatives": [
                     {key: value for key, value in row.items() if key not in primary_fields}
                     for row in group

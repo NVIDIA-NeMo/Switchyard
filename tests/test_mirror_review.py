@@ -1210,6 +1210,30 @@ def test_recent_pairs_can_select_two_alternatives_from_one_primary(parallel_pair
     assert filtered["unattributed_mirror_statuses"] == {}
 
 
+def test_grouped_turn_keeps_primary_evidence_from_each_alternative(monkeypatch):
+    monkeypatch.syspath_prepend(str(CLI.parent))
+    from mirror_review import _group_turns
+
+    def primary(input_state, output_state):
+        return {
+            "id": "p1",
+            "capture": {"input": {"state": input_state}, "output": {"state": output_state}},
+        }
+
+    history = {"primary": primary("captured", "unavailable"), "_history_ids": {"previous"}}
+    proposal = {
+        "primary": primary("unavailable", "captured"),
+        "primary_proposal": {"tool_count": 1, "visible_text": False},
+        "primary_call_ids": ["call1"],
+    }
+    for rows in ([history, proposal], [proposal, history]):
+        (turn,) = _group_turns(rows)
+        assert turn["primary"] == primary("captured", "captured")
+        assert turn["primary_proposal"] == proposal["primary_proposal"]
+        assert turn["primary_call_ids"] == ["call1"]
+        assert turn["_history_ids"] == {"previous"}
+
+
 def test_timeline_links_primary_once_with_multiple_alternatives(rc_bundle, langfuse):
     path, groups, ids = rc_bundle
     mirror, _, attempt = groups[0]["observations"][:3]
