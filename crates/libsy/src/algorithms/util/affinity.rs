@@ -17,7 +17,7 @@
 //! session. [`AffinityRouter::for_subagents`] narrows affinity to delegated child-agent
 //! work, leaving root and harness-maintenance traffic to later classifiers on every turn.
 
-use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
+use std::collections::{HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,14 +26,13 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use switchyard_protocol::{Category, ContentBlock, Message, ModelId, Request, Role};
 
+#[cfg(test)]
+pub(crate) use super::retained_map::MAX_ASSIGNMENTS;
+use super::retained_map::RetainedMap;
 use crate::core::algorithm::{Driver, RoutingIdentity};
 use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
-
-/// Upper bound on retained assignments, keeping the process-local map from growing
-/// without limit; the oldest entry is evicted once the bound is reached.
-pub(crate) const MAX_ASSIGNMENTS: usize = 4096;
 
 /// How often the classifier re-decides a session's target.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -136,9 +135,9 @@ pub struct AffinityRouter {
     release_on_user_turn: bool,
     /// Retained assignments, shared across this router's processor and classifier roles.
     ///
-    /// Held on the instance so the two roles share one process-local map through a
-    /// single registered [`Arc`](std::sync::Arc); bounded by [`MAX_ASSIGNMENTS`].
-    assignments: Mutex<HashMap<RoutingIdentity, (ModelId, Option<Category>)>>,
+    /// Held on the instance so the two roles share one process-local LRU map through a
+    /// single registered [`Arc`](std::sync::Arc); bounded by `MAX_ASSIGNMENTS`.
+    assignments: Mutex<RetainedMap<(ModelId, Option<Category>)>>,
     /// Whether the "no identity to key on" warning has already been emitted.
     unkeyed_warning_emitted: AtomicBool,
 }
@@ -244,10 +243,12 @@ impl Processor for AffinityRouter {
             && let Some(key) = self.affinity_key(request)
         {
             let mut assignments = self.assignments.lock();
-            let writable = self.release_on_user_turn || !assignments.contains_key(&key);
-            if self.should_latch(selected_model_id) && writable {
-                evict_if_full(&mut assignments, &key);
-                assignments.insert(key, (selected_model_id.clone(), category));
+            if self.should_latch(selected_model_id) {
+                if self.release_on_user_turn {
+                    assignments.insert(key, (selected_model_id.clone(), category));
+                } else {
+                    assignments.insert_if_absent(key, || (selected_model_id.clone(), category));
+                }
             } else if self.release_on_user_turn && starts_user_turn(request) {
                 // The new turn was decided for a model that is not retained, so the
                 // previous turn's hold must not reach this turn's tool calls.
@@ -333,19 +334,6 @@ impl Classifier for AffinityRouter {
             }),
             None,
         ))
-    }
-}
-
-/// Evicts one arbitrary assignment when a new identity needs room in a full map.
-pub(crate) fn evict_if_full<V>(
-    retained: &mut HashMap<RoutingIdentity, V>,
-    identity: &RoutingIdentity,
-) {
-    if retained.len() >= MAX_ASSIGNMENTS
-        && !retained.contains_key(identity)
-        && let Some(evicted) = retained.keys().next().cloned()
-    {
-        retained.remove(&evicted);
     }
 }
 
@@ -981,16 +969,14 @@ mod tests {
             )
             .await?;
         }
-        let identities: Vec<_> = router.assignments.lock().keys().cloned().collect();
-        let [
-            RoutingIdentity::Session(other),
-            RoutingIdentity::Session(updated),
-            ..,
-        ] = identities.as_slice()
+        let identities = router.assignments.lock().keys();
+        // `keys()` is MRU-first; pick the LRU victim (`last`) and a different
+        // entry (`first`) to verify updating at capacity never evicts the victim.
+        let (Some(RoutingIdentity::Session(updated)), Some(RoutingIdentity::Session(lru_victim))) =
+            (identities.first(), identities.last())
         else {
             return Err("expected root session identities".into());
         };
-        // Update a different entry from the one capacity eviction would remove.
         retain(
             &router,
             &mut state,
@@ -999,7 +985,7 @@ mod tests {
         )
         .await?;
         assert_eq!(router.assignments.lock().len(), MAX_ASSIGNMENTS);
-        for (session_id, expected) in [(other, "model-a"), (updated, "model-b")] {
+        for (session_id, expected) in [(lru_victim, "model-a"), (updated, "model-b")] {
             let mut continued = request(session(session_id, "agent-a"));
             continued
                 .llm_request
@@ -1009,6 +995,41 @@ mod tests {
             assert_eq!(retained.len(), 1);
             assert_eq!(retained[0].target.as_str(), expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_session_preserves_recency_order_of_surviving_sessions() -> Result<(), BoxErr> {
+        let router = AffinityRouter::new();
+        let mut state = State::default();
+        for (sid, model) in [
+            ("keep-old", "model-a"),
+            ("session-1", "model-b"),
+            ("keep-new", "model-c"),
+        ] {
+            retain(
+                &router,
+                &mut state,
+                &mut request(session(sid, "agent-a")),
+                model,
+            )
+            .await?;
+        }
+        retain(
+            &router,
+            &mut state,
+            &mut request(subagent("child-1", "task-1")),
+            "model-b",
+        )
+        .await?;
+
+        router.release_session("session-1");
+
+        // Relative MRU->LRU order of survivors must remain unchanged before any new score.
+        let remaining = router.assignments.lock().keys();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining[0] == RoutingIdentity::Session("keep-new".to_string()));
+        assert!(remaining[1] == RoutingIdentity::Session("keep-old".to_string()));
         Ok(())
     }
 
