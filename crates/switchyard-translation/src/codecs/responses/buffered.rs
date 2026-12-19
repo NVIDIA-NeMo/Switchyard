@@ -16,9 +16,10 @@ use crate::codecs::common::{
     reasoning_text_from_blocks, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    ImagePayload, image_part, image_payload, image_source_text, openai_file_part,
+    ImagePayload, decode_file_source, image_part, image_payload, image_source_text,
+    openai_file_part,
 };
-use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
+use crate::codecs::openai_chat::decode_image_source;
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,

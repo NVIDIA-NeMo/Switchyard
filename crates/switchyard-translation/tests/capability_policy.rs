@@ -61,6 +61,7 @@ fn request_for(case: CapabilityCase) -> LlmRequest {
                 filename: Some("notes.txt".to_string()),
                 citations: None,
                 context: None,
+                metadata: None,
             },
         }),
         CapabilityCase::ReasoningEffort => {

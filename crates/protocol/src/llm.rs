@@ -190,6 +190,26 @@ pub enum FileSource {
         /// Additional context describing the document.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
+        /// Provider-specific fields, such as `openai_responses.detail`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
+    },
+    /// A remote document reference. Translation never fetches the document.
+    FileUrl {
+        /// Original URL or S3 URI, including any query string.
+        url: String,
+        /// Explicit or inferred filename, including the format when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        /// Whether to enable structured document citations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        citations: Option<bool>,
+        /// Additional context describing the document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+        /// Provider-specific fields, such as `amazon_converse.bucket_owner`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
     },
     /// Provider file source with no normalized representation.
     Raw(Value),

@@ -5,6 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::codecs::converse::{s3_document, supported_document_extension};
 use crate::codecs::openai_chat::decode_image_source;
 use crate::error::{Result, TranslationError};
 use crate::format::WireFormat;
@@ -142,6 +143,218 @@ pub(super) fn encode_document_options(
     }
 }
 
+// Use only the last path component. In particular, never copy query arguments into the filename.
+pub(super) fn url_filename(url: &str) -> Option<String> {
+    let uri = url.parse::<http::Uri>().ok()?;
+    let segment = uri.path().rsplit('/').next()?;
+    let name = percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .ok()?;
+    if name.starts_with('.') || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+        return None;
+    }
+    let (_, extension) = name.rsplit_once('.')?;
+    if extension.is_empty() {
+        return None;
+    }
+    Some(name.into_owned())
+}
+
+fn openai_document_losses(
+    citations: Option<bool>,
+    context: Option<&str>,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<()> {
+    if citations == Some(true) {
+        push_lossy(
+            diagnostics,
+            policy,
+            "OpenAI file inputs do not support document citations",
+        )?;
+    }
+    if context.is_some() {
+        push_lossy(
+            diagnostics,
+            policy,
+            "OpenAI file inputs do not support document context",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn openai_file_detail_for_target<'a>(
+    metadata: Option<&'a Value>,
+    target: WireFormat,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Option<&'a str>> {
+    let detail = metadata.and_then(|m| m["openai_responses"]["detail"].as_str());
+    if detail.is_some() && target != WireFormat::OpenAiResponses {
+        push_lossy(
+            diagnostics,
+            policy,
+            "Only OpenAI Responses supports file detail levels",
+        )?;
+        return Ok(None);
+    }
+    Ok(detail)
+}
+
+pub(super) fn encode_file_url(
+    source: &FileSource,
+    target: WireFormat,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Value> {
+    let FileSource::FileUrl {
+        url,
+        filename,
+        citations,
+        context,
+        metadata,
+    } = source
+    else {
+        unreachable!("expected a file URL")
+    };
+    let detail = openai_file_detail_for_target(metadata.as_ref(), target, diagnostics, policy)?;
+    let s3_bucket_owner = metadata
+        .as_ref()
+        .and_then(|m| m["amazon_converse"]["bucket_owner"].as_str());
+    if s3_bucket_owner.is_some() && target != WireFormat::AmazonConverse {
+        push_lossy(
+            diagnostics,
+            policy,
+            "Only Converse can represent the S3 bucket owner",
+        )?;
+    }
+    let inferred = filename.is_none().then(|| url_filename(url)).flatten();
+    let name = filename.as_deref().or(inferred.as_deref());
+    let format = name.and_then(supported_document_extension);
+    let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    match target {
+        WireFormat::OpenAiChat => {
+            push_lossy(
+                diagnostics,
+                policy,
+                "OpenAI Chat does not support file URLs",
+            )?;
+        }
+        WireFormat::OpenAiResponses => {
+            if is_https {
+                openai_document_losses(*citations, context.as_deref(), diagnostics, policy)?;
+                let mut block = json!({"type": "input_file", "file_url": url});
+                if let Some(detail) = detail {
+                    block["detail"] = detail.into();
+                }
+                return Ok(block);
+            }
+            push_lossy(diagnostics, policy, "Responses requires an HTTPS file URL")?;
+        }
+        WireFormat::AnthropicMessages => {
+            if is_https && format == Some("pdf") {
+                let mut block = json!({"type":"document","source":{"type":"url","url":url}});
+                if let Some(title) = metadata
+                    .as_ref()
+                    .and_then(|m| m["anthropic_messages"]["title"].as_str())
+                {
+                    block["title"] = title.into();
+                }
+                encode_document_options(&mut block, *citations, context.as_deref());
+                return Ok(block);
+            }
+            push_lossy(
+                diagnostics,
+                policy,
+                "Anthropic requires an HTTPS URL for a PDF document",
+            )?;
+        }
+        WireFormat::AmazonConverse => {
+            if scheme.eq_ignore_ascii_case("s3")
+                && let (Some(name), Some(format)) = (name, format)
+            {
+                let mut block = s3_document(url, name, format, s3_bucket_owner);
+                let mut enabled = *citations;
+                if enabled == Some(true) {
+                    push_lossy(
+                        diagnostics,
+                        policy,
+                        "Converse does not support citations for S3 documents",
+                    )?;
+                    enabled = None;
+                }
+                encode_document_options(&mut block["document"], enabled, context.as_deref());
+                return Ok(block);
+            }
+            push_lossy(
+                diagnostics,
+                policy,
+                "Converse requires an S3 URI and a supported document format",
+            )?;
+        }
+    }
+    let mut text = String::new();
+    if let Some(name) = name {
+        text.push_str(&format!("Filename: {name}\n"));
+    }
+    if let Some(context) = context {
+        text.push_str(&format!("Context: {context}\n"));
+    }
+    if !text.is_empty() {
+        text.push_str("URL: ");
+    }
+    text.push_str(url);
+    Ok(match target {
+        WireFormat::OpenAiResponses => json!({"type":"input_text","text":text}),
+        WireFormat::AmazonConverse => json!({"text":text}),
+        _ => json!({"type":"text","text":text}),
+    })
+}
+
+/// Decodes OpenAI file block shapes into normalized file sources.
+///
+/// Accepts both the Chat shape, which nests the payload under a `file` object,
+/// and the Responses shape, which carries `file_id`/`file_data`/`file_url`
+/// directly on the block. Returns `FileSource::Raw` when neither shape carries a
+/// field this can normalize.
+pub(super) fn decode_file_source(block: &Map<String, Value>) -> FileSource {
+    let block = block
+        .get("file")
+        .and_then(Value::as_object)
+        .unwrap_or(block);
+    if let Some(file_id) = block.get("file_id").and_then(Value::as_str) {
+        return FileSource::FileId(file_id.to_string());
+    }
+    let filename = block
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let metadata = block
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(|detail| json!({"openai_responses": {"detail": detail}}));
+    if let Some(file_data) = block.get("file_data").and_then(Value::as_str) {
+        return FileSource::FileData {
+            data: file_data.to_string(),
+            filename,
+            citations: None,
+            context: None,
+            metadata,
+        };
+    }
+    if let Some(url) = block.get("file_url").and_then(Value::as_str) {
+        return FileSource::FileUrl {
+            url: url.to_owned(),
+            filename: filename.or_else(|| url_filename(url)),
+            citations: None,
+            context: None,
+            metadata,
+        };
+    }
+    FileSource::Raw(Value::Object(block.clone()))
+}
+
 pub(super) fn openai_file_part(
     source: &FileSource,
     target: WireFormat,
@@ -163,20 +376,13 @@ pub(super) fn openai_file_part(
             filename,
             citations,
             context,
+            metadata,
         } => {
-            if *citations == Some(true) {
-                push_lossy(
-                    diagnostics,
-                    policy,
-                    "OpenAI file inputs do not support document citations",
-                )?;
-            }
-            if context.is_some() {
-                push_lossy(
-                    diagnostics,
-                    policy,
-                    "OpenAI file inputs do not support document context",
-                )?;
+            openai_document_losses(*citations, context.as_deref(), diagnostics, policy)?;
+            if let Some(detail) =
+                openai_file_detail_for_target(metadata.as_ref(), target, diagnostics, policy)?
+            {
+                payload.insert("detail".into(), detail.into());
             }
             payload.insert("file_data".into(), data.clone().into());
             // OpenAI uses the filename extension to identify inline PDFs.
@@ -191,6 +397,7 @@ pub(super) fn openai_file_part(
                 payload.insert("filename".into(), name.clone().into());
             }
         }
+        FileSource::FileUrl { .. } => return encode_file_url(source, target, diagnostics, policy),
         FileSource::Raw(Value::Object(block))
             if block.get("type").and_then(Value::as_str) == Some("input_file") =>
         {

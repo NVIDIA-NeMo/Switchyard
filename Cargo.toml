@@ -54,6 +54,7 @@ nemo-relay-plugin = "0.10.1"
 opentelemetry = { version = "0.32", default-features = false }
 opentelemetry_sdk = { version = "0.32", default-features = false }
 parking_lot = "0.12"
+percent-encoding = "2"
 prefill-router = { path = "crates/prefill-router", version = "0.4.0" }
 pyo3 = "0.28.3"
 rand = "0.10"

@@ -13,7 +13,8 @@ use crate::codecs::common::{
     reasoning_text_from_blocks, reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    ImagePayload, image_part, image_payload, image_source_text, openai_file_part,
+    ImagePayload, decode_file_source, image_part, image_payload, image_source_text,
+    openai_file_part,
 };
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
@@ -23,9 +24,9 @@ use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::{
-    AggLlmResponse, ContentBlock, FileSource, ImageSource, InstructionBlock, LlmRequest,
-    MediaSource, Message, OutputParams, ProviderExtensions, ReasoningParams, ResponseOutput, Role,
-    SamplingParams, StopReason, Tool, ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
+    AggLlmResponse, ContentBlock, ImageSource, InstructionBlock, LlmRequest, MediaSource, Message,
+    OutputParams, ProviderExtensions, ReasoningParams, ResponseOutput, Role, SamplingParams,
+    StopReason, Tool, ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
 };
 use crate::policy::{DeterministicIdPolicy, TranslationPolicy};
 use crate::util::{
@@ -766,34 +767,6 @@ pub(crate) fn decode_image_source(block: &Map<String, Value>) -> Option<ImageSou
         });
     }
     Some(ImageSource::Raw(Value::Object(block.clone())))
-}
-
-/// Decodes OpenAI file block shapes into normalized file sources.
-///
-/// Accepts both the Chat shape, which nests the payload under a `file` object,
-/// and the Responses shape, which carries `file_id`/`file_data`/`filename`
-/// directly on the block. Returns `FileSource::Raw` when neither shape carries a
-/// field this can normalize.
-pub(crate) fn decode_file_source(block: &Map<String, Value>) -> FileSource {
-    let block = block
-        .get("file")
-        .and_then(Value::as_object)
-        .unwrap_or(block);
-    if let Some(file_id) = block.get("file_id").and_then(Value::as_str) {
-        return FileSource::FileId(file_id.to_string());
-    }
-    if let Some(file_data) = block.get("file_data").and_then(Value::as_str) {
-        return FileSource::FileData {
-            data: file_data.to_string(),
-            filename: block
-                .get("filename")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            citations: None,
-            context: None,
-        };
-    }
-    FileSource::Raw(Value::Object(block.clone()))
 }
 
 /// Decodes one OpenAI tool call into a normalized tool call.

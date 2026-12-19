@@ -382,6 +382,7 @@ fn inline_documents_preserve_citations_and_context() -> Result<()> {
                     filename: Some("report.pdf".into()),
                     citations,
                     context: context.map(str::to_owned),
+                    metadata: None,
                 }
             }
         );
@@ -736,5 +737,91 @@ fn unknown_tool_choices_pass_through_all_request_encoders() -> Result<()> {
         let encoded = engine.encode_request(target, &request, &policy)?;
         assert_eq!(encoded.body["tool_choice"], choice);
     }
+    Ok(())
+}
+
+#[test]
+fn s3_document_urls_keep_the_owner_only_in_converse() -> Result<()> {
+    let engine = TranslationEngine::default();
+    let uri = "s3://example-bucket/object";
+    let body = user(json!([{"text":"Read this."},{"document":{
+        "name":"Quarterly Report","format":"csv","context":"Q3",
+        "source":{"s3Location":{"uri":uri,"bucketOwner":"123456789012"}}
+    }}]));
+    let mut request = decode_request(&body, &strict())?.request;
+    assert_eq!(
+        request.messages[0].content[1],
+        ContentBlock::File {
+            source: FileSource::FileUrl {
+                url: uri.into(),
+                filename: Some("Quarterly Report.csv".into()),
+                citations: None,
+                context: Some("Q3".into()),
+                metadata: Some(json!({"amazon_converse":{"bucket_owner":"123456789012"}})),
+            }
+        }
+    );
+    assert_eq!(encode_request(&request, &strict())?.body, body);
+    for target in TARGETS {
+        let output = engine.encode_request(target, &request, &normalized())?;
+        let (part, kind) = if target == WireFormat::OpenAiResponses {
+            (&output.body["input"][0]["content"][1], "input_text")
+        } else {
+            (&output.body["messages"][0]["content"][1], "text")
+        };
+        let text = format!("Filename: Quarterly Report.csv\nContext: Q3\nURL: {uri}");
+        assert_eq!(part, &json!({"type":kind,"text":text}));
+        assert_eq!(output.diagnostics.len(), 2);
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("bucket owner"))
+        );
+        assert!(engine.encode_request(target, &request, &strict()).is_err());
+    }
+    if let ContentBlock::File {
+        source: FileSource::FileUrl { citations, .. },
+    } = &mut request.messages[0].content[1]
+    {
+        *citations = Some(true);
+    }
+    let output = encode_request(&request, &normalized())?;
+    assert_eq!(output.body, body);
+    assert_eq!(output.diagnostics.len(), 1);
+    assert!(encode_request(&request, &strict()).is_err());
+
+    if let ContentBlock::File {
+        source:
+            FileSource::FileUrl {
+                filename,
+                citations,
+                ..
+            },
+    } = &mut request.messages[0].content[1]
+    {
+        *filename = Some("Slides.pptx".into());
+        *citations = None;
+    }
+    let output = encode_request(&request, &normalized())?;
+    assert_eq!(
+        output.body["messages"][0]["content"][1],
+        json!({"text":format!("Filename: Slides.pptx\nContext: Q3\nURL: {uri}")})
+    );
+    assert_eq!(output.diagnostics.len(), 1);
+    assert!(encode_request(&request, &strict()).is_err());
+
+    let body = user(json!([{"text":"Read this."},{"document":{
+        "name":"Report","source":{"s3Location":{"uri":"s3://example-bucket/data.pdf"}}
+    }}]));
+    let request = decode_request(&body, &strict())?.request;
+    let output = encode_request(&request, &strict())?;
+    let doc = &output.body["messages"][0]["content"][1]["document"];
+    assert_eq!(doc["name"], "Report");
+    assert_eq!(doc["format"], "pdf");
+    assert_eq!(
+        doc["source"],
+        body["messages"][0]["content"][1]["document"]["source"]
+    );
     Ok(())
 }

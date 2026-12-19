@@ -1526,6 +1526,7 @@ async fn attachment_verifiers_receive_the_evidence_even_without_user_text() -> R
             filename: Some("invoice.pdf".into()),
             citations: None,
             context: None,
+            metadata: None,
         },
     };
     let route = route(|_| {})?;
