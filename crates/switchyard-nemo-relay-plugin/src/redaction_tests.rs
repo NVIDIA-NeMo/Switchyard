@@ -100,7 +100,7 @@ async fn reflected_response(format: WireFormat, streaming: bool, fail: bool) {
         .await;
     let deployment = json!({
         "schema_version": 1,
-        "llm_clients": {"target": {"format": "openai_chat", "base_url": format!("{}/v1", server.uri()), "api_key_env": KEY_ENV, "max_retries": 0}},
+        "llm_clients": {"target": {"format": "openai_chat", "base_url": format!("{}/v1", server.uri()), "api_key_env": KEY_ENV, "max_retries": 0, "timeout_ms": 5000}},
         "targets": {"default": {"id": "target/model", "llm_client": "target"}},
         "routes": {"default": {"id": "switchyard/default", "type": "passthrough", "target": "default"}}
     });

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use libsy::{Algorithm, RoutingOutcome, RuntimeModels};
 use serde_json::Value;
@@ -13,7 +14,7 @@ use switchyard_llm_client::{
     AuxiliaryOperation, ClientRouter, RunObserver, SessionCallObserver, TranslatingLlmClient,
 };
 use switchyard_protocol::{
-    LlmClientError, ModelId, Request, Response, RoutedLlmClient, WireFormat,
+    Category, LlmClientError, ModelId, Request, Response, RoutedLlmClient, WireFormat,
 };
 
 use crate::config::EligibleLanes;
@@ -92,12 +93,31 @@ struct EligibilityExecution {
     lanes: EligibleLanes,
 }
 
+/// One System One post in passthrough order.
+///
+/// `bearer` is the target client's configured key. `None` means the server forwards the
+/// caller's `Authorization` header.
+pub struct SystemOneHop {
+    /// Provider model id written into the outbound `model` field.
+    pub model: ModelId,
+    /// Configured API root, usually ending in `/v1`.
+    pub base_url: String,
+    /// Configured bearer token, when the llm client sets `api_key_env`.
+    pub bearer: Option<String>,
+    /// Bound for this post, from the llm client's `timeout_ms`.
+    pub timeout: Duration,
+}
+
 /// A configured route with optional target eligibility checks.
 #[derive(Clone)]
 pub struct Route {
     standard: Arc<ExecutionLane>,
     eligibility: Option<Arc<EligibilityExecution>>,
     targets: Arc<HashMap<ModelId, DecisionTarget>>,
+    /// Bearer tokens for target names, loaded from each llm client's `api_key_env`.
+    bearers: Arc<HashMap<ModelId, String>>,
+    /// Per-target post bounds, loaded from each llm client's `timeout_ms`.
+    timeouts: Arc<HashMap<ModelId, Duration>>,
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
@@ -161,6 +181,8 @@ impl Route {
             standard: Arc::new(lane),
             eligibility: None,
             targets: Arc::new(targets),
+            bearers: Arc::new(HashMap::new()),
+            timeouts: Arc::new(HashMap::new()),
             caller_auth,
             capabilities,
             infra: None,
@@ -168,6 +190,20 @@ impl Route {
             pricing: None,
             config_toml: None,
         }
+    }
+
+    /// Stores bearer tokens keyed by target name. A target with no entry forwards the caller header.
+    #[must_use]
+    pub fn with_upstream_bearers(mut self, bearers: HashMap<ModelId, String>) -> Self {
+        self.bearers = Arc::new(bearers);
+        self
+    }
+
+    /// Stores each target's `timeout_ms`. A target with no entry has no post bound.
+    #[must_use]
+    pub fn with_upstream_timeouts(mut self, timeouts: HashMap<ModelId, Duration>) -> Self {
+        self.timeouts = Arc::new(timeouts);
+        self
     }
 
     pub(crate) fn with_eligibility(
@@ -209,6 +245,50 @@ impl Route {
     /// Returns the configured libsy algorithm name.
     pub fn algorithm_name(&self) -> &str {
         self.standard.algorithm.name()
+    }
+
+    /// Ordered System One calls for a passthrough route: the primary target, then `fallbacks`.
+    ///
+    /// Each target's llm client must set `timeout_ms`. Other algorithms have no fixed target order.
+    /// The request is the same one an ordinary call would admit: host labels and task id select
+    /// the lane, and the hops are that lane's targets in order.
+    pub fn system_one_hops(&self, request: &Request) -> Result<Vec<SystemOneHop>, RunnerError> {
+        if self.algorithm_name() != "passthrough" {
+            return Err(RunnerError::Configuration {
+                message: "system one proxy requires a passthrough route".to_string(),
+                source: None,
+            });
+        }
+        let lane = self.select_lane(request)?;
+        let names = lane.models.models_for(&Category::Any);
+        let mut hops = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(target) = self.targets.get(name) else {
+                return Err(RunnerError::Configuration {
+                    message: "passthrough route is missing a target".to_string(),
+                    source: None,
+                });
+            };
+            let Some(timeout) = self.timeouts.get(name).copied() else {
+                return Err(RunnerError::Configuration {
+                    message: format!("system one target {name} requires timeout_ms"),
+                    source: None,
+                });
+            };
+            hops.push(SystemOneHop {
+                model: target.model.clone(),
+                base_url: target.base_url.clone(),
+                bearer: self.bearers.get(name).cloned(),
+                timeout,
+            });
+        }
+        if hops.is_empty() {
+            return Err(RunnerError::Configuration {
+                message: "passthrough route has no targets".to_string(),
+                source: None,
+            });
+        }
+        Ok(hops)
     }
 
     /// Returns model-list capability metadata.
@@ -440,7 +520,7 @@ mod tests {
 
     fn config(algorithm: &str) -> String {
         let mut source = String::from(
-            "schema_version = 1\n[llm_clients.primary]\nformat = 'openai_chat'\nbase_url = 'https://example.test/v1'\n",
+            "schema_version = 1\n[llm_clients.primary]\nformat = 'openai_chat'\nbase_url = 'https://example.test/v1'\ntimeout_ms = 5000\n",
         );
         for name in ["fast", "capable", "judge"] {
             source.push_str(&format!(
@@ -564,6 +644,22 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn system_one_hops_follow_the_labeled_lane() {
+        let runner = Runner::from_toml(&config(PASSTHROUGH)).expect("eligible route");
+        let route = runner.route("route").expect("route");
+        let approved = route
+            .system_one_hops(&request("task", &["private"]))
+            .expect("labeled hops");
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].model.as_str(), "approved/fast");
+        let ordinary = route
+            .system_one_hops(&Request::default())
+            .expect("unlabeled hops");
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].model.as_str(), "fast");
     }
 
     #[tokio::test]

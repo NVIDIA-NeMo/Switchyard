@@ -18,6 +18,7 @@ schema_version = 1
 format = "openai_chat"
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
+timeout_ms = 600000
 
 [targets.strong]
 id = "anthropic/claude-sonnet-4.5"
@@ -110,9 +111,10 @@ apply. Other errors keep their existing fallback and cooldown behavior. This opt
 controls completion candidates; judge and advisor error recovery is unchanged.
 
 `timeout_ms` applies separately to every call through the client, including judge
-verdicts and answers. To give a judge a short deadline without limiting the
-answering models, put the judge on its own `[llm_clients]` entry; two entries may
-share a `base_url`. When an answer deadline expires, the server returns `504`.
+verdicts and answers. A passthrough route requires `timeout_ms` on its llm client.
+A route whose target omits it fails while the config loads. To give a judge a
+short deadline without limiting the answering models, put the judge on its own
+`[llm_clients]` entry; two entries may share a `base_url`. When an answer deadline expires, the server returns `504`.
 If the final answer has already started streaming, the
 server sends a framed error and ends the stream without a success marker.
 
@@ -350,6 +352,7 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 | Key | Required | Meaning |
 |---|:---:|---|
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
+| `fallbacks` | No | Extra targets tried in list order when `target` fails. |
 | `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
 
 ### `random`

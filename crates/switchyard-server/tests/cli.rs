@@ -40,6 +40,7 @@ schema_version = 1
 
 [llm_clients.invalid]
 format = "openai_chat"
+timeout_ms = 5000
 {client_config}
 
 [targets.invalid]
@@ -87,6 +88,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
 [targets]
 judge = {{ id = "judge", llm_client = "upstream" }}
 answer = {{ id = "answer", llm_client = "upstream" }}
@@ -158,6 +160,7 @@ schema_version = 1
 [llm_clients.mock]
 format = "openai_chat"
 base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
 [targets.answer]
 id = "answer"
 llm_client = "mock"

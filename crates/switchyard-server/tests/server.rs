@@ -981,6 +981,7 @@ fallback_client = "bedrock"
 [llm_clients.bedrock]
 format = "amazon_converse"
 base_url = "{}"
+timeout_ms = 5000
 forward_auth = true
 max_retries = 0
 [targets.provider]
@@ -1210,6 +1211,7 @@ schema_version = 1
 [llm_clients.mock]
 format = "openai_responses"
 base_url = "{base_url}/buffered"
+timeout_ms = 5000
 forward_auth = {forward_auth}
 max_retries = 0
 [targets]
@@ -1414,6 +1416,7 @@ schema_version = 1
 [llm_clients.mock]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 max_retries = 0
 [targets]
 first = {{ id = "{model}", llm_client = "mock" }}
@@ -1644,6 +1647,7 @@ schema_version = 1
 [llm_clients.anthropic]
 format = "anthropic_messages"
 base_url = "{base_url}"
+timeout_ms = 5000
 max_retries = 0
 
 [targets.anthropic]
@@ -1840,6 +1844,7 @@ schema_version = 1
 [llm_clients.mock]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 max_retries = 0
 # Exercise upstream fallback on every request.
 failure_cooldown_ms = 0
@@ -1985,6 +1990,7 @@ schema_version = 1
 [llm_clients.efficient]
 format = "openai_chat"
 base_url = "{}"
+timeout_ms = 5000
 context_discovery = "llama_cpp"
 [targets.efficient]
 id = "efficient"
@@ -2057,6 +2063,7 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{}"
+timeout_ms = 5000
 {discovery}
 
 [targets.efficient]
@@ -2128,10 +2135,12 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{}"
+timeout_ms = 5000
 
 [llm_clients.down]
 format = "openai_chat"
 base_url = "http://{closed}/v1"
+timeout_ms = 5000
 
 [targets.efficient]
 id = "model/vgr-efficient"
@@ -2183,6 +2192,7 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{}"
+timeout_ms = 5000
 [targets]
 efficient = {{ id = "model/vgr-efficient", llm_client = "primary" }}
 capable = {{ id = "model/vgr-capable", llm_client = "primary" }}
@@ -2285,10 +2295,12 @@ schema_version = 1
 [llm_clients.judge_provider]
 format = "openai_chat"
 base_url = "{judge_url}"
+timeout_ms = 5000
 
 [llm_clients.model_provider]
 format = "openai_chat"
 base_url = "{model_url}"
+timeout_ms = 5000
 
 [targets.judge]
 id = "model/judge"
@@ -2356,10 +2368,12 @@ schema_version = 1
 [llm_clients.judge]
 format = "openai_chat"
 base_url = "{judge_url}"
+timeout_ms = 5000
 
 [llm_clients.model]
 format = "openai_chat"
 base_url = "https://example.test/v1?key=secret&api_version=2026&api_key=other-secret"
+timeout_ms = 5000
 
 [targets.judge]
 id = "model/classifier"
@@ -2421,13 +2435,16 @@ schema_version = 1
 [llm_clients.judge]
 format = "openai_responses"
 base_url = "{root}/silo/judge"
+timeout_ms = 5000
 [llm_clients.a]
 format = "openai_responses"
 base_url = "{root}/silo/A"
+timeout_ms = 5000
 max_retries = 0
 [llm_clients.b]
 format = "openai_responses"
 base_url = "{root}/silo/B"
+timeout_ms = 5000
 [targets.judge]
 id = "model/judge"
 llm_client = "judge"
@@ -2795,10 +2812,12 @@ schema_version = 1
 [llm_clients.judge_provider]
 format = "openai_chat"
 base_url = "{judge_url}"
+timeout_ms = 5000
 
 [llm_clients.model_provider]
 format = "openai_chat"
 base_url = "{model_url}"
+timeout_ms = 5000
 
 [targets.judge]
 id = "model/classifier"
@@ -2985,6 +3004,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.strong]
 id = "model/stats-strong"
@@ -3194,6 +3214,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_responses"
 base_url = "{}/buffered"
+timeout_ms = 5000
 [targets.capable]
 id = "model/fallback"
 llm_client = "upstream"
@@ -3269,6 +3290,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.efficient]
 id = "model/shared"
@@ -3425,6 +3447,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.classifier]
 id = "model/classifier"
@@ -3532,6 +3555,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.strong]
 id = "model/strong"
@@ -3600,6 +3624,7 @@ schema_version = 1
 [llm_clients.local]
 format = "openai_chat"
 base_url = "{}"
+timeout_ms = 5000
 [targets]
 planner = {{ id = "model/plan-execute-planner", llm_client = "local" }}
 executor = {{ id = "model/plan-execute-executor", llm_client = "local" }}
@@ -3678,6 +3703,7 @@ schema_version = 1
 [llm_clients.local]
 format = "openai_chat"
 base_url = "{}"
+timeout_ms = 5000
 [targets]
 planner = {{ id = "model/shell-planner", llm_client = "local" }}
 executor = {{ id = "model/shell-executor", llm_client = "local" }}
@@ -3768,6 +3794,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.classifier]
 id = "model/classifier"
@@ -3855,6 +3882,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.classifier]
 id = "model/classifier"
@@ -4083,6 +4111,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.classifier]
 id = "model/classifier"
@@ -4204,6 +4233,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 max_retries = 0
 [targets.judge]
 id = "model/classifier"
@@ -4313,6 +4343,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.classifier]
 id = "model/strong"
@@ -4396,6 +4427,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.classifier]
 id = "model/classifier"
@@ -4485,10 +4517,12 @@ schema_version = 1
 [llm_clients.claude]
 format = "anthropic_messages"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [llm_clients.responses]
 format = "openai_responses"
 base_url = "{base_url}"
+timeout_ms = 5000
 extra_headers = {{ "x-configured-client" = "responses" }}
 
 [targets.responses]
@@ -4601,11 +4635,13 @@ fallback_client = "fallback"
 [llm_clients.fallback]
 format = "openai_responses"
 base_url = "{base_url}"
+timeout_ms = 5000
 extra_headers = {{ "x-configured-secret" = "must-not-forward" }}
 
 [llm_clients.routed]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.weak]
 id = "model/weak"
@@ -4700,6 +4736,7 @@ fallback_client = "upstream"
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.model]
 id = "model/a"
@@ -4736,6 +4773,7 @@ schema_version = 1
 [llm_clients.claude]
 format = "anthropic_messages"
 base_url = "{base_url}"
+timeout_ms = 5000
 forward_auth = true
 max_retries = 0
 
@@ -4795,6 +4833,7 @@ schema_version = 1
 [llm_clients.openai]
 format = "openai_responses"
 base_url = "{base_url}"
+timeout_ms = 5000
 forward_auth = true
 max_retries = 0
 
@@ -4915,12 +4954,14 @@ schema_version = 1
 [llm_clients.gateway_responses]
 format = "openai_responses"
 base_url = "{host}/v1"
+timeout_ms = 5000
 forward_auth = true
 max_retries = 0
 
 [llm_clients.gateway_messages]
 format = "anthropic_messages"
 base_url = "{host}"
+timeout_ms = 5000
 forward_auth = true
 max_retries = 0
 
@@ -5085,6 +5126,7 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "https://example.test/v1"
+timeout_ms = 5000
 
 [targets.shared]
 id = "nvidia/deepseek-ai/deepseek-v4-pro"
@@ -5153,6 +5195,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "http://127.0.0.1:9999/v1"
+timeout_ms = 5000
 extra_headers = { x-secret-header = "do-not-expose" }
 
 [targets.fast]
@@ -5284,6 +5327,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "{format}"
 base_url = "{base_url}"
+timeout_ms = 5000
 [targets]
 shared = {{ id = "model/efficient", llm_client = "upstream" }}
 [routes]
@@ -5606,6 +5650,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 [targets]
 classifier = {{ id = "model/classifier", llm_client = "upstream" }}
 strong = {{ id = "model/strong", llm_client = "upstream" }}
@@ -5747,6 +5792,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 [targets]
 classifier = {{ id = "model/classifier", llm_client = "upstream" }}
 strong = {{ id = "model/strong", llm_client = "upstream" }}
@@ -6013,6 +6059,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.shared]
 id = "model/route-sanity"
@@ -6850,6 +6897,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [targets.executor]
 id = "model/executor"
@@ -7030,10 +7078,12 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 
 [llm_clients.reviewer]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 max_retries = 0
 
 [targets.executor]
@@ -7402,6 +7452,7 @@ schema_version = 1
 [llm_clients.mock]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 max_retries = 0
 failure_cooldown_ms = 0
 fallback_on_rate_limit = false
@@ -7504,6 +7555,7 @@ schema_version = 1
 [llm_clients.upstream]
 format = "openai_responses"
 base_url = "{base_url}"
+timeout_ms = 5000
 {setting}
 [targets.primary]
 id = "{provider_model_id}"
@@ -7571,6 +7623,7 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 forward_auth = {forward_auth}
 {policy}
 max_retries = 1
@@ -7578,6 +7631,7 @@ failure_cooldown_ms = 60000
 [llm_clients.secondary]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 [targets]
 first = {{ id = "model/rate-limited", llm_client = "primary" }}
 second = {{ id = "model/fallback", llm_client = "secondary" }}
@@ -7645,6 +7699,7 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{}"
+timeout_ms = 5000
 [targets]
 efficient = {{ id = "model/vgr-efficient", llm_client = "primary" }}
 capable = {{ id = "model/vgr-capable", llm_client = "primary" }}
@@ -7699,6 +7754,7 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{}"
+timeout_ms = 5000
 [targets]
 efficient = {{ id = "model/vgr-efficient", llm_client = "primary" }}
 capable = {{ id = "model/vgr-capable", llm_client = "primary" }}
@@ -7790,10 +7846,12 @@ schema_version = 1
 [llm_clients.local]
 format = "openai_chat"
 base_url = "{base_url}"
+timeout_ms = 5000
 max_retries = 0
 [llm_clients.cloud]
 format = "openai_responses"
 base_url = "{base_url}"
+timeout_ms = 5000
 max_retries = 0
 [targets]
 efficient = {{ id = "efficient", llm_client = "local" }}

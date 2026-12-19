@@ -37,6 +37,7 @@ opentelemetry_sdk = { workspace = true, features = ["metrics", "trace"] }
 parking_lot.workspace = true
 prometheus = "0.14"
 reqwest.workspace = true
+url = "2.5"
 serde.workspace = true
 switchyard-llm-client.workspace = true
 switchyard-protocol.workspace = true

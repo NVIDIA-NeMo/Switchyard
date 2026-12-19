@@ -35,7 +35,8 @@ api_key_env = "OPENROUTER_API_KEY"
 #failure_cooldown_ms = 5000
 
 # Total deadline in milliseconds for all attempts and the complete response.
-#timeout_ms = <unset>
+# Passthrough routes require this deadline on their llm client.
+timeout_ms = 600000
 
 # Responses reasoning replay: auto, preserve_encrypted, preserve_plaintext, or drop.
 #responses_reasoning = "auto"

@@ -54,6 +54,7 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{endpoint}/v1"
+timeout_ms = 5000
 max_retries = 0
 failure_cooldown_ms = 0
 {targets}

@@ -8,6 +8,8 @@ schema_version = 1
 [llm_clients.efficient]
 format = "openai_chat"
 base_url = "http://localhost:8080/v1"
+# The auxiliary passthrough route requires a deadline on this client.
+timeout_ms = 600000
 context_discovery = "llama_cpp"
 
 # For Ollama or vLLM, replace the active local client block with ONE block below.
@@ -17,11 +19,13 @@ context_discovery = "llama_cpp"
 # [llm_clients.efficient]
 # format = "openai_chat"
 # base_url = "http://localhost:11434/v1"
+# timeout_ms = 600000
 #
 # vLLM:
 # [llm_clients.efficient]
 # format = "openai_chat"
 # base_url = "http://localhost:8000/v1"
+# timeout_ms = 600000
 
 [llm_clients.capable]
 format = "openai_chat"

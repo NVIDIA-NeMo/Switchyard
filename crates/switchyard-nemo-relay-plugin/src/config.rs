@@ -91,7 +91,8 @@ mod tests {
             "llm_clients": {
                 "primary": {
                     "format": "openai_chat",
-                    "base_url": "https://example.test/v1"
+                    "base_url": "https://example.test/v1",
+                    "timeout_ms": 5000
                 }
             },
             "targets": {

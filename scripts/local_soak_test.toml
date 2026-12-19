@@ -9,6 +9,7 @@ schema_version = 1
 format = "openai_chat"
 base_url = "http://127.0.0.1:8100/v1"
 max_retries = 10
+timeout_ms = 600000
 
 [targets.classifier]
 id = "mock/classifier"
