@@ -619,7 +619,8 @@ required columns.
 | `compaction_override` | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
 | `hold_turns` | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after switching to it; signal-driven capable decisions also start finite holds. `0` disables. |
 | `capable_sticky` | `false` | When `true`, pins to capable after switching to it until the session resets. |
-| `efficient_sticky` | `false` | When `true`, pins to efficient after switching to it until the session resets. |
+| `efficient_sticky` | `true` with `handoff_on`, otherwise `false` | When `true`, pins to efficient after switching to it until the session resets. |
+| `handoff_on` | unset | Switch to efficient when `tool` returns exactly `output`. Requires standalone `capable_first` without a pool or judge. Disables cross-tier retries. |
 | `tool_semantics.observe` | `[]` | Domain tool names that count as investigation. |
 | `tool_semantics.mutate` | `[]` | Domain tool names that count as production. |
 | `tool_semantics.plan` | `[]` | Domain tool names that count as planning. |
@@ -723,6 +724,28 @@ When migrating from the removed `plan_execute` type, use this recipe and replace
 `planning_prompt` with `capable_system_prompt`. Stage has no exact equivalent
 for the old judged handoff or reasoning-to-text conversion; keep the plan in
 ordinary conversation text so the executor receives it.
+
+#### Hand off on a tool result
+
+Add this line to the Plan and execute route to choose the exact handoff point.
+
+```toml
+handoff_on = { tool = "validate_plan", output = "READY" }
+```
+
+The capable model stays in charge until `validate_plan` returns `READY`.
+This condition replaces scoring and overrides. Call the tool alone and
+send the assistant call and its result as the last two messages. Stage
+checks the full tool name, matching call IDs and exact result text.
+An error flag or extra output blocks the switch. Use trusted tool results.
+
+Stage accepts a separate Codex timing header. For Codex `exec_command`,
+Stage requires exit code zero and matches the output after the header.
+A checkpoint prompt may follow the result on a Codex compaction request.
+
+Use a standalone `capable_first` route without a pool or judge. The efficient
+model stays selected for the session by default. Set `efficient_sticky = false`
+to use `hold_turns` instead. Provider failures cannot retry on the other tier.
 
 ### Optional: more than two targets
 
@@ -893,6 +916,8 @@ the `stage router override` log line carries it for overrides. With
 |---|---|
 | `override` | A repeated failure, critical-error severity, or context-compaction marker forced the capable tier. Structured logs set `override_reason` to `repeated_failure`, `critical_error`, or `compaction`. |
 | `capable_hold` | A hold or pin kept this turn on capable. Any switch to capable can start it; signal-driven capable decisions also start finite holds. |
+| `awaiting_handoff` | Stage is waiting for the configured tool result on capable. |
+| `handoff` | The tool result selected efficient. |
 | `efficient_hold` | A configured hold or pin kept this turn on the efficient tier. |
 | `pool_hold` | A configured hold kept this turn on an intermediate pool target. Hard overrides still escalate to capable. |
 | `dimensions` | The signed score fell outside the ambiguous band and selected a tier. |
