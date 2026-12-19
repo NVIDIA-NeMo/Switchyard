@@ -250,19 +250,17 @@ impl Route {
     /// Ordered System One calls for a passthrough route: the primary target, then `fallbacks`.
     ///
     /// Each target's llm client must set `timeout_ms`. Other algorithms have no fixed target order.
-    /// A route with target eligibility admits an empty request first. A System One body carries no
-    /// target requirements, task id, or Responses continuation state.
-    pub fn system_one_hops(&self) -> Result<Vec<SystemOneHop>, RunnerError> {
+    /// The request is the same one an ordinary call would admit: host labels and task id select
+    /// the lane, and the hops are that lane's targets in order.
+    pub fn system_one_hops(&self, request: &Request) -> Result<Vec<SystemOneHop>, RunnerError> {
         if self.algorithm_name() != "passthrough" {
             return Err(RunnerError::Configuration {
                 message: "system one proxy requires a passthrough route".to_string(),
                 source: None,
             });
         }
-        if let Some(eligibility) = &self.eligibility {
-            eligibility.policy.admit(&Request::default())?;
-        }
-        let names = self.models().models_for(&Category::Any);
+        let lane = self.select_lane(request)?;
+        let names = lane.models.models_for(&Category::Any);
         let mut hops = Vec::with_capacity(names.len());
         for name in names {
             let Some(target) = self.targets.get(name) else {
@@ -646,6 +644,22 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn system_one_hops_follow_the_labeled_lane() {
+        let runner = Runner::from_toml(&config(PASSTHROUGH)).expect("eligible route");
+        let route = runner.route("route").expect("route");
+        let approved = route
+            .system_one_hops(&request("task", &["private"]))
+            .expect("labeled hops");
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].model.as_str(), "approved/fast");
+        let ordinary = route
+            .system_one_hops(&Request::default())
+            .expect("unlabeled hops");
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].model.as_str(), "fast");
     }
 
     #[tokio::test]

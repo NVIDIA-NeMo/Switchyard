@@ -13,7 +13,12 @@ use serde_json::{Value, json};
 use std::time::Instant;
 use tracing::Instrument;
 
+use switchyard_protocol::{Metadata, Request};
+use switchyard_runner::require_target_labels;
+
 use crate::{ActiveDeployment, ServerState, error_response};
+
+const REQUIRED_LABELS_HEADER: &str = "x-switchyard-required-labels";
 
 /// Posts `body` to each passthrough target until one accepts it.
 pub(super) async fn proxy(
@@ -86,7 +91,18 @@ async fn proxy_inner(
             "model_not_found",
         );
     };
-    let hops = match route.system_one_hops() {
+    let request = match system_one_request(route_model, &headers) {
+        Ok(request) => request,
+        Err(message) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                "invalid_request_error",
+            );
+        }
+    };
+    let hops = match route.system_one_hops(&request) {
         Ok(hops) => hops,
         Err(error) => {
             return error_response(
@@ -205,6 +221,34 @@ fn is_failover_status(status: reqwest::StatusCode) -> bool {
             | reqwest::StatusCode::REQUEST_TIMEOUT
             | reqwest::StatusCode::TOO_MANY_REQUESTS
     ) || status.is_server_error()
+}
+
+/// Host assessment for this call. The JSON body is not a source of labels.
+fn system_one_request(route_model: &str, headers: &HeaderMap) -> Result<Request, String> {
+    let mut request = Request::default();
+    request.llm_request.model = Some(route_model.to_owned());
+    request.metadata = Some(Metadata::from_headers(headers));
+    if let Some(labels) = required_labels(headers)? {
+        require_target_labels(&mut request, labels).map_err(|error| error.to_string())?;
+    }
+    Ok(request)
+}
+
+/// `None` means the host sent no assessment. `Some` empty means an explicit empty assessment.
+fn required_labels(headers: &HeaderMap) -> Result<Option<Vec<String>>, String> {
+    let Some(value) = headers.get(REQUIRED_LABELS_HEADER) else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| "x-switchyard-required-labels must be UTF-8".to_owned())?;
+    let labels: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(Some(labels))
 }
 
 /// A credential on plain HTTP is limited to a loopback host.

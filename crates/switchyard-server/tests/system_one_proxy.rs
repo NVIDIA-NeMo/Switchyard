@@ -366,3 +366,138 @@ async fn system_one_route_refuses_task_scoped_eligibility() -> Result<(), TestEr
     assert!(payload.contains("valid task id"), "{payload}");
     Ok(())
 }
+
+fn labeled_source(first: &str, second: &str) -> String {
+    format!(
+        r#"{base}
+[targets.approved_perplexity]
+id = "approved/perplexity"
+llm_client = "first"
+labels = ["private"]
+
+[targets.approved_jev]
+id = "approved/jev"
+llm_client = "second"
+labels = ["private"]
+
+[routes.deciders.eligibility]
+require_explicit_requirements = true
+
+[routes.deciders.eligibility.target_alternatives]
+perplexity = ["approved_perplexity"]
+jev = ["approved_jev"]
+"#,
+        base = route_source(first, second, Some(5_000))
+    )
+}
+
+fn system_one_body() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "model": "router/deciders",
+        "state": "refund",
+        "questions": {"billing": {"type": "noul", "instructions": "billing?"}}
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn system_one_route_posts_the_targets_the_host_labels_allow() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let runner =
+        Runner::from_toml(&labeled_source(&first, &second)).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("x-switchyard-required-labels", "private")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model, "approved/perplexity");
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_ignores_labels_carried_in_the_body() -> Result<(), TestError> {
+    let source = labeled_source("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "router/deciders",
+                        "state": "refund",
+                        "questions": {"billing": {"type": "noul", "instructions": "billing?"}},
+                        "metadata": {"switchyard.internal.required_target_labels": "[\"private\"]"}
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let payload = String::from_utf8(bytes.to_vec())?;
+    assert!(
+        payload.contains("explicit target requirements"),
+        "{payload}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_accepts_a_task_id_header() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = format!(
+        "{}\n[routes.deciders.eligibility]\nscope = \"task\"\n",
+        route_source(&first, &second, Some(5_000))
+    );
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("x-switchyard-task-id", "task-1")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model, "perplexity/pplx-decider");
+    Ok(())
+}
