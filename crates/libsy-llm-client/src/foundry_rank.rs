@@ -38,6 +38,7 @@ pub struct FoundryRankClient {
     endpoint: Url,
     credential: Option<Arc<dyn TokenCredential>>,
     model_versions: BTreeMap<String, String>,
+    max_candidate: u8,
     timeout: Duration,
 }
 
@@ -48,8 +49,14 @@ impl FoundryRankClient {
         endpoint: Url,
         auth: Option<FoundryRankAuth>,
         model_versions: BTreeMap<String, String>,
+        max_candidate: u8,
         timeout: Duration,
     ) -> Result<Self> {
+        if !(1..=3).contains(&max_candidate) {
+            return Err(LlmClientError::Configuration {
+                message: "Foundry Rank max_candidate must be between 1 and 3".into(),
+            });
+        }
         let is_loopback = endpoint.host_str().is_some_and(|host| {
             host.trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
@@ -91,6 +98,7 @@ impl FoundryRankClient {
             endpoint,
             credential,
             model_versions,
+            max_candidate,
             timeout,
         })
     }
@@ -171,7 +179,7 @@ impl FoundryRankClient {
             routing_config: RoutingConfig {
                 models: &models,
                 require_parameters: true,
-                max_candidate: 1,
+                max_candidate: self.max_candidate,
             },
         };
         let mut builder = self
@@ -243,29 +251,49 @@ impl FoundryRankClient {
                 headers: Box::new(headers),
             });
         }
-        let response: RankResponse = serde_json::from_slice(&body)
+        let mut response: RankResponse = serde_json::from_slice(&body)
             .map_err(|_| invalid_response("invalid ranking result"))?;
         if response.id.trim().is_empty() {
             return Err(invalid_response("invalid ranking result"));
         }
-        let [winner] = &response.candidates[..] else {
-            return Err(invalid_response("expected one winning model"));
-        };
-        let selected = models
-            .iter()
-            .find(|id| id.eq_ignore_ascii_case(&winner.model));
-        let Some(selected) = selected.filter(|_| winner.rank == 1) else {
-            return Err(invalid_response(
-                "winner was not a rank-1 model from the offered pool",
-            ));
-        };
-        if let Some(version) = &winner.version
-            && self.model_versions.get(*selected) != Some(version)
-        {
-            return Err(invalid_response(
-                "winner does not match the configured model version",
-            ));
+        if !(1..=usize::from(self.max_candidate)).contains(&response.candidates.len()) {
+            return Err(invalid_response("unexpected number of ranked candidates"));
         }
+        response
+            .candidates
+            .sort_unstable_by_key(|candidate| candidate.rank);
+        let mut ranked = Vec::with_capacity(response.candidates.len());
+        for (index, candidate) in response.candidates.iter().enumerate() {
+            if candidate.rank as usize != index + 1 {
+                return Err(invalid_response(
+                    "candidate ranks must be consecutive starting at 1",
+                ));
+            }
+            let selected = models
+                .iter()
+                .find(|id| id.eq_ignore_ascii_case(&candidate.model))
+                .ok_or_else(|| invalid_response("candidate is not in the offered pool"))?;
+            if ranked.contains(selected) {
+                return Err(invalid_response("candidate appears more than once"));
+            }
+            if let Some(version) = &candidate.version
+                && self.model_versions.get(*selected) != Some(version)
+            {
+                return Err(invalid_response(
+                    "candidate does not match the configured model version",
+                ));
+            }
+            ranked.push(*selected);
+        }
+        let value = match ranked.as_slice() {
+            [selected] => DecisionValue::Choice {
+                selected: (*selected).to_owned(),
+                probabilities: None,
+            },
+            _ => DecisionValue::RankedChoice {
+                ranked: ranked.into_iter().map(str::to_owned).collect(),
+            },
+        };
         Ok(DecisionResponse {
             id: Some(response.id),
             model: None,
@@ -273,10 +301,7 @@ impl FoundryRankClient {
             answers: BTreeMap::from([(
                 name.clone(),
                 DecisionAnswer {
-                    value: DecisionValue::Choice {
-                        selected: (*selected).to_owned(),
-                        probabilities: None,
-                    },
+                    value,
                     provider_confidence: None,
                 },
             )]),

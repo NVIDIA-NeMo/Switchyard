@@ -234,7 +234,7 @@ impl Classifier for StageProfiles {
         );
         state.tool_signals = profile_state.tool_signals;
         state.target_prompts = profile_state.target_prompts;
-        let (score, response) = result?;
+        let (score, response, _) = result?;
         Ok((Classification::Scores(vec![score]), response))
     }
 }

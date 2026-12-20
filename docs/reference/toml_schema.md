@@ -240,6 +240,7 @@ Decision clients serve typed judgments for routing classifiers.
 | `api_key_env` | `system_one`, `openai_decisions` | Environment variable holding a non-empty API key. |
 | `auth` | `foundry_rank` over HTTPS | Entra credential source: `managed_identity` (system-assigned) or `azure_cli` (local development). Omit only for credential-free loopback HTTP. |
 | `model_versions` | `foundry_rank` | Map from canonical model group names to the versions served by their configured targets. |
+| `max_candidate` | No | Foundry Rank only. Request up to 1–3 choices; defaults to `1`. Ranked targets come before the configured generation fallbacks, without duplicates. Configured fallbacks may include models Rank did not recommend. |
 | `timeout_ms` | Yes | Request and response deadline in milliseconds; must be at least `1`. |
 
 For [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions):
