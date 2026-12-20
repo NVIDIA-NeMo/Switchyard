@@ -7,7 +7,6 @@ version.workspace = true
 description = "HTTP LLM client speaking Switchyard's neutral IR directly"
 authors.workspace = true
 edition.workspace = true
-homepage = "https://github.com/NVIDIA-NeMo/Switchyard"
 license.workspace = true
 readme = "README.md"
 repository.workspace = true
@@ -16,8 +15,19 @@ documentation = "https://docs.rs/switchyard-llm-client"
 keywords = ["llm", "client", "openai", "anthropic"]
 publish = ["crates-io"]
 
+[features]
+media = ["dep:dynamo-multimodal", "dep:image", "dep:base64", "dep:url"]
+
 [dependencies]
+base64 = { workspace = true, optional = true }
+dynamo-multimodal = { version = "0.2.0", default-features = false, features = ["fetch", "video-decode"], optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
+thiserror.workspace = true
+url = { version = "2", optional = true }
+async-stream.workspace = true
+switchyard-costs.workspace = true
 switchyard-libsy.workspace = true
+switchyard-observability.workspace = true
 switchyard-protocol.workspace = true
 switchyard-translation.workspace = true
 reqwest.workspace = true
@@ -37,9 +47,10 @@ tracing.workspace = true
 tracing-opentelemetry.workspace = true
 
 [dev-dependencies]
+aws-smithy-eventstream.workspace = true
+aws-smithy-types.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # SDK + in-memory exporter to assert what the observability layer records.
 opentelemetry_sdk = { workspace = true, default-features = true, features = ["metrics", "testing", "trace"] }
-thiserror.workspace = true
 tracing-subscriber.workspace = true
 wiremock.workspace = true

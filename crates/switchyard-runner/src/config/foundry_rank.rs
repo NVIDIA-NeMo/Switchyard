@@ -96,8 +96,8 @@ impl DeploymentConfig {
             })?;
             // Client aliases and retry settings do not identify a deployment.
             let destination = (
-                client.base_url.as_str(),
-                client.format.wire_format(),
+                client.base_url.0.as_str(),
+                client.format,
                 &binding.id,
                 &client.api_key_env,
                 client.forward_auth,

@@ -9,7 +9,7 @@ You need Rust 1.96.1+, a native build toolchain, `curl`, and an OpenRouter API k
 Install the released server:
 
 ```bash
-cargo install --locked switchyard-server --version 0.4.0
+cargo install --locked switchyard-server --version 0.5.0
 switchyard-server --help
 ```
 
@@ -49,9 +49,9 @@ To use your own pool:
 | Change | Where |
 | --- | --- |
 | Efficient and capable models | Replace `targets.efficient.id` and `targets.capable.id`. |
-| Provider endpoint | Change `llm_clients.openrouter.base_url` and `api_key_env`. Use a matching `format`: `openai_chat`, `openai_responses`, or `anthropic_messages`. |
+| Provider endpoint | Change `llm_clients.openrouter.base_url` and `api_key_env`. Choose `openai_chat`, `openai_responses`, `anthropic_messages`, or `amazon_converse` to match the upstream API. See the [Converse configuration example](../reference/toml_schema.md#amazon-bedrock-converse). |
 | Different providers for each model | Add another `llm_clients` entry and set each target's `llm_client`. |
-| Public model name used by callers | Change `routes.smart.id` and the request's `model` together. |
+| Public model name used by callers | Set `routes.smart.id` to the name callers use. Converse callers put it in the URL, for example `/model/switchyard/converse`. Other callers put it in the request's `model` field. |
 
 Keep credentials in environment variables. For provider options, credential forwarding, and route types, see the [TOML reference](../reference/toml_schema.md) and [model selection guide](../routing_algorithms/model_selection.md).
 

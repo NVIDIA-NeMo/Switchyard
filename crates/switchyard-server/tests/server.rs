@@ -55,6 +55,7 @@ impl MockUpstream {
                 "/api/projects/pilot/model_router:rank",
                 post(upstream_foundry_rank),
             )
+            .route("/model/provider:1/{operation}", post(upstream_converse))
             .route("/v1/chat/completions", post(upstream_chat))
             .route("/rank-test/v1/messages", post(upstream_rank_test_messages))
             .route("/buffered/responses", post(upstream_buffered_responses))
@@ -74,7 +75,7 @@ impl MockUpstream {
                 post(upstream_responses_auxiliary),
             )
             .route("/v1/responses/compact", post(upstream_responses_auxiliary))
-            .route("/future/provider/endpoint", post(upstream_fallback))
+            .route("/model/team/route/invoke", post(upstream_fallback))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::clone(&calls));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -201,6 +202,42 @@ fn has_system_prompt(call: &Value, expected: &str) -> bool {
             message["role"] == "system" && message["content"].as_str() == Some(expected)
         })
     })
+}
+
+async fn upstream_converse(
+    State(calls): State<Arc<Mutex<Vec<Value>>>>,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> HttpResponse {
+    calls.lock().await.push(json!({
+        "path": uri.path(), "body": body, "authorization": headers["authorization"].to_str().unwrap()
+    }));
+    if uri.path().ends_with("/converse-stream") {
+        let events = [
+            json!({"messageStart":{"role":"assistant"}}),
+            json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"hello"}}}),
+            json!({"contentBlockStop":{"contentBlockIndex":0}}),
+            json!({"messageStop":{"stopReason":"end_turn"}}),
+            json!({"metadata":{"usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}}}),
+        ];
+        let bytes: Vec<u8> = events
+            .iter()
+            .flat_map(|event| {
+                switchyard_translation::codecs::converse::encode_frame(event).unwrap()
+            })
+            .collect();
+        return (
+            [("content-type", "application/vnd.amazon.eventstream")],
+            bytes,
+        )
+            .into_response();
+    }
+    Json(json!({
+        "output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},
+        "stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}
+    }))
+    .into_response()
 }
 
 async fn upstream_props(State(calls): State<Arc<Mutex<Vec<Value>>>>) -> Json<Value> {
@@ -940,6 +977,7 @@ fn random_state_with_retries(
                     base_url: base_url.to_string(),
                     extra_body: BTreeMap::new(),
                     reasoning_effort: None,
+                    reasoning_effort_map: BTreeMap::new(),
                 })
                 .collect();
             Ok((
@@ -972,13 +1010,19 @@ async fn test_app(routes: &[(&str, &[&str])]) -> TestResult<(MockUpstream, Route
     Ok((upstream, app))
 }
 
-// Embedders expose only the three primary inference endpoints and own every other route.
+// Embedders expose only the primary inference endpoints and own every other route.
 #[tokio::test]
 async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
     let state = random_state("http://127.0.0.1:1/v1", &[(ROUTE_MODEL, &["model/weak"])])?;
     let app = build_llm_router(state);
 
-    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+    for path in [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/model/example/converse",
+        "/model/example/converse-stream",
+    ] {
         assert_eq!(
             send(&app, "GET", path, None).await?.status,
             StatusCode::METHOD_NOT_ALLOWED,
@@ -997,7 +1041,7 @@ async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
         "/v1/routing/session-stats",
         "/metrics",
         "/health",
-        "/future/provider/endpoint",
+        "/model/team/route/invoke",
     ] {
         assert_eq!(
             send(&app, "POST", path, None).await?.status,
@@ -1005,6 +1049,118 @@ async fn llm_router_exposes_only_primary_llm_endpoints() -> TestResult {
             "{path} should not be registered"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn converse_routes_url_model_and_returns_the_requested_wire_format() -> TestResult {
+    use futures_util::TryStreamExt;
+    use switchyard_translation::{LlmResponseChunk, TranslationEngine};
+
+    let upstream = MockUpstream::start().await?;
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+fallback_client = "bedrock"
+[llm_clients.bedrock]
+format = "amazon_converse"
+base_url = "{}"
+forward_auth = true
+max_retries = 0
+[targets.provider]
+id = "provider:1"
+llm_client = "bedrock"
+reasoning_effort_map = {{ xhigh = "max" }}
+[routes.test]
+id = "team/route"
+type = "passthrough"
+target = "provider"
+"#,
+        upstream.base_url
+    ))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/model", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_switchyard_router(state))
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let body = json!({
+        "messages": [{"role":"user","content":[{"text":"hi"}]}],
+        "guardrailConfig": {"guardrailIdentifier":"test123","guardrailVersion":"1"},
+        "outputConfig": {"effort":"xhigh"}
+    });
+    let mut expected_body = body.clone();
+    expected_body["outputConfig"]["effort"] = json!("max");
+    for (route, operation) in [
+        ("team/route", "converse"),
+        ("team%2Froute", "converse-stream"),
+    ] {
+        let response = client
+            .post(format!("{url}/{route}/{operation}"))
+            .bearer_auth("caller")
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(
+            response.headers()["x-model-router-selected-model"],
+            "provider:1"
+        );
+        if operation == "converse" {
+            assert_eq!(
+                response.json::<Value>().await?["output"]["message"]["content"][0]["text"],
+                "hello"
+            );
+        } else {
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/vnd.amazon.eventstream"
+            );
+            let bytes = response.bytes().await?.to_vec();
+            let events: Vec<_> = TranslationEngine::default()
+                .decode_stream(
+                    WireFormat::AmazonConverse,
+                    futures_util::stream::iter([Ok(bytes)]),
+                )?
+                .try_collect()
+                .await?;
+            assert!(
+                events.iter().flat_map(|e| e.normalized()).any(
+                    |e| matches!(e, LlmResponseChunk::TextDelta { text, .. } if text == "hello")
+                )
+            );
+            assert!(
+                matches!(events.last().unwrap().normalized(), [LlmResponseChunk::Usage(u)] if u.total_tokens == Some(3))
+            );
+        }
+        assert_eq!(
+            upstream.calls.lock().await.last(),
+            Some(&json!({
+                "path":format!("/model/provider:1/{operation}"), "body":expected_body, "authorization":"Bearer caller"
+            }))
+        );
+    }
+    for model in [
+        "arn:aws:bedrock:region:account:prompt/prompt:1",
+        "arn%3Aaws%3Abedrock%3Aregion%3Aaccount%3Aprompt%2Fprompt%3A1",
+        "",
+    ] {
+        let response = client
+            .post(format!("{url}/{model}/converse"))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+        assert_eq!(
+            response.headers()["x-amzn-errortype"],
+            "ValidationException"
+        );
+        assert!(response.json::<Value>().await?["message"].is_string());
+    }
+    assert_eq!(upstream.calls.lock().await.len(), 2);
+    server.abort();
     Ok(())
 }
 
@@ -1689,6 +1845,64 @@ async fn accepts_requests_larger_than_the_axum_default_body_limit() -> TestResul
     .await?;
 
     assert_eq!(response.status, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_body_limit_is_configurable_and_local_to_each_server() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/a"])])?;
+    assert!(state.clone().with_max_request_body_bytes(0).is_err());
+    let body = serde_json::to_vec(&json!({
+        "model": ROUTE_MODEL, "messages": [{"role":"user", "content":"hello"}]
+    }))?;
+    for router in [build_llm_router, build_switchyard_router] {
+        for (limit, expected) in [
+            (body.len() - 1, StatusCode::PAYLOAD_TOO_LARGE),
+            (body.len(), StatusCode::OK),
+        ] {
+            let app = router(state.clone().with_max_request_body_bytes(limit)?);
+            let response = send_raw_json(
+                &app,
+                "/v1/chat/completions",
+                body.clone(),
+                Some("application/json"),
+            )
+            .await?;
+            assert_eq!(response.status, expected);
+        }
+    }
+    // Padding crosses the ingress limit without making the mock provider handle large media.
+    let mut large_body = body;
+    large_body.resize(DEFAULT_MAX_REQUEST_BODY_BYTES + 1, b' ');
+    let raised = build_switchyard_router(
+        state
+            .clone()
+            .with_max_request_body_bytes(128 * 1024 * 1024)?,
+    );
+    assert_eq!(
+        send_raw_json(
+            &raised,
+            "/v1/chat/completions",
+            large_body.clone(),
+            Some("application/json")
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+    let default = build_switchyard_router(state);
+    assert_eq!(
+        send_raw_json(
+            &default,
+            "/v1/chat/completions",
+            large_body,
+            Some("application/json")
+        )
+        .await?
+        .status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
     Ok(())
 }
 
@@ -3022,11 +3236,176 @@ async fn responses_continuations_preserve_state_ownership() -> TestResult {
     Ok(())
 }
 
+/// Decision calls are charged once, including when the selected target is cached for a session.
+#[tokio::test]
+async fn decision_accounts_for_classifier_calls_before_an_answer_is_served() -> TestResult {
+    for logging in [false, true] {
+        let upstream = MockUpstream::start().await?;
+        let temp_dir = tempfile::tempdir()?;
+        let log_path = temp_dir.path().join("routing.jsonl");
+        let pricing_path = temp_dir.path().join("pricing.json");
+        std::fs::write(
+            &pricing_path,
+            serde_json::to_vec(&json!({"prices": [
+                {"models": ["model/classifier"], "input": 0, "output": 500, "cache_read": 0, "cache_write": 0},
+                {"models": ["model/weak"], "input": 0, "output": 1000, "cache_read": 0, "cache_write": 0}
+            ]}))?,
+        )?;
+        let mut state = load_test_config(&format!(
+            r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{base_url}"
+[targets]
+judge = {{ id = "model/classifier", llm_client = "upstream" }}
+quality = {{ id = "model/strong", llm_client = "upstream" }}
+economy = {{ id = "model/weak", llm_client = "upstream" }}
+[routes.classify]
+id = "switchyard/classify"
+type = "llm_classifier"
+classifier_target = "judge"
+strong_target = "quality"
+weak_target = "economy"
+base_threshold = 0.5
+classify_trigger = "new_session"
+"#,
+            base_url = upstream.base_url,
+        ))?
+        .with_pricing_file(&pricing_path)?;
+        if logging {
+            state = state.with_routing_log(&log_path)?;
+        }
+        let app = build_switchyard_router(state);
+        let request = json!({
+            "model": "switchyard/classify",
+            "messages": [{"role": "user", "content": "bounded task"}]
+        });
+        for (step, endpoint, session, classifiers, answers) in [
+            (0, "/v1/decision", "decision-accounting", 1, 0),
+            (1, "/v1/decision", "decision-accounting", 1, 0),
+            (2, "/v1/chat/completions", "decision-accounting", 1, 1),
+            (3, "/v1/chat/completions", "serving-control", 2, 2),
+        ] {
+            let response = send_with_headers(
+                &app,
+                "POST",
+                endpoint,
+                Some(if endpoint == "/v1/decision" {
+                    json!({"input_format": "openai_chat", "request": request})
+                } else {
+                    request.clone()
+                }),
+                &[("x-switchyard-session-id", session)],
+            )
+            .await?;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "logging={logging}, step={step}"
+            );
+            if endpoint == "/v1/decision" {
+                let decision = response.json()?;
+                assert_eq!(decision["selected"]["target"], "economy");
+                assert!(decision.get("response").is_none());
+            }
+            let models = upstream.models().await;
+            let expected: &[&str] = match step {
+                0 | 1 => &["model/classifier"],
+                2 => &["model/classifier", "model/weak"],
+                _ => &[
+                    "model/classifier",
+                    "model/weak",
+                    "model/classifier",
+                    "model/weak",
+                ],
+            };
+            assert_eq!(models, expected, "logging={logging}, step={step}");
+            let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+            assert_eq!(stats["total_requests"], answers);
+            assert_eq!(stats["classifier"]["total_requests"], classifiers);
+            assert_eq!(
+                stats["classifier"]["models"]["model/classifier"]["calls"],
+                classifiers
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["prompt"],
+                classifiers * 10
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["completion"],
+                classifiers * 2
+            );
+            assert_eq!(
+                stats["classifier"]["total_tokens"]["cached"],
+                classifiers * 7
+            );
+            if !logging {
+                continue;
+            }
+            let session = send(
+                &app,
+                "GET",
+                "/v1/routing/session-stats?session_id=decision-accounting",
+                None,
+            )
+            .await?;
+            assert_eq!(session.status, StatusCode::OK);
+            let session = session.json()?;
+            let answered = step >= 2;
+            assert_eq!(session["total_calls"], if answered { 2 } else { 1 });
+            assert_eq!(
+                session["total_prompt_tokens"],
+                if answered { 20 } else { 10 }
+            );
+            assert_eq!(
+                session["total_completion_tokens"],
+                if answered { 4 } else { 2 }
+            );
+            for (field, expected) in [
+                ("cost", if answered { 0.003 } else { 0.001 }),
+                ("routing_cost", 0.001),
+                ("answer_cost", if answered { 0.002 } else { 0.0 }),
+            ] {
+                assert!(
+                    (session[field]["total_usd"]
+                        .as_f64()
+                        .ok_or("missing session cost")?
+                        - expected)
+                        .abs()
+                        < 1e-12
+                );
+                assert_eq!(session[field]["unknown_calls"], 0);
+            }
+            let records: Vec<Value> = std::fs::read_to_string(&log_path)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
+            let calls: Vec<_> = records
+                .iter()
+                .filter(|record| record.get("outcome").is_none())
+                .collect();
+            assert_eq!(calls.len(), (classifiers + answers) as usize);
+            let classifier = calls[0];
+            assert_eq!(classifier["session_id"], "decision-accounting");
+            assert_eq!(classifier["route_id"], "switchyard/classify");
+            assert_eq!(classifier["target"], "judge");
+            assert_eq!(classifier["model"], "model/classifier");
+            assert_eq!(classifier["tier"], "classifier");
+            assert_eq!(classifier["prompt_tokens"], 10);
+            assert_eq!(classifier["completion_tokens"], 2);
+        }
+    }
+    Ok(())
+}
+
 /// Decision-only routing returns callable metadata and preserves any answer produced while routing.
 #[tokio::test]
 async fn decision_returns_callable_target_and_routing_answer() -> TestResult {
     let judge_upstream = MockUpstream::start().await?;
     let model_upstream = MockUpstream::start().await?;
+    let temp_dir = tempfile::tempdir()?;
+    let log_path = temp_dir.path().join("routing.jsonl");
     let state = load_test_config(&format!(
         r#"
 schema_version = 1
@@ -3052,6 +3431,7 @@ llm_client = "model_provider"
 id = "model/weak"
 llm_client = "model_provider"
 extra_body = {{ service_tier = "priority" }}
+reasoning_effort_map = {{ minimal = "low" }}
 system_prompt = "economy answer prompt"
 
 [routes.classify]
@@ -3073,7 +3453,8 @@ escalation = {{ confirmations = 1 }}
 "#,
         judge_url = judge_upstream.base_url,
         model_url = model_upstream.base_url,
-    ))?;
+    ))?
+    .with_routing_log(&log_path)?;
     let app = build_switchyard_router(state);
 
     let response = send(
@@ -3107,6 +3488,7 @@ escalation = {{ confirmations = 1 }}
                     "base_url": model_upstream.base_url,
                 },
                 "extra_body": {"service_tier": "priority"},
+                "reasoning_effort_map": {"minimal": "low"},
             },
             "fallbacks": [{
                 "target": "quality",
@@ -3144,6 +3526,7 @@ escalation = {{ confirmations = 1 }}
             "input_format": "openai_chat",
             "request": {
                 "model": "switchyard/escalation",
+                "reasoning_effort": "minimal",
                 "messages": [{"role": "user", "content": "bounded task"}]
             }
         })),
@@ -3161,6 +3544,10 @@ escalation = {{ confirmations = 1 }}
     );
     assert_eq!(model_upstream.models().await, ["model/weak"]);
     assert_eq!(judge_upstream.models().await, ["model/classifier"]);
+    assert_eq!(
+        model_upstream.calls.lock().await[0]["reasoning_effort"],
+        "low"
+    );
     assert!(has_system_prompt(
         &model_upstream.calls.lock().await[0],
         "economy answer prompt"
@@ -3169,6 +3556,36 @@ escalation = {{ confirmations = 1 }}
         &judge_upstream.calls.lock().await[0],
         "judge target prompt"
     ));
+
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    assert_eq!(stats["classifier"]["total_requests"], 2);
+    assert_eq!(stats["classifier"]["total_tokens"]["prompt"], 20);
+    assert_eq!(stats["total_requests"], 1);
+    assert_eq!(stats["models"]["model/weak"]["calls"], 1);
+    assert_eq!(stats["total_tokens"]["prompt"], 10);
+    let records: Vec<Value> = std::fs::read_to_string(&log_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let calls: Vec<_> = records
+        .iter()
+        .filter(|record| record.get("outcome").is_none())
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["tier"] == "classifier")
+            .count(),
+        2
+    );
+    let answer = calls
+        .iter()
+        .find(|call| call["model"] == "model/weak")
+        .ok_or("missing embedded decision answer")?;
+    assert_eq!(answer["route_id"], "switchyard/escalation");
+    assert_ne!(answer["tier"], "classifier");
+    assert_eq!(answer["prompt_tokens"], 10);
     Ok(())
 }
 
@@ -3243,6 +3660,148 @@ confidence_threshold = 0.5
     Ok(())
 }
 
+/// The stub reports 7 input tokens read from cache on every answer: 7 of 10 on a
+/// buffered answer, and 7 of 12 on a stream. A call on a model whose earlier calls
+/// were buffered then has 10 prompt tokens and 3 of them uncached, and a call on a
+/// model whose earlier calls were streams has 12 and 5. A move from the first to
+/// the second costs twice as much as a stay with the test rates. Both models
+/// share those rates, so the cache penalty is 2. The opposite move is cheaper.
+#[tokio::test]
+async fn stage_checks_estimated_switch_cost_using_the_server_pricing_file() -> TestResult {
+    const PLANNER: &str = "cache/planner";
+    const EDITOR: &str = "cache/editor";
+    const START: &[(&str, &str)] = &[];
+    // A crash is a hard override to Planner.
+    const CRASH: &[(&str, &str)] = &[("Bash", "fatal runtime error: out of memory")];
+    // The score of a write picks Editor.
+    const WRITE: &[(&str, &str)] = &[
+        ("read_file", "contents"),
+        ("read_file", "contents"),
+        ("write_file", "file written"),
+    ];
+    // A clean result gives no signal, so the route picks its default, Editor.
+    const CLEAN: &[(&str, &str)] = &[("Bash", "ok")];
+
+    let upstream = MockUpstream::start().await?;
+    let mut config = format!(
+        r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "{}"
+[targets]
+planner = {{ id = "{PLANNER}", llm_client = "local" }}
+editor = {{ id = "{EDITOR}", llm_client = "local" }}
+"#,
+        upstream.base_url,
+    );
+    for (route, cache_aware) in [
+        ("off", ""),
+        ("strict", "cache_aware = true\nmax_cache_penalty = 1"),
+        ("on", "cache_aware = true"),
+    ] {
+        config.push_str(&format!(
+            r#"
+[routes.{route}]
+id = "{route}"
+type = "stage_router"
+capable_target = "planner"
+efficient_target = "editor"
+picker = "efficient_first"
+confidence_threshold = 0.5
+hold_turns = 0
+{cache_aware}
+"#
+        ));
+    }
+    let pricing = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        pricing.path(),
+        serde_json::to_vec(&json!({
+            "prices": [{
+                "models": [PLANNER, EDITOR], "input": 10, "output": 10,
+                "cache_read": 0, "cache_write": 10
+            }]
+        }))?,
+    )?;
+    let app =
+        build_switchyard_router(load_test_config(&config)?.with_pricing_file(pricing.path())?);
+
+    // Each step gives the latest tool results, whether the answer streams, and the
+    // model that serves the request. Planner answers buffered and keeps the agent
+    // for two requests at a time. Editor answers on a stream.
+    let writes = |last_writes| {
+        let crash = (CRASH, false, PLANNER);
+        let write = (WRITE, true, EDITOR);
+        let visits = [crash, crash, write, crash, crash, write, crash];
+        // Planner has now stayed twice and Editor has returned twice, so the check
+        // can predict both calls from here.
+        [vec![(START, false, EDITOR)], visits.into(), last_writes].concat()
+    };
+    // Here Editor keeps the agent for two requests at a time, and Planner answers
+    // one crash between them. After Planner's second return the check can predict
+    // both calls. The final default pick stays on Editor even though returning
+    // to Planner would save money.
+    let clean = (CLEAN, true, EDITOR);
+    let crash = (CRASH, false, PLANNER);
+    let defaults = vec![
+        (START, true, EDITOR),
+        crash,
+        clean,
+        clean,
+        crash,
+        clean,
+        clean,
+        crash,
+        clean,
+        clean,
+    ];
+    let conversations = [
+        // Without `cache_aware`, each write goes back to Editor.
+        ("off", "plain", writes(vec![(WRITE, true, EDITOR); 2])),
+        // Each switch back to Editor has a cache penalty of 2. A limit of 1
+        // vetoes both switches.
+        ("strict", "held", writes(vec![(WRITE, true, PLANNER); 2])),
+        // The default limit of 2.5 allows both switches.
+        ("on", "allowed", writes(vec![(WRITE, true, EDITOR); 2])),
+        ("on", "default-stay", defaults),
+    ];
+    // The long task text makes every prompt almost the same size in bytes.
+    let task = format!("fix the build {}", "x".repeat(20_000));
+    for (route, session, steps) in conversations {
+        for (step, (tools, stream, model)) in steps.into_iter().enumerate() {
+            let mut messages = vec![json!({"role":"user","content":task})];
+            for (index, (name, result)) in tools.iter().enumerate() {
+                let id = format!("call-{index}");
+                messages.push(json!({"role":"assistant","tool_calls":[{"id":id,
+                    "type":"function","function":{"name":name,"arguments":"{}"}}]}));
+                messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+            }
+            let response = send_with_headers(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                Some(json!({"model":route,"messages":messages,"stream":stream})),
+                &[("x-switchyard-session-id", session)],
+            )
+            .await?;
+            assert_eq!(response.status, StatusCode::OK);
+            let selected = response.headers["x-model-router-selected-model"].to_str()?;
+            assert_eq!(selected, model, "{route} {session} step {step}");
+        }
+    }
+
+    // Every test in this process adds to these counts, so this test reads only its own models.
+    let response = send(&app, "GET", "/metrics", None).await?;
+    let metrics = response.text()?;
+    let labels = [("decision", "cache_stay"), ("target_name", PLANNER)];
+    assert_eq!(
+        metric_value(metrics, "switchyard_cache_aware_decisions_total", &labels),
+        Some(2.0)
+    );
+    Ok(())
+}
+
 /// Anthropic failure flags must affect routing before translating to Responses.
 #[tokio::test]
 async fn stage_route_honors_anthropic_tool_result_errors() -> TestResult {
@@ -3266,11 +3825,11 @@ capable_target = "capable"
 efficient_target = "efficient"
 picker = "efficient_first"
 confidence_threshold = 0.5
-capable_hold_turns = 0
+hold_turns = 0
 recent_turn_window = 3
 context_window = 131072
 tool_calling = true
-reasoning = true
+reasoning_levels = ["low", "medium", "high"]
 "#,
         upstream.base_url.trim_end_matches("/v1")
     ))?);
@@ -3669,8 +4228,8 @@ capable_target = "planner"
 efficient_target = "executor"
 picker = "capable_first"
 confidence_threshold = 0.0
-capable_hold_turns = 0
-efficient_hold_turns = -1
+hold_turns = 0
+efficient_sticky = true
 capable_system_prompt = "Inspect the task and plan before modifying files."
 "#,
         upstream.base_url,
@@ -3748,8 +4307,8 @@ efficient_target = "executor"
 picker = "capable_first"
 confidence_threshold = 0.0
 recent_turn_window = 3
-capable_hold_turns = 0
-efficient_hold_turns = -1
+hold_turns = 0
+efficient_sticky = true
 "#,
         upstream.base_url,
     ))?);
@@ -4017,6 +4576,118 @@ selector = "/decision/target"
             ["target"]["enum"],
         json!(["fast", "balanced", "reasoning", "premium"])
     );
+    Ok(())
+}
+
+/// Both judge modes limit their own images while forwarding the complete answer request.
+#[tokio::test]
+async fn classifier_image_limits_preserve_answer_images() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let images = json!([
+        {"type": "text", "text": "Compare these images."},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,b2xk", "detail": "low"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,bmV3", "detail": "high"}}
+    ]);
+    // Target media does not depend on the route mode, so one mode covers it.
+    for (custom, target_media) in [(false, false), (true, false), (false, true)] {
+        if target_media && !cfg!(feature = "media") {
+            continue;
+        }
+        for limit in [None, Some(0), Some(1)] {
+            let mode = if custom {
+                r#"mode = "custom"
+models = { judge = ["classifier"], weak = ["weak"], premium = ["premium"], any = ["weak", "premium"] }
+default_target = "weak"
+response_schema = '{"type":"object","properties":{"decision":{"type":"object","properties":{"target":{"type":"string","enum":["weak","premium"]}},"required":["target"],"additionalProperties":false}},"required":["decision"],"additionalProperties":false}'
+policy = { type = "target_selector", selector = "/decision/target" }"#
+            } else {
+                "mode = \"capability\"\nclassifier_target = \"classifier\"\nstrong_target = \"premium\"\nweak_target = \"weak\"\nbase_threshold = 0.5"
+            };
+            let limit_field = if target_media {
+                "max_images"
+            } else {
+                "judge_max_images"
+            };
+            let setting = limit
+                .map(|n| format!("{limit_field} = {n}"))
+                .unwrap_or_default();
+            let (route_limit, target_limit) = if target_media {
+                (String::new(), format!(", media = {{ {setting} }}"))
+            } else {
+                (setting, String::new())
+            };
+            let state = load_test_config(&format!(
+                r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{}"
+[targets]
+classifier = {{ id = "model/classifier", llm_client = "upstream"{target_limit} }}
+weak = {{ id = "model/weak", llm_client = "upstream" }}
+premium = {{ id = "model/premium", llm_client = "upstream" }}
+[routes.vision]
+id = "vision"
+type = "llm_classifier"
+prompt = "route to premium"
+{mode}
+{route_limit}
+"#,
+                upstream.base_url
+            ))?;
+            let app = build_switchyard_router(state);
+            upstream.calls.lock().await.clear();
+            let response = send(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                Some(json!({
+                    "model": "vision", "messages": [{"role": "user", "content": images}]
+                })),
+            )
+            .await?;
+            let calls = upstream.calls.lock().await;
+            if limit == Some(1) && target_media {
+                // The judge target rejects the images, so the judge fails open.
+                assert_eq!(response.status, StatusCode::OK);
+                assert_eq!(calls.len(), 1);
+                assert_ne!(calls[0]["model"], "model/classifier");
+                assert_eq!(calls[0]["messages"][0]["content"], images);
+                continue;
+            }
+            if limit == Some(1) {
+                assert_eq!(response.status, StatusCode::BAD_REQUEST);
+                assert!(
+                    response.json()?["error"]["message"]
+                        .to_string()
+                        .contains(limit_field)
+                );
+                assert!(calls.is_empty());
+                continue;
+            }
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["model"], "model/classifier");
+            let judge = &calls[0]["messages"][1]["content"];
+            if limit == Some(0) {
+                let omitted = "[image omitted]";
+                if target_media {
+                    assert_eq!(
+                        judge,
+                        &json!([images[0], {"type":"text","text":omitted}, {"type":"text","text":omitted}])
+                    );
+                } else {
+                    assert_eq!(
+                        judge,
+                        &format!("Compare these images.\n{omitted}\n{omitted}")
+                    );
+                }
+            } else {
+                assert_eq!(judge, &images);
+            }
+            assert_eq!(calls[1]["messages"][0]["content"], images);
+        }
+    }
     Ok(())
 }
 
@@ -4570,7 +5241,7 @@ target = "weak"
     let response = send_with_headers(
         &app,
         "POST",
-        "/future/provider/endpoint?mode=raw",
+        "/model/team/route/invoke?mode=raw",
         Some(json!({
             "model": "provider/model",
             "provider_field": {"nested": true}
@@ -4614,7 +5285,7 @@ target = "weak"
 
     let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/weak"])])?;
     let app = build_switchyard_router(state);
-    let response = send(&app, "POST", "/future/provider/endpoint", None).await?;
+    let response = send(&app, "POST", "/model/team/route/invoke", None).await?;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
     Ok(())
 }
@@ -5025,8 +5696,7 @@ async fn json_extractor_statuses_keep_api_specific_error_envelopes() -> TestResu
 }
 
 #[tokio::test]
-async fn models_endpoint_reports_declared_route_capabilities_and_null_when_undeclared() -> TestResult
-{
+async fn models_endpoint_reports_declared_and_default_route_capabilities() -> TestResult {
     const CONFIG: &str = r#"
 schema_version = 1
 
@@ -5070,17 +5740,156 @@ target = "shared"
         .collect::<BTreeMap<_, _>>();
     let capabilities = |id: &str| &entries[id]["capabilities"];
 
+    assert!(
+        capabilities("declared")["supported_inbound_formats"]
+            .as_array()
+            .is_some_and(|formats| formats.contains(&json!("amazon-converse")))
+    );
     assert_eq!(entries["declared"]["context_length"], json!(1_000_000));
     assert_eq!(capabilities("declared")["tool_calling"], json!(true));
     assert_eq!(entries["restricted"]["context_length"], json!(262_000));
     assert_eq!(capabilities("restricted")["tool_calling"], json!(false));
     assert_eq!(entries["undeclared"]["context_length"], json!(null));
-    assert_eq!(capabilities("undeclared")["tool_calling"], json!(null));
+    // tool_calling defaults to true, it's rare to not have it
+    assert_eq!(capabilities("undeclared")["tool_calling"], json!(true));
 
     assert_eq!(capabilities("declared")["vision"], json!(true));
     assert_eq!(capabilities("restricted")["vision"], json!(false));
-    assert_eq!(capabilities("undeclared")["vision"], json!(null));
+    // vision is false when undeclared
+    assert_eq!(capabilities("undeclared")["vision"], json!(false));
     assert_eq!(body["models"], json!([]));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn models_endpoint_description_includes_git_sha_route_config_and_used_targets() -> TestResult
+{
+    const CONFIG: &str = r#"
+schema_version = 1
+
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:9999/v1"
+extra_headers = { x-secret-header = "do-not-expose" }
+
+[targets.fast]
+id = "model/fast"
+llm_client = "upstream"
+labels = ["tier:fast"]
+reasoning_effort = "low"
+extra_body = { temperature = 0.2 }
+
+[targets.fast_alt]
+id = "model/fast-alt"
+llm_client = "upstream"
+labels = ["tier:fast", "region:eu"]
+
+[targets.strong]
+id = "model/strong"
+llm_client = "upstream"
+labels = ["tier:strong"]
+system_prompt = "Be thorough."
+
+[targets.judge]
+id = "model/judge"
+llm_client = "upstream"
+labels = ["tier:fast", "region:eu"]
+
+[targets.other_only]
+id = "model/other"
+llm_client = "upstream"
+
+[routes.smart]
+id = "switchyard/smart"
+type = "llm_classifier"
+context_window = 128000
+tool_calling = true
+reasoning_levels = ["low", "high"]
+vision = false
+weak_target = "fast"
+strong_target = "strong"
+classifier_target = "judge"
+base_threshold = 0.5
+
+[routes.smart.eligibility]
+require_explicit_requirements = false
+target_alternatives = { fast = ["fast_alt"] }
+
+[routes.other]
+id = "switchyard/other"
+type = "passthrough"
+target = "other_only"
+"#;
+
+    let app = build_switchyard_router(load_test_config(CONFIG)?);
+    let models = send(&app, "GET", "/v1/models", None).await?;
+    assert_eq!(models.status, StatusCode::OK);
+    let body = models.json()?;
+    let data = body["data"].as_array().cloned().unwrap_or_default();
+    let entries = data
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(|id| (id, entry)))
+        .collect::<BTreeMap<_, _>>();
+
+    let smart_desc = entries["switchyard/smart"]["description"]
+        .as_str()
+        .expect("description string");
+    assert!(
+        smart_desc.starts_with(&format!(
+            "switchyard-server {}",
+            switchyard_server::SERVER_VERSION
+        )),
+        "expected version with git SHA in description: {smart_desc}"
+    );
+    assert!(smart_desc.contains(env!("SWITCHYARD_GIT_SHA")));
+    // Route fields.
+    assert!(smart_desc.contains("[routes.smart]"));
+    assert!(smart_desc.contains("id = \"switchyard/smart\""));
+    assert!(smart_desc.contains("type = \"llm_classifier\""));
+    assert!(smart_desc.contains("context_window = 128000"));
+    assert!(smart_desc.contains("tool_calling = true"));
+    assert!(smart_desc.contains("vision = false"));
+    assert!(smart_desc.contains("weak_target = \"fast\""));
+    assert!(smart_desc.contains("strong_target = \"strong\""));
+    assert!(smart_desc.contains("classifier_target = \"judge\""));
+    assert!(smart_desc.contains("base_threshold = 0.5"));
+    assert!(smart_desc.contains("target_alternatives"));
+    // Targets used by this route (answer, judge, and eligibility alternative).
+    assert!(smart_desc.contains("[targets.fast]"));
+    assert!(smart_desc.contains("reasoning_effort = \"low\""));
+    assert!(smart_desc.contains("temperature = 0.2"));
+    assert!(smart_desc.contains("[targets.fast_alt]"));
+    assert!(smart_desc.contains("id = \"model/fast-alt\""));
+    assert!(smart_desc.contains("[targets.strong]"));
+    assert!(smart_desc.contains("system_prompt = \"Be thorough.\""));
+    assert!(smart_desc.contains("[targets.judge]"));
+    assert!(smart_desc.contains("id = \"model/judge\""));
+    // Unrelated route targets and client config are excluded.
+    assert!(!smart_desc.contains("other_only"));
+    assert!(!smart_desc.contains("model/other"));
+    assert!(!smart_desc.contains("do-not-expose"));
+    assert!(!smart_desc.contains("http://127.0.0.1:9999/v1"));
+
+    let other_desc = entries["switchyard/other"]["description"]
+        .as_str()
+        .expect("description string");
+    assert!(other_desc.contains("[routes.other]"));
+    assert!(other_desc.contains("[targets.other_only]"));
+    assert!(!other_desc.contains("[targets.fast]"));
+
+    // Programmatic routes without TOML still report the server version and git SHA.
+    let (_upstream, programmatic_app) = test_app(&[(ROUTE_MODEL, &["model/a"])]).await?;
+    let prog_models = send(&programmatic_app, "GET", "/v1/models", None)
+        .await?
+        .json()?;
+    let prog_desc = prog_models["data"][0]["description"]
+        .as_str()
+        .expect("description string");
+    assert_eq!(
+        prog_desc,
+        format!("switchyard-server {}", switchyard_server::SERVER_VERSION)
+    );
 
     Ok(())
 }
@@ -5096,8 +5905,8 @@ base_url = "{base_url}"
 [targets]
 shared = {{ id = "model/efficient", llm_client = "upstream" }}
 [routes]
-restricted = {{ id = "restricted", type = "passthrough", target = "shared", vision = false, reasoning = false, tool_calling = false }}
-enabled = {{ id = "enabled", type = "passthrough", target = "shared", vision = true, reasoning = true, tool_calling = true }}
+restricted = {{ id = "restricted", type = "passthrough", target = "shared", vision = false, reasoning_levels = [], tool_calling = false }}
+enabled = {{ id = "enabled", type = "passthrough", target = "shared", vision = true, reasoning_levels = ["low", "medium", "high"], tool_calling = true }}
 undeclared = {{ id = "undeclared", type = "passthrough", target = "shared" }}
 "#,
     ))?))
@@ -5185,11 +5994,15 @@ async fn disabled_route_capabilities_reject_requests_before_calling_upstream() -
         } else {
             assert_eq!(error["error"]["code"], "unsupported_capability");
         }
+        let declaration = match capability {
+            "reasoning" => "reasoning_levels = []".to_string(),
+            capability => format!("{capability} = false"),
+        };
         assert!(
             error["error"]["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains(&format!("{capability} = false"))
+                .contains(&declaration)
         );
     }
     assert!(upstream.calls.lock().await.is_empty());
@@ -5256,6 +6069,119 @@ async fn disabled_route_capabilities_reject_requests_before_calling_upstream() -
                 .any(|message| message["content"][0]["type"] == "image_url")
         }));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reasoning_levels_are_advertised_and_validated() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = capability_app(&upstream.base_url, "openai_chat")?;
+
+    let models = send(&app, "GET", "/v1/models", None).await?.json()?;
+    let entry = |id: &str| -> &Value {
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        entry("enabled")["supported_reasoning_efforts"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(
+        entry("restricted")["supported_reasoning_efforts"],
+        json!([])
+    );
+    assert_eq!(
+        entry("undeclared")["supported_reasoning_efforts"],
+        json!(null)
+    );
+
+    // An effort outside the declared levels returns HTTP 400.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello",
+            "reasoning": {"effort": "max"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let error = response.json()?;
+    assert_eq!(
+        error["error"]["message"],
+        "reasoning effort must be one of: low, medium, high"
+    );
+
+    // An effort on a route with an empty list returns the `unsupported_capability` error code.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "restricted",
+            "input": "hello",
+            "reasoning": {"effort": "high"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let error = response.json()?;
+    assert_eq!(error["error"]["code"], "unsupported_capability");
+    assert_eq!(
+        error["error"]["message"],
+        "route restricted declares reasoning_levels = []; remove the unsupported input or select another route"
+    );
+    assert!(upstream.calls.lock().await.is_empty());
+
+    // A declared effort, an omitted effort, and any effort on an undeclared route are forwarded.
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello",
+            "reasoning": {"effort": "medium"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "enabled",
+            "input": "hello"
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let response = send(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "undeclared",
+            "input": "hello",
+            "reasoning": {"effort": "xhigh"}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let calls = upstream.calls.lock().await;
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["reasoning_effort"], "medium");
+    assert!(calls[1].get("reasoning_effort").is_none());
+    assert_eq!(calls[2]["reasoning_effort"], "xhigh");
     Ok(())
 }
 
@@ -6765,12 +7691,19 @@ async fn advisor_route_redo_client_error_and_stats_projection() -> TestResult {
 
     // REDO: the gated turn is discarded, the advisor plan is fed back, and
     // the executor continues. Each flow gets its own budget scope so the
-    // second one is still reviewable.
+    // second one is still reviewable. The caller's generation settings must
+    // survive the rebuilt continuation request, stop sequences included.
+    let stops = json!(["<END_LEDGER>", "<DONE>"]);
+    let mut redo_body = advisor_chat_body("please-redo");
+    redo_body["max_tokens"] = json!(64);
+    redo_body["temperature"] = json!(0.2);
+    redo_body["top_p"] = json!(0.9);
+    redo_body["stop"] = stops.clone();
     let response = send_with_headers(
         &app,
         "POST",
         "/v1/chat/completions",
-        Some(advisor_chat_body("please-redo")),
+        Some(redo_body),
         &[("proxy_x_session_id", "redo-flow")],
     )
     .await?;
@@ -6785,6 +7718,11 @@ async fn advisor_route_redo_client_error_and_stats_projection() -> TestResult {
         .as_array()
         .ok_or("redo call has messages")?
         .clone();
+    assert_eq!(calls[0]["stop"], stops);
+    assert_eq!(calls[2]["stop"], stops);
+    assert_eq!(calls[2]["max_completion_tokens"], 64);
+    assert_eq!(calls[2]["temperature"], 0.2);
+    assert_eq!(calls[2]["top_p"], 0.9);
     drop(calls);
     assert_eq!(redo_messages.len(), 3);
     assert_eq!(redo_messages[1]["role"], "assistant");

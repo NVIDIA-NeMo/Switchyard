@@ -48,7 +48,7 @@ for an active llama.cpp configuration and commented Ollama/vLLM alternatives.
 For Ollama and vLLM, set `context_window` to match the running service; automatic
 discovery for those servers is not implemented.
 
-The judge reads its verdicts from the first token's logprobs, so its scored calls
+By default the judge reads its verdicts from the first token's logprobs, so its scored calls
 turn thinking off: they send `reasoning_effort = "none"` and
 `chat_template_kwargs = {"enable_thinking": false}` on `openai_chat` targets.
 Candidates and the judge's deliberation keep the target's own setting. If a Chat
@@ -169,6 +169,10 @@ automatic continuations. Retries retain the original call's tag. Without a
 recognized tag, Switchyard uses the message shape to identify a user turn.
 `x-session-id` is also accepted as a session-header alias.
 
+`x-switchyard-session-final: true` marks a conversation's last request. Once it
+is routed, VGR drops that session's state and capable-tier hold, so a later
+request reusing the ID is verified afresh. Other sessions keep their holds.
+
 ## Served-answer reporting
 
 VGR opts into served-answer reporting through `Algorithm::tracks_answers`.
@@ -180,8 +184,9 @@ classifier requests reports.
 Custom libsy hosts can check `tracks_answers()` and report
 `AnswerSummary::of(&response)` through `Algorithm::observe_answer` for aggregate
 responses. For streams, report `final_reply = false` when serving begins and
-report the final summary before forwarding the terminal chunk. Use the request's
-session ID; requests without one retain the existing behavior.
+report the final summary before forwarding the terminal chunk. Use
+`Metadata::session_key()` from the request; requests without one retain the
+existing behavior.
 
 Without a recognized `x-initiator` header, reported incomplete answers and
 immediate recovery nudges retain the turn hold and budget. A reply to a complete
@@ -200,7 +205,7 @@ typed as chat escalate before any efficient attempt.
 Typed factual answers are verified on the answer itself, including
 later user turns without tool work. A readout of at least 0.9 can serve the
 efficient answer; lower scores require capable-tier verification. Scored verdicts
-require yes and no together to hold at least half the first token's probability.
+require yes and no together to hold at least half the scored token's probability.
 
 Coding without tool history can serve the efficient attempt with a clean readout of at least
 0.6, or a readout of at least 0.2 plus capable-judge affirmation. Other final-answer
@@ -222,6 +227,27 @@ calls receive the original attachments in conversation order alongside the judge
 text. Image-only requests are judged with their attachments even without a text
 question. Image-only prompts skip task typing and use the default verification
 regime; the evidence checks still run.
+
+The scored checks expect the efficient verifier to answer `yes` or `no` at its first
+generated token. Two route settings adapt them to verifiers that do not. The settings
+are independent, so turn on only the one a model needs. Both are off by default (`0`
+and `false`), and leaving them unset keeps the requests and scores described above.
+
+- `verifier_reasoning_tokens` (for example `512`) is for a model that reasons before
+  every answer, even with reasoning disabled. The typing call and the scored checks
+  get that many extra output tokens, and the score is read at the token of the visible
+  answer. A reply scores only when the server reports a normal stop, its visible text
+  is a bare `yes` or `no`, and that word is the last token it generated apart from
+  blank and control tokens. A `yes` or `no` inside the reasoning does not score, and a
+  verdict followed by punctuation or more text does not score either. The server must
+  return the reasoning apart from the visible text and must report logprobs for the
+  answer token. Reasoning and answer share the raised limit, so a reply that reasons
+  past it has no score. The deliberation keeps its own budget. Expect each check to
+  take longer.
+- `turn_judge_single_message` (set to `true`) is for a model that answers the turn
+  judge by writing the next assistant turn. The judge then receives its condensed
+  session as one user message whose text ends with the question. Any request
+  attachments follow the text.
 
 An efficient-tier HTTP 400 on an attachment request escalates even when the error
 body does not identify a media problem. Explicit content-policy denials remain

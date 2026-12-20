@@ -3,6 +3,8 @@
 
 //! Removes configured provider credentials from client-facing responses.
 
+use std::sync::Arc;
+
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
@@ -15,11 +17,14 @@ pub(crate) use switchyard_runner::ProviderKeyRedactor as Redactor;
 
 pub(crate) async fn redact_response(
     State(state): State<ServerState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    // One snapshot serves the whole request, so a reload cannot change the keys mid-request.
+    let deployment = state.deployment();
+    let redactor = Arc::clone(&deployment.redactor);
+    request.extensions_mut().insert(deployment);
     let mut response = next.run(request).await;
-    let redactor = &state.redactor;
     if redactor.is_empty() {
         return response;
     }
@@ -52,7 +57,7 @@ pub(crate) async fn redact_response(
             }
         }
     }
-    // SSE bodies are redacted per event before framing, without buffering the stream.
+    // Streaming responses are redacted per event before framing, without buffering the stream.
     // The fallback proxy passes compressed bodies through without decoding them.
     if is_json && !is_encoded {
         let (mut parts, body) = response.into_parts();
@@ -71,8 +76,6 @@ pub(crate) async fn redact_response(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use axum::Json;
     use axum::response::IntoResponse;
     use axum::routing::get;
@@ -128,7 +131,7 @@ mod tests {
                     let mut response = crate::sse::frame_stream(
                         Box::pin(events),
                         WireFormat::OpenAiChat,
-                        Arc::clone(&state.redactor),
+                        state.deployment().redactor,
                     )
                     .into_response();
                     response.headers_mut().insert("x-upstream-debug", header);
@@ -177,6 +180,51 @@ mod tests {
                 json!(["[REDACTED]", "ordinary diagnostics"])
             );
             assert!(!body.contains("synthetic-"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unicode_escaped_json_responses_redact_provider_keys()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let ascii_key = "synthetic-uni-abc123";
+        let slash_key = "sk/slash-key";
+        let emoji_key = "key-🔑";
+        let runner = Runner::new(Vec::new()).with_provider_api_keys(vec![
+            ascii_key.into(),
+            slash_key.into(),
+            emoji_key.into(),
+        ]);
+        let state = ServerState::from_runner(runner)?;
+        let payload = concat!(
+            r#"{"debug":"\u0073ynthetic-uni-abc123","#,
+            r#""\u0073ynthetic-uni-abc123":"ok","#,
+            r#""slash":"sk\/slash-key","#,
+            r#""emoji":"key-\uD83D\uDD11","#,
+            r#""lone":"\uD800\u0073ynthetic-uni-abc123","#,
+            r#""msg":"line1\nline2","#,
+            r#""escaped_literal":"\\u0073ynthetic-uni-abc123"}"#,
+        );
+        let router = axum::Router::new().route(
+            "/escaped",
+            get(move || async move { ([(CONTENT_TYPE, "application/json")], payload) }),
+        );
+        let app = crate::finish_router(router, state);
+
+        let response = app
+            .oneshot(Request::builder().uri("/escaped").body(Body::empty())?)
+            .await?;
+        let body = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await?.to_vec())?;
+        let parsed: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(parsed["debug"], "[REDACTED]");
+        assert_eq!(parsed["[REDACTED]"], "ok");
+        assert_eq!(parsed["slash"], "[REDACTED]");
+        assert_eq!(parsed["emoji"], "[REDACTED]");
+        assert_eq!(parsed["lone"], "\u{FFFD}[REDACTED]");
+        assert_eq!(parsed["msg"], "line1\nline2");
+        assert_eq!(parsed["escaped_literal"], r"\u0073ynthetic-uni-abc123");
+        for secret in [ascii_key, slash_key, emoji_key] {
+            assert!(!body.contains(secret), "{body}");
         }
         Ok(())
     }

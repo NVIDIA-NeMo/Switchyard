@@ -15,6 +15,7 @@ neutral types and integration flow.
 | OpenAI Chat Completions | LLM request, buffered response, and streaming conversion; optional HTTP client. | [Requests](protocols/llm_requests.md), [responses](protocols/llm_responses.md) |
 | OpenAI Responses | LLM request, buffered response, and streaming conversion; optional HTTP client. | [Requests](protocols/llm_requests.md), [responses](protocols/llm_responses.md) |
 | Anthropic Messages | LLM request, buffered response, and streaming conversion; optional HTTP client. | [Requests](protocols/llm_requests.md), [responses](protocols/llm_responses.md) |
+| Amazon Bedrock Converse | Request, buffered response, and streaming translation (`amazon_converse`). The HTTP client and server support both `Converse` and `ConverseStream`. | [Requests](protocols/llm_requests.md), [responses](protocols/llm_responses.md), [client configuration](toml_schema.md#amazon-bedrock-converse), [server endpoints](../../crates/switchyard-server/README.md#endpoints) |
 | System One | Typed Boolean, choice, and score questions through the supplied decision client. Used by open decision models, including Jev. | [Questions](protocols/decision_questions.md), [answers](protocols/decision_answers.md) |
 | OpenAI Decisions | Typed decision questions through the supplied decision client. | [Questions](protocols/decision_questions.md), [answers](protocols/decision_answers.md) |
 

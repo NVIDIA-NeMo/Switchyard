@@ -8,6 +8,27 @@ use std::process::Command;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[test]
+fn version_flags_include_the_build_git_sha() -> TestResult {
+    let sha = env!("SWITCHYARD_GIT_SHA");
+    if sha != "unknown" {
+        assert_eq!(sha.len(), 40, "expected a full Git SHA, got {sha:?}");
+        assert!(sha.bytes().all(|byte| byte.is_ascii_hexdigit()), "{sha:?}");
+    }
+    let expected = format!(
+        "switchyard-server {} (git {sha})",
+        env!("CARGO_PKG_VERSION")
+    );
+    for flag in ["--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_switchyard-server"))
+            .arg(flag)
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
+    }
+    Ok(())
+}
+
 fn dry_run_error(client_config: &str, env: Option<(&str, &str)>) -> TestResult<String> {
     let directory = tempfile::tempdir()?;
     let config = directory.path().join("routes.toml");
@@ -124,6 +145,49 @@ fn dry_run_rejects_unsendable_configured_headers() -> TestResult {
         let stderr = dry_run_error(&client_config, env)?;
         assert!(stderr.contains(expected), "{stderr}");
         assert!(!stderr.contains(INVALID_KEY), "API key leaked in: {stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn request_body_limit_cli_validation() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("routes.toml");
+    let deployment = r#"
+schema_version = 1
+[llm_clients.mock]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+[targets.answer]
+id = "answer"
+llm_client = "mock"
+[routes.demo]
+id = "demo"
+type = "passthrough"
+target = "answer"
+"#;
+    fs::write(&config, deployment)?;
+    for (limit, expected_error) in [
+        (None, None),
+        (Some("134217728"), None),
+        (Some("0"), Some("must be greater than zero")),
+        (Some("-1"), Some("--max-request-body-bytes")),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_switchyard-server"));
+        command.arg("--config").arg(&config).arg("--dry-run");
+        if let Some(limit) = limit {
+            command.arg(format!("--max-request-body-bytes={limit}"));
+        }
+        let output = command.output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(
+            output.status.success(),
+            expected_error.is_none(),
+            "{stderr}"
+        );
+        if let Some(expected) = expected_error {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
     }
     Ok(())
 }

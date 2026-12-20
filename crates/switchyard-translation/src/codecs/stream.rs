@@ -9,13 +9,14 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::LlmResponseChunk;
 use crate::codecs::anthropic::AnthropicMessagesStreamCodec;
+use crate::codecs::converse::{AmazonConverseStreamCodec, stream::ConverseStreamState};
 use crate::codecs::openai_chat::OpenAiChatStreamCodec;
 use crate::codecs::responses::OpenAiResponsesStreamCodec;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::Usage;
+use crate::{ContentBlockKind, LlmResponseChunk};
 
 /// Mutable state accumulated while translating one streaming response.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -38,14 +39,22 @@ pub struct StreamTranslationState {
     pub errored: bool,
     pub usage: Usage,
 
+    #[serde(default)]
+    pub(crate) converse: ConverseStreamState,
     pub(crate) output_tokens_seen: u64,
     pub(crate) saw_backend_usage: bool,
     pub(crate) stop_reason: Option<String>,
     pub(crate) emitted_message_delta: bool,
 
     pub(crate) next_content_index: usize,
+    /// Anthropic and Converse stop events carry only the block index. The decoder
+    /// remembers the kind from the start or first delta so it can include both
+    /// the kind and index in `ContentBlockStop`.
+    #[serde(default)]
+    pub(crate) decoded_blocks: BTreeMap<usize, ContentBlockKind>,
+    #[serde(default)]
+    pub(crate) text_source_index: Option<usize>,
     pub(crate) text_block_index: Option<usize>,
-    pub(crate) text_block_started: bool,
     pub(crate) emitted_content_block: bool,
     pub(crate) tool_states: BTreeMap<usize, StreamToolState>,
     #[serde(default)]
@@ -55,8 +64,11 @@ pub struct StreamTranslationState {
     pub(crate) chat_refusal_choices: std::collections::BTreeSet<usize>,
     #[serde(default)]
     pub(crate) active_anthropic_tool: Option<usize>,
+    /// Anthropic's TypeScript SDK reports the most recently opened block on
+    /// `content_block_stop`. Queue parallel tools in arrival order so each
+    /// block closes before the next opens and the SDK reports the correct tool.
     #[serde(default)]
-    pub(crate) deferred_anthropic_tools: Vec<usize>,
+    pub(crate) deferred_anthropic_tools: std::collections::VecDeque<usize>,
     /// Empty initial inputs remain placeholders until their blocks close without arguments.
     #[serde(default)]
     pub(crate) empty_anthropic_tool_inputs: std::collections::BTreeSet<usize>,
@@ -68,18 +80,29 @@ pub struct StreamTranslationState {
     /// Set once a tool call was observed while DECODING, so a terminal event that names no
     /// stop reason can still report tool use.
     pub(crate) decoded_tool_call: bool,
-    /// Text decoded from Responses, keyed by output index and then content index.
+    /// Streamed text prefixes by Responses output index and content index.
     #[serde(default)]
-    pub(crate) decoded_response_text: BTreeMap<usize, BTreeMap<usize, String>>,
+    pub(crate) decoded_response_text: BTreeMap<usize, BTreeMap<usize, DecodedPrefix>>,
 
     pub(crate) response_created: bool,
     pub(crate) response_text_started: bool,
     pub(crate) response_text_output_index: Option<usize>,
     pub(crate) response_text: String,
+    /// The Responses encoder keeps completed items in output index order because
+    /// `response.completed` must include the full output, even for items already
+    /// sent in `response.output_item.done`.
+    #[serde(default)]
+    pub(crate) response_completed_items: BTreeMap<usize, Value>,
     /// Reasoning items being ENCODED, keyed by source content index. A response can carry
     /// several reasoning items (GPT-5 emits one ahead of each tool call); each becomes its
     /// own output item so none of their encrypted payloads is lost.
     pub(crate) response_reasoning: BTreeMap<usize, ResponseReasoningState>,
+    /// Positions of ID-only reasoning announcements in the queued Responses chunks,
+    /// keyed by source index. The encrypted payload can supply a different ID.
+    #[serde(default)]
+    pub(crate) pending_response_ids: BTreeMap<usize, usize>,
+    #[serde(default)]
+    pub(crate) pending_response_chunks: Vec<LlmResponseChunk>,
     /// Source indexes whose provider reasoning item id was already announced while DECODING.
     pub(crate) decoded_reasoning_ids: std::collections::BTreeSet<usize>,
     pub(crate) next_response_output_index: usize,
@@ -87,7 +110,12 @@ pub struct StreamTranslationState {
     pub(crate) next_chat_tool_index: usize,
 
     pub(crate) reasoning_block_index: Option<usize>,
+    /// Source content index associated with the open Anthropic thinking block.
+    #[serde(default)]
+    pub(crate) anthropic_reasoning_source_index: Option<usize>,
     pub(crate) reasoning_block_started: bool,
+    #[serde(default)]
+    pub(crate) anthropic_signature_emitted: bool,
 }
 
 // One Responses reasoning output item under construction by the encoder.
@@ -114,6 +142,13 @@ pub(crate) struct ResponseReasoningState {
     pub(crate) pending_text: String,
 }
 
+/// Check a Responses snapshot without keeping a copy of the text or arguments already sent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DecodedPrefix {
+    pub(crate) bytes: usize,
+    pub(crate) checksum: u64,
+}
+
 // Tracks an in-progress streamed tool call across provider-specific deltas.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StreamToolState {
@@ -127,7 +162,7 @@ pub(crate) struct StreamToolState {
     /// both halves of the translation; when a caller buffers a stream with its
     /// own state and encodes later, the field is empty and the duplicate is
     /// emitted.
-    pub(crate) decoded_arguments: String,
+    pub(crate) decoded_arguments: DecodedPrefix,
     #[serde(default)]
     pub(crate) has_decoded_identity: bool,
     /// True when the source announced a `custom_tool_call`. The decoder then reads the call's
@@ -137,6 +172,9 @@ pub(crate) struct StreamToolState {
     pub(crate) decoded_custom_call: bool,
     pub(crate) pending_arguments: String,
     pub(crate) started: bool,
+    /// A deferred call may finish while another Anthropic tool is still streaming.
+    #[serde(default)]
+    pub(crate) block_stopped: bool,
     pub(crate) content_index: Option<usize>,
     /// Position in the OpenAI Chat `tool_calls` array, assigned when ENCODING. Chat numbers
     /// tool calls on their own, while Anthropic and Responses index the whole content array,
@@ -190,6 +228,11 @@ pub trait StreamCodec: Send + Sync {
         event: &Value,
     ) -> Vec<LlmResponseChunk>;
 
+    /// Emits buffered source chunks and any missing stop event after confirmed completion.
+    fn finish_decoding(&self, _state: &mut StreamTranslationState) -> Vec<LlmResponseChunk> {
+        Vec::new()
+    }
+
     /// Encodes one neutral event into zero or more provider events.
     fn encode_event(
         &self,
@@ -210,15 +253,7 @@ pub trait StreamCodec: Send + Sync {
         _raw: &Value,
         normalized: Vec<LlmResponseChunk>,
     ) {
-        let replayed_terminal = normalized
-            .iter()
-            .any(|chunk| matches!(chunk, LlmResponseChunk::MessageStop { .. }));
-        for chunk in normalized {
-            drop(self.encode_event(state, chunk));
-        }
-        if replayed_terminal {
-            state.finished = true;
-        }
+        observe_replayed_chunks(self, state, normalized);
     }
 
     /// Emits any terminal provider events needed after the source stream ends.
@@ -230,6 +265,23 @@ pub trait StreamCodec: Send + Sync {
     /// return an empty vector explicitly so the no-op behavior is a conscious
     /// codec-level choice.
     fn finish(&self, state: &mut StreamTranslationState) -> Vec<Value>;
+}
+
+// Advances normalized state without emitting a second copy of replayed provider events.
+pub(crate) fn observe_replayed_chunks<C: StreamCodec + ?Sized>(
+    codec: &C,
+    state: &mut StreamTranslationState,
+    normalized: Vec<LlmResponseChunk>,
+) {
+    let replayed_terminal = normalized
+        .iter()
+        .any(|chunk| matches!(chunk, LlmResponseChunk::MessageStop { .. }));
+    for chunk in normalized {
+        drop(codec.encode_event(state, chunk));
+    }
+    if replayed_terminal {
+        state.finished = true;
+    }
 }
 
 /// Registry mapping stream wire formats to stream codecs.
@@ -248,6 +300,7 @@ impl StreamCodecRegistry {
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register(OpenAiChatStreamCodec);
+        registry.register(AmazonConverseStreamCodec);
         registry.register(AnthropicMessagesStreamCodec);
         registry.register(OpenAiResponsesStreamCodec);
         registry
@@ -318,8 +371,23 @@ pub(crate) fn encode_response_stream_event(
             target_codec.observe_replayed_event(state, &raw, normalized);
             return vec![raw];
         }
+        state.source = Some(source);
     }
 
+    // The Responses encoder needs the refusal reason before it handles the
+    // explanation carried by the preceding text delta in the same event.
+    if target.as_str() == WireFormat::OpenAiResponses.as_str()
+        && let [
+            ..,
+            LlmResponseChunk::TextDelta { .. },
+            LlmResponseChunk::MessageStop {
+                reason: Some(reason),
+            },
+        ] = normalized.as_slice()
+        && reason == "refusal"
+    {
+        state.stop_reason = Some(reason.clone());
+    }
     normalized
         .into_iter()
         .flat_map(|chunk| target_codec.encode_event(state, chunk))

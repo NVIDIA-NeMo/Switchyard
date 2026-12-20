@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use futures::{StreamExt, stream::BoxStream};
 use pyo3::create_exception;
@@ -14,6 +14,7 @@ use switchyard_protocol::{LlmClientError, LlmResponseStreamEvent, LlmStreamError
 use switchyard_translation::{
     AggLlmResponse, LlmRequest, ProviderExtensions, TranslationEngine,
     TranslationError as CoreTranslationError, TranslationOutput, TranslationPolicy,
+    remap_reasoning_effort,
 };
 
 use tokio::sync::Mutex;
@@ -138,6 +139,19 @@ impl PyTranslationEngine {
         translation_output(py, output)
     }
 
+    /// Copy a provider body, replacing its reasoning effort if it appears in the map.
+    fn remap_reasoning_effort(
+        &self,
+        py: Python<'_>,
+        format: &str,
+        body: &Bound<'_, PyDict>,
+        effort_map: BTreeMap<String, String>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut body = Value::Object(from_python(body.as_any())?);
+        remap_reasoning_effort(&mut body, format, &effort_map);
+        to_python(py, &body)
+    }
+
     /// Translate a complete response, optionally restoring tool details from request extensions.
     #[pyo3(signature = (source, target, body, *, request_extensions=None))]
     fn translate_response(
@@ -165,7 +179,7 @@ impl PyTranslationEngine {
         translation_output(py, output)
     }
 
-    /// Decode SSE byte chunks into an async iterator of IR event dictionaries.
+    /// Decode SSE or Amazon EventStream byte chunks into an async iterator of IR event dictionaries.
     fn decode_stream(
         &self,
         py: Python<'_>,
@@ -216,7 +230,7 @@ impl PyTranslationEngine {
         output_stream(&module, input, stream)
     }
 
-    /// Translate SSE byte chunks into target-format event dictionaries.
+    /// Translate SSE or Amazon EventStream byte chunks into target-format event dictionaries.
     #[pyo3(signature = (source, target, byte_stream, *, served_model=None, request_extensions=None))]
     fn translate_stream(
         &self,

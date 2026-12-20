@@ -10,14 +10,13 @@ algorithm construction, retry policy, and route validation.
 
 ## Install
 
-The plugin uses `nemo-relay-plugin` 0.10.1 and requires NeMo Relay
-`>=0.10.1, <1.0.0`. Relay 0.10 changed the native callback layout; 0.10.1 adds
-the HTTP-error status handling used by this build. The manifest's native plugin
-API label stays `1`.
+The plugin built from this checkout uses `nemo-relay-plugin` 0.10.1 and requires
+NeMo Relay `>=0.10.1, <1.0.0`. Relay 0.10 changed the native callback layout, and
+0.10.1 adds the HTTP-error status handling used by this build. The manifest's
+native plugin API label stays `1`.
 
-Relay 0.8.x and 0.9.0 can lose upstream error status and details when this native
-plugin is enabled, including for models outside its configured routes. This is
-a known issue on those older hosts. This build requires Relay 0.10.1 or later.
+Older plugin bundles on Relay 0.8.x and 0.9.0 can lose upstream error status
+and details, including for models outside the plugin's configured routes.
 See the [upstream error compatibility note](../../docs/integrations/nemo_relay.md#upstream-error-compatibility).
 
 ### Install a released bundle
@@ -34,12 +33,14 @@ where required, including for credentials used by `gh`. An HTTP 404 can mean
 that your account or credentials lack access; it does not prove that a bundle
 is missing.
 
-1. Select a published `switchyard-plugin-<version>` release for Switchyard
-   `0.3.0`. Plugin versions are managed separately and can match the Switchyard
-   version. Confirm the source commit in the release notes and `.json` metadata
-   rather than relying on the version number alone. A Switchyard release does
-   not itself publish a plugin bundle. If no matching published bundle is
-   available, use [Build from source](#build-from-source).
+1. Run `nemo-relay --version` and select a published
+   `switchyard-plugin-<version>` bundle whose supported Relay range includes
+   your host version. Use the range in the release notes if it is narrower
+   than the range in the bundle manifest. For example, Relay `0.9.2` can use
+   bundle `0.3.0`, and Relay `0.10.2` can use bundle `0.4.0`.
+   Confirm the Switchyard source commit in the release notes and `.json`
+   metadata. If no published bundle matches your host and source version,
+   [build from a compatible Switchyard checkout](#build-from-source).
 2. Download the archive for your platform and its matching `.sha256` and `.json`
    sidecars. For Linux x86_64, the archive is named
    `switchyard-plugin-<version>-linux-x86_64.tar.gz`. Check the metadata's

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { createRequire } from "node:module";
+import { loadNative } from "./native.js";
 import type { DecisionRequest, DecisionResponse } from "./index.js";
 
 type JsonObject = Record<string, unknown>;
@@ -110,8 +110,7 @@ interface NativeFactory {
   buildConfigured(): Record<string, NativeConfigured>;
 }
 
-const native: { NativeAlgorithmFactory: new (source: string) => NativeFactory } =
-  createRequire(import.meta.url)("./switchyard.node");
+const native = loadNative() as { NativeAlgorithmFactory: new (source: string) => NativeFactory };
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

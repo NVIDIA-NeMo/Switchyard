@@ -23,8 +23,7 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const FOUNDRY_SCOPE: &str = "https://ai.azure.com/.default";
 
 /// Entra credential source for a Foundry Rank client.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug)]
 pub enum FoundryRankAuth {
     /// System-assigned managed identity on supported Azure hosts.
     ManagedIdentity,
@@ -171,6 +170,11 @@ impl FoundryRankClient {
             WireFormat::OpenAiChat => "chat_completions",
             WireFormat::OpenAiResponses => "responses",
             WireFormat::AnthropicMessages => "messages",
+            WireFormat::AmazonConverse => {
+                return Err(invalid_request(
+                    "Foundry Rank does not support Amazon Converse input",
+                ));
+            }
         };
         let models: Vec<_> = options.iter().map(|option| option.id.as_str()).collect();
         let body = RankRequest {

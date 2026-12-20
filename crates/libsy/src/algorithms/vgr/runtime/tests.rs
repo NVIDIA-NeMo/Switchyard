@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 use switchyard_protocol::{
     AggLlmResponse, Category, ContentBlock, FormatId, LlmClientError, LlmResponse, Message,
-    Metadata, ModelId, Request, Response, ResponseOutput, Role, StopReason, ToolCall, WireFormat,
+    Metadata, ModelId, Request, Response, ResponseOutput, Role, SessionKey, StopReason, ToolCall,
+    WireFormat,
 };
 
 use super::super::config::{ACTIVE_APPROVAL, ServingMode, VgrConfig};
@@ -1013,6 +1014,34 @@ async fn an_initiator_header_decides_when_the_turn_latch_releases() -> Result<()
 }
 
 #[tokio::test]
+async fn a_final_request_releases_only_its_own_sessions_hold() -> Result<()> {
+    for latch_escalation in [false, true] {
+        let route = route(|config| config.latch_escalation = latch_escalation)?;
+        let calls = Arc::new(Calls::default());
+        let truncated = || tool_call(json!(r#"{"command":"l"#), StopReason::MaxTokens);
+        let turn = |id: &str, last: bool| {
+            let mut request = session(vec![Message::text(Role::User, "fix the build")]);
+            if let Some(metadata) = request.metadata.as_mut() {
+                metadata.session_id = Some(id.into());
+                metadata.session_final = Some(last);
+            }
+            initiated_by(request, "agent")
+        };
+        for (id, last) in [("session-2", false), ("session-1", true)] {
+            let escalated = drive(&route, turn(id, last), calls.clone(), truncated, 0.0);
+            assert_eq!(escalated.await?, "capable");
+        }
+        // The final request ended session-1, so reusing its ID is verified afresh.
+        for (id, expected) in [("session-1", "efficient"), ("session-2", "capable")] {
+            let routed = drive(&route, turn(id, false), calls.clone(), complete_call, 0.0);
+            assert_eq!(routed.await?, expected, "{id} latch={latch_escalation}");
+        }
+        assert_eq!(calls.0.load(Ordering::Relaxed), 3);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn tool_work_from_an_earlier_user_turn_is_not_handed_off() -> Result<()> {
     let route = route(|config| config.agentic_handoff = true)?;
     let (selected, _) = test_drive_with_models(
@@ -1274,7 +1303,10 @@ async fn client_recovery_messages_keep_the_turn_latch() -> Result<()> {
         ),
     ] {
         route
-            .observe_answer("session-1", AnswerSummary { final_reply })
+            .observe_answer(
+                &SessionKey::new("session-1", None),
+                AnswerSummary { final_reply },
+            )
             .await;
         let recovery = session(vec![
             Message::text(Role::User, "fix the build"),
@@ -1643,5 +1675,112 @@ async fn disabled_attachments_skip_all_media_and_prevent_efficient_stand_in() ->
             assert_eq!(outcome.selected_model_ids, vec![ModelId::new("capable")]);
         }
     }
+    Ok(())
+}
+
+type JudgeCall = (Option<u64>, Vec<Message>);
+type JudgeTurn = (&'static str, Vec<Message>, fn() -> Response);
+
+/// The output cap and messages of every judge call for one tool call, then one final answer.
+async fn judge_calls(route: &Arc<dyn Algorithm>) -> Result<Vec<JudgeCall>> {
+    let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let turns: [JudgeTurn; 2] = [
+        (
+            "tool-call",
+            vec![Message::text(Role::User, "list files")],
+            complete_call,
+        ),
+        (
+            "final",
+            vec![
+                Message::text(Role::User, "fix the build"),
+                call("c1"),
+                result("c1", "ok"),
+            ],
+            || reply("the build passes"),
+        ),
+    ];
+    for (session_id, messages, efficient) in turns {
+        let mut request = session(messages);
+        if let Some(metadata) = request.metadata.as_mut() {
+            metadata.session_id = Some(session_id.into());
+        }
+        let sent = Arc::clone(&sent);
+        test_drive_with_models(
+            Arc::clone(route),
+            request,
+            category_models(Category::Any, &["efficient", "capable"]),
+            move |target: ModelId, request: Request| {
+                let sent = Arc::clone(&sent);
+                async move {
+                    Ok(match target.as_str() {
+                        "efficient" => efficient(),
+                        "judge" => {
+                            let request = request.llm_request;
+                            let cap = request.output.max_output_tokens;
+                            sent.lock().push((cap, request.messages));
+                            scored(0.1)
+                        }
+                        "capable-judge" => reply("no"),
+                        _ => reply("capable answer"),
+                    })
+                }
+            },
+        )
+        .await?;
+    }
+    let calls = sent.lock().clone();
+    Ok(calls)
+}
+
+fn caps(calls: &[JudgeCall]) -> Vec<Option<u64>> {
+    calls.iter().map(|(cap, _)| *cap).collect()
+}
+
+#[tokio::test]
+async fn reasoning_tokens_widen_only_the_typing_call_and_the_scored_checks() -> Result<()> {
+    // The turn judge, then typing, the readout, the deliberation and its scored verdict.
+    let stock = judge_calls(&route(|config| config.task_typing = true)?).await?;
+    assert_eq!(
+        caps(&stock),
+        vec![Some(4), Some(8), Some(4), Some(768), Some(4)]
+    );
+    let widened = route(|config| {
+        config.task_typing = true;
+        config.verifier_reasoning_tokens = 100;
+    })?;
+    let widened = judge_calls(&widened).await?;
+    let expected = vec![Some(104), Some(108), Some(104), Some(768), Some(104)];
+    assert_eq!(caps(&widened), expected);
+    let stock_messages = stock.iter().map(|call| &call.1);
+    let widened_messages = widened.iter().map(|call| &call.1);
+    assert!(stock_messages.eq(widened_messages));
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_message_changes_only_the_turn_judge_view() -> Result<()> {
+    let stock = judge_calls(&route(|_| {})?).await?;
+    let single = judge_calls(&route(|config| config.turn_judge_single_message = true)?).await?;
+    let expected = vec![Some(4), Some(4), Some(768), Some(4)];
+    assert_eq!(caps(&stock), expected);
+    assert_eq!(caps(&single), expected);
+    // The first call judges the proposed tool call.
+    assert!(stock[0].1.len() > 1);
+    assert_eq!(single[0].1.len(), 1);
+    assert_eq!(single[0].1[0].role, Role::User);
+    let lines: Vec<String> = stock[0]
+        .1
+        .iter()
+        .map(|message| message.text_content("").unwrap_or_default())
+        .collect();
+    let question = "Is this run genuinely in trouble? Reply with exactly one word: yes or no.";
+    assert_eq!(
+        single[0].1[0].text_content("").unwrap_or_default(),
+        format!("{}\n\n{question}", lines.join("\n"))
+    );
+    let stock_messages = stock[1..].iter().map(|call| &call.1);
+    let single_messages = single[1..].iter().map(|call| &call.1);
+    assert!(stock_messages.eq(single_messages));
     Ok(())
 }

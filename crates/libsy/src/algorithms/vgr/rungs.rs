@@ -41,6 +41,8 @@ const GIVEN_ANALYSIS: &str = " You are also given a verifier's analysis of the r
 be cut off before its conclusion; weigh it, but judge the record yourself.";
 const TYPING_SYSTEM: &str = include_str!("../../prompts/vgr/typing-system.md");
 const TURN_JUDGE_SYSTEM: &str = include_str!("../../prompts/vgr/turn-judge-system.md");
+const TURN_JUDGE_QUESTION: &str =
+    "\n\nIs this run genuinely in trouble? Reply with exactly one word: yes or no.";
 
 #[derive(Clone, Copy)]
 pub(super) enum Question {
@@ -152,7 +154,7 @@ pub(super) fn build_verdict_request(
         .join("\n");
     let cut_off = output
         .and_then(|output| output.stop_reason)
-        .is_some_and(|reason| reason != StopReason::EndTurn);
+        .is_some_and(|reason| !matches!(reason, StopReason::EndTurn | StopReason::StopSequence));
     let note = if cut_off {
         "\n[analysis cut off at its token budget]"
     } else {
@@ -267,6 +269,21 @@ fn proposed_line(proposed: &AggLlmResponse) -> String {
     )
 }
 
+/// The turn view as one user message whose text ends with the question.
+///
+/// A judge shown alternating user and assistant messages can answer by writing the next
+/// assistant turn. One message leaves it nothing to continue but the question. Request
+/// attachments, when sent, follow the text.
+pub(super) fn single_message(view: &[Message]) -> Vec<Message> {
+    let mut record = view
+        .iter()
+        .filter_map(|message| message.text_content("\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    record.push_str(TURN_JUDGE_QUESTION);
+    vec![Message::text(Role::User, record)]
+}
+
 /// A turn-judge call built from a message list.
 pub(super) fn build_turn_request(
     messages: Vec<Message>,
@@ -333,7 +350,7 @@ fn verdict_text(response: &AggLlmResponse) -> Option<String> {
     let output = response.first_output()?;
     if output
         .stop_reason
-        .is_some_and(|reason| reason != StopReason::EndTurn)
+        .is_some_and(|reason| !matches!(reason, StopReason::EndTurn | StopReason::StopSequence))
     {
         return None;
     }
@@ -385,6 +402,10 @@ mod tests {
         ] {
             assert_eq!(parse_verdict(&replied(reply, None)), expected, "{reply:?}");
         }
+        assert_eq!(
+            parse_verdict(&replied("yes", Some(StopReason::StopSequence))),
+            Tri::Yes
+        );
         let truncated = replied("yes", Some(StopReason::MaxTokens));
         assert_eq!(parse_verdict(&truncated), Tri::Unknown);
         assert_eq!(response_text(&truncated).as_deref(), Some("yes"));

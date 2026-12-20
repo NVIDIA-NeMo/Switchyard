@@ -110,7 +110,9 @@ jobs:
           if [ "$TARGET" = wasm32-wasip1 ]; then
             cp "target/$TARGET/release/switchyard_ffi.wasm" "$RUNNER_TEMP/artifact/"
           else
-            cp "target/$TARGET/release/libswitchyard_ffi.a" "$RUNNER_TEMP/artifact/"
+            # Go links the native objects and rejects their embedded LLVM bitcode.
+            objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
+              "target/$TARGET/release/libswitchyard_ffi.a" "$RUNNER_TEMP/artifact/libswitchyard_ffi.a"
           fi
           git rev-parse HEAD > "$RUNNER_TEMP/artifact/SOURCE_COMMIT"
           {
@@ -151,6 +153,7 @@ jobs:
           retention-days: 3
 
   consumer:
+    name: Consumer (${{ matrix.os }}, ${{ matrix.go.version || 'go.mod' }})
     needs: package
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -158,13 +161,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        go:
+          - version-file: bindings/go/go.mod
+          - version: stable
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: bindings/go/go.mod
+          go-version: ${{ matrix.go.version }}
+          go-version-file: ${{ matrix.go.version-file }}
           cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

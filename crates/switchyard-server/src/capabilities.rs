@@ -4,17 +4,42 @@
 //! Reject inputs that the selected route explicitly disables.
 
 use serde_json::Value;
-use switchyard_protocol::{ContentBlock, LlmRequest, ToolChoice};
+use switchyard_protocol::{ContentBlock, LlmRequest, ToolChoice, WireFormat};
 use switchyard_runner::ModelCapabilities;
+
+/// Check a requested reasoning effort against a route's non-empty `reasoning_levels`.
+/// Empty `reasoning_levels` is enforced by [`unsupported_capability`].
+pub(crate) fn validate_reasoning_effort(
+    capabilities: &ModelCapabilities,
+    request: &LlmRequest,
+) -> Result<(), String> {
+    let (Some(effort), Some(levels)) = (
+        request.reasoning.effort.as_deref(),
+        capabilities.reasoning_levels.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    if levels.is_empty() || levels.iter().any(|level| level == effort) {
+        return Ok(());
+    }
+    Err(format!(
+        "reasoning effort must be one of: {}",
+        levels.join(", ")
+    ))
+}
 
 /// Return the first explicitly disabled capability used by decoded or preserved input.
 /// Forwarding can retain provider JSON fields that decoding omits.
 pub(crate) fn unsupported_capability(
-    capabilities: ModelCapabilities,
+    capabilities: &ModelCapabilities,
+    format: WireFormat,
     request: &LlmRequest,
     body: &Value,
 ) -> Option<&'static str> {
-    if capabilities.reasoning == Some(false)
+    if capabilities
+        .reasoning_levels
+        .as_ref()
+        .is_some_and(Vec::is_empty)
         && (request.reasoning.effort.is_some()
             || request
                 .reasoning
@@ -26,11 +51,19 @@ pub(crate) fn unsupported_capability(
                 .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
             || body
                 .pointer("/output_config/effort")
-                .is_some_and(|value| !value.is_null()))
+                .is_some_and(|value| !value.is_null())
+            || (format == WireFormat::AmazonConverse
+                && [
+                    "/additionalModelRequestFields/thinking",
+                    "/additionalModelRequestFields/output_config/effort",
+                    "/additionalModelRequestFields/reasoningConfig",
+                ]
+                .iter()
+                .any(|path| body.pointer(path).is_some_and(|value| !value.is_null()))))
     {
         return Some("reasoning");
     }
-    if capabilities.tool_calling == Some(false)
+    if !capabilities.tool_calling
         && (!request.tools.is_empty()
             || request
                 .tool_choice
@@ -51,7 +84,7 @@ pub(crate) fn unsupported_capability(
     {
         return Some("tool_calling");
     }
-    if capabilities.tool_calling != Some(false) && capabilities.vision != Some(false) {
+    if capabilities.tool_calling && capabilities.vision != Some(false) {
         return None;
     }
     request
@@ -77,7 +110,7 @@ fn is_tool_choice_enabled(value: &Value) -> bool {
 // Some provider fields survive forwarding without becoming decoded content blocks.
 // Inspect protocol content and tool outputs, leaving tool arguments and text untouched.
 fn unsupported_preserved_content(
-    capabilities: ModelCapabilities,
+    capabilities: &ModelCapabilities,
     body: &Value,
 ) -> Option<&'static str> {
     let mut pending: Vec<_> = ["messages", "input", "system"]
@@ -101,7 +134,7 @@ fn unsupported_preserved_content(
         {
             return Some("vision");
         }
-        if capabilities.tool_calling == Some(false)
+        if !capabilities.tool_calling
             && (matches!(
                 kind,
                 "additional_tools"
@@ -127,14 +160,12 @@ fn unsupported_preserved_content(
 
 /// Check decoded blocks, including images nested inside tool-result content.
 fn unsupported_content(
-    capabilities: ModelCapabilities,
+    capabilities: &ModelCapabilities,
     content: &[ContentBlock],
 ) -> Option<&'static str> {
     content.iter().find_map(|block| match block {
         ContentBlock::Image { .. } if capabilities.vision == Some(false) => Some("vision"),
-        ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_)
-            if capabilities.tool_calling == Some(false) =>
-        {
+        ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_) if !capabilities.tool_calling => {
             Some("tool_calling")
         }
         ContentBlock::ToolResult(result) => unsupported_content(capabilities, &result.content),
@@ -147,7 +178,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use switchyard_translation::WireFormat::{AnthropicMessages, OpenAiChat, OpenAiResponses};
-    use switchyard_translation::{WireFormat, decode_request, encode_request};
+    use switchyard_translation::{decode_request, encode_request};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -155,25 +186,24 @@ mod tests {
     fn assert_requires_capability(
         format: WireFormat,
         body: &Value,
-        disabled: ModelCapabilities,
+        disabled: &ModelCapabilities,
         capability: &str,
     ) -> TestResult<LlmRequest> {
         let request = decode_request(format, body)?;
+        let enabled = ModelCapabilities {
+            tool_calling: true,
+            reasoning_levels: Some(vec!["low".to_string(), "high".to_string()]),
+            vision: Some(true),
+            ..Default::default()
+        };
+        let default = ModelCapabilities::default();
         for (capabilities, expected) in [
             (disabled, Some(capability)),
-            (ModelCapabilities::default(), None),
-            (
-                ModelCapabilities {
-                    tool_calling: Some(true),
-                    reasoning: Some(true),
-                    vision: Some(true),
-                    ..Default::default()
-                },
-                None,
-            ),
+            (&default, None),
+            (&enabled, None),
         ] {
             assert_eq!(
-                unsupported_capability(capabilities, &request, body),
+                unsupported_capability(capabilities, format, &request, body),
                 expected,
                 "{body}"
             );
@@ -186,7 +216,7 @@ mod tests {
     #[test]
     fn rejects_tool_controls_and_history_preserved_outside_normalized_tools() -> TestResult {
         let capabilities = ModelCapabilities {
-            tool_calling: Some(false),
+            tool_calling: false,
             ..Default::default()
         };
         for body in [
@@ -203,11 +233,14 @@ mod tests {
             json!({"input": [{"type": "mcp_approval_response", "approval_request_id": "approval_1", "approve": true}]}),
             json!({"input": [{"type": "mcp_approval_response", "approval_request_id": "approval_1", "approve": false}]}),
         ] {
-            assert_requires_capability(OpenAiResponses, &body, capabilities, "tool_calling")?;
+            assert_requires_capability(OpenAiResponses, &body, &capabilities, "tool_calling")?;
         }
         let body = json!({"messages": [{"role": "user", "content": "hello"}], "tools": [], "functions": []});
         let request = decode_request(OpenAiChat, &body)?;
-        assert_eq!(unsupported_capability(capabilities, &request, &body), None);
+        assert_eq!(
+            unsupported_capability(&capabilities, OpenAiChat, &request, &body),
+            None
+        );
         Ok(())
     }
 
@@ -215,7 +248,7 @@ mod tests {
     #[test]
     fn rejects_preserved_reasoning_controls() -> TestResult {
         let capabilities = ModelCapabilities {
-            reasoning: Some(false),
+            reasoning_levels: Some(Vec::new()),
             ..Default::default()
         };
         for (format, body, pointer) in [
@@ -235,11 +268,27 @@ mod tests {
                 "/output_config/effort",
             ),
         ] {
-            let request = assert_requires_capability(format, &body, capabilities, "reasoning")?;
+            let request = assert_requires_capability(format, &body, &capabilities, "reasoning")?;
             assert_eq!(
                 encode_request(&request, format)?.pointer(pointer),
                 body.pointer(pointer)
             );
+        }
+        for fields in [
+            json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+            json!({"output_config": {"effort": "high"}}),
+            json!({"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "high"}}),
+        ] {
+            let body = json!({
+                "messages": [{"role": "user", "content": [{"text": "hello"}]}],
+                "additionalModelRequestFields": fields
+            });
+            assert_requires_capability(
+                WireFormat::AmazonConverse,
+                &body,
+                &capabilities,
+                "reasoning",
+            )?;
         }
         Ok(())
     }
@@ -256,7 +305,7 @@ mod tests {
             json!({"input": [{"type": "computer_call_output", "call_id": "call_1", "output": {"type": "computer_screenshot", "image_url": "https://example.test/image.png"}}]}),
         ] {
             let request =
-                assert_requires_capability(OpenAiResponses, &body, capabilities, "vision")?;
+                assert_requires_capability(OpenAiResponses, &body, &capabilities, "vision")?;
             assert_eq!(
                 encode_request(&request, OpenAiResponses)?["input"],
                 body["input"]
@@ -276,8 +325,8 @@ mod tests {
         assert_requires_capability(
             AnthropicMessages,
             &body,
-            ModelCapabilities {
-                tool_calling: Some(true),
+            &ModelCapabilities {
+                tool_calling: true,
                 vision: Some(false),
                 ..Default::default()
             },

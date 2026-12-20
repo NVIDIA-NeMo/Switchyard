@@ -147,9 +147,27 @@ impl EscalationClassifier {
             return Ok((decisive(capable), None));
         }
 
-        let capable_response = driver
-            .call_model(request.clone(), vec![capable.clone(), efficient.clone()])
-            .await?;
+        let capable_response = match driver
+            .call_model_with_error_recovery(
+                request.clone(),
+                vec![capable.clone(), efficient.clone()],
+                true,
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(LibsyError::ClientCall {
+                source: LlmClientError::Transport { .. },
+                ..
+            }) => {
+                set_count(state, RELEASE_STREAK_KEY, 0);
+                driver.set_evidence(
+                    serde_json::json!({"source": "fallback", "reason_code": "transport"}),
+                );
+                return Ok((decisive(efficient), None));
+            }
+            Err(error) => return Err(error),
+        };
         if capable_response.served_model() == Some(efficient) {
             set_count(state, RELEASE_STREAK_KEY, 0);
             driver.set_evidence(serde_json::json!({"source": "fallback"}));
@@ -289,32 +307,21 @@ impl Classifier for EscalationClassifier {
         //
         // If the efficient model exceeds its context window, fall through to capable. This call
         // deliberately has one candidate so the classifier sees the efficient model's error.
-        tracing::info!(
+        // The call resolves when its stream handle arrives; context and transport failures can
+        // still occur while buffering.
+        tracing::debug!(
             target = %efficient,
             "escalation classifier selected efficient tier"
         );
-        let efficient_response = match driver
-            .call_model(request.clone(), vec![efficient.clone()])
-            .await
-        {
+        let maybe_efficient_response = async {
+            let efficient_response = driver
+                .call_model_with_error_recovery(request.clone(), vec![efficient.clone()], true)
+                .await?;
+            buffer_response(efficient.as_str(), efficient_response).await
+        }
+        .await;
+        let efficient_response = match maybe_efficient_response {
             Ok(r) => r,
-            Err(LibsyError::ClientCall {
-                source: LlmClientError::ContextWindowExceeded { .. },
-                ..
-            }) => {
-                driver.set_evidence(serde_json::json!({
-                    "source": "fallback",
-                    "reason_code": "context_window",
-                }));
-                return Ok((decisive(&capable), None));
-            }
-            Err(e) => return Err(e),
-        };
-        // The call resolves when its stream handle arrives; context and transport failures can
-        // still occur while buffering.
-        let efficient_response = match buffer_response(efficient.as_str(), efficient_response).await
-        {
-            Ok(response) => response,
             Err(LibsyError::ClientCall {
                 source: LlmClientError::ContextWindowExceeded { .. },
                 ..
@@ -335,8 +342,9 @@ impl Classifier for EscalationClassifier {
                 }));
                 return Ok((decisive(&capable), None));
             }
-            Err(error) => return Err(error),
+            Err(e) => return Err(e),
         };
+
         // Append the efficient reply so the judge reads this turn's completed trajectory.
         let mut judge_request = request.clone();
         judge_request
@@ -989,41 +997,114 @@ mod tests {
         Ok(())
     }
 
-    /// A transport failure while buffering efficient must bypass the judge and serve capable.
+    /// A transport failure on efficient must bypass the judge and serve capable.
     #[tokio::test]
     async fn falls_back_when_efficient_stream_transport_fails() -> Result<()> {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let serve = {
-            let calls = Arc::clone(&calls);
-            move |model: ModelId, _request: Request| {
+        for streamed in [false, true] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let serve = {
                 let calls = Arc::clone(&calls);
-                async move {
-                    let model = model.to_string();
-                    calls.lock().push(model.clone());
-                    match model.as_str() {
-                        "efficient" => Ok(streamed_then_error(LlmClientError::Transport {
-                            source: Box::new(std::io::Error::other("stream disconnected")),
-                        })),
-                        "judge" => {
-                            panic!("the judge must not be consulted after a transport failure")
+                move |model: ModelId, _request: Request| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        let model = model.to_string();
+                        calls.lock().push(model.clone());
+                        match model.as_str() {
+                            "efficient" if streamed => {
+                                Ok(streamed_then_error(LlmClientError::Transport {
+                                    source: Box::new(std::io::Error::other("stream disconnected")),
+                                }))
+                            }
+                            "efficient" => Err(LlmClientError::Transport {
+                                source: Box::new(std::io::Error::other("connection failed")),
+                            }),
+                            "judge" => {
+                                panic!("the judge must not be consulted after a transport failure")
+                            }
+                            _ => Ok(reply("capable answer")),
                         }
-                        _ => Ok(reply("capable answer")),
                     }
                 }
-            }
-        };
-        let mut request = classify_request();
-        request.llm_request.stream = true;
+            };
+            let mut request = classify_request();
+            request.llm_request.stream = streamed;
 
-        let result =
-            test_drive_with_models(escalation_router()?, request, runtime_models(), serve).await;
+            let result =
+                test_drive_with_models(escalation_router()?, request, runtime_models(), serve)
+                    .await;
 
-        assert_eq!(&*calls.lock(), &["efficient", "capable"]);
-        let (_, response) = result?;
-        assert_eq!(
-            response.llm_response.as_agg().map(completion_text),
-            Some("capable answer".to_string())
-        );
+            assert_eq!(&*calls.lock(), &["efficient", "capable"]);
+            let (selected_model, response) = result?;
+            assert_eq!(selected_model, "capable");
+            assert_eq!(
+                response.llm_response.as_agg().map(completion_text),
+                Some("capable answer".to_string())
+            );
+        }
+        Ok(())
+    }
+
+    /// A transport failure during capable review must bypass the judge and serve efficient.
+    #[tokio::test]
+    async fn falls_back_when_capable_review_transport_fails() -> Result<()> {
+        for streamed in [false, true] {
+            let judge = Queue::new([
+                r#"{"escalate":true,"category":"repetition","new_evidence":true,"reason":"stuck"}"#,
+            ]);
+            let model = Queue::new(["efficient draft", "capable t1"]);
+            let router = deescalation_router(DeescalationConfig {
+                strong_min_calls: 1,
+                strong_max_calls: None,
+                confirmations: 1,
+                weak_cooldown_calls: 0,
+            })?;
+            let mut request = classify_session_request();
+
+            test_drive_with_models(
+                router.clone(),
+                request.clone(),
+                runtime_models(),
+                queued(model, judge),
+            )
+            .await?;
+
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let serve = {
+                let calls = Arc::clone(&calls);
+                move |model: ModelId, _request: Request| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        let model = model.to_string();
+                        calls.lock().push(model.clone());
+                        match model.as_str() {
+                            "capable" if streamed => {
+                                Ok(streamed_then_error(LlmClientError::Transport {
+                                    source: Box::new(std::io::Error::other("stream disconnected")),
+                                }))
+                            }
+                            "capable" => Err(LlmClientError::Transport {
+                                source: Box::new(std::io::Error::other("connection failed")),
+                            }),
+                            "judge" => {
+                                panic!("the judge must not be consulted after a transport failure")
+                            }
+                            _ => Ok(reply("efficient fallback")),
+                        }
+                    }
+                }
+            };
+            request.llm_request.stream = streamed;
+
+            let (selected_model, response) =
+                test_drive_with_models(router, request, runtime_models(), serve).await?;
+
+            assert_eq!(&*calls.lock(), &["capable", "efficient"]);
+            assert_eq!(selected_model, "efficient");
+            assert_eq!(
+                response.llm_response.as_agg().map(completion_text),
+                Some("efficient fallback".to_string())
+            );
+        }
         Ok(())
     }
 

@@ -26,7 +26,7 @@ use tracing::Instrument;
 /// [`switchyard_protocol::LlmResponseStream`] or the terminal aggregate.
 use switchyard_protocol::{
     AggLlmResponse, Category, ContentBlock, DecisionRequest, DecisionResponse, ModelId, Request,
-    Response, StopReason,
+    Response, SessionKey, StopReason,
 };
 
 use crate::{DriverError, LibsyError, Result, State, observability};
@@ -53,6 +53,8 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
+    /// The host's override for estimated model charges.
+    pricing: Option<Arc<switchyard_costs::Pricing>>,
 }
 
 impl RuntimeModels {
@@ -63,12 +65,19 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
+            pricing: None,
         }
     }
 
     /// Supplies provider identities for telemetry while routing keeps using target keys.
     pub fn with_provider_models(mut self, models: HashMap<ModelId, ModelId>) -> Self {
         self.provider_models = models;
+        self
+    }
+
+    /// Uses the host's rate table when the algorithm estimates call costs.
+    pub fn with_pricing(mut self, pricing: Arc<switchyard_costs::Pricing>) -> Self {
+        self.pricing = Some(pricing);
         self
     }
 
@@ -312,6 +321,29 @@ impl Drop for CallDecision {
     }
 }
 
+/// Opaque token keeping an algorithm's per-session state pinned while the host
+/// serves the routed response and reports completion feedback.
+///
+/// Hosts that execute a [`RoutingOutcome`] keep this guard alive until they record
+/// the reply (`observe_call` / `observe_answer`) or the request is cancelled.
+#[derive(Clone)]
+pub struct SessionGuard {
+    _state: Arc<dyn Send + Sync>,
+}
+
+impl SessionGuard {
+    /// Wraps a shared session reference so the host keeps it alive while serving the turn.
+    pub fn new<T: Send + Sync + 'static>(state: Arc<T>) -> Self {
+        Self { _state: state }
+    }
+}
+
+impl std::fmt::Debug for SessionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SessionGuard").finish_non_exhaustive()
+    }
+}
+
 /// The terminal result of routing.
 pub struct RoutingOutcome {
     /// Models selected by the algorithm, ordered best model first.
@@ -333,6 +365,8 @@ pub struct RoutingOutcome {
     pub metadata: Option<crate::OutcomeMetadata>,
     /// Routing state after the run, for hosts that store state outside the algorithm.
     pub state: State,
+    /// Optional token keeping algorithm-owned session state alive while the host serves the turn.
+    session_guard: Option<SessionGuard>,
 }
 
 impl RoutingOutcome {
@@ -362,6 +396,7 @@ impl RoutingOutcome {
             response: None,
             metadata: None,
             state: State::default(),
+            session_guard: None,
         }
     }
 
@@ -377,7 +412,20 @@ impl RoutingOutcome {
             response: Some(response),
             metadata: None,
             state: State::default(),
+            session_guard: None,
         }
+    }
+
+    /// Attaches a session guard that keeps per-session state alive until the host
+    /// records the reply or cancels the request.
+    pub fn with_session_guard(mut self, guard: SessionGuard) -> Self {
+        self.session_guard = Some(guard);
+        self
+    }
+
+    /// Takes the session guard, if the algorithm attached one.
+    pub fn take_session_guard(&mut self) -> Option<SessionGuard> {
+        self.session_guard.take()
     }
 }
 
@@ -392,11 +440,13 @@ impl AnswerSummary {
     /// Summarizes a completed answer.
     pub fn of(response: &AggLlmResponse) -> Self {
         let final_reply = response.outputs.iter().all(|output| {
-            matches!(output.stop_reason, None | Some(StopReason::EndTurn))
-                && !output
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+            matches!(
+                output.stop_reason,
+                None | Some(StopReason::EndTurn | StopReason::StopSequence)
+            ) && !output
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
         }) && response.outputs.iter().any(|output| {
             output.role == switchyard_protocol::Role::Assistant
                 && output.content.iter().any(
@@ -434,6 +484,7 @@ pub struct Driver {
     /// Which of those groups this driver reads.
     scope: Scope,
     judge: Option<ModelId>,
+    tier_targets: std::sync::OnceLock<[ModelId; 2]>,
 }
 
 impl Driver {
@@ -456,6 +507,7 @@ impl Driver {
                 state: Arc::new(Mutex::new(State::default())),
                 models,
                 scope: Scope::Parent,
+                tier_targets: Default::default(),
                 judge: None,
             },
             step_rx,
@@ -614,8 +666,29 @@ impl Driver {
         self.models.provider_model(target)
     }
 
+    pub(crate) fn pricing(&self) -> Option<&switchyard_costs::Pricing> {
+        self.models.pricing.as_deref()
+    }
+
+    /// Narrows stage selection and completion fallbacks for the rest of this request.
+    pub(crate) fn select_tier_targets(&self, targets: &[ModelId; 2]) -> Result<()> {
+        for target in targets {
+            ensure_model_is_target(self.models_for(&Category::Any), target)?;
+        }
+        self.tier_targets.get_or_init(|| targets.clone());
+        Ok(())
+    }
+
     /// The available models for this category, typically ordered best-first.
     pub fn models_for(&self, category: &Category) -> &[ModelId] {
+        if let Some(pair) = self.tier_targets.get() {
+            match category {
+                Category::Capable => return &pair[..1],
+                Category::Efficient => return &pair[1..],
+                Category::Any => return pair,
+                _ => {}
+            }
+        }
         if *category == Category::Judge
             && let Some(judge) = &self.judge
         {
@@ -653,6 +726,7 @@ impl Driver {
         }
         Ok(Self {
             scope: Scope::Subagent,
+            tier_targets: Default::default(),
             ..self.clone()
         })
     }
@@ -901,16 +975,35 @@ pub trait Algorithm: Send + Sync + 'static {
     /// [`run_stream`](Self::run_stream) runs this method and exposes its work to the host.
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome>;
 
+    /// Whether the host passes the model call that answered this request to
+    /// [`Self::observe_call`]. A route returns `true` when it routes later requests
+    /// from the session's completed calls, as a cache-aware route does.
+    fn tracks_calls(&self, _request: &Request) -> bool {
+        false
+    }
+
+    /// Receives the model call that answered a request for `session_key`, after the
+    /// answer finishes. The call names the route target that answered, carries the
+    /// usage that the answer reported, and records the size of
+    /// the request that the target received. It keeps the request's session, agent
+    /// and turn IDs, but no prompt text and no request headers.
+    async fn observe_call(
+        &self,
+        _session_key: &SessionKey,
+        _call: switchyard_costs::session::SessionCall,
+    ) {
+    }
+
     /// Whether the host should summarize served answers for [`Self::observe_answer`].
     fn tracks_answers(&self) -> bool {
         false
     }
 
-    /// Records the answer the host served for a request in `session_id`.
+    /// Records the answer the host served for a request under `session_key`.
     ///
     /// The host reports a streamed answer before forwarding its final chunk, so the
     /// session's next request is routed with this answer already recorded.
-    async fn observe_answer(&self, _session_id: &str, _answer: AnswerSummary) {}
+    async fn observe_answer(&self, _session_key: &SessionKey, _answer: AnswerSummary) {}
 
     /// Expose work requests and the final outcome so the host can control execution.
     ///
@@ -982,6 +1075,8 @@ mod tests {
         assert!(AnswerSummary::of(&answer).final_reply);
         answer.outputs[0].stop_reason = Some(StopReason::MaxTokens);
         assert!(!AnswerSummary::of(&answer).final_reply);
+        answer.outputs[0].stop_reason = Some(StopReason::StopSequence);
+        assert!(AnswerSummary::of(&answer).final_reply);
         answer.outputs[0].stop_reason = Some(StopReason::EndTurn);
         let mut tool = answer.outputs[0].clone();
         tool.content = vec![ContentBlock::ToolCall(switchyard_protocol::ToolCall {
@@ -1035,6 +1130,7 @@ mod tests {
                     target: target.clone(),
                     category: Some(Category::Capable),
                     confidence: 1.0,
+                    target_locked: false,
                 }),
                 Some(serde_json::json!({"source": "judge"})),
             );

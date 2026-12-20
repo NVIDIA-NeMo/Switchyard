@@ -9,6 +9,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use switchyard_protocol::ModelId;
 
+use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
@@ -119,6 +120,38 @@ pub fn validate_request_capabilities(
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<()> {
+    let converse_fields = request.extensions.fields.get(CONVERSE_NATIVE_FIELDS_KEY);
+    if policy
+        .target_capabilities
+        .supports_bedrock_prompt_management
+        != Some(true)
+        && converse_fields
+            .and_then(|fields| fields.get("promptVariables"))
+            .is_some()
+    {
+        return Err(TranslationError::LossyConversion(
+            "Converse promptVariables require explicit target support for Bedrock Prompt Management".into(),
+        ));
+    }
+    if policy.target_capabilities.supports_bedrock_guardrails != Some(true) {
+        let is_guard_content = |block: &ContentBlock| {
+            matches!(block, ContentBlock::Unknown { provider, raw }
+                if provider.as_str() == WireFormat::AmazonConverse.as_str() && raw.get("guardContent").is_some())
+        };
+        if converse_fields
+            .and_then(|fields| fields.get("guardrailConfig"))
+            .is_some()
+            || messages_have_block(&request.messages, is_guard_content)
+            || request
+                .instructions
+                .iter()
+                .any(|instruction| instruction.content.iter().any(is_guard_content))
+        {
+            return Err(TranslationError::LossyConversion(
+                "Converse guardrailConfig and guardContent require explicit target support for Bedrock Guardrails".into(),
+            ));
+        }
+    }
     if policy.target_capabilities.supports_tools == Some(false)
         && (!request.tools.is_empty() || messages_have_tools(&request.messages))
     {
@@ -197,7 +230,7 @@ pub fn validate_request_capabilities(
 }
 
 // Detects whether any message carries tool calls or tool results.
-fn messages_have_tools(messages: &[Message]) -> bool {
+pub(crate) fn messages_have_tools(messages: &[Message]) -> bool {
     messages_have_block(messages, |block| {
         matches!(
             block,
@@ -280,14 +313,49 @@ pub fn exact_preserved_response(
         .flatten()
 }
 
+/// Rewrites a caller-supplied reasoning effort using the selected target's map.
+///
+/// Apply this to the outgoing provider body after translation. Supported formats
+/// are `openai_chat`, `openai_responses`, `anthropic_messages`, `amazon_converse`, and
+/// `gemini_generate_content`. Unknown formats, absent efforts, and efforts with
+/// no matching key leave the body unchanged. Keys are case-sensitive.
+pub fn remap_reasoning_effort(
+    body: &mut Value,
+    format: &str,
+    effort_map: &BTreeMap<String, String>,
+) {
+    if effort_map.is_empty() {
+        return;
+    }
+    let pointer = match format {
+        "openai_chat" if body.get("reasoning_effort").is_some_and(Value::is_string) => {
+            "/reasoning_effort"
+        }
+        "openai_chat" | "openai_responses" => "/reasoning/effort",
+        "anthropic_messages" => "/output_config/effort",
+        "amazon_converse" => "/outputConfig/effort",
+        "gemini_generate_content" => "/generationConfig/thinkingConfig/thinkingLevel",
+        _ => return,
+    };
+    let Some(effort) = body.pointer_mut(pointer) else {
+        return;
+    };
+    if let Some(mapped) = effort.as_str().and_then(|effort| effort_map.get(effort)) {
+        *effort = Value::String(mapped.clone());
+    }
+}
+
 /// Applies a selected target model.
 ///
-/// Preserved built-in bodies get the new model so exact replay keeps caller fields that are not
-/// represented in the normalized request. Other preserved bodies are removed.
+/// Preserved OpenAI and Anthropic bodies get the new model. Converse carries the model in
+/// the URL, so its preserved body can be replayed unchanged. Other formats are removed.
 pub fn prepare_request_for_target(request: &mut LlmRequest, target: &ModelId) {
     let target = target.to_string();
     request.model = Some(target.clone());
     request.preservation.requests.retain(|format, body| {
+        if format.as_str() == WireFormat::AmazonConverse.as_str() {
+            return body.is_object();
+        }
         if ![
             WireFormat::OpenAiChat.as_str(),
             WireFormat::OpenAiResponses.as_str(),
@@ -387,6 +455,7 @@ pub(crate) fn desanitize_anthropic_tool_use_id(encoded: &str) -> String {
         .decode(payload)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|decoded| sanitize_anthropic_tool_use_id(decoded) == encoded)
         .unwrap_or_else(|| encoded.to_string())
 }
 
@@ -488,7 +557,39 @@ fn stable_suffix(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{desanitize_anthropic_tool_use_id, sanitize_anthropic_tool_use_id};
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::{
+        desanitize_anthropic_tool_use_id, remap_reasoning_effort, sanitize_anthropic_tool_use_id,
+    };
+
+    #[test]
+    fn chat_effort_map_uses_the_same_precedence_as_the_decoder() {
+        let map = BTreeMap::from([("minimal".into(), "low".into())]);
+        for (mut body, expected) in [
+            (
+                json!({"reasoning": {"effort": "minimal"}}),
+                json!({"reasoning": {"effort": "low"}}),
+            ),
+            (
+                json!({"reasoning_effort": null, "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": null, "reasoning": {"effort": "low"}}),
+            ),
+            (
+                json!({"reasoning_effort": "minimal", "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": "low", "reasoning": {"effort": "minimal"}}),
+            ),
+            (
+                json!({"reasoning_effort": "high", "reasoning": {"effort": "minimal"}}),
+                json!({"reasoning_effort": "high", "reasoning": {"effort": "minimal"}}),
+            ),
+        ] {
+            remap_reasoning_effort(&mut body, "openai_chat", &map);
+            assert_eq!(body, expected);
+        }
+    }
 
     // Keeps ordinary provider IDs unchanged while making unsafe IDs reversible.
     #[test]
@@ -509,13 +610,18 @@ mod tests {
         }
     }
 
-    // Escapes the reserved prefix and leaves malformed encoded values untouched.
+    // Escapes the reserved prefix and leaves non-canonical or malformed values untouched.
     #[test]
     fn anthropic_tool_id_encoding_disambiguates_its_prefix() {
         let raw = "sy64_Zm9v";
         let encoded = sanitize_anthropic_tool_use_id(raw);
         assert_ne!(encoded, raw);
         assert_eq!(desanitize_anthropic_tool_use_id(&encoded), raw);
+        assert_eq!(desanitize_anthropic_tool_use_id(raw), raw);
+        assert_eq!(
+            desanitize_anthropic_tool_use_id("sy64_Y2FsbF8x"),
+            "sy64_Y2FsbF8x"
+        );
         assert_eq!(desanitize_anthropic_tool_use_id("sy64_%%%"), "sy64_%%%");
     }
 }

@@ -24,9 +24,10 @@ pub mod backend;
 pub mod client;
 pub mod error;
 mod foundry_rank;
+#[cfg(feature = "media")]
+mod media;
 pub mod metrics;
 mod observability;
-mod observation;
 pub mod observed_translation;
 mod openai_decisions;
 mod payload_capture;
@@ -38,11 +39,13 @@ pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
 pub use foundry_rank::{FoundryRankAuth, FoundryRankClient};
-pub use observation::{ModelCallObservation, RunObservation, RunObserver};
 pub use openai_decisions::OpenAiDecisionClient;
 pub use payload_capture::with_payload_capture;
-pub use responses_reasoning::ResponsesReasoningPolicy;
-pub use run::{ClientRouter, decide, run};
+pub use run::{
+    ClientRouter, SessionCallObserver, decide, decide_with_observer, run, run_with_session_observer,
+};
+pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
+pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};
 pub use switchyard_translation::RawEventStream;
 pub use system_one::SystemOneClient;
 
