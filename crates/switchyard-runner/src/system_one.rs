@@ -95,6 +95,12 @@ pub(crate) async fn proxy_system_one(
                         model: Some(hop.model.as_str().to_string()),
                     };
                     if (200..300).contains(&response.status) {
+                        if !response.body_complete {
+                            return Ok(gateway_failure(format!(
+                                "system one upstream {} returned success with an incomplete body",
+                                hop.model
+                            )));
+                        }
                         return Ok(proxy);
                     }
                     if is_retryable_status(response.status)

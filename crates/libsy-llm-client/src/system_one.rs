@@ -76,6 +76,8 @@ pub struct SystemOnePassthroughResponse {
     pub content_type: Option<String>,
     /// Upstream body with the hop credential replaced by `[REDACTED]`.
     pub body: Vec<u8>,
+    /// Whether the upstream body was read in full.
+    pub body_complete: bool,
 }
 
 /// Posts a raw System One body with the hop's client settings.
@@ -125,16 +127,17 @@ impl SystemOnePassthroughClient {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let body = response
-            .bytes()
-            .await
-            .inspect_err(|_| metrics::record_upstream_attempt(None))
-            .map_err(convert_reqwest_error)?;
+        // A known status still classifies the hop when the body cannot be read.
+        let (body, body_complete) = match response.bytes().await {
+            Ok(body) => (body.to_vec(), true),
+            Err(_) => (Vec::new(), false),
+        };
         metrics::record_upstream_attempt(Some(status.as_u16()));
         Ok(SystemOnePassthroughResponse {
             status: status.as_u16(),
             content_type,
-            body: redact_credential(body.to_vec(), &secrets),
+            body: redact_credential(body, &secrets),
+            body_complete,
         })
     }
 }

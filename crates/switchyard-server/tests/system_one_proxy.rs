@@ -16,6 +16,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use switchyard_runner::Runner;
 use switchyard_server::{ServerState, build_switchyard_router};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
@@ -82,6 +83,37 @@ async fn listen(hits: Hits) -> Result<String, TestError> {
         .with_state(hits);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://{address}/v1"))
+}
+
+/// Sends `status` and then closes before the promised body arrives.
+async fn listen_truncated(status: StatusCode, hits: Hits) -> Result<String, TestError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = hits.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                hits.calls.lock().await.push(Call {
+                    model: "truncated".to_string(),
+                    authorization: None,
+                    extra_header: None,
+                });
+                let reason = status.canonical_reason().unwrap_or("Unknown");
+                let response = format!(
+                    "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{",
+                    status.as_u16()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
     });
     Ok(format!("http://{address}/v1"))
 }
@@ -351,6 +383,77 @@ async fn system_one_route_returns_a_client_error_without_the_next_target() -> Re
         .await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(hits.calls.lock().await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_keeps_a_terminal_status_when_the_body_read_fails() -> Result<(), TestError>
+{
+    let first_hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::UNAUTHORIZED,
+        first_delay: Duration::ZERO,
+    };
+    let second_hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen_truncated(StatusCode::UNAUTHORIZED, first_hits.clone()).await?;
+    let second = listen(second_hits.clone()).await?;
+    let source = route_source(&first, &second, Some(5_000));
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(first_hits.calls.lock().await.len(), 1);
+    assert_eq!(second_hits.calls.lock().await.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_returns_502_when_a_success_body_read_fails() -> Result<(), TestError> {
+    let first_hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let second_hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen_truncated(StatusCode::OK, first_hits.clone()).await?;
+    let second = listen(second_hits.clone()).await?;
+    let source = route_source(&first, &second, Some(5_000));
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(first_hits.calls.lock().await.len(), 1);
+    assert_eq!(second_hits.calls.lock().await.len(), 0);
     Ok(())
 }
 

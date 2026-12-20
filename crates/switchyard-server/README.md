@@ -381,8 +381,9 @@ the time still left, and a deadline that has already passed skips that post. A b
 not HTTP tries the next target, as a connection failure does. HTTP 403, 408, 429, and 5xx, and a
 connection failure, try the next target. A credential is not sent to a non-loopback host over
 plain HTTP. That hop is skipped. Any other status is
-returned as-is. The first success body is returned unchanged. The upstream is expected to speak
-System One, including when it hides a provider-specific HTTP shape behind that path.
+returned as-is. The first success body is returned unchanged. If a success status arrives and the
+body cannot be read, the caller receives HTTP 502 and the next target is not tried. The upstream is
+expected to speak System One, including when it hides a provider-specific HTTP shape behind that path.
 
 `POST /v1/decision` accepts `{"input_format": "openai_chat", "request": {...}}`, where the
 nested request names the route in `model`. It executes required classifier or judge calls, then
