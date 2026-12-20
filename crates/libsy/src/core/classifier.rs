@@ -28,6 +28,13 @@ pub struct Score {
 pub enum Classification {
     /// Definite recommendations; [`argmax`](Self::argmax) always yields the top target.
     Scores(Vec<Score>),
+    /// An explicit winner and an ordered list of preferred fallback targets.
+    Ranked {
+        /// The selected target.
+        winner: Score,
+        /// Targets to try before the configured fallbacks.
+        fallbacks: Vec<ModelId>,
+    },
     /// Recommendations the classifier considers ambiguous; [`argmax`](Self::argmax) yields
     /// nothing unless the caller opts to ignore ambiguity.
     Ambiguous(Vec<Score>),
@@ -42,6 +49,7 @@ impl Classification {
     pub fn argmax(&self, ignore_ambiguous: bool) -> Result<Option<Score>> {
         match self {
             Classification::Scores(scores) => argmax(scores),
+            Classification::Ranked { winner, .. } => argmax(std::slice::from_ref(winner)),
             Classification::Ambiguous(scores) => {
                 if ignore_ambiguous {
                     argmax(scores)

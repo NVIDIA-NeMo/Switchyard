@@ -3,6 +3,8 @@
 
 //! Version-1 TOML deployment loading for the shared runner.
 
+mod foundry_rank;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 #[cfg(not(target_os = "wasi"))]
@@ -16,8 +18,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 #[cfg(not(target_os = "wasi"))]
 use switchyard_llm_client::{
-    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
-    OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient,
+    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, FoundryRankAuth,
+    FoundryRankClient, HttpBackendConfig, ModelConfig, OpenAiDecisionClient, SystemOneClient,
+    TranslatingLlmClient,
 };
 use switchyard_protocol::{LlmClientError, MediaConfig, ModelId, ResponsesReasoningPolicy};
 #[cfg(not(target_os = "wasi"))]
@@ -62,7 +65,11 @@ pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> 
         config
             .decision_clients
             .values()
-            .filter_map(|client| client.api_key_env.clone()),
+            .filter_map(|client| match client {
+                DecisionClientConfig::SystemOne(config)
+                | DecisionClientConfig::OpenaiDecisions(config) => config.api_key_env.clone(),
+                DecisionClientConfig::FoundryRank { .. } => None,
+            }),
     );
     if variables
         .iter()
@@ -466,6 +473,17 @@ impl DeploymentConfig {
             route
                 .algorithm
                 .infer_decision_judges(|name| self.decision_targets.contains_key(name));
+            let needs_native_input = route.algorithm.decision_target_names().iter().any(|name| {
+                self.decision_targets.get(*name).is_some_and(|target| {
+                    matches!(
+                        self.decision_clients.get(&target.decision_client),
+                        Some(DecisionClientConfig::FoundryRank { .. })
+                    )
+                })
+            });
+            if let AlgorithmSpec::LlmClassifier { config } = &mut route.algorithm {
+                config.needs_native_input = needs_native_input;
+            }
         }
     }
 
@@ -796,6 +814,7 @@ impl DeploymentConfig {
             }
         }
         for (route_name, config) in &self.routes {
+            self.validate_foundry_rank(route_name, config)?;
             if let Some(eligibility) = &config.eligibility {
                 self.validate_eligibility(route_name, &config.algorithm, eligibility)?;
             }
@@ -1292,34 +1311,54 @@ impl DeploymentConfig {
             .iter()
             .map(|(name, config)| {
                 validate_value("decision client name", name)?;
-                let DecisionClientConfig {
-                    format,
-                    endpoint,
-                    api_key_env,
-                    timeout_ms,
-                } = config;
-                if *timeout_ms == 0 {
+                if config.timeout_ms() == 0 {
                     return Err(RunnerError::configuration(format!(
                         "decision client {name} timeout_ms must be at least 1"
                     )));
                 }
-                let api_key = api_key_env
-                    .as_deref()
-                    .map(|variable| read_api_key(&format!("decision client {name}"), variable))
-                    .transpose()?;
-                let timeout = Duration::from_millis(*timeout_ms);
-                let client = match format {
-                    DecisionFormat::SystemOne => {
-                        SystemOneClient::new(endpoint.0.clone(), api_key.clone(), timeout)
-                            .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>)
+                let timeout = Duration::from_millis(config.timeout_ms());
+                let client = match config {
+                    DecisionClientConfig::SystemOne(legacy)
+                    | DecisionClientConfig::OpenaiDecisions(legacy) => {
+                        let api_key = legacy
+                            .api_key_env
+                            .as_deref()
+                            .map(|variable| {
+                                read_api_key(&format!("decision client {name}"), variable)
+                            })
+                            .transpose()?;
+                        let endpoint = legacy.endpoint.0.clone();
+                        let client = if matches!(config, DecisionClientConfig::SystemOne(_)) {
+                            SystemOneClient::new(endpoint, api_key.clone(), timeout)
+                                .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>)
+                        } else {
+                            OpenAiDecisionClient::new(endpoint, api_key.clone(), timeout)
+                                .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>)
+                        };
+                        provider_api_keys.extend(api_key);
+                        client
                     }
-                    DecisionFormat::OpenaiDecisions => {
-                        OpenAiDecisionClient::new(endpoint.0.clone(), api_key.clone(), timeout)
-                            .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>)
-                    }
+                    DecisionClientConfig::FoundryRank {
+                        endpoint,
+                        auth,
+                        model_versions,
+                        max_candidate,
+                        ..
+                    } => FoundryRankClient::new(
+                        endpoint.0.clone(),
+                        auth.map(|auth| match auth {
+                            FoundryRankAuthConfig::ManagedIdentity => {
+                                FoundryRankAuth::ManagedIdentity
+                            }
+                            FoundryRankAuthConfig::AzureCli => FoundryRankAuth::AzureCli,
+                        }),
+                        model_versions.clone(),
+                        max_candidate.unwrap_or(1),
+                        timeout,
+                    )
+                    .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>),
                 }
                 .map_err(|error| RunnerError::configuration(error.to_string()))?;
-                provider_api_keys.extend(api_key);
                 Ok((name.clone(), client))
             })
             .collect()
@@ -1659,8 +1698,7 @@ enum ContextDiscovery {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(target_os = "wasi", allow(dead_code))]
-struct DecisionClientConfig {
-    format: DecisionFormat,
+struct KeyDecisionClientConfig {
     endpoint: HttpBaseUrl,
     /// Unset sends no `Authorization` header.
     api_key_env: Option<String>,
@@ -1668,10 +1706,35 @@ struct DecisionClientConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
+enum DecisionClientConfig {
+    SystemOne(KeyDecisionClientConfig),
+    OpenaiDecisions(KeyDecisionClientConfig),
+    FoundryRank {
+        endpoint: HttpBaseUrl,
+        auth: Option<FoundryRankAuthConfig>,
+        model_versions: BTreeMap<String, String>,
+        max_candidate: Option<u8>,
+        timeout_ms: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum DecisionFormat {
-    SystemOne,
-    OpenaiDecisions,
+enum FoundryRankAuthConfig {
+    ManagedIdentity,
+    AzureCli,
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl DecisionClientConfig {
+    fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::SystemOne(config) | Self::OpenaiDecisions(config) => config.timeout_ms,
+            Self::FoundryRank { timeout_ms, .. } => *timeout_ms,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1706,7 +1769,7 @@ struct TargetConfig {
     media: Option<MediaConfig>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 enum ClientFormat {
     #[serde(rename = "openai_chat")]
     OpenAiChat,

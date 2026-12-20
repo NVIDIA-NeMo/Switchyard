@@ -121,6 +121,11 @@ pub enum DecisionValue {
         /// Reported probabilities keyed by option ID.
         probabilities: Option<BTreeMap<String, Probability>>,
     },
+    /// Ordered option IDs, best first, with no implied probabilities.
+    RankedChoice {
+        /// A nonempty list of distinct options from the matching question.
+        ranked: Vec<String>,
+    },
     /// A fractional position in the matching request's rubric.
     Score {
         /// Must lie in `0..=N-1` for the request's N levels.

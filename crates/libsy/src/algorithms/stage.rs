@@ -748,7 +748,7 @@ mod tests {
             result.content = vec![switchyard_protocol::ContentBlock::Text {
                 text: "command failed with exit code 1".into(),
             }];
-            let (pick, _) = route.route(&mut state, &driver, &mut request).await?;
+            let (pick, ..) = route.route(&mut state, &driver, &mut request).await?;
             assert!(!pick.target_locked);
             assert_eq!(pick.target.as_str(), if kept { "weak" } else { "strong" });
             let last = request.llm_request.messages.last();
@@ -758,7 +758,7 @@ mod tests {
             if !kept {
                 state.session = Some(weak_history());
                 let mut held_request = turn_request(false);
-                let (held, _) = route.route(&mut state, &driver, &mut held_request).await?;
+                let (held, ..) = route.route(&mut state, &driver, &mut held_request).await?;
                 assert!(held.target_locked);
                 assert_eq!(held.target.as_str(), "strong");
             }

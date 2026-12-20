@@ -10,7 +10,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path, State};
 use axum::http::{HeaderMap, HeaderValue, Request as HttpRequest, StatusCode, Uri};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response as HttpResponse};
@@ -51,8 +51,13 @@ impl MockUpstream {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/props", get(upstream_props))
+            .route(
+                "/api/projects/pilot/model_router:rank",
+                post(upstream_foundry_rank),
+            )
             .route("/model/provider:1/{operation}", post(upstream_converse))
             .route("/v1/chat/completions", post(upstream_chat))
+            .route("/rank-test/v1/messages", post(upstream_rank_test_messages))
             .route("/buffered/responses", post(upstream_buffered_responses))
             .route(
                 "/v1/messages",
@@ -110,6 +115,85 @@ fn user_prompt(body: &Value) -> &str {
         .and_then(|messages| messages.iter().find(|message| message["role"] == "user"))
         .and_then(|message| message["content"].as_str())
         .unwrap_or_default()
+}
+
+async fn upstream_foundry_rank(
+    State(calls): State<Arc<Mutex<Vec<Value>>>>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> HttpResponse {
+    calls.lock().await.push(json!({
+        "rank": body,
+        "query": uri.query(),
+        "authorization": headers.get("authorization").and_then(|value| value.to_str().ok()),
+        "features": headers.get("foundry-features").and_then(|value| value.to_str().ok()),
+        "session": headers.get("x-ms-session-id").and_then(|value| value.to_str().ok()),
+        "trusted_context": headers.contains_key("azure-resource-id"),
+    }));
+    let (model, version) = match body["payload"]["metadata"]["rank_test"].as_str() {
+        Some("unknown_model") => ("unknown", "test-version"),
+        Some("wrong_version") => ("gpt-5-mini", "wrong-version"),
+        Some("oversized") => return " ".repeat(256 * 1024 + 1).into_response(),
+        Some("throttled") => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "7"), ("set-cookie", "private")],
+            )
+                .into_response();
+        }
+        Some("expired_token") => return StatusCode::UNAUTHORIZED.into_response(),
+        Some("invalid_parameter") => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {
+                    "code": "invalid_parameter", "message": "provider diagnostic",
+                    "target": "payload.max_tokens"
+                }})),
+            )
+                .into_response();
+        }
+        Some("no_models") => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": {
+                    "code": "no_eligible_models", "message": "provider diagnostic"
+                }})),
+            )
+                .into_response();
+        }
+        _ => ("GPT-5-MINI", "test-version"),
+    };
+    let winner = json!({"rank": 1, "model": model, "version": version});
+    let candidates = match body["payload"]["metadata"]["rank_test"].as_str() {
+        Some("ranked") => json!([
+            {"rank": 2, "model": "gpt-4.1", "version": "test-version"},
+            winner,
+        ]),
+        Some("duplicate_fallback") => json!([winner, {"rank": 2, "model": "gpt-5-mini"}]),
+        _ => json!([winner]),
+    };
+    Json(json!({
+        "id": "rank-test-1",
+        "created_at": 1796227200,
+        "mode": "balanced",
+        "exclusions": [{"model": "gpt-5", "reason_code": "unsupported_by_model_capability"}],
+        "candidates": candidates
+    }))
+    .into_response()
+}
+
+async fn upstream_rank_test_messages(
+    State(calls): State<Arc<Mutex<Vec<Value>>>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let response = json!({
+        "id": "msg_rank", "type": "message", "role": "assistant", "model": body["model"],
+        "content": [{"type": "text", "text": "Blue"}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    });
+    calls.lock().await.push(body);
+    Json(response)
 }
 
 fn has_system_prompt(call: &Value, expected: &str) -> bool {
@@ -1830,6 +1914,540 @@ fn load_test_config(toml: &str) -> TestResult<ServerState> {
     config.write_all(toml.as_bytes())?;
     config.flush()?;
     Ok(load_server_state(config.path())?)
+}
+
+fn foundry_rank_config(upstream: &MockUpstream) -> String {
+    format!(
+        r#"
+schema_version = 1
+[llm_clients.mock]
+format = "openai_chat"
+base_url = "{base}"
+[targets]
+mini = {{ id = "deployment/mini", llm_client = "mock" }}
+other = {{ id = "deployment/other", llm_client = "mock" }}
+large = {{ id = "deployment/large", llm_client = "mock" }}
+[decision_clients.foundry]
+format = "foundry_rank"
+endpoint = "{root}/api/projects/pilot/model_router:rank?api-version=v1"
+timeout_ms = 2000
+model_versions = {{ gpt-5-mini = "test-version", "gpt-4.1" = "test-version", gpt-5 = "test-version" }}
+[decision_targets.ranker]
+id = "foundry-project-router"
+decision_client = "foundry"
+[routes.rank]
+id = "{ROUTE_MODEL}"
+type = "llm_classifier"
+mode = "direct"
+default_target = "gpt-5"
+fail_open = false
+[routes.rank.models]
+judge = ["ranker"]
+any = ["large", "other", "mini"]
+gpt-5-mini = ["mini"]
+"gpt-4.1" = ["other"]
+gpt-5 = ["large"]
+"#,
+        base = upstream.base_url,
+        root = upstream.base_url.trim_end_matches("/v1"),
+    )
+}
+
+#[tokio::test]
+async fn foundry_rank_selects_the_mapped_deployment() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = build_switchyard_router(load_test_config(&foundry_rank_config(&upstream))?);
+    let body = json!({
+        "model": ROUTE_MODEL,
+        "messages": [
+            {"role": "system", "content": "Answer in JSON."},
+            {"role": "user", "content": "Give a color."}
+        ],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "response_format": {"type": "json_object"},
+        "max_completion_tokens": 32
+    });
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(body.clone()),
+        &[
+            ("x-switchyard-session-id", "test-session"),
+            ("authorization", "Bearer caller-token"),
+            ("azure-resource-id", "caller-context"),
+        ],
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text()?);
+    assert_eq!(upstream.models().await, ["deployment/mini"]);
+    let calls = upstream.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0],
+        json!({
+            "rank": {
+                "payload_format": "chat_completions",
+                "routing_config": {
+                    "models": ["gpt-4.1", "gpt-5", "gpt-5-mini"],
+                    "require_parameters": true,
+                    "max_candidate": 1
+                },
+                "payload": body
+            },
+            "authorization": null,
+            "query": "api-version=v1",
+            "features": "Rank=V1Preview",
+            "session": null,
+            "trusted_context": false
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_preserves_native_formats_and_stops_on_no_usable_model() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = build_switchyard_router(load_test_config(&foundry_rank_config(&upstream))?);
+    let cases = [
+        (
+            "/v1/responses",
+            "responses",
+            json!({
+                "model": ROUTE_MODEL, "input": "Give a color.", "instructions": "Answer in JSON.",
+                "reasoning": {"effort": "low"}, "text": {"format": {"type": "json_object"}},
+                "metadata": {"rank_test": "no_models"}
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/v1/messages",
+            "messages",
+            json!({
+                "model": ROUTE_MODEL, "system": "Answer in JSON.", "max_tokens": 1024,
+                "messages": [{"role": "user", "content": "Give a color."}],
+                "thinking": {"type": "enabled", "budget_tokens": 512},
+                "metadata": {"rank_test": "unknown_model"}
+            }),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            json!({
+                "model": ROUTE_MODEL, "messages": [{"role": "user", "content": "Give a color."}],
+                "metadata": {"rank_test": "wrong_version"}
+            }),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            json!({
+                "model": ROUTE_MODEL, "messages": [{"role": "user", "content": "Give a color."}],
+                "metadata": {"rank_test": "oversized"}
+            }),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            json!({
+                "model": ROUTE_MODEL, "messages": [{"role": "user", "content": "Give a color."}],
+                "metadata": {"rank_test": "invalid_parameter"}
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    for (path, format, body, expected_status) in cases {
+        let response = send_with_headers(
+            &app,
+            "POST",
+            path,
+            Some(body.clone()),
+            &[("x-switchyard-session-id", "test-session")],
+        )
+        .await?;
+        assert_eq!(
+            response.status,
+            expected_status,
+            "{path}: {}",
+            response.text()?
+        );
+        if expected_status == StatusCode::UNPROCESSABLE_ENTITY {
+            assert_eq!(response.json()?["error"]["code"], "no_eligible_models");
+        }
+        if expected_status == StatusCode::BAD_REQUEST {
+            assert_eq!(response.json()?["error"]["code"], "invalid_parameter");
+            assert!(!response.text()?.contains("provider diagnostic"));
+        }
+        if body["metadata"]["rank_test"] == "oversized" {
+            assert!(response.text()?.contains("ranking response exceeded"));
+        }
+        let mut calls = upstream.calls.lock().await;
+        assert_eq!(calls.len(), 1, "{path}");
+        let call = calls.remove(0);
+        assert_eq!(call["rank"]["payload_format"], format);
+        assert_eq!(call["rank"]["payload"], body);
+        assert!(call["authorization"].is_null());
+        assert!(call["session"].is_null());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_uses_configured_fallback_after_generation_failure() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = foundry_rank_config(&upstream)
+        .replace("deployment/mini", "model/weak")
+        .replace("[targets]", "max_retries = 0\n[targets]");
+    let app = build_switchyard_router(load_test_config(&config)?);
+    let body = json!({
+        "model": ROUTE_MODEL,
+        "messages": [{"role": "user", "content": "unavailable"}],
+    });
+    let decision = send(
+        &app,
+        "POST",
+        "/v1/decision",
+        Some(json!({
+            "input_format": "openai_chat", "request": body,
+        })),
+    )
+    .await?;
+    let decision = decision.json()?;
+    assert_eq!(decision["fallbacks"][0]["model"], "deployment/large");
+    assert_eq!(decision["fallbacks"][1]["model"], "deployment/other");
+    let response = send(&app, "POST", "/v1/chat/completions", Some(body)).await?;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text()?);
+    assert_eq!(
+        response.headers["x-model-router-selected-model"],
+        "deployment/large"
+    );
+    assert_eq!(upstream.models().await, ["model/weak", "deployment/large"]);
+    let calls = upstream.calls.lock().await;
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.get("rank").is_some())
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_tries_ranked_targets_before_toml_fallbacks() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = foundry_rank_config(&upstream)
+        .replace(
+            "format = \"foundry_rank\"",
+            "format = \"foundry_rank\"\nmax_candidate = 3",
+        )
+        .replace("deployment/mini", "model/weak")
+        .replace("deployment/other", "model/rate-limited")
+        .replace("[targets]", "max_retries = 0\n[targets]");
+    let app = build_switchyard_router(load_test_config(&config)?);
+    let mut body = json!({
+        "model": ROUTE_MODEL,
+        "messages": [{"role": "user", "content": "unavailable"}],
+        "metadata": {"rank_test": "ranked"},
+    });
+    let decision = send(
+        &app,
+        "POST",
+        "/v1/decision",
+        Some(json!({
+            "input_format": "openai_chat", "request": body,
+        })),
+    )
+    .await?;
+    assert_eq!(decision.status, StatusCode::OK, "{}", decision.text()?);
+    let decision = decision.json()?;
+    assert_eq!(decision["selected"]["model"], "model/weak");
+    let fallbacks = decision["fallbacks"]
+        .as_array()
+        .ok_or("missing fallback list")?;
+    assert_eq!(
+        fallbacks
+            .iter()
+            .map(|target| target["model"].as_str())
+            .collect::<Vec<_>>(),
+        [Some("model/rate-limited"), Some("deployment/large")]
+    );
+
+    let answer = send(&app, "POST", "/v1/chat/completions", Some(body.clone())).await?;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text()?);
+    assert_eq!(
+        answer.headers["x-model-router-selected-model"],
+        "deployment/large"
+    );
+    assert_eq!(
+        upstream.models().await,
+        ["model/weak", "model/rate-limited", "deployment/large"]
+    );
+    {
+        let calls = upstream.calls.lock().await;
+        assert_eq!(calls.len(), 5);
+        for call in &calls[..2] {
+            assert_eq!(call["rank"]["routing_config"]["max_candidate"], 3);
+        }
+    }
+
+    body["metadata"]["rank_test"] = json!("duplicate_fallback");
+    let rejected = send(&app, "POST", "/v1/chat/completions", Some(body)).await?;
+    assert_eq!(rejected.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(upstream.models().await.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_rejects_invalid_mappings_and_transcript_window() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = foundry_rank_config(&upstream);
+    for (config, message) in [
+        (
+            config.replace("fail_open = false", "recent_turn_window = 2"),
+            "does not use recent_turn_window",
+        ),
+        (
+            config.replace("format = \"foundry_rank\"", "format = \"foundry_rank\"\nmax_candidate = 4"),
+            "max_candidate must be between 1 and 3",
+        ),
+        (
+            config.replace("gpt-5-mini = \"test-version\", ", ""),
+            "with configured versions",
+        ),
+        (
+            config.replace("deployment/large", "deployment/mini"),
+            "distinct execution target",
+        ),
+        (
+            config.replace(
+                r#"mini = { id = "deployment/mini", llm_client = "mock" }"#,
+                r#"mini = { id = "deployment/mini", llm_client = "mock", omit_body_fields = ["model"], extra_body = { model = "deployment/large" } }"#,
+            ),
+            r#"execution target mini cannot omit "model" from its request body"#,
+        ),
+    ] {
+        let error = Runner::from_toml(&config)
+            .err()
+            .ok_or("invalid Rank route loaded")?;
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_requires_https_for_entra_and_credentials_for_remote_endpoints() -> TestResult
+{
+    let upstream = MockUpstream::start().await?;
+    let config = foundry_rank_config(&upstream);
+    let endpoint = upstream.base_url.trim_end_matches("/v1");
+    let with_cli = config.replace(
+        "format = \"foundry_rank\"",
+        "format = \"foundry_rank\"\nauth = \"azure_cli\"",
+    );
+    for rejected in [
+        with_cli.clone(),
+        config.replace(endpoint, "https://rank.example.test"),
+    ] {
+        let error = Runner::from_toml(&rejected)
+            .err()
+            .ok_or("invalid Rank authentication configuration loaded")?;
+        assert!(
+            error
+                .to_string()
+                .contains("requires Entra credentials over HTTPS")
+        );
+    }
+    Runner::from_toml(&with_cli.replace(endpoint, "https://rank.example.test"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_rejects_duplicate_deployments_across_client_aliases() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = foundry_rank_config(&upstream).replace(
+        r#"large = { id = "deployment/large", llm_client = "mock" }"#,
+        r#"large = { id = "deployment/mini", llm_client = "alias" }"#,
+    );
+    let with_alias = |base_url: &str, settings: &str| {
+        format!(
+            "{config}\n[llm_clients.alias]\nformat = \"openai_chat\"\nbase_url = {base_url:?}\n{settings}"
+        )
+    };
+    let error = Runner::from_toml(&with_alias(&upstream.base_url, "max_retries = 0"))
+        .err()
+        .ok_or("duplicate deployment loaded under a different client name")?;
+    assert!(
+        error.to_string().contains("distinct execution target"),
+        "{error}"
+    );
+
+    Runner::from_toml(&with_alias(
+        &format!("{}/other-project", upstream.base_url),
+        "",
+    ))?;
+    Runner::from_toml(&with_alias(
+        &upstream.base_url,
+        r#"extra_headers = { "x-project-id" = "other-project" }"#,
+    ))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_uses_direct_mode_decision_recovery_and_affinity() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = foundry_rank_config(&upstream)
+        .replace("fail_open = false", "classify_trigger = \"new_session\"");
+    let app = build_switchyard_router(load_test_config(&config)?);
+    for (index, expected_model) in ["deployment/large", "deployment/large"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut body = json!({
+            "model": ROUTE_MODEL,
+            "messages": [{"role": "user", "content": "Give a color."}],
+        });
+        if index == 0 {
+            body["metadata"] = json!({"rank_test": "no_models"});
+        }
+        let response = send_with_headers(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            Some(body),
+            &[("x-switchyard-session-id", "rank-affinity-session")],
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text()?);
+        assert_eq!(
+            response.headers["x-model-router-selected-model"],
+            expected_model
+        );
+    }
+    let calls = upstream.calls.lock().await;
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.get("rank").is_some())
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_rechecks_single_model_pool_and_generates_in_native_format() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = foundry_rank_config(&upstream)
+        .replace(
+            "default_target = \"gpt-5\"",
+            "default_target = \"gpt-5-mini\"",
+        )
+        .replace("any = [\"large\", \"other\", \"mini\"]", "any = [\"mini\"]")
+        .replace("\"gpt-4.1\" = [\"other\"]\ngpt-5 = [\"large\"]", "")
+        .replace("deployment/mini", "model/fallback");
+    for (path, format, backend, prompt) in [
+        (
+            "/v1/responses",
+            "openai_responses",
+            "/buffered",
+            json!({"input": "Give a color."}),
+        ),
+        (
+            "/v1/messages",
+            "anthropic_messages",
+            "/rank-test",
+            json!({
+                "messages": [{"role": "user", "content": "Give a color."}], "max_tokens": 32,
+            }),
+        ),
+    ] {
+        let config = config.replace("openai_chat", format).replace(
+            &upstream.base_url,
+            &format!("{}{backend}", upstream.base_url.trim_end_matches("/v1")),
+        );
+        let app = build_switchyard_router(load_test_config(&config)?);
+        for with_tools in [false, true] {
+            let mut body = prompt.clone();
+            body["model"] = json!(ROUTE_MODEL);
+            if with_tools {
+                body["tools"] = if format == "openai_responses" {
+                    json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}])
+                } else {
+                    json!([{"name":"lookup","input_schema":{"type":"object"}}])
+                };
+            }
+            let response = send_with_headers(
+                &app,
+                "POST",
+                path,
+                Some(body.clone()),
+                &[("x-switchyard-session-id", "same-session")],
+            )
+            .await?;
+            assert_eq!(response.status, StatusCode::OK, "{}", response.text()?);
+            let mut calls = upstream.calls.lock().await;
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[0]["rank"]["routing_config"]["models"],
+                json!(["gpt-5-mini"])
+            );
+            assert_eq!(calls[0]["rank"]["payload"], body);
+            assert_eq!(calls[1]["model"], "model/fallback");
+            if with_tools {
+                let schema = if format == "openai_responses" {
+                    "parameters"
+                } else {
+                    "input_schema"
+                };
+                assert_eq!(calls[1]["tools"][0]["name"], "lookup");
+                assert_eq!(calls[1]["tools"][0][schema], body["tools"][0][schema]);
+            }
+            calls.clear();
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn foundry_rank_preserves_messages_recovery_signals() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = build_switchyard_router(load_test_config(&foundry_rank_config(&upstream))?);
+    for (case, status) in [
+        ("no_models", StatusCode::UNPROCESSABLE_ENTITY),
+        ("throttled", StatusCode::TOO_MANY_REQUESTS),
+        ("expired_token", StatusCode::BAD_GATEWAY),
+    ] {
+        let response = send(
+            &app,
+            "POST",
+            "/v1/messages",
+            Some(json!({
+                "model": ROUTE_MODEL, "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Give a color."}],
+                "metadata": {"rank_test": case},
+            })),
+        )
+        .await?;
+        assert_eq!(response.status, status);
+        assert!(response.json()?["error"].get("code").is_none());
+        match case {
+            "no_models" => assert_eq!(
+                response.headers["x-switchyard-error-code"],
+                "no_eligible_models"
+            ),
+            "throttled" => {
+                assert_eq!(response.headers["retry-after"], "7");
+                assert!(!response.headers.contains_key("set-cookie"));
+            }
+            _ => assert!(response.text()?.contains("configured credentials")),
+        }
+    }
+    assert!(upstream.models().await.is_empty());
+    Ok(())
 }
 
 fn weighted_random_state(base_url: &str, weights: [u32; 2]) -> TestResult<ServerState> {
