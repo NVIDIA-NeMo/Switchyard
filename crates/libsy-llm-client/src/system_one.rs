@@ -107,7 +107,11 @@ impl SystemOnePassthroughClient {
         &self,
         request: SystemOnePassthroughRequest,
     ) -> Result<SystemOnePassthroughResponse> {
-        let secrets = hop_secrets(request.bearer.as_deref(), request.authorization.as_deref());
+        let secrets = hop_secrets(
+            request.bearer.as_deref(),
+            request.authorization.as_deref(),
+            &request.extra_headers,
+        );
         let mut builder = self.client.post(request.endpoint).json(&request.body);
         builder = apply_extra_headers(builder, &request.extra_headers)?;
         if let Some(bearer) = &request.bearer {
@@ -142,12 +146,26 @@ impl SystemOnePassthroughClient {
     }
 }
 
+/// Whether this extra header name carries a credential the hop will send.
+pub fn extra_header_carries_credential(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("api-key")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("x-auth-token")
+}
+
 fn apply_extra_headers(
     builder: reqwest::RequestBuilder,
     extra_headers: &BTreeMap<String, String>,
 ) -> Result<reqwest::RequestBuilder> {
     let mut headers = HeaderMap::with_capacity(extra_headers.len());
     for (name, value) in extra_headers {
+        if name.eq_ignore_ascii_case("accept-encoding") {
+            return Err(LlmClientError::Configuration {
+                message: "System One extra_headers cannot set Accept-Encoding".into(),
+            });
+        }
         let name =
             HeaderName::from_bytes(name.as_bytes()).map_err(|_| LlmClientError::Configuration {
                 message: format!(
@@ -166,20 +184,44 @@ fn apply_extra_headers(
     Ok(builder.headers(headers))
 }
 
-fn hop_secrets(bearer: Option<&str>, authorization: Option<&str>) -> Vec<String> {
+fn hop_secrets(
+    bearer: Option<&str>,
+    authorization: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+) -> Vec<String> {
     let mut secrets = Vec::new();
     if let Some(bearer) = bearer {
-        secrets.push(bearer.to_string());
+        push_secret(&mut secrets, bearer);
     } else if let Some(authorization) = authorization {
-        secrets.push(authorization.to_string());
-        if let Some(token) = authorization
-            .strip_prefix("Bearer ")
-            .or_else(|| authorization.strip_prefix("bearer "))
-        {
-            secrets.push(token.to_string());
+        push_authorization_secret(&mut secrets, authorization);
+    }
+    for (name, value) in extra_headers {
+        if !extra_header_carries_credential(name) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            push_authorization_secret(&mut secrets, value);
+        } else {
+            push_secret(&mut secrets, value);
         }
     }
     secrets
+}
+
+fn push_secret(secrets: &mut Vec<String>, secret: &str) {
+    if !secret.is_empty() && !secrets.iter().any(|existing| existing == secret) {
+        secrets.push(secret.to_string());
+    }
+}
+
+fn push_authorization_secret(secrets: &mut Vec<String>, authorization: &str) {
+    push_secret(secrets, authorization);
+    if let Some(token) = authorization
+        .strip_prefix("Bearer ")
+        .or_else(|| authorization.strip_prefix("bearer "))
+    {
+        push_secret(secrets, token);
+    }
 }
 
 fn redact_credential(mut body: Vec<u8>, secrets: &[String]) -> Vec<u8> {
@@ -418,4 +460,40 @@ enum WireValue {
         score: ScoreValue,
         probabilities: Option<BTreeMap<String, Probability>>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extra_header_carries_credential, hop_secrets, redact_credential};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn hop_secrets_include_credential_extra_headers() {
+        let extra_headers = BTreeMap::from([
+            ("X-Api-Key".to_string(), "extra-secret".to_string()),
+            ("X-Inference-Priority".to_string(), "batch".to_string()),
+        ]);
+        let secrets = hop_secrets(None, None, &extra_headers);
+        assert_eq!(secrets, vec!["extra-secret".to_string()]);
+        let redacted = redact_credential(b"saw extra-secret and batch".to_vec(), &secrets);
+        assert_eq!(redacted, b"saw [REDACTED] and batch");
+    }
+
+    #[test]
+    fn hop_secrets_split_a_bearer_extra_authorization() {
+        let extra_headers = BTreeMap::from([(
+            "Authorization".to_string(),
+            "Bearer extra-token".to_string(),
+        )]);
+        let secrets = hop_secrets(None, None, &extra_headers);
+        assert!(secrets.iter().any(|secret| secret == "Bearer extra-token"));
+        assert!(secrets.iter().any(|secret| secret == "extra-token"));
+    }
+
+    #[test]
+    fn credential_header_names_are_case_insensitive() {
+        assert!(extra_header_carries_credential("AUTHORIZATION"));
+        assert!(extra_header_carries_credential("x-api-key"));
+        assert!(!extra_header_carries_credential("X-Inference-Priority"));
+    }
 }

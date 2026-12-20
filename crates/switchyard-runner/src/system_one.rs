@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use reqwest::Url;
 use serde_json::{Value, json};
-use switchyard_llm_client::{SystemOnePassthroughClient, SystemOnePassthroughRequest};
+use switchyard_llm_client::{
+    SystemOnePassthroughClient, SystemOnePassthroughRequest, extra_header_carries_credential,
+};
 use switchyard_protocol::Request;
 
 use crate::{Route, RunnerError, SystemOneHop};
@@ -61,7 +63,12 @@ pub(crate) async fn proxy_system_one(
             continue;
         };
         let authorization = hop_authorization(hop, caller_authorization);
-        let sends_credential = hop.bearer.is_some() || authorization.is_some();
+        let sends_credential = hop.bearer.is_some()
+            || authorization.is_some()
+            || hop
+                .extra_headers
+                .keys()
+                .any(|name| extra_header_carries_credential(name));
         if cleartext_remote(&url) && sends_credential {
             last_failure = Some(gateway_failure(format!(
                 "target {} cannot send a credential to a non-loopback host over plain HTTP",

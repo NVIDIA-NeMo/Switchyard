@@ -47,7 +47,7 @@ pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};
 pub use switchyard_translation::RawEventStream;
 pub use system_one::{
     SystemOneClient, SystemOnePassthroughClient, SystemOnePassthroughRequest,
-    SystemOnePassthroughResponse,
+    SystemOnePassthroughResponse, extra_header_carries_credential,
 };
 
 /// Registers process-wide compatibility gauges with the global meter provider.

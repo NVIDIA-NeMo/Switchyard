@@ -367,8 +367,9 @@ replacing `model` with the target's provider model id, primary target first and 
 A configured API key is sent. A target whose llm client sets `forward_auth = true` forwards the
 caller's `Authorization` header. A target with neither setting sends no credential.
 Each hop also sends that llm client's `extra_headers` and retries the same target on a retryable
-failure up to `max_retries`. The credential that hop sent is replaced with `[REDACTED]` in the
-returned body.
+failure up to `max_retries`. A passthrough route whose target sets `Accept-Encoding` in
+`extra_headers` fails while the config loads. The credential that hop sent, including a credential
+configured in `extra_headers`, is replaced with `[REDACTED]` in the returned body.
 Each target's llm client must set `timeout_ms`. A passthrough route whose target omits it fails
 while the config loads. Before it posts, the route runs the same target selection as an ordinary request.
 `x-switchyard-task-id` is the task id. The public request does not supply host labels.
@@ -380,7 +381,7 @@ timeout: each later target gets only
 the time still left, and a deadline that has already passed skips that post. A base URL that is
 not HTTP tries the next target, as a connection failure does. HTTP 403, 408, 429, and 5xx, and a
 connection failure, try the next target. A credential is not sent to a non-loopback host over
-plain HTTP. That hop is skipped. Any other status is
+plain HTTP, including a credential configured in `extra_headers`. That hop is skipped. Any other status is
 returned as-is. The first success body is returned unchanged. If a success status arrives and the
 body cannot be read, the caller receives HTTP 502 and the next target is not tried. The upstream is
 expected to speak System One, including when it hides a provider-specific HTTP shape behind that path.

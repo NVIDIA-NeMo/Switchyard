@@ -1008,3 +1008,214 @@ async fn system_one_route_records_an_upstream_attempt_per_hop() -> Result<(), Te
     );
     Ok(())
 }
+
+fn extra_api_key_route_source(first: &str, second: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "openai_chat"
+base_url = "{first}"
+timeout_ms = 5000
+max_retries = 0
+extra_headers = {{ X-Api-Key = "extra-secret-key" }}
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+timeout_ms = 5000
+max_retries = 0
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    )
+}
+
+async fn echo_extra_api_key(
+    State(hits): State<Hits>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, String) {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let api_key = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    hits.calls.lock().await.push(Call {
+        model,
+        authorization: None,
+        extra_header: api_key.clone(),
+    });
+    (
+        StatusCode::BAD_REQUEST,
+        format!("upstream saw {}", api_key.unwrap_or_default()),
+    )
+}
+
+async fn listen_echo_extra_api_key(hits: Hits) -> Result<String, TestError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let app = Router::new()
+        .route("/v1/systemone", post(echo_extra_api_key))
+        .with_state(hits);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://{address}/v1"))
+}
+
+#[tokio::test]
+async fn system_one_route_redacts_a_credential_from_extra_headers() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::BAD_REQUEST,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen_echo_extra_api_key(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = extra_api_key_route_source(&first, &second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let payload = String::from_utf8(bytes.to_vec())?;
+    assert!(!payload.contains("extra-secret-key"), "{payload}");
+    assert!(payload.contains("[REDACTED]"), "{payload}");
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].extra_header.as_deref(), Some("extra-secret-key"));
+    Ok(())
+}
+
+fn extra_authorization_cleartext_source(second: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "anthropic_messages"
+base_url = "http://example.test"
+timeout_ms = 5000
+max_retries = 0
+extra_headers = {{ Authorization = "Bearer extra-secret-key" }}
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+timeout_ms = 5000
+max_retries = 0
+api_key_env = "PATH"
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    )
+}
+
+#[tokio::test]
+async fn system_one_route_skips_a_cleartext_remote_extra_header_credential() -> Result<(), TestError>
+{
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let second = listen(hits.clone()).await?;
+    let source = extra_authorization_cleartext_source(&second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model, "typesafe/jev");
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_returns_uncompressed_json() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::TOO_MANY_REQUESTS,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = extra_header_route_source(&first, &second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_ENCODING)
+            .is_none()
+    );
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(payload["model"], "typesafe/jev");
+    Ok(())
+}

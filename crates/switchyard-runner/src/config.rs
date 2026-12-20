@@ -838,6 +838,15 @@ impl DeploymentConfig {
                     "route {route_name} target {name} requires timeout_ms"
                 )));
             }
+            if client
+                .extra_headers
+                .keys()
+                .any(|header| header.eq_ignore_ascii_case("accept-encoding"))
+            {
+                return Err(RunnerError::configuration(format!(
+                    "route {route_name} target {name} cannot set Accept-Encoding"
+                )));
+            }
         }
         Ok(())
     }
@@ -2741,6 +2750,20 @@ secondary = ["approved_secondary"]
         );
         assert!(runner.route("switchyard/passthrough").is_some());
         Ok(())
+    }
+
+    #[test]
+    fn passthrough_rejects_accept_encoding_extra_headers() {
+        let configured = VALID_CONFIG.replacen(
+            "format = \"anthropic_messages\"\nbase_url = \"https://example.test\"\ntimeout_ms = 5000",
+            "format = \"anthropic_messages\"\nbase_url = \"https://example.test\"\ntimeout_ms = 5000\nextra_headers = { Accept-Encoding = \"gzip\" }",
+            1,
+        );
+        let error = match runner_from_toml(&configured) {
+            Ok(_) => panic!("Accept-Encoding on a passthrough hop should fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("cannot set Accept-Encoding"), "{error}");
     }
 
     /// Both the TOML and JSON parsers must reject the removed `plan_execute` type.
