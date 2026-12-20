@@ -17,6 +17,8 @@ mod route;
 #[cfg(not(target_os = "wasi"))]
 mod runner;
 mod runner_error;
+#[cfg(not(target_os = "wasi"))]
+mod system_one;
 
 pub use config::{ConfiguredTarget, RouteTargets, TargetModel, api_key_variables, route_targets};
 pub use eligibility::require_target_labels;
@@ -40,3 +42,5 @@ pub use runner::{DecisionDescription, DecisionTarget, ModelInfo, Runner};
 pub use runner_error::{CallerAuthKind, RunnerError};
 #[cfg(not(target_os = "wasi"))]
 pub use switchyard_llm_client::SessionCallObserver;
+#[cfg(not(target_os = "wasi"))]
+pub use system_one::{SystemOneClock, SystemOneProxyResponse};

@@ -3,7 +3,7 @@
 
 //! Version-1 TOML deployment loading for the shared runner.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 #[cfg(not(target_os = "wasi"))]
 use std::{fs, path::Path, time::Duration};
@@ -740,6 +740,65 @@ impl DeploymentConfig {
     }
 
     #[cfg(not(target_os = "wasi"))]
+    fn upstream_forward_auth(&self, names: &BTreeSet<&str>) -> HashSet<ModelId> {
+        let mut forwarding = HashSet::new();
+        for name in names {
+            let Some(target) = self.targets.get(*name) else {
+                continue;
+            };
+            if self
+                .llm_clients
+                .get(&target.llm_client)
+                .is_some_and(|client| client.forward_auth)
+            {
+                forwarding.insert(ModelId::from((*name).to_string()));
+            }
+        }
+        forwarding
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    fn upstream_extra_headers(
+        &self,
+        names: &BTreeSet<&str>,
+    ) -> HashMap<ModelId, BTreeMap<String, String>> {
+        let mut headers = HashMap::new();
+        for name in names {
+            let Some(target) = self.targets.get(*name) else {
+                continue;
+            };
+            let Some(client) = self.llm_clients.get(&target.llm_client) else {
+                continue;
+            };
+            if !client.extra_headers.is_empty() {
+                headers.insert(
+                    ModelId::from((*name).to_string()),
+                    client.extra_headers.clone(),
+                );
+            }
+        }
+        headers
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    fn upstream_max_retries(&self, names: &BTreeSet<&str>) -> HashMap<ModelId, u32> {
+        let mut retries = HashMap::new();
+        for name in names {
+            let Some(target) = self.targets.get(*name) else {
+                continue;
+            };
+            let Some(client) = self.llm_clients.get(&target.llm_client) else {
+                continue;
+            };
+            retries.insert(
+                ModelId::from((*name).to_string()),
+                client.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
+            );
+        }
+        retries
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     fn upstream_timeouts(&self, names: &BTreeSet<&str>) -> HashMap<ModelId, Duration> {
         let mut timeouts = HashMap::new();
         for name in names {
@@ -1005,9 +1064,12 @@ impl DeploymentConfig {
             }
             let config_toml = self.route_config_toml(route_name, &target_names);
             let bearers = self.upstream_bearers(&target_names)?;
+            let forward_auth = self.upstream_forward_auth(&target_names);
             if matches!(config.algorithm, AlgorithmSpec::Passthrough { .. }) {
                 self.require_passthrough_timeouts(route_name, &target_names)?;
             }
+            let extra_headers = self.upstream_extra_headers(&target_names);
+            let max_retries = self.upstream_max_retries(&target_names);
             let timeouts = self.upstream_timeouts(&target_names);
             let route_targets = target_names
                 .into_iter()
@@ -1015,6 +1077,9 @@ impl DeploymentConfig {
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_upstream_bearers(bearers)
+                .with_upstream_forward_auth(forward_auth)
+                .with_upstream_extra_headers(extra_headers)
+                .with_upstream_max_retries(max_retries)
                 .with_upstream_timeouts(timeouts)
                 .with_infra(config.infra.clone())
                 .with_config_toml(config_toml)

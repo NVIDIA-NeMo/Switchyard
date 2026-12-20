@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::{Url, header::HeaderValue};
+use reqwest::Url;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
@@ -49,6 +50,161 @@ impl SystemOneClient {
             api_key,
         })
     }
+}
+
+/// One raw System One post. The body stays JSON; this client does not translate it.
+pub struct SystemOnePassthroughRequest {
+    /// Full `/v1/systemone` URL.
+    pub endpoint: Url,
+    /// Request body, including the provider model id.
+    pub body: Value,
+    /// Configured bearer token, when the hop has one.
+    pub bearer: Option<String>,
+    /// Caller `Authorization` value, when this hop forwards it.
+    pub authorization: Option<String>,
+    /// Extra headers from the target's llm client.
+    pub extra_headers: BTreeMap<String, String>,
+    /// Bound for this attempt.
+    pub timeout: Duration,
+}
+
+/// One raw System One reply after the credential that hop sent has been redacted.
+pub struct SystemOnePassthroughResponse {
+    /// Upstream HTTP status.
+    pub status: u16,
+    /// Upstream content type, when the reply named one.
+    pub content_type: Option<String>,
+    /// Upstream body with the hop credential replaced by `[REDACTED]`.
+    pub body: Vec<u8>,
+}
+
+/// Posts a raw System One body with the hop's client settings.
+#[derive(Clone)]
+pub struct SystemOnePassthroughClient {
+    client: reqwest::Client,
+}
+
+impl Default for SystemOnePassthroughClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemOnePassthroughClient {
+    /// Builds a client that does not follow redirects.
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
+    }
+
+    /// Posts one attempt, records it, and redacts the credential that hop sent.
+    pub async fn post(
+        &self,
+        request: SystemOnePassthroughRequest,
+    ) -> Result<SystemOnePassthroughResponse> {
+        let secrets = hop_secrets(request.bearer.as_deref(), request.authorization.as_deref());
+        let mut builder = self.client.post(request.endpoint).json(&request.body);
+        builder = apply_extra_headers(builder, &request.extra_headers)?;
+        if let Some(bearer) = &request.bearer {
+            builder = builder.bearer_auth(bearer);
+        } else if let Some(authorization) = &request.authorization {
+            builder = builder.header(AUTHORIZATION, authorization);
+        }
+        let response = builder
+            .timeout(request.timeout)
+            .send()
+            .await
+            .inspect_err(|_| metrics::record_upstream_attempt(None))
+            .map_err(convert_reqwest_error)?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = response
+            .bytes()
+            .await
+            .inspect_err(|_| metrics::record_upstream_attempt(None))
+            .map_err(convert_reqwest_error)?;
+        metrics::record_upstream_attempt(Some(status.as_u16()));
+        Ok(SystemOnePassthroughResponse {
+            status: status.as_u16(),
+            content_type,
+            body: redact_credential(body.to_vec(), &secrets),
+        })
+    }
+}
+
+fn apply_extra_headers(
+    builder: reqwest::RequestBuilder,
+    extra_headers: &BTreeMap<String, String>,
+) -> Result<reqwest::RequestBuilder> {
+    let mut headers = HeaderMap::with_capacity(extra_headers.len());
+    for (name, value) in extra_headers {
+        let name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| LlmClientError::Configuration {
+                message: format!(
+                    "System One extra_headers contains invalid HTTP header name {name:?}"
+                ),
+            })?;
+        let value = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
+            LlmClientError::Configuration {
+                message: format!(
+                    "System One extra_headers has an invalid HTTP header value for {name:?}"
+                ),
+            }
+        })?;
+        headers.insert(name, value);
+    }
+    Ok(builder.headers(headers))
+}
+
+fn hop_secrets(bearer: Option<&str>, authorization: Option<&str>) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if let Some(bearer) = bearer {
+        secrets.push(bearer.to_string());
+    } else if let Some(authorization) = authorization {
+        secrets.push(authorization.to_string());
+        if let Some(token) = authorization
+            .strip_prefix("Bearer ")
+            .or_else(|| authorization.strip_prefix("bearer "))
+        {
+            secrets.push(token.to_string());
+        }
+    }
+    secrets
+}
+
+fn redact_credential(mut body: Vec<u8>, secrets: &[String]) -> Vec<u8> {
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        body = replace_bytes(&body, secret.as_bytes(), b"[REDACTED]");
+    }
+    body
+}
+
+fn replace_bytes(body: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return body.to_vec();
+    }
+    let mut out = Vec::with_capacity(body.len());
+    let mut index = 0;
+    while index < body.len() {
+        if body[index..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            index += needle.len();
+        } else {
+            out.push(body[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 #[async_trait]

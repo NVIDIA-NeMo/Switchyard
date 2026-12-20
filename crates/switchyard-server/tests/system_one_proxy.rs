@@ -32,6 +32,7 @@ struct Hits {
 struct Call {
     model: String,
     authorization: Option<String>,
+    extra_header: Option<String>,
 }
 
 async fn record(
@@ -48,9 +49,14 @@ async fn record(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let extra_header = headers
+        .get("x-inference-priority")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     hits.calls.lock().await.push(Call {
         model: model.clone(),
         authorization,
+        extra_header,
     });
     if model == "perplexity/pplx-decider" {
         if !hits.first_delay.is_zero() {
@@ -97,11 +103,83 @@ schema_version = 1
 format = "openai_chat"
 base_url = "{first}"
 {timeout}api_key_env = "PATH"
+max_retries = 0
 
 [llm_clients.second]
 format = "openai_chat"
 base_url = "{second}"
 {timeout}api_key_env = "PATH"
+max_retries = 0
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    )
+}
+
+fn keyless_route_source(first: &str, second: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "openai_chat"
+base_url = "{first}"
+timeout_ms = 5000
+max_retries = 0
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+timeout_ms = 5000
+max_retries = 0
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    )
+}
+
+fn forwarding_route_source(first: &str, second: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "openai_chat"
+base_url = "{first}"
+timeout_ms = 5000
+forward_auth = true
+max_retries = 0
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+timeout_ms = 5000
+forward_auth = true
+max_retries = 0
 
 [targets.perplexity]
 id = "perplexity/pplx-decider"
@@ -162,6 +240,80 @@ async fn system_one_route_tries_the_next_target_after_429() -> Result<(), TestEr
     assert_eq!(calls[1].model, "typesafe/jev");
     assert_eq!(calls[0].authorization.as_deref(), Some(bearer.as_str()));
     assert_eq!(calls[1].authorization.as_deref(), Some(bearer.as_str()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_sends_no_credential_when_the_client_has_no_key() -> Result<(), TestError>
+{
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::TOO_MANY_REQUESTS,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = keyless_route_source(&first, &second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer caller-secret")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].authorization, None);
+    assert_eq!(calls[1].authorization, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_forwards_the_caller_header_when_forward_auth_is_set()
+-> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::TOO_MANY_REQUESTS,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = forwarding_route_source(&first, &second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer caller-secret")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].authorization.as_deref(),
+        Some("Bearer caller-secret")
+    );
+    assert_eq!(
+        calls[1].authorization.as_deref(),
+        Some("Bearer caller-secret")
+    );
     Ok(())
 }
 
@@ -401,16 +553,9 @@ fn system_one_body() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn system_one_route_posts_the_targets_the_host_labels_allow() -> Result<(), TestError> {
-    let hits = Hits {
-        calls: Arc::default(),
-        first_status: StatusCode::OK,
-        first_delay: Duration::ZERO,
-    };
-    let first = listen(hits.clone()).await?;
-    let second = listen(hits.clone()).await?;
-    let runner =
-        Runner::from_toml(&labeled_source(&first, &second)).map_err(|error| error.to_string())?;
+async fn system_one_route_ignores_required_labels_on_the_public_request() -> Result<(), TestError> {
+    let source = labeled_source("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
     let app = build_switchyard_router(
         ServerState::from_runner(runner).map_err(|error| error.to_string())?,
     );
@@ -425,10 +570,13 @@ async fn system_one_route_posts_the_targets_the_host_labels_allow() -> Result<()
                 .unwrap(),
         )
         .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let calls = hits.calls.lock().await;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].model, "approved/perplexity");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let payload = String::from_utf8(bytes.to_vec())?;
+    assert!(
+        payload.contains("explicit target requirements"),
+        "{payload}"
+    );
     Ok(())
 }
 
@@ -499,5 +647,261 @@ async fn system_one_route_accepts_a_task_id_header() -> Result<(), TestError> {
     let calls = hits.calls.lock().await;
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].model, "perplexity/pplx-decider");
+    Ok(())
+}
+
+fn extra_header_route_source(first: &str, second: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "openai_chat"
+base_url = "{first}"
+timeout_ms = 5000
+max_retries = 0
+api_key_env = "PATH"
+extra_headers = {{ X-Inference-Priority = "batch" }}
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+timeout_ms = 5000
+max_retries = 0
+api_key_env = "PATH"
+extra_headers = {{ X-Inference-Priority = "batch" }}
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    )
+}
+
+fn retry_route_source(first: &str, second: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "openai_chat"
+base_url = "{first}"
+timeout_ms = 5000
+max_retries = 1
+api_key_env = "PATH"
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+timeout_ms = 5000
+max_retries = 0
+api_key_env = "PATH"
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    )
+}
+
+async fn echo_secret(
+    State(hits): State<Hits>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, String) {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    hits.calls.lock().await.push(Call {
+        model,
+        authorization: authorization.clone(),
+        extra_header: None,
+    });
+    (
+        StatusCode::BAD_REQUEST,
+        format!("upstream saw {}", authorization.unwrap_or_default()),
+    )
+}
+
+async fn listen_echo(hits: Hits) -> Result<String, TestError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let app = Router::new()
+        .route("/v1/systemone", post(echo_secret))
+        .with_state(hits);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://{address}/v1"))
+}
+
+#[tokio::test]
+async fn system_one_route_sends_the_client_extra_headers() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = extra_header_route_source(&first, &second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].extra_header.as_deref(), Some("batch"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_retries_the_same_target_before_failover() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::TOO_MANY_REQUESTS,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = retry_route_source(&first, &second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].model, "perplexity/pplx-decider");
+    assert_eq!(calls[1].model, "perplexity/pplx-decider");
+    assert_eq!(calls[2].model, "typesafe/jev");
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_redacts_the_credential_the_hop_sent() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::BAD_REQUEST,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen_echo(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = route_source(&first, &second, Some(5_000));
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let payload = String::from_utf8(bytes.to_vec())?;
+    let secret = std::env::var("PATH")?;
+    assert!(!payload.contains(&secret), "{payload}");
+    assert!(payload.contains("[REDACTED]"), "{payload}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_records_an_upstream_attempt_per_hop() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::TOO_MANY_REQUESTS,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = route_source(&first, &second, Some(5_000));
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let metrics = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await?;
+    let bytes = metrics.into_body().collect().await?.to_bytes();
+    let payload = String::from_utf8(bytes.to_vec())?;
+    assert!(
+        payload.contains("switchyard_upstream_attempts_total{code=\"429\""),
+        "{payload}"
+    );
+    assert!(
+        payload.contains("switchyard_upstream_attempts_total{code=\"200\""),
+        "{payload}"
+    );
     Ok(())
 }

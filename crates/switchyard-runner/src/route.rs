@@ -3,7 +3,7 @@
 
 //! One configured algorithm and the clients that serve its targets.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,8 +95,8 @@ struct EligibilityExecution {
 
 /// One System One post in passthrough order.
 ///
-/// `bearer` is the target client's configured key. `None` means the server forwards the
-/// caller's `Authorization` header.
+/// `bearer` is the target client's configured key. When `bearer` is absent, the server
+/// forwards the caller's `Authorization` header only if `forward_auth` is true.
 pub struct SystemOneHop {
     /// Provider model id written into the outbound `model` field.
     pub model: ModelId,
@@ -104,6 +104,12 @@ pub struct SystemOneHop {
     pub base_url: String,
     /// Configured bearer token, when the llm client sets `api_key_env`.
     pub bearer: Option<String>,
+    /// Whether this hop forwards the caller's `Authorization` header.
+    pub forward_auth: bool,
+    /// Extra headers from the target's llm client.
+    pub extra_headers: BTreeMap<String, String>,
+    /// Same-target retries after a retryable failure, from the llm client's `max_retries`.
+    pub max_retries: u32,
     /// Bound for this post, from the llm client's `timeout_ms`.
     pub timeout: Duration,
 }
@@ -116,8 +122,16 @@ pub struct Route {
     targets: Arc<HashMap<ModelId, DecisionTarget>>,
     /// Bearer tokens for target names, loaded from each llm client's `api_key_env`.
     bearers: Arc<HashMap<ModelId, String>>,
+    /// Target names whose llm client sets `forward_auth`.
+    forward_auth: Arc<HashSet<ModelId>>,
+    /// Extra headers keyed by target name, loaded from each llm client's `extra_headers`.
+    extra_headers: Arc<HashMap<ModelId, BTreeMap<String, String>>>,
+    /// Same-target retry counts keyed by target name, loaded from each llm client's `max_retries`.
+    max_retries: Arc<HashMap<ModelId, u32>>,
     /// Per-target post bounds, loaded from each llm client's `timeout_ms`.
     timeouts: Arc<HashMap<ModelId, Duration>>,
+    /// Raw System One HTTP client. Redirects stay off.
+    system_one_client: switchyard_llm_client::SystemOnePassthroughClient,
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
@@ -182,7 +196,11 @@ impl Route {
             eligibility: None,
             targets: Arc::new(targets),
             bearers: Arc::new(HashMap::new()),
+            forward_auth: Arc::new(HashSet::new()),
+            extra_headers: Arc::new(HashMap::new()),
+            max_retries: Arc::new(HashMap::new()),
             timeouts: Arc::new(HashMap::new()),
+            system_one_client: switchyard_llm_client::SystemOnePassthroughClient::new(),
             caller_auth,
             capabilities,
             infra: None,
@@ -192,10 +210,34 @@ impl Route {
         }
     }
 
-    /// Stores bearer tokens keyed by target name. A target with no entry forwards the caller header.
+    /// Stores bearer tokens keyed by target name. A target with no entry sends no configured key.
     #[must_use]
     pub fn with_upstream_bearers(mut self, bearers: HashMap<ModelId, String>) -> Self {
         self.bearers = Arc::new(bearers);
+        self
+    }
+
+    /// Stores target names whose llm client forwards the caller's credential.
+    #[must_use]
+    pub fn with_upstream_forward_auth(mut self, names: HashSet<ModelId>) -> Self {
+        self.forward_auth = Arc::new(names);
+        self
+    }
+
+    /// Stores extra headers keyed by target name.
+    #[must_use]
+    pub fn with_upstream_extra_headers(
+        mut self,
+        extra_headers: HashMap<ModelId, BTreeMap<String, String>>,
+    ) -> Self {
+        self.extra_headers = Arc::new(extra_headers);
+        self
+    }
+
+    /// Stores same-target retry counts keyed by target name.
+    #[must_use]
+    pub fn with_upstream_max_retries(mut self, max_retries: HashMap<ModelId, u32>) -> Self {
+        self.max_retries = Arc::new(max_retries);
         self
     }
 
@@ -279,6 +321,13 @@ impl Route {
                 model: target.model.clone(),
                 base_url: target.base_url.clone(),
                 bearer: self.bearers.get(name).cloned(),
+                forward_auth: self.forward_auth.contains(name),
+                extra_headers: self.extra_headers.get(name).cloned().unwrap_or_default(),
+                max_retries: self
+                    .max_retries
+                    .get(name)
+                    .copied()
+                    .unwrap_or(switchyard_llm_client::DEFAULT_MAX_RETRIES),
                 timeout,
             });
         }
@@ -505,6 +554,25 @@ impl Route {
             .call_auxiliary(&target.model, request, operation)
             .await
             .map_err(Into::into)
+    }
+
+    /// Posts a raw System One body through this route's passthrough hops.
+    pub async fn proxy_system_one(
+        &self,
+        request: &Request,
+        body: Value,
+        caller_authorization: Option<&str>,
+        clock: &dyn crate::SystemOneClock,
+    ) -> Result<crate::SystemOneProxyResponse, RunnerError> {
+        crate::system_one::proxy_system_one(
+            self,
+            &self.system_one_client,
+            request,
+            body,
+            caller_authorization,
+            clock,
+        )
+        .await
     }
 }
 

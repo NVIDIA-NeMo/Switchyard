@@ -1635,7 +1635,7 @@ fn algorithm_error(error: LibsyError) -> Response {
     }
 }
 
-fn runner_error(error: RunnerError) -> Response {
+pub(crate) fn runner_error(error: RunnerError) -> Response {
     match error {
         RunnerError::Algorithm(error) => algorithm_error(error),
         RunnerError::Client(error) => client_error(&error),

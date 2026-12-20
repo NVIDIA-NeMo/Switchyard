@@ -364,14 +364,18 @@ name to a compatible target, rewrite the upstream model ID, and use that target'
 `POST /v1/systemone` accepts a System One body (`model`, `state`, `questions`). `model` names a
 passthrough route. The server posts that body to each target's base URL at `/v1/systemone`,
 replacing `model` with the target's provider model id, primary target first and then `fallbacks`.
-A configured API key is sent. A target with no key forwards the caller's `Authorization` header.
+A configured API key is sent. A target whose llm client sets `forward_auth = true` forwards the
+caller's `Authorization` header. A target with neither setting sends no credential.
+Each hop also sends that llm client's `extra_headers` and retries the same target on a retryable
+failure up to `max_retries`. The credential that hop sent is replaced with `[REDACTED]` in the
+returned body.
 Each target's llm client must set `timeout_ms`. A passthrough route whose target omits it fails
 while the config loads. Before it posts, the route runs the same target selection as an ordinary request.
-`x-switchyard-task-id` is the task id. `x-switchyard-required-labels` is the host's
-comma-separated label list: omitting it supplies no assessment, and an empty value supplies an
-empty assessment. Labels inside the JSON body are ignored. The posts then use the selected lane,
-primary target first. A route that requires an assessment and receives none is refused, and so is
-a task-scoped route with no task id. A route with no eligibility table rejects a supplied assessment. The posts share the primary target's
+`x-switchyard-task-id` is the task id. The public request does not supply host labels.
+A trusted host attaches those labels in process with `require_target_labels`, then selects
+System One hops from that request. Labels inside the JSON body or in a request header are ignored.
+The posts then use the selected lane, primary target first. A route that requires an assessment
+and receives none is refused, and so is a task-scoped route with no task id. The posts share the primary target's
 timeout: each later target gets only
 the time still left, and a deadline that has already passed skips that post. A base URL that is
 not HTTP tries the next target, as a connection failure does. HTTP 403, 408, 429, and 5xx, and a

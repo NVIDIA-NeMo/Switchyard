@@ -45,7 +45,10 @@ pub use run::{
 pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
 pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};
 pub use switchyard_translation::RawEventStream;
-pub use system_one::SystemOneClient;
+pub use system_one::{
+    SystemOneClient, SystemOnePassthroughClient, SystemOnePassthroughRequest,
+    SystemOnePassthroughResponse,
+};
 
 /// Registers process-wide compatibility gauges with the global meter provider.
 pub fn initialize_metrics() {
