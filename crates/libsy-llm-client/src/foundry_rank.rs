@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use azure_core::credentials::TokenCredential;
+use azure_identity::{AzureCliCredential, ManagedIdentityCredential};
 use reqwest::{Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,22 +20,33 @@ use crate::client::convert_reqwest_error;
 use crate::{LlmClientError, Result, metrics};
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const FOUNDRY_SCOPE: &str = "https://ai.azure.com/.default";
+
+/// Entra credential source for a Foundry Rank client.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundryRankAuth {
+    /// System-assigned managed identity on supported Azure hosts.
+    ManagedIdentity,
+    /// The signed-in Azure CLI account, for local development.
+    AzureCli,
+}
 
 /// Maps a single routing choice to a Foundry project Rank request.
 pub struct FoundryRankClient {
     client: reqwest::Client,
     endpoint: Url,
-    bearer_token_file: PathBuf,
+    credential: Option<Arc<dyn TokenCredential>>,
     model_versions: BTreeMap<String, String>,
     timeout: Duration,
 }
 
 impl FoundryRankClient {
     /// The endpoint is the complete Rank URL, including any API version.
-    /// The deployment supplies and rotates the bearer token in the configured file.
+    /// Only credential-free loopback HTTP endpoints may omit authentication.
     pub fn new(
         endpoint: Url,
-        bearer_token_file: PathBuf,
+        auth: Option<FoundryRankAuth>,
         model_versions: BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<Self> {
@@ -42,9 +55,10 @@ impl FoundryRankClient {
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
         });
-        if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && is_loopback) {
+        let is_local_mock = auth.is_none() && endpoint.scheme() == "http" && is_loopback;
+        if !is_local_mock && (auth.is_none() || endpoint.scheme() != "https") {
             return Err(LlmClientError::Configuration {
-                message: "Foundry Rank requires an HTTPS endpoint outside loopback".into(),
+                message: "Foundry Rank requires Entra credentials over HTTPS outside credential-free loopback HTTP".into(),
             });
         }
         if !endpoint.username().is_empty() || endpoint.password().is_some() || timeout.is_zero() {
@@ -53,21 +67,29 @@ impl FoundryRankClient {
                     .into(),
             });
         }
-        if bearer_token_file.as_os_str().is_empty() {
-            return Err(LlmClientError::Configuration {
-                message: "Foundry Rank bearer_token_file must not be empty".into(),
-            });
-        }
-        let client = reqwest::Client::builder()
+        let credential: Option<Arc<dyn TokenCredential>> = match auth {
+            Some(FoundryRankAuth::ManagedIdentity) => {
+                Some(ManagedIdentityCredential::new(None).map_err(|_| credential_error())?)
+            }
+            Some(FoundryRankAuth::AzureCli) => {
+                Some(AzureCliCredential::new(None).map_err(|_| credential_error())?)
+            }
+            None => None,
+        };
+        let builder = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(convert_reqwest_error)?;
+            .retry(reqwest::retry::never());
+        let builder = if is_local_mock {
+            builder.no_proxy()
+        } else {
+            builder.https_only(true)
+        };
+        let client = builder.build().map_err(convert_reqwest_error)?;
         Ok(Self {
             client,
             endpoint,
-            bearer_token_file,
+            credential,
             model_versions,
             timeout,
         })
@@ -132,8 +154,10 @@ impl FoundryRankClient {
                 ));
             }
         }
-        if options.is_empty() {
-            return Err(invalid_request("Foundry Rank requires a model pool"));
+        if !(1..=100).contains(&options.len()) {
+            return Err(invalid_request(
+                "Foundry Rank requires a pool of 1 to 100 models",
+            ));
         }
         let format = match native.format {
             WireFormat::OpenAiChat => "chat_completions",
@@ -147,25 +171,21 @@ impl FoundryRankClient {
             routing_config: RoutingConfig {
                 models: &models,
                 require_parameters: true,
-                session_affinity: SessionAffinity { strategy: "none" },
+                max_candidate: 1,
             },
         };
-        let token = tokio::fs::read_to_string(&self.bearer_token_file)
-            .await
-            .map_err(|_| credential_error())?;
-        let token = token.trim();
-        if token.is_empty() {
-            return Err(credential_error());
-        }
-        let mut auth =
-            HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| credential_error())?;
-        auth.set_sensitive(true);
-        let mut response = self
+        let mut builder = self
             .client
             .post(self.endpoint.clone())
-            .header("authorization", auth)
             .header("foundry-features", "Rank=V1Preview")
-            .json(&body)
+            .json(&body);
+        if let Some(credential) = &self.credential {
+            builder = builder.header(
+                "authorization",
+                entra_authorization(credential.as_ref()).await?,
+            );
+        }
+        let mut response = builder
             .send()
             .await
             .inspect_err(|_| metrics::record_upstream_attempt(None))
@@ -177,7 +197,7 @@ impl FoundryRankClient {
             http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN
         ) {
             return Err(LlmClientError::Configuration {
-                message: "Foundry Rank rejected the configured credentials or project access"
+                message: "Foundry Rank rejected the configured credentials, project access, or preview opt-in"
                     .into(),
             });
         }
@@ -197,19 +217,26 @@ impl FoundryRankClient {
             body.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            let no_models = status.as_u16() == 422
-                && serde_json::from_slice::<Value>(&body).is_ok_and(|value| {
-                    value.pointer("/error/code").and_then(Value::as_str)
-                        == Some("no_supported_models")
-                });
+            let error = serde_json::from_slice::<Value>(&body).ok();
+            let code = error
+                .as_ref()
+                .and_then(|value| value.pointer("/error/code"))
+                .and_then(Value::as_str);
+            let public_error = match (status, code) {
+                (http::StatusCode::UNPROCESSABLE_ENTITY, Some("no_eligible_models")) => Some((
+                    "no_eligible_models",
+                    "Foundry Rank found no compatible model in the offered pool",
+                )),
+                (http::StatusCode::BAD_REQUEST, Some("invalid_parameter")) => Some((
+                    "invalid_parameter",
+                    "Foundry Rank rejected a request parameter",
+                )),
+                _ => None,
+            };
             return Err(LlmClientError::UpstreamHttp {
                 status,
-                body: if no_models {
-                    json!({"error": {
-                        "code": "no_supported_models",
-                        "message": "Foundry Rank found no compatible model in the offered pool"
-                    }})
-                    .to_string()
+                body: if let Some((code, message)) = public_error {
+                    json!({"error": {"code": code, "message": message}}).to_string()
                 } else {
                     "Foundry Rank rejected the request".into()
                 },
@@ -218,10 +245,10 @@ impl FoundryRankClient {
         }
         let response: RankResponse = serde_json::from_slice(&body)
             .map_err(|_| invalid_response("invalid ranking result"))?;
-        if response.object != "model_router.ranking" || response.id.trim().is_empty() {
+        if response.id.trim().is_empty() {
             return Err(invalid_response("invalid ranking result"));
         }
-        let [winner] = &response.ranking.candidates[..] else {
+        let [winner] = &response.candidates[..] else {
             return Err(invalid_response("expected one winning model"));
         };
         let selected = models
@@ -239,10 +266,6 @@ impl FoundryRankClient {
                 "winner does not match the configured model version",
             ));
         }
-        tracing::debug!(
-            rank_status = response.ranking.status.as_str(),
-            "Foundry Rank selected a model"
-        );
         Ok(DecisionResponse {
             id: Some(response.id),
             model: None,
@@ -267,13 +290,28 @@ fn invalid_request(message: &str) -> LlmClientError {
     }
 }
 
+async fn entra_authorization(credential: &dyn TokenCredential) -> Result<HeaderValue> {
+    let token = credential
+        .get_token(&[FOUNDRY_SCOPE], None)
+        .await
+        .map_err(|_| credential_error())?;
+    let token = token.token.secret();
+    if token.trim().is_empty() {
+        return Err(credential_error());
+    }
+    let mut auth =
+        HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| credential_error())?;
+    auth.set_sensitive(true);
+    Ok(auth)
+}
+
 fn invalid_response(message: &str) -> LlmClientError {
     LlmClientError::ResponseTranslation(format!("Foundry Rank: {message}"))
 }
 
 fn credential_error() -> LlmClientError {
     LlmClientError::Configuration {
-        message: "Foundry Rank requires a readable bearer_token_file with a valid token".into(),
+        message: "Foundry Rank could not acquire an Entra access token; check the configured credential source".into(),
     }
 }
 
@@ -288,41 +326,13 @@ struct RankRequest<'a> {
 struct RoutingConfig<'a> {
     models: &'a [&'a str],
     require_parameters: bool,
-    session_affinity: SessionAffinity,
-}
-
-#[derive(Serialize)]
-struct SessionAffinity {
-    strategy: &'static str,
+    max_candidate: u8,
 }
 
 #[derive(Deserialize)]
 struct RankResponse {
     id: String,
-    object: String,
-    ranking: Ranking,
-}
-
-#[derive(Deserialize)]
-struct Ranking {
-    status: RankStatus,
     candidates: Vec<Candidate>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RankStatus {
-    Succeeded,
-    Fallback,
-}
-
-impl RankStatus {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Succeeded => "succeeded",
-            Self::Fallback => "fallback",
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -330,4 +340,36 @@ struct Candidate {
     rank: u32,
     model: String,
     version: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use azure_core::credentials::{AccessToken, TokenRequestOptions};
+    use azure_core::time::OffsetDateTime;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct StubCredential(&'static str);
+
+    #[async_trait]
+    impl TokenCredential for StubCredential {
+        async fn get_token(
+            &self,
+            scopes: &[&str],
+            _options: Option<TokenRequestOptions<'_>>,
+        ) -> azure_core::Result<AccessToken> {
+            assert_eq!(scopes, ["https://ai.azure.com/.default"]);
+            Ok(AccessToken::new(self.0, OffsetDateTime::now_utc()))
+        }
+    }
+
+    #[tokio::test]
+    async fn uses_the_foundry_scope_and_keeps_the_access_token_sensitive() -> Result<()> {
+        let header = entra_authorization(&StubCredential("mock-token")).await?;
+        assert_eq!(header, "Bearer mock-token");
+        assert!(header.is_sensitive());
+        assert!(entra_authorization(&StubCredential("")).await.is_err());
+        Ok(())
+    }
 }

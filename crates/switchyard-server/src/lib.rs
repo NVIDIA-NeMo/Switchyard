@@ -1516,11 +1516,18 @@ impl ApiError {
         forward_upstream_headers(response.headers_mut(), &self.upstream_headers);
         if wire_format == WireFormat::AnthropicMessages
             && self.status == StatusCode::UNPROCESSABLE_ENTITY
-            && self.code == "no_supported_models"
+            && matches!(
+                self.code.as_str(),
+                "no_supported_models" | "no_eligible_models"
+            )
         {
             response.headers_mut().insert(
                 "x-switchyard-error-code",
-                HeaderValue::from_static("no_supported_models"),
+                if self.code == "no_eligible_models" {
+                    HeaderValue::from_static("no_eligible_models")
+                } else {
+                    HeaderValue::from_static("no_supported_models")
+                },
             );
         }
         response

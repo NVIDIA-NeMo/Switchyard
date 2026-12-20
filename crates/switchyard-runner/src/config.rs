@@ -7,7 +7,7 @@ mod foundry_rank;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,9 +17,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use switchyard_llm_client::{
-    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, FoundryRankClient,
-    HttpBackendConfig, ModelConfig, OpenAiDecisionClient, ResponsesReasoningPolicy,
-    SystemOneClient, TranslatingLlmClient,
+    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, FoundryRankAuth,
+    FoundryRankClient, HttpBackendConfig, ModelConfig, OpenAiDecisionClient,
+    ResponsesReasoningPolicy, SystemOneClient, TranslatingLlmClient,
 };
 use switchyard_protocol::{
     LlmClientError, ModelId, RoutedDecisionClient, RoutedLlmClient, WireFormat,
@@ -1222,12 +1222,12 @@ impl DeploymentConfig {
                     }
                     DecisionClientConfig::FoundryRank {
                         endpoint,
-                        bearer_token_file,
+                        auth,
                         model_versions,
                         ..
                     } => FoundryRankClient::new(
                         endpoint.0.clone(),
-                        bearer_token_file.clone(),
+                        *auth,
                         model_versions.clone(),
                         timeout,
                     )
@@ -1578,7 +1578,7 @@ enum DecisionClientConfig {
     OpenaiDecisions(KeyDecisionClientConfig),
     FoundryRank {
         endpoint: HttpBaseUrl,
-        bearer_token_file: PathBuf,
+        auth: Option<FoundryRankAuth>,
         model_versions: BTreeMap<String, String>,
         timeout_ms: u64,
     },

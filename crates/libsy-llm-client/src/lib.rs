@@ -37,7 +37,7 @@ mod system_one;
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
-pub use foundry_rank::FoundryRankClient;
+pub use foundry_rank::{FoundryRankAuth, FoundryRankClient};
 pub use observation::{ModelCallObservation, RunObservation, RunObserver};
 pub use openai_decisions::OpenAiDecisionClient;
 pub use payload_capture::with_payload_capture;

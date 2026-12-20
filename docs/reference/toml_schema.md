@@ -238,7 +238,7 @@ Decision clients serve typed judgments for routing classifiers.
 | `format` | Yes | `system_one`, `openai_decisions`, or `foundry_rank`. |
 | `endpoint` | Yes | Full API URL, including the endpoint path. |
 | `api_key_env` | `system_one`, `openai_decisions` | Environment variable holding a non-empty API key. |
-| `bearer_token_file` | `foundry_rank` | Path to a file containing a bearer token. |
+| `auth` | `foundry_rank` over HTTPS | Entra credential source: `managed_identity` (system-assigned) or `azure_cli` (local development). Omit only for credential-free loopback HTTP. |
 | `model_versions` | `foundry_rank` | Map from canonical model group names to the versions served by their configured targets. |
 | `timeout_ms` | Yes | Request and response deadline in milliseconds; must be at least `1`. |
 
@@ -261,7 +261,7 @@ System One and OpenAI Decisions receive conversation messages, question
 instructions, and choice descriptions.
 
 For Anthropic Messages, when an upstream service returns HTTP 422 with
-`no_supported_models`, Switchyard exposes that code in the
+`no_supported_models` or `no_eligible_models`, Switchyard exposes that code in the
 `x-switchyard-error-code` response header. The JSON error format is unchanged.
 The header does not identify which upstream service returned the error.
 

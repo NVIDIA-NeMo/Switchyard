@@ -52,7 +52,7 @@ impl MockUpstream {
         let app = Router::new()
             .route("/props", get(upstream_props))
             .route(
-                "/api/projects/pilot/router:rank",
+                "/api/projects/pilot/model_router:rank",
                 post(upstream_foundry_rank),
             )
             .route("/v1/chat/completions", post(upstream_chat))
@@ -142,11 +142,21 @@ async fn upstream_foundry_rank(
                 .into_response();
         }
         Some("expired_token") => return StatusCode::UNAUTHORIZED.into_response(),
+        Some("invalid_parameter") => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {
+                    "code": "invalid_parameter", "message": "provider diagnostic",
+                    "target": "payload.max_tokens"
+                }})),
+            )
+                .into_response();
+        }
         Some("no_models") => {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"error": {
-                    "code": "no_supported_models", "message": "provider diagnostic"
+                    "code": "no_eligible_models", "message": "provider diagnostic"
                 }})),
             )
                 .into_response();
@@ -155,12 +165,10 @@ async fn upstream_foundry_rank(
     };
     Json(json!({
         "id": "rank-test-1",
-        "object": "model_router.ranking",
-        "ranking": {
-            "status": "fallback",
-            "exclusions": [{"model": "gpt-5", "reason_code": "unsupported_by_model_capability"}],
-            "candidates": [{"rank": 1, "model": model, "version": version}]
-        }
+        "created_at": 1796227200,
+        "mode": "balanced",
+        "exclusions": [{"model": "gpt-5", "reason_code": "unsupported_by_model_capability"}],
+        "candidates": [{"rank": 1, "model": model, "version": version}]
     }))
     .into_response()
 }
@@ -1685,7 +1693,7 @@ fn load_test_config(toml: &str) -> TestResult<ServerState> {
     Ok(load_server_state(config.path())?)
 }
 
-fn foundry_rank_config(upstream: &MockUpstream, token: &std::path::Path) -> String {
+fn foundry_rank_config(upstream: &MockUpstream) -> String {
     format!(
         r#"
 schema_version = 1
@@ -1698,8 +1706,7 @@ other = {{ id = "deployment/other", llm_client = "mock" }}
 large = {{ id = "deployment/large", llm_client = "mock" }}
 [decision_clients.foundry]
 format = "foundry_rank"
-endpoint = "{root}/api/projects/pilot/router:rank?api-version=test-version"
-bearer_token_file = {token:?}
+endpoint = "{root}/api/projects/pilot/model_router:rank?api-version=v1"
 timeout_ms = 2000
 model_versions = {{ gpt-5-mini = "test-version", "gpt-4.1" = "test-version", gpt-5 = "test-version" }}
 [decision_targets.ranker]
@@ -1726,12 +1733,7 @@ gpt-5 = ["large"]
 #[tokio::test]
 async fn foundry_rank_selects_the_mapped_deployment() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let token = tempfile::NamedTempFile::new()?;
-    std::fs::write(token.path(), "mock-token\n")?;
-    let app = build_switchyard_router(load_test_config(&foundry_rank_config(
-        &upstream,
-        token.path(),
-    ))?);
+    let app = build_switchyard_router(load_test_config(&foundry_rank_config(&upstream))?);
     let body = json!({
         "model": ROUTE_MODEL,
         "messages": [
@@ -1766,12 +1768,12 @@ async fn foundry_rank_selects_the_mapped_deployment() -> TestResult {
                 "routing_config": {
                     "models": ["gpt-4.1", "gpt-5", "gpt-5-mini"],
                     "require_parameters": true,
-                    "session_affinity": {"strategy": "none"}
+                    "max_candidate": 1
                 },
                 "payload": body
             },
-            "authorization": "Bearer mock-token",
-            "query": "api-version=test-version",
+            "authorization": null,
+            "query": "api-version=v1",
             "features": "Rank=V1Preview",
             "session": null,
             "trusted_context": false
@@ -1783,12 +1785,7 @@ async fn foundry_rank_selects_the_mapped_deployment() -> TestResult {
 #[tokio::test]
 async fn foundry_rank_preserves_native_formats_and_stops_on_no_usable_model() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let token = tempfile::NamedTempFile::new()?;
-    std::fs::write(token.path(), "mock-token")?;
-    let app = build_switchyard_router(load_test_config(&foundry_rank_config(
-        &upstream,
-        token.path(),
-    ))?);
+    let app = build_switchyard_router(load_test_config(&foundry_rank_config(&upstream))?);
     let cases = [
         (
             "/v1/responses",
@@ -1829,10 +1826,17 @@ async fn foundry_rank_preserves_native_formats_and_stops_on_no_usable_model() ->
             }),
             StatusCode::BAD_GATEWAY,
         ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            json!({
+                "model": ROUTE_MODEL, "messages": [{"role": "user", "content": "Give a color."}],
+                "metadata": {"rank_test": "invalid_parameter"}
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
     ];
     for (path, format, body, expected_status) in cases {
-        let current_token = format!("mock-{format}");
-        std::fs::write(token.path(), &current_token)?;
         let response = send_with_headers(
             &app,
             "POST",
@@ -1848,7 +1852,11 @@ async fn foundry_rank_preserves_native_formats_and_stops_on_no_usable_model() ->
             response.text()?
         );
         if expected_status == StatusCode::UNPROCESSABLE_ENTITY {
-            assert_eq!(response.json()?["error"]["code"], "no_supported_models");
+            assert_eq!(response.json()?["error"]["code"], "no_eligible_models");
+        }
+        if expected_status == StatusCode::BAD_REQUEST {
+            assert_eq!(response.json()?["error"]["code"], "invalid_parameter");
+            assert!(!response.text()?.contains("provider diagnostic"));
         }
         if body["metadata"]["rank_test"] == "oversized" {
             assert!(response.text()?.contains("ranking response exceeded"));
@@ -1858,7 +1866,7 @@ async fn foundry_rank_preserves_native_formats_and_stops_on_no_usable_model() ->
         let call = calls.remove(0);
         assert_eq!(call["rank"]["payload_format"], format);
         assert_eq!(call["rank"]["payload"], body);
-        assert_eq!(call["authorization"], format!("Bearer {current_token}"));
+        assert!(call["authorization"].is_null());
         assert!(call["session"].is_null());
     }
     Ok(())
@@ -1867,9 +1875,7 @@ async fn foundry_rank_preserves_native_formats_and_stops_on_no_usable_model() ->
 #[tokio::test]
 async fn foundry_rank_uses_configured_fallback_after_generation_failure() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let token = tempfile::NamedTempFile::new()?;
-    std::fs::write(token.path(), "mock-token")?;
-    let config = foundry_rank_config(&upstream, token.path())
+    let config = foundry_rank_config(&upstream)
         .replace("deployment/mini", "model/weak")
         .replace("[targets]", "max_retries = 0\n[targets]");
     let app = build_switchyard_router(load_test_config(&config)?);
@@ -1910,8 +1916,7 @@ async fn foundry_rank_uses_configured_fallback_after_generation_failure() -> Tes
 #[tokio::test]
 async fn foundry_rank_rejects_invalid_mappings_and_transcript_window() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let token = tempfile::NamedTempFile::new()?;
-    let config = foundry_rank_config(&upstream, token.path());
+    let config = foundry_rank_config(&upstream);
     for (config, message) in [
         (
             config.replace("fail_open = false", "recent_turn_window = 2"),
@@ -1942,10 +1947,36 @@ async fn foundry_rank_rejects_invalid_mappings_and_transcript_window() -> TestRe
 }
 
 #[tokio::test]
+async fn foundry_rank_requires_https_for_entra_and_credentials_for_remote_endpoints() -> TestResult
+{
+    let upstream = MockUpstream::start().await?;
+    let config = foundry_rank_config(&upstream);
+    let endpoint = upstream.base_url.trim_end_matches("/v1");
+    let with_cli = config.replace(
+        "format = \"foundry_rank\"",
+        "format = \"foundry_rank\"\nauth = \"azure_cli\"",
+    );
+    for rejected in [
+        with_cli.clone(),
+        config.replace(endpoint, "https://rank.example.test"),
+    ] {
+        let error = Runner::from_toml(&rejected)
+            .err()
+            .ok_or("invalid Rank authentication configuration loaded")?;
+        assert!(
+            error
+                .to_string()
+                .contains("requires Entra credentials over HTTPS")
+        );
+    }
+    Runner::from_toml(&with_cli.replace(endpoint, "https://rank.example.test"))?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn foundry_rank_rejects_duplicate_deployments_across_client_aliases() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let token = tempfile::NamedTempFile::new()?;
-    let config = foundry_rank_config(&upstream, token.path()).replace(
+    let config = foundry_rank_config(&upstream).replace(
         r#"large = { id = "deployment/large", llm_client = "mock" }"#,
         r#"large = { id = "deployment/mini", llm_client = "alias" }"#,
     );
@@ -1976,9 +2007,7 @@ async fn foundry_rank_rejects_duplicate_deployments_across_client_aliases() -> T
 #[tokio::test]
 async fn foundry_rank_uses_direct_mode_decision_recovery_and_affinity() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let token = tempfile::NamedTempFile::new()?;
-    std::fs::write(token.path(), "mock-token")?;
-    let config = foundry_rank_config(&upstream, token.path())
+    let config = foundry_rank_config(&upstream)
         .replace("fail_open = false", "classify_trigger = \"new_session\"");
     let app = build_switchyard_router(load_test_config(&config)?);
     for (index, expected_model) in ["deployment/large", "deployment/large"]
@@ -2020,9 +2049,7 @@ async fn foundry_rank_uses_direct_mode_decision_recovery_and_affinity() -> TestR
 #[tokio::test]
 async fn foundry_rank_rechecks_single_model_pool_and_generates_in_native_format() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let token = tempfile::NamedTempFile::new()?;
-    std::fs::write(token.path(), "mock-token")?;
-    let config = foundry_rank_config(&upstream, token.path())
+    let config = foundry_rank_config(&upstream)
         .replace(
             "default_target = \"gpt-5\"",
             "default_target = \"gpt-5-mini\"",
@@ -2096,12 +2123,7 @@ async fn foundry_rank_rechecks_single_model_pool_and_generates_in_native_format(
 #[tokio::test]
 async fn foundry_rank_preserves_messages_recovery_signals() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let token = tempfile::NamedTempFile::new()?;
-    std::fs::write(token.path(), "mock-token")?;
-    let app = build_switchyard_router(load_test_config(&foundry_rank_config(
-        &upstream,
-        token.path(),
-    ))?);
+    let app = build_switchyard_router(load_test_config(&foundry_rank_config(&upstream))?);
     for (case, status) in [
         ("no_models", StatusCode::UNPROCESSABLE_ENTITY),
         ("throttled", StatusCode::TOO_MANY_REQUESTS),
@@ -2123,7 +2145,7 @@ async fn foundry_rank_preserves_messages_recovery_signals() -> TestResult {
         match case {
             "no_models" => assert_eq!(
                 response.headers["x-switchyard-error-code"],
-                "no_supported_models"
+                "no_eligible_models"
             ),
             "throttled" => {
                 assert_eq!(response.headers["retry-after"], "7");
