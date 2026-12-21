@@ -10,13 +10,10 @@ algorithm construction, retry policy, and route validation.
 
 ## Install
 
-The plugin built from this checkout uses `nemo-relay-plugin` 0.10.1 and requires
-NeMo Relay `>=0.10.1, <1.0.0`. Relay 0.10 changed the native callback layout, and
-0.10.1 adds the HTTP-error status handling used by this build. The manifest's
-native plugin API label stays `1`.
+The plugin built from this checkout uses `nemo-relay-plugin` `1.0.0` and
+requires NeMo Relay `>=1.0.0, <2.0.0`. Its native plugin API is `v1.0`.
+Rebuild older plugin libraries before loading them into Relay 1.0.
 
-Older plugin bundles on Relay 0.8.x and 0.9.0 can lose upstream error status
-and details, including for models outside the plugin's configured routes.
 See the [upstream error compatibility note](../../docs/integrations/nemo_relay.md#upstream-error-compatibility).
 
 ### Install a released bundle
