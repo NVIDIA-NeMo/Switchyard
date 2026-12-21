@@ -138,17 +138,24 @@ switchyard_config_path = "/etc/switchyard/routes.toml"
 
 [plugins.policy.overrides."nvidia.switchyard"]
 attestation = "integrity_only"
+artifact_sha256 = "sha256:<approved-library-sha256>"
 ```
 
-The policy override is required. The generated manifest carries a SHA-256
-digest but no signature, and Relay refuses to activate an unsigned dynamic
-plugin at gateway start unless its host policy says otherwise; `plugins
-validate` still passes without the override, so the failure only shows up at
-startup as `requires integrity.signature under host policy`. Native plugins
+The generated manifest carries a SHA-256 digest but no signature. Relay 1.0
+also requires your host policy to approve the unsigned library. Set
+`artifact_sha256` to `sha256:` followed by the 64 hexadecimal digits of the
+SHA-256 digest of the library you reviewed. This is the file named by
+`source.artifact` in the bundle manifest. Relay checks the library against
+both the approved digest and the manifest digest. Update this approval after
+each rebuild of the library.
+
+Without an approved digest or a verified signature, validation reports a
+trust policy failure and Relay refuses to activate the plugin. Native plugins
 run inside the Relay process without a sandbox, so only install a bundle you
-built or obtained from a source you trust. To require a signature instead, sign
-the artifact with an Ed25519 key and list it in `trusted_public_keys`; see
-Relay's
+built or obtained from a source you trust. To require a signature instead,
+remove `artifact_sha256`, set `attestation = "signature_required"`, sign the
+artifact with an Ed25519 key, and list its public key in `trusted_public_keys`.
+See Relay's
 [discoverable plugins guide](https://github.com/NVIDIA/NeMo-Relay/blob/main/docs/configure-plugins/discoverable-plugins.mdx)
 for the policy keys.
 
