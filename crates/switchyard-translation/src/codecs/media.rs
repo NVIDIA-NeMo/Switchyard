@@ -230,7 +230,6 @@ pub(super) fn encode_file_url(
     }
     let inferred = filename.is_none().then(|| url_filename(url)).flatten();
     let name = filename.as_deref().or(inferred.as_deref());
-    let format = name.and_then(supported_document_extension);
     let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
     let is_https = scheme.eq_ignore_ascii_case("https");
     match target {
@@ -253,7 +252,10 @@ pub(super) fn encode_file_url(
             push_lossy(diagnostics, policy, "Responses requires an HTTPS file URL")?;
         }
         WireFormat::AnthropicMessages => {
-            if is_https && format == Some("pdf") {
+            let is_pdf = name
+                .and_then(|name| name.rsplit_once('.'))
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"));
+            if is_https && is_pdf {
                 let mut block = json!({"type":"document","source":{"type":"url","url":url}});
                 if let Some(title) = metadata
                     .as_ref()
@@ -272,7 +274,8 @@ pub(super) fn encode_file_url(
         }
         WireFormat::AmazonConverse => {
             if scheme.eq_ignore_ascii_case("s3")
-                && let (Some(name), Some(format)) = (name, format)
+                && let Some(name) = name
+                && let Some(format) = supported_document_extension(name)
             {
                 let mut block = s3_document(url, name, format, s3_bucket_owner);
                 let mut enabled = *citations;
@@ -398,18 +401,6 @@ pub(super) fn openai_file_part(
             }
         }
         FileSource::FileUrl { .. } => return encode_file_url(source, target, diagnostics, policy),
-        FileSource::Raw(Value::Object(block))
-            if block.get("type").and_then(Value::as_str) == Some("input_file") =>
-        {
-            payload = block.clone();
-            payload.remove("type");
-            if payload.contains_key("file_url") {
-                payload.remove("filename");
-            }
-        }
-        FileSource::Raw(raw) if raw["type"] == "document" && raw["source"]["type"] == "url" => {
-            payload.insert("file_url".into(), raw["source"]["url"].clone());
-        }
         FileSource::Raw(raw) => {
             let (text_type, warning) = if is_chat {
                 ("text", "OpenAI Chat codec could not map file content")
@@ -473,13 +464,6 @@ pub(super) fn validate_media(block: &ContentBlock, target: WireFormat) -> Result
         ContentBlock::File {
             source: FileSource::FileId(_),
         } => target == WireFormat::AnthropicMessages,
-        ContentBlock::File {
-            source: FileSource::Raw(raw),
-        } if target == WireFormat::OpenAiChat => {
-            raw.get("file_url").is_some()
-                || (raw.get("type").and_then(Value::as_str) == Some("document")
-                    && raw["source"]["type"].as_str() == Some("url"))
-        }
         ContentBlock::ToolResult(result) => {
             for block in &result.content {
                 validate_media(block, target)?;

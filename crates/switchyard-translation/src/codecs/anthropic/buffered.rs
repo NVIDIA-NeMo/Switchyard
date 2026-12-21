@@ -927,7 +927,13 @@ fn decode_anthropic_file_source(block: &Map<String, Value>) -> FileSource {
         };
     }
     let data = match (source["type"].as_str(), source["data"].as_str()) {
-        (Some("text"), Some(data)) => format!("data:text/plain;base64,{}", STANDARD.encode(data)),
+        (Some("text"), Some(data)) => {
+            const PREFIX: &str = "data:text/plain;base64,";
+            let mut uri = String::with_capacity(PREFIX.len() + data.len().div_ceil(3) * 4);
+            uri.push_str(PREFIX);
+            STANDARD.encode_string(data, &mut uri);
+            uri
+        }
         (Some("base64"), Some(data)) if source["media_type"] == "application/pdf" => {
             format!("data:application/pdf;base64,{data}")
         }
