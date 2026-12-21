@@ -3,7 +3,7 @@
     fn <a href="#tymethod.format" class="fn">format</a>(&amp;self) -&gt; <a class="struct" href="../struct.FormatId.html" title="struct switchyard_translation::FormatId">FormatId</a>;
 <span class="item-spacer"></span>    fn <a href="#tymethod.decode_request" class="fn">decode_request</a>(
         &amp;self,
-        body: &amp;<a class="enum" href="https://docs.rs/serde_json/1.0.150/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
+        body: &amp;<a class="enum" href="https://docs.rs/serde_json/1.0.157/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
         policy: &amp;<a class="struct" href="../policy/struct.TranslationPolicy.html" title="struct switchyard_translation::policy::TranslationPolicy">TranslationPolicy</a>,
     ) -&gt; <a class="type" href="../error/type.Result.html" title="type switchyard_translation::error::Result">Result</a>&lt;<a class="struct" href="struct.DecodedRequest.html" title="struct switchyard_translation::codecs::DecodedRequest">DecodedRequest</a>&gt;;
 <span class="item-spacer"></span>    fn <a href="#tymethod.encode_request" class="fn">encode_request</a>(
@@ -13,7 +13,7 @@
     ) -&gt; <a class="type" href="../error/type.Result.html" title="type switchyard_translation::error::Result">Result</a>&lt;<a class="struct" href="struct.EncodedRequest.html" title="struct switchyard_translation::codecs::EncodedRequest">EncodedRequest</a>&gt;;
 <span class="item-spacer"></span>    fn <a href="#tymethod.decode_response" class="fn">decode_response</a>(
         &amp;self,
-        body: &amp;<a class="enum" href="https://docs.rs/serde_json/1.0.150/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
+        body: &amp;<a class="enum" href="https://docs.rs/serde_json/1.0.157/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
         policy: &amp;<a class="struct" href="../policy/struct.TranslationPolicy.html" title="struct switchyard_translation::policy::TranslationPolicy">TranslationPolicy</a>,
     ) -&gt; <a class="type" href="../error/type.Result.html" title="type switchyard_translation::error::Result">Result</a>&lt;<a class="struct" href="struct.DecodedResponse.html" title="struct switchyard_translation::codecs::DecodedResponse">DecodedResponse</a>&gt;;
 <span class="item-spacer"></span>    fn <a href="#tymethod.encode_response" class="fn">encode_response</a>(
@@ -25,7 +25,7 @@
 </div></details><h2 id="required-methods" class="section-header">Required Methods<a href="#required-methods" class="anchor">§</a></h2><div class="methods"><details class="toggle method-toggle" open><summary><section id="tymethod.format" class="method"><a class="src rightside" href="../../src/switchyard_translation/codecs/mod.rs.html#50">Source</a><h4 class="code-header">fn <a href="#tymethod.format" class="fn">format</a>(&amp;self) -&gt; <a class="struct" href="../struct.FormatId.html" title="struct switchyard_translation::FormatId">FormatId</a></h4></section></summary><div class="docblock"><p>Returns the format handled by this codec.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="tymethod.decode_request" class="method"><a class="src rightside" href="../../src/switchyard_translation/codecs/mod.rs.html#53">Source</a><h4 class="code-header">fn <a href="#tymethod.decode_request" class="fn">decode_request</a>(
     &amp;self,
-    body: &amp;<a class="enum" href="https://docs.rs/serde_json/1.0.150/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
+    body: &amp;<a class="enum" href="https://docs.rs/serde_json/1.0.157/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
     policy: &amp;<a class="struct" href="../policy/struct.TranslationPolicy.html" title="struct switchyard_translation::policy::TranslationPolicy">TranslationPolicy</a>,
 ) -&gt; <a class="type" href="../error/type.Result.html" title="type switchyard_translation::error::Result">Result</a>&lt;<a class="struct" href="struct.DecodedRequest.html" title="struct switchyard_translation::codecs::DecodedRequest">DecodedRequest</a>&gt;</h4></section></summary><div class="docblock"><p>Decodes a request body into the neutral IR.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="tymethod.encode_request" class="method"><a class="src rightside" href="../../src/switchyard_translation/codecs/mod.rs.html#56-60">Source</a><h4 class="code-header">fn <a href="#tymethod.encode_request" class="fn">encode_request</a>(
@@ -35,7 +35,7 @@
 ) -&gt; <a class="type" href="../error/type.Result.html" title="type switchyard_translation::error::Result">Result</a>&lt;<a class="struct" href="struct.EncodedRequest.html" title="struct switchyard_translation::codecs::EncodedRequest">EncodedRequest</a>&gt;</h4></section></summary><div class="docblock"><p>Encodes a neutral request into provider JSON.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="tymethod.decode_response" class="method"><a class="src rightside" href="../../src/switchyard_translation/codecs/mod.rs.html#63">Source</a><h4 class="code-header">fn <a href="#tymethod.decode_response" class="fn">decode_response</a>(
     &amp;self,
-    body: &amp;<a class="enum" href="https://docs.rs/serde_json/1.0.150/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
+    body: &amp;<a class="enum" href="https://docs.rs/serde_json/1.0.157/serde_json/value/enum.Value.html" title="enum serde_json::value::Value">Value</a>,
     policy: &amp;<a class="struct" href="../policy/struct.TranslationPolicy.html" title="struct switchyard_translation::policy::TranslationPolicy">TranslationPolicy</a>,
 ) -&gt; <a class="type" href="../error/type.Result.html" title="type switchyard_translation::error::Result">Result</a>&lt;<a class="struct" href="struct.DecodedResponse.html" title="struct switchyard_translation::codecs::DecodedResponse">DecodedResponse</a>&gt;</h4></section></summary><div class="docblock"><p>Decodes a response body into the neutral IR.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="tymethod.encode_response" class="method"><a class="src rightside" href="../../src/switchyard_translation/codecs/mod.rs.html#66-70">Source</a><h4 class="code-header">fn <a href="#tymethod.encode_response" class="fn">encode_response</a>(
