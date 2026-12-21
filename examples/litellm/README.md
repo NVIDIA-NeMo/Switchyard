@@ -355,10 +355,12 @@ SWITCHYARD_LITELLM_E2E=1 \
 
 ## Security
 
-The bundled proxy is unauthenticated and binds only to loopback. It is intended for local
-development. Local `.env` files are excluded from the Docker build context; keep credentials out of
-YAML, TOML, source control, and command output. Configure LiteLLM authentication and follow its
-production deployment guidance before exposing the service.
+The bundled proxy requires `LITELLM_MASTER_KEY` to start. The quick start uses this key to
+authenticate inference requests. Compose publishes the proxy port only on loopback for local
+development. Follow LiteLLM's production deployment guidance before exposing the service.
+
+The Docker build excludes local `.env` files. Keep credentials out of YAML, TOML, source control,
+and command output.
 
 ## References
 
