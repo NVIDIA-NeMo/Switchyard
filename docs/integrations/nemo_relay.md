@@ -305,9 +305,20 @@ These values come from request headers rather than Relay's active scope. Relay's
 can populate them for correlation. They do not by themselves mark a request as
 delegated work for Switchyard's
 [`subagents` router](../routing_algorithms/subagent_routing.md). For algorithms
-that keep per-session state, reuse a stable ID across turns. The plugin accepts
-`x-nemo-relay-session-id`; `x-switchyard-session-id` overrides it. If neither
-provides a value, the Switchyard session ID remains unset.
+that keep per-session state, reuse a stable ID across turns. The plugin looks
+for a session ID in this order:
+
+1. `x-switchyard-session-id`
+2. `x-claude-code-session-id`
+3. `x-nemo-relay-session-id`
+4. `x-session-id`
+5. The `session_id` field in the `x-codex-turn-metadata` JSON header
+6. `session-id`
+
+The first value that resolves is used. If none resolves, the session ID remains
+unset. For Relay gateway requests (`x-nemo-relay-source: gateway`), the plugin
+clears the resolved `gateway-gateway` placeholder when the
+`x-switchyard-session-id` header is absent.
 
 ## Routing Telemetry
 
