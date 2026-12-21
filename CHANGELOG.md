@@ -4,6 +4,27 @@ All notable changes to Switchyard are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0]
+
+### Added
+
+- Stage and Composite can route across a pool of more than two models.
+- The Cost API tracks session spend by task phase.
+  [Cache-aware Stage routing](docs/routing_algorithms/stage_router_routing.md#cache-aware-switches)
+  is an opt-in alpha. Stage uses the Cost API to estimate the next call's
+  cost on the current and proposed models. It can skip a switch when losing
+  cached input would cost too much. Without usage history or pricing, Stage
+  keeps its original choice.
+- Amazon Bedrock Converse supports buffered and streaming translation.
+- Switchyard Sim can tune decision prompts and thresholds.
+- On Unix, the server can reload its configuration on `SIGHUP`.
+
+### Fixed
+
+- Preserve tool call order, tool IDs and stop reasons across protocol conversions.
+- Keep intermediate Stage targets for the configured number of turns.
+- Include decision-only classifier calls in session costs.
+
 ## [0.4.0]
 
 Switchyard 0.4.0 adds configurable routing profiles, application-controlled

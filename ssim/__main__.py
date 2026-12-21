@@ -8,6 +8,7 @@ import json
 import sys
 import time
 from collections.abc import Callable
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -175,15 +176,18 @@ def _run_paired_workflow(args: argparse.Namespace, parser: argparse.ArgumentPars
                         "max_metric_calls": args.max_metric_calls,
                         "progress": prompt_progress,
                     }
-                report = workflow(
-                    tasks,
-                    args.routing_toml,
-                    objectives=json.loads(args.objectives) if args.objectives is not None else None,
-                    route=args.route,
-                    timeout=args.timeout,
-                    seed=args.seed,
-                    **options,
-                )
+                objectives = json.loads(args.objectives) if args.objectives is not None else None
+                # LiteLLM can print diagnostics during reflection, even after a successful retry.
+                with redirect_stdout(sys.stderr) if uses_prompt and args.json else nullcontext():
+                    report = workflow(
+                        tasks,
+                        args.routing_toml,
+                        objectives=objectives,
+                        route=args.route,
+                        timeout=args.timeout,
+                        seed=args.seed,
+                        **options,
+                    )
                 success = report["status"] == "selected"
         finally:
             if sys.stderr.isatty():

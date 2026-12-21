@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -41,13 +42,16 @@ def _require_live_environment() -> None:
 
 
 @pytest.fixture
-def litellm_base_url(request: pytest.FixtureRequest) -> Iterator[str]:
+def litellm_base_url(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[str]:
     """Build one profile, yield its local proxy URL, and tear it down."""
     _require_live_environment()
 
     profile = str(request.param)
     port = _free_port()
     project = f"switchyard-litellm-{profile}-{os.getpid()}"
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-" + secrets.token_hex(32))
     env = {
         **os.environ,
         "LITELLM_NETWORK": f"{project}-network",
@@ -136,6 +140,7 @@ async def _complete(
     async with httpx.AsyncClient(timeout=180) as client:
         response = await client.post(
             f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {os.environ['LITELLM_MASTER_KEY']}"},
             json={"model": MODEL_GROUP, "messages": messages, "max_tokens": 64},
         )
     response.raise_for_status()
