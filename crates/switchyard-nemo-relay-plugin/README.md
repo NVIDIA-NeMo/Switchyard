@@ -10,13 +10,10 @@ algorithm construction, retry policy, and route validation.
 
 ## Install
 
-The plugin built from this checkout uses `nemo-relay-plugin` 0.10.1 and requires
-NeMo Relay `>=0.10.1, <1.0.0`. Relay 0.10 changed the native callback layout, and
-0.10.1 adds the HTTP-error status handling used by this build. The manifest's
-native plugin API label stays `1`.
+The plugin built from this checkout uses `nemo-relay-plugin` `1.0.0` and
+requires NeMo Relay `>=1.0.0, <2.0.0`. Its native plugin API is `v1.0`.
+Rebuild older plugin libraries before loading them into Relay 1.0.
 
-Older plugin bundles on Relay 0.8.x and 0.9.0 can lose upstream error status
-and details, including for models outside the plugin's configured routes.
 See the [upstream error compatibility note](../../docs/integrations/nemo_relay.md#upstream-error-compatibility).
 
 ### Install a released bundle
@@ -141,17 +138,24 @@ switchyard_config_path = "/etc/switchyard/routes.toml"
 
 [plugins.policy.overrides."nvidia.switchyard"]
 attestation = "integrity_only"
+artifact_sha256 = "sha256:<approved-library-sha256>"
 ```
 
-The policy override is required. The generated manifest carries a SHA-256
-digest but no signature, and Relay refuses to activate an unsigned dynamic
-plugin at gateway start unless its host policy says otherwise; `plugins
-validate` still passes without the override, so the failure only shows up at
-startup as `requires integrity.signature under host policy`. Native plugins
+The generated manifest carries a SHA-256 digest but no signature. Relay 1.0
+also requires your host policy to approve the unsigned library. Set
+`artifact_sha256` to `sha256:` followed by the 64 hexadecimal digits of the
+SHA-256 digest of the library you reviewed. This is the file named by
+`source.artifact` in the bundle manifest. Relay checks the library against
+both the approved digest and the manifest digest. Update this approval after
+each rebuild of the library.
+
+Without an approved digest or a verified signature, validation reports a
+trust policy failure and Relay refuses to activate the plugin. Native plugins
 run inside the Relay process without a sandbox, so only install a bundle you
-built or obtained from a source you trust. To require a signature instead, sign
-the artifact with an Ed25519 key and list it in `trusted_public_keys`; see
-Relay's
+built or obtained from a source you trust. To require a signature instead,
+remove `artifact_sha256`, set `attestation = "signature_required"`, sign the
+artifact with an Ed25519 key, and list its public key in `trusted_public_keys`.
+See Relay's
 [discoverable plugins guide](https://github.com/NVIDIA/NeMo-Relay/blob/main/docs/configure-plugins/discoverable-plugins.mdx)
 for the policy keys.
 
