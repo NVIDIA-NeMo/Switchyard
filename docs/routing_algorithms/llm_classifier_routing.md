@@ -127,7 +127,8 @@ for the server merge behavior.
 | `base_threshold` | required | Lowest `p_solve` that routes a supported task to `weak_target`. Must be between `0` and `1`. |
 | `threshold_step` | `0.0` | Amount added for each boundary step. Must be finite and non-negative, and `base_threshold + 2 * threshold_step` must not exceed `1`. |
 | `unmatched_steps` | `1` | Boundary steps applied to an `unmatched` verdict. `0`, `1`, or `2`; `2` requires the same confidence as an `unsupported` verdict. |
-| `recent_turn_window` | unset | When unset, the judge sees the opening user task and the latest user message when they differ. When set to `N`, it sees the opening user task and the last `N` conversation messages after that task. `0` keeps only the opening task. Client system and developer instructions are not shown to the judge. |
+| `task_anchor` | `opening_task` | Capability and custom modes only. Which user message anchors the judge's task: `opening_task` (the conversation's opening ordinary user message) or `latest_user_turn` (the newest ordinary user message). Escalation and direct modes reject this setting. |
+| `recent_turn_window` | unset | With `task_anchor = "opening_task"`, unset sends the opening user task and the latest user message when they differ, `N` sends the opening task plus the last `N` messages after it, and `0` keeps only the opening task. With `task_anchor = "latest_user_turn"`, unset sends the latest ordinary user message alone, `N` sends the `N` messages before it (keeping tool call/result pairs whole) followed by that message last, and `0` keeps only that message. |
 | `judge_max_images` | unset | Capability and custom modes only. Limits images attached to the latest user instruction message: `0` omits them from the judge input; `N` rejects requests with more than `N` in that message. See [Control images shown to the judge](#control-images-shown-to-the-judge). |
 | `classify_trigger` | `every_request` | When the judge runs. `every_request` judges every request, tool continuations included. `user_turn` judges each new user message and holds that target across the tool calls between. `new_session` judges once and reuses that target for the session. |
 | `message_hash_fallback` | `false` | When session metadata is absent, keys affinity from the first user-message text. Requires `classify_trigger = "new_session"` or `"user_turn"`. |
@@ -348,7 +349,18 @@ calls that follow:
 ```toml
 [routes.smart]
 classify_trigger = "user_turn"
+task_anchor = "latest_user_turn"   # optional; default is "opening_task"
+recent_turn_window = 4             # optional; precedes the latest user message
 ```
+
+By default (`task_anchor = "opening_task"`), the judge keeps the conversation's
+first user message as the task and treats later user messages as follow-ups. In
+long interactive sessions where each user message starts a new job, set
+`task_anchor = "latest_user_turn"` on capability or custom routes so the judge
+scores the newest ordinary user message as the task instead. When
+`recent_turn_window = N` is also set, the judge receives the `N` messages before
+that user message (keeping tool call and result pairs whole), then that user
+message last (LLM judges also append the trailing routing instruction).
 
 Tool results continue the current user turn and reuse its selected target.
 A new user message runs the judge again and applies the route's failure policy.
