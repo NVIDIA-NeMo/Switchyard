@@ -15,7 +15,10 @@ use crate::codecs::common::{
     allowed_function_tools, anthropic_cache_control, decode_stop_sequences, is_anthropic_model,
     limited_stop_sequences, provider_extensions, scale_temperature,
 };
-use crate::codecs::media::{file_payload, image_payload, split_base64_data_uri};
+use crate::codecs::media::{
+    encode_document_options, encode_file_url, file_extensions, image_payload,
+    openai_file_detail_for_target, split_base64_data_uri, url_filename,
+};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
 };
@@ -1328,18 +1331,37 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
         let format = doc["format"]
             .as_str()
             .or_else(|| source.get("text").map(|_| "txt"));
-        // Keep citation-enabled documents raw until FileData can carry per-document metadata.
-        let citations_enabled = doc["citations"]["enabled"].as_bool() == Some(true);
-        let file = if !citations_enabled
-            && let Some((format, mime)) = format.and_then(|f| mime(DOCUMENTS, f).map(|m| (f, m)))
+        let citations = doc["citations"]["enabled"].as_bool();
+        let context = doc["context"].as_str().map(str::to_owned);
+        let location = &source["s3Location"];
+        let file = if let Some(url) = location["uri"].as_str() {
+            let format = format.or_else(|| {
+                url_filename(url)
+                    .as_deref()
+                    .and_then(supported_document_extension)
+            });
+            FileSource::FileUrl {
+                url: url.to_owned(),
+                filename: Some(format.map_or_else(|| name.to_owned(), |f| format!("{name}.{f}"))),
+                citations,
+                context,
+                extensions: location
+                    .get("bucketOwner")
+                    .map(|owner| file_extensions(FORMAT, json!({"bucket_owner": owner}))),
+            }
+        } else if let Some((format, mime)) = format.and_then(|f| mime(DOCUMENTS, f).map(|m| (f, m)))
             && let Some(data) = source["bytes"].as_str().map(Cow::Borrowed).or_else(|| {
                 source["text"]
                     .as_str()
                     .map(|text| Cow::Owned(STANDARD.encode(text)))
-            }) {
+            })
+        {
             FileSource::FileData {
                 filename: Some(format!("{name}.{format}")),
+                citations,
+                context,
                 data: format!("data:{mime};base64,{data}"),
+                extensions: None,
             }
         } else {
             FileSource::Raw(block.clone())
@@ -1347,6 +1369,58 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
         return Ok(Some(ContentBlock::File { source: file }));
     }
     Ok(None)
+}
+
+// Converse's `DocumentBlock.format` is optional. When supplied, it must be one of
+// the values listed in https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_DocumentBlock.html
+pub(in crate::codecs) fn supported_document_extension(filename: &str) -> Option<&'static str> {
+    let (_, ext) = filename.rsplit_once('.')?;
+    DOCUMENTS
+        .iter()
+        .find(|(f, _)| f.eq_ignore_ascii_case(ext))
+        .map(|(f, _)| *f)
+}
+
+fn document_name(filename: &str, format: &str) -> String {
+    // A document title may contain periods without a matching file extension.
+    let stem = match filename.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case(format) => stem,
+        _ => filename,
+    };
+    let name: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "-()[]".contains(c) {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return "document".into();
+    }
+    let mut name: String = name.chars().take(200).collect();
+    name.truncate(name.trim_end().len());
+    name
+}
+
+pub(in crate::codecs) fn s3_document(
+    url: &str,
+    filename: &str,
+    format: &str,
+    owner: Option<&str>,
+) -> Value {
+    let mut location = json!({"uri": url});
+    if let Some(owner) = owner {
+        location["bucketOwner"] = owner.into();
+    }
+    json!({"document": {
+        "name": document_name(filename, format),
+        "format": format,
+        "source": {"s3Location": location},
+    }})
 }
 
 fn encode_media(
@@ -1378,42 +1452,39 @@ fn encode_media(
         ContentBlock::File {
             source: FileSource::Raw(raw),
         } if raw.get("document").is_some() => Ok(raw.clone()),
-        ContentBlock::File { source } => {
-            let file = file_payload(source).ok_or_else(|| unsupported_media_source("document"))?;
-            let data = file
-                .get("file_data")
-                .and_then(Value::as_str)
-                .ok_or_else(|| unsupported_media_source("document"))?;
-            let filename = file
-                .get("filename")
-                .and_then(Value::as_str)
-                .unwrap_or("document");
-            let (stem, ext) = filename.rsplit_once('.').unwrap_or((filename, ""));
+        ContentBlock::File {
+            source: file @ FileSource::FileUrl { .. },
+        } => encode_file_url(file, FORMAT, diagnostics, policy),
+        ContentBlock::File {
+            source:
+                FileSource::FileData {
+                    data,
+                    filename,
+                    citations,
+                    context,
+                    extensions,
+                },
+        } => {
+            openai_file_detail_for_target(extensions.as_ref(), FORMAT, diagnostics, policy)?;
+            let filename = filename.as_deref().unwrap_or("document");
             let (format, bytes) = if let Some((mime, data)) = split_base64_data_uri(data) {
                 (format_for(DOCUMENTS, mime)?, data)
             } else if !data.starts_with("data:")
-                && let Some((f, _)) = DOCUMENTS.iter().find(|(f, _)| f.eq_ignore_ascii_case(ext))
+                && let Some(format) = supported_document_extension(filename)
             {
-                (*f, data)
+                (format, data.as_str())
             } else {
                 return Err(unsupported_media_source("document"));
             };
-            let name: String = stem
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || "-()[]".contains(c) {
-                        c
-                    } else {
-                        ' '
-                    }
-                })
-                .collect();
-            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-            let name: String = name.chars().take(200).collect();
-            Ok(
-                json!({"document":{"name":if name.is_empty() {"document"} else {name.trim_end()},"format":format,"source":{"bytes":bytes}}}),
-            )
+            let mut block = json!({"document": {
+                "name": document_name(filename, format),
+                "format": format,
+                "source": {"bytes": bytes},
+            }});
+            encode_document_options(&mut block["document"], *citations, context.as_deref());
+            Ok(block)
         }
+        ContentBlock::File { .. } => Err(unsupported_media_source("document")),
         _ => unreachable!("expected a media block"),
     }
 }

@@ -11,8 +11,11 @@ use crate::codecs::common::{
     anthropic_cache_control, decode_stop_sequences, is_anthropic_model, is_anthropic_request,
     is_known_role_name, provider_extensions, scale_temperature, text_from_blocks,
 };
-use crate::codecs::media::{image_part, split_base64_data_uri};
-use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
+use crate::codecs::media::{
+    encode_document_options, encode_file_url, file_extensions, image_part,
+    openai_file_detail_for_target, split_base64_data_uri, url_filename,
+};
+use crate::codecs::openai_chat::decode_image_source;
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
@@ -847,9 +850,6 @@ fn decode_anthropic_content_block(
         Some("input_image") | Some("image_url") => decode_image_source(block)
             .map(|source| vec![ContentBlock::Image { source }])
             .unwrap_or_default(),
-        Some("input_file") | Some("file") => vec![ContentBlock::File {
-            source: decode_file_source(block),
-        }],
         Some("document") => vec![ContentBlock::File {
             source: decode_anthropic_file_source(block),
         }],
@@ -900,9 +900,54 @@ fn decode_tool_result_content(value: &Value) -> Vec<ContentBlock> {
     }
 }
 
-// Keeps Anthropic document fields together for same-format re-encoding.
 fn decode_anthropic_file_source(block: &Map<String, Value>) -> FileSource {
-    FileSource::Raw(Value::Object(block.clone()))
+    let source = block.get("source").unwrap_or(&Value::Null);
+    let title = block.get("title").and_then(Value::as_str);
+    let citations = block.get("citations").and_then(|c| c["enabled"].as_bool());
+    let context = block
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if source["type"] == "url"
+        && let Some(url) = source["url"].as_str()
+    {
+        // Prefer a PDF filename from the title or URL before synthesizing one.
+        let filename = match title.filter(|s| !s.trim().is_empty()) {
+            Some(name) if name.to_ascii_lowercase().ends_with(".pdf") => name.to_owned(),
+            label => url_filename(url)
+                .filter(|name| name.to_ascii_lowercase().ends_with(".pdf"))
+                .unwrap_or_else(|| format!("{}.pdf", label.unwrap_or("file"))),
+        };
+        return FileSource::FileUrl {
+            url: url.to_owned(),
+            filename: Some(filename),
+            citations,
+            context,
+            extensions: title.map(|title| {
+                file_extensions(WireFormat::AnthropicMessages, json!({"title": title}))
+            }),
+        };
+    }
+    let data = match (source["type"].as_str(), source["data"].as_str()) {
+        (Some("text"), Some(data)) => {
+            const PREFIX: &str = "data:text/plain;base64,";
+            let mut uri = String::with_capacity(PREFIX.len() + data.len().div_ceil(3) * 4);
+            uri.push_str(PREFIX);
+            STANDARD.encode_string(data, &mut uri);
+            uri
+        }
+        (Some("base64"), Some(data)) if source["media_type"] == "application/pdf" => {
+            format!("data:application/pdf;base64,{data}")
+        }
+        _ => return FileSource::Raw(Value::Object(block.clone())),
+    };
+    FileSource::FileData {
+        data,
+        filename: title.map(str::to_owned),
+        citations,
+        context,
+        extensions: None,
+    }
 }
 
 // Decodes Anthropic tool definitions into normalized tool definitions.
@@ -977,6 +1022,7 @@ fn encode_anthropic_message(
     };
     let content = encode_anthropic_content_with_policy(&message.content, diagnostics, policy)?;
     let simple_text = content.len() == 1
+        && !matches!(message.content.as_slice(), [ContentBlock::File { .. }])
         && content
             .first()
             .and_then(Value::as_object)
@@ -1068,7 +1114,7 @@ fn encode_anthropic_content_with_policy(
                 )?;
                 blocks.push(json!({"type": "text", "text": json_string(raw)}));
             }
-            other => blocks.extend(encode_one_anthropic_block(other)?),
+            other => blocks.extend(encode_one_anthropic_block(other, diagnostics, policy)?),
         }
     }
     if blocks.is_empty() {
@@ -1077,9 +1123,28 @@ fn encode_anthropic_content_with_policy(
     Ok(blocks)
 }
 
-fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
+fn encode_anthropic_file(
+    source: &FileSource,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Value> {
     match source {
-        FileSource::FileData { data, filename } => {
+        FileSource::FileUrl { .. } => {
+            encode_file_url(source, WireFormat::AnthropicMessages, diagnostics, policy)
+        }
+        FileSource::FileData {
+            data,
+            filename,
+            citations,
+            context,
+            extensions,
+        } => {
+            openai_file_detail_for_target(
+                extensions.as_ref(),
+                WireFormat::AnthropicMessages,
+                diagnostics,
+                policy,
+            )?;
             let (media_type, data) = split_base64_data_uri(data)
                 .unwrap_or_else(|| (document_media_type(filename.as_deref()), data.as_str()));
             let source = match media_type {
@@ -1108,21 +1173,15 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
                 }
             };
             let mut block = json!({"type": "document", "source": source});
+            encode_document_options(&mut block, *citations, context.as_deref());
             if let Some(filename) = filename {
                 block["title"] = filename.clone().into();
             }
             Ok(block)
         }
-        FileSource::Raw(raw) if raw.get("type").and_then(Value::as_str) == Some("input_file") => {
-            let url = raw.get("file_url").and_then(Value::as_str).ok_or_else(|| {
-                TranslationError::LossyConversion("unsupported Anthropic document source".into())
-            })?;
-            let mut block = json!({"type": "document", "source": {"type": "url", "url": url}});
-            if let Some(filename) = raw.get("filename") {
-                block["title"] = filename.clone();
-            }
-            Ok(block)
-        }
+        FileSource::Raw(raw) if raw["type"] == "input_file" => Err(
+            TranslationError::LossyConversion("unsupported Anthropic document source".into()),
+        ),
         FileSource::Raw(raw) => Ok(raw.clone()),
         FileSource::FileId(file_id) => Ok(json!({
             "type": "document", "source": {"type": "file", "file_id": file_id}
@@ -1190,12 +1249,16 @@ fn encode_one_anthropic_response_block(
             "thinking": text,
             "signature": "",
         })]),
-        other => encode_one_anthropic_block(other),
+        other => encode_one_anthropic_block(other, diagnostics, policy),
     }
 }
 
 // Encodes a single normalized content block into Anthropic block JSON.
-fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
+fn encode_one_anthropic_block(
+    block: &ContentBlock,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Vec<Value>> {
     Ok(match block {
         ContentBlock::Text { text } | ContentBlock::Refusal { text } => {
             vec![json!({"type": "text", "text": text})]
@@ -1227,7 +1290,11 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
             } else {
                 let mut content = Vec::new();
                 for block in &result.content {
-                    content.extend(encode_one_anthropic_tool_result_block(block)?);
+                    content.extend(encode_one_anthropic_tool_result_block(
+                        block,
+                        diagnostics,
+                        policy,
+                    )?);
                 }
                 Value::Array(content)
             };
@@ -1253,7 +1320,7 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
             }),
             ImageSource::Raw(raw) => raw.clone(),
         }],
-        ContentBlock::File { source } => vec![encode_anthropic_file(source)?],
+        ContentBlock::File { source } => vec![encode_anthropic_file(source, diagnostics, policy)?],
         ContentBlock::Audio { source } => vec![match source {
             MediaSource::Url { url, media_type } => {
                 json!({"type": "audio", "source": {"type": "url", "url": url, "media_type": media_type}})
@@ -1292,12 +1359,16 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
 }
 
 // Encodes only provider-safe block shapes inside Anthropic tool results.
-fn encode_one_anthropic_tool_result_block(block: &ContentBlock) -> Result<Vec<Value>> {
+fn encode_one_anthropic_tool_result_block(
+    block: &ContentBlock,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Vec<Value>> {
     match block {
         ContentBlock::Text { .. }
         | ContentBlock::Refusal { .. }
         | ContentBlock::Image { .. }
-        | ContentBlock::File { .. } => encode_one_anthropic_block(block),
+        | ContentBlock::File { .. } => encode_one_anthropic_block(block, diagnostics, policy),
         ContentBlock::Unknown { provider, raw }
             if provider.as_str() == WireFormat::AnthropicMessages.as_str() =>
         {

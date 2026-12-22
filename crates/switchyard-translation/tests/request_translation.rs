@@ -478,6 +478,7 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
     let audio =
         json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}});
     let file = json!({"type": "input_file", "file_url": "https://example.com/report.pdf"});
+    let link = "Filename: report.pdf\nURL: https://example.com/report.pdf";
     let document = json!({"type": "document", "source": {"type": "url", "url": "https://example.com/report.pdf"}, "title": "report.pdf"});
     let text_file = json!({"type": "input_file", "file_data": "aGVsbG8=", "filename": "notes.txt"});
     let text_document = json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "hello"}, "title": "notes.txt"});
@@ -512,14 +513,24 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
             audio.clone(),
             Some(json!({"audio":{"format":"wav","source":{"bytes":"UklGRg=="}}})),
         ),
-        (Responses, Converse, file.clone(), None),
+        (
+            Responses,
+            Converse,
+            file.clone(),
+            Some(json!({"text":link})),
+        ),
         (Chat, Chat, audio.clone(), Some(audio.clone())),
         (Chat, Responses, audio.clone(), Some(audio.clone())),
         (Responses, Chat, audio.clone(), Some(audio.clone())),
         (Responses, Responses, audio.clone(), Some(audio.clone())),
         (Responses, Anthropic, audio, None),
         (Responses, Responses, file.clone(), Some(file.clone())),
-        (Responses, Chat, file.clone(), None),
+        (
+            Responses,
+            Chat,
+            file.clone(),
+            Some(json!({"type":"text","text":link})),
+        ),
         (
             Responses,
             Responses,
@@ -529,18 +540,17 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
         (
             Responses,
             Anthropic,
-            file.clone(),
+            json!({"type": "input_file", "file_url": "https://example.com/report.pdf", "filename": "report.pdf"}),
             Some(
                 json!({"type": "document", "source": {"type": "url", "url": "https://example.com/report.pdf"}}),
             ),
         ),
         (
-            Responses,
             Anthropic,
-            json!({"type": "input_file", "file_url": "https://example.com/report.pdf", "filename": "report.pdf"}),
-            Some(document.clone()),
+            Chat,
+            document.clone(),
+            Some(json!({"type":"text","text":link})),
         ),
-        (Anthropic, Chat, document.clone(), None),
         (Anthropic, Responses, document, Some(file)),
         (
             Responses,
@@ -1438,13 +1448,18 @@ fn openai_unknown_content_does_not_leak_into_anthropic_request_blocks() -> TestR
 fn anthropic_unknown_content_does_not_leak_into_responses_request_blocks() -> TestResult {
     let engine = TranslationEngine::default();
     let unknown_item = json!({"type": "future_anthropic_part", "payload": {"keep": true}});
+    let chat_file = json!({"type": "file", "file": {"file_id": "file_123"}});
+    let responses_file =
+        json!({"type": "input_file", "file_url": "https://example.com/report.pdf"});
     let body = json!({
         "model": "claude-sonnet-4-20250514",
         "messages": [{
             "role": "user",
             "content": [
                 {"type": "text", "text": "hi"},
-                unknown_item
+                unknown_item,
+                chat_file,
+                responses_file
             ]
         }],
         "max_tokens": 1024
@@ -1462,13 +1477,16 @@ fn anthropic_unknown_content_does_not_leak_into_responses_request_blocks() -> Te
     let content = output["input"][0]["content"]
         .as_array()
         .ok_or("Responses content should be an array")?;
-    assert_eq!(content[1]["type"], "input_text");
-    let recovered: Value = serde_json::from_str(
-        content[1]["text"]
-            .as_str()
-            .ok_or("unknown block fallback should be text")?,
-    )?;
-    assert_eq!(recovered, unknown_item);
+    for (index, item) in [unknown_item, chat_file, responses_file].iter().enumerate() {
+        let part = &content[index + 1];
+        assert_eq!(part["type"], "input_text");
+        let recovered: Value = serde_json::from_str(
+            part["text"]
+                .as_str()
+                .ok_or("unknown block fallback should be text")?,
+        )?;
+        assert_eq!(&recovered, item);
+    }
     assert!(!json_contains_content_type(
         &output,
         "future_anthropic_part"
@@ -1604,23 +1622,39 @@ fn anthropic_tool_result_file_id_does_not_become_openai_file_id() -> TestResult 
         "max_tokens": 1024
     });
 
-    let translated = engine.translate_request(
-        WireFormat::AnthropicMessages,
-        WireFormat::OpenAiChat,
-        &body,
-        &TranslationPolicy::default(),
-    )?;
-
-    assert_eq!(translated.body["messages"][1]["content"][0]["type"], "text");
-    let recovered: Value = serde_json::from_str(
-        translated.body["messages"][1]["content"][0]["text"]
-            .as_str()
-            .ok_or("file fallback should be text")?,
-    )?;
-    assert_eq!(recovered, document);
-    assert!(translated.diagnostics.iter().any(|diagnostic| {
-        diagnostic.message == "OpenAI Chat codec could not map file content"
-    }));
+    for (target, path, text_type, warning) in [
+        (
+            WireFormat::OpenAiChat,
+            "/messages/1/content/0",
+            "text",
+            "OpenAI Chat codec could not map file content",
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            "/input/0/output/0",
+            "input_text",
+            "Responses codec could not map file content",
+        ),
+    ] {
+        let translated = engine.translate_request(
+            WireFormat::AnthropicMessages,
+            target,
+            &body,
+            &TranslationPolicy::default(),
+        )?;
+        let part = translated
+            .body
+            .pointer(path)
+            .ok_or("missing file fallback")?;
+        assert_eq!(part["type"], text_type);
+        let recovered: Value = serde_json::from_str(
+            part["text"]
+                .as_str()
+                .ok_or("file fallback should be text")?,
+        )?;
+        assert_eq!(recovered, document);
+        assert!(translated.diagnostics.iter().any(|d| d.message == warning));
+    }
     Ok(())
 }
 
@@ -5490,12 +5524,14 @@ fn tool_result_media_survives_anthropic_and_responses_translation() -> TestResul
         to_responses(&anthropic_request(json!([
             {"type": "text", "text": "media attached"},
             image,
-            document
+            document,
+            {"type":"document","source":{"type":"url","url":"https://example.com/report.pdf"}}
         ])))?,
         json!([
             {"type": "input_text", "text": "media attached"},
             {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="},
-            {"type": "input_file", "file_data": "data:application/pdf;base64,ZG9jdW1lbnQ=", "filename": "report.pdf"}
+            {"type": "input_file", "file_data": "data:application/pdf;base64,ZG9jdW1lbnQ=", "filename": "report.pdf"},
+            {"type":"input_file","file_url":"https://example.com/report.pdf"}
         ])
     );
     assert_eq!(
@@ -5515,6 +5551,7 @@ fn tool_result_media_survives_anthropic_and_responses_translation() -> TestResul
             {"type": "function_call_output", "call_id": "call_1", "output": [
                 {"type": "input_text", "text": "media attached"},
                 {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U=", "detail": "low"},
+                {"type": "input_file", "file_url": "https://example.com/notes.txt"},
                 {
                     "type": "input_file",
                     "file_data": "data:application/pdf;base64,ZG9jdW1lbnQ=",
@@ -5542,6 +5579,7 @@ fn tool_result_media_survives_anthropic_and_responses_translation() -> TestResul
                 "type": "image",
                 "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}
             },
+            {"type": "text", "text": "Filename: notes.txt\nURL: https://example.com/notes.txt"},
             {
                 "type": "document",
                 "title": "report.pdf",
@@ -5634,16 +5672,16 @@ fn chat_tool_images_survive_normalization_and_responses_translation() -> TestRes
 }
 
 #[test]
-fn anthropic_pdf_titles_produce_openai_pdf_filenames() -> TestResult {
+fn anthropic_pdf_titles_produce_openai_filenames_and_converse_names() -> TestResult {
     let engine = TranslationEngine::default();
-    for (title, filename) in [
-        (None, "document.pdf"),
-        (Some(""), "document.pdf"),
-        (Some("   "), "document.pdf"),
-        (Some("Invoice"), "Invoice.pdf"),
-        (Some("invoice.v2"), "invoice.v2.pdf"),
-        (Some("invoice.pdf"), "invoice.pdf"),
-        (Some("invoice.PDF"), "invoice.PDF"),
+    for (title, filename, name) in [
+        (None, "document.pdf", "document"),
+        (Some(""), "document.pdf", "document"),
+        (Some("   "), "document.pdf", "document"),
+        (Some("Invoice"), "Invoice.pdf", "Invoice"),
+        (Some("invoice.v2"), "invoice.v2.pdf", "invoice v2"),
+        (Some("invoice.pdf"), "invoice.pdf", "invoice"),
+        (Some("invoice.PDF"), "invoice.PDF", "invoice"),
     ] {
         let mut document = json!({"type": "document", "source": {
             "type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"
@@ -5654,6 +5692,16 @@ fn anthropic_pdf_titles_produce_openai_pdf_filenames() -> TestResult {
         let body = json!({"model": "route", "max_tokens": 64, "messages": [{
             "role": "user", "content": [{"type": "text", "text": "Read this invoice"}, document]
         }]});
+        let converse = engine.translate_request(
+            WireFormat::AnthropicMessages,
+            WireFormat::AmazonConverse,
+            &body,
+            &normalized_policy(),
+        )?;
+        assert_eq!(
+            converse.body["messages"][0]["content"][1]["document"]["name"],
+            name
+        );
         for policy in [TranslationPolicy::default(), normalized_policy()] {
             for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
                 let output = engine
@@ -6014,6 +6062,69 @@ fn non_anthropic_formats_add_cache_control_for_anthropic_models_unless_disabled(
 }
 
 #[test]
+fn inline_text_documents_preserve_citation_settings() -> TestResult {
+    use WireFormat::{AmazonConverse as Converse, AnthropicMessages as Anthropic};
+
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let mut body = json!({
+        "model": "route", "max_tokens": 32,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Summarize the report with citations."},
+            {"type": "document", "title": "report.txt", "citations": {"enabled": true},
+             "source": {"type": "text", "media_type": "text/plain",
+                        "data": "The report lists 42 completed checks."}}
+        ]}]
+    });
+    let mut converse = json!({"messages": [{"role": "user", "content": [
+        {"text": "Summarize the report with citations."},
+        {"document": {
+            "name": "report", "format": "txt", "citations": {"enabled": true},
+            "source": {"bytes": "VGhlIHJlcG9ydCBsaXN0cyA0MiBjb21wbGV0ZWQgY2hlY2tzLg=="}
+        }}
+    ]}]});
+    let mut cached = body.clone();
+    cached["messages"][0]["content"][1]["cache_control"] = json!({"type": "ephemeral"});
+    let replay =
+        engine.translate_request(Anthropic, Anthropic, &cached, &TranslationPolicy::default())?;
+    assert_eq!(replay.body, cached);
+
+    let mut request = engine.decode_request(Anthropic, &cached, &policy)?.request;
+    assert_eq!(
+        request,
+        engine.decode_request(Anthropic, &body, &policy)?.request
+    );
+    let translated = engine.encode_request(Converse, &request, &policy)?;
+    assert_eq!(translated.body["messages"], converse["messages"]);
+    assert!(translated.diagnostics.is_empty());
+
+    request.messages[0].content[0] = ContentBlock::Text {
+        text: "Edited prompt".into(),
+    };
+    let rebuilt = engine.encode_request(Anthropic, &request, &policy)?;
+    assert_eq!(
+        rebuilt.body["messages"][0]["content"][1],
+        body["messages"][0]["content"][1]
+    );
+
+    body["messages"][0]["content"][1]["citations"] = json!({});
+    converse["messages"][0]["content"][1]["document"]["citations"] = json!({});
+    for (source, input) in [(Anthropic, body), (Converse, converse)] {
+        let decoded = engine.decode_request(source, &input, &policy)?;
+        assert!(matches!(
+            decoded.request.messages[0].content[1],
+            ContentBlock::File {
+                source: FileSource::FileData {
+                    citations: None,
+                    ..
+                }
+            }
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn stop_sequences_follow_target_limits_and_loss_policy() -> TestResult {
     let engine = TranslationEngine::default();
     let policy = normalized_policy();
@@ -6069,6 +6180,182 @@ fn stop_sequences_follow_target_limits_and_loss_policy() -> TestResult {
         assert!(exact.diagnostics.is_empty());
         if limit > 0 {
             assert_eq!(exact.body.pointer(path), encoded.body.pointer(path));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn file_urls_use_the_path_for_inference_and_keep_the_original_url() -> TestResult {
+    use WireFormat::{AnthropicMessages as Anthropic, OpenAiResponses as Responses};
+
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    for (path, name) in [
+        ("Q3%20Report.PDF?sig=xyz#page=2", Some("Q3 Report.PDF")),
+        ("report.txt", Some("report.txt")),
+        ("documents/12345?file=report.pdf", None),
+        ("slides.pptx", Some("slides.pptx")),
+        ("download.php", Some("download.php")),
+        ("download.", None),
+        ("report.pdf/", None),
+    ] {
+        let url = format!("https://example.com/{path}");
+        let file = json!({"type":"input_file","file_url":url});
+        let body = json!({"input":[{"role":"user","content":[file]}]});
+        let request = engine.decode_request(Responses, &body, &policy)?.request;
+        let ContentBlock::File {
+            source:
+                FileSource::FileUrl {
+                    filename,
+                    extensions,
+                    ..
+                },
+        } = &request.messages[0].content[0]
+        else {
+            return Err("expected a file URL".into());
+        };
+        assert_eq!(filename.as_deref(), name);
+        assert!(extensions.is_none());
+        let rebuilt = engine.encode_request(Responses, &request, &strict)?;
+        assert_eq!(rebuilt.body["input"][0]["content"][0], file);
+        let translated = engine.encode_request(Anthropic, &request, &policy)?;
+        let part = &translated.body["messages"][0]["content"][0];
+        if name == Some("Q3 Report.PDF") {
+            assert_eq!(part["source"], json!({"type":"url","url":url}));
+            assert!(part.get("title").is_none());
+            assert!(translated.diagnostics.is_empty());
+        } else {
+            let text = name.map_or_else(|| url.clone(), |n| format!("Filename: {n}\nURL: {url}"));
+            assert_eq!(part, &json!({"type":"text","text":text}));
+            assert_eq!(translated.diagnostics.len(), 1);
+            assert!(matches!(
+                engine.encode_request(Anthropic, &request, &strict),
+                Err(TranslationError::LossyConversion(_))
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn anthropic_url_documents_preserve_options_and_report_losses() -> TestResult {
+    use WireFormat::{
+        AmazonConverse as Converse, AnthropicMessages as Anthropic, OpenAiChat as Chat,
+        OpenAiResponses as Responses,
+    };
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    let opaque = "https://example.com/download/123?token=xyz";
+    let pdf = "https://example.com/report.pdf";
+    for (url, title, citations, context, filename, losses) in [
+        (opaque, None, None, None, "file.pdf", 0),
+        (pdf, Some("Budget.pdf"), Some(false), None, "Budget.pdf", 0),
+        (pdf, Some("Some file"), None, None, "report.pdf", 0),
+        (pdf, None, Some(true), None, "report.pdf", 1),
+        (opaque, None, None, Some("Q3"), "file.pdf", 1),
+        (
+            opaque,
+            Some("Budget"),
+            Some(true),
+            Some("Q3"),
+            "Budget.pdf",
+            2,
+        ),
+    ] {
+        let mut doc = json!({"type":"document","source":{"type":"url","url":url}});
+        if let Some(title) = title {
+            doc["title"] = title.into();
+        }
+        if let Some(enabled) = citations {
+            doc["citations"] = json!({"enabled":enabled});
+        }
+        if let Some(context) = context {
+            doc["context"] = context.into();
+        }
+        let body =
+            json!({"model":"route","max_tokens":32,"messages":[{"role":"user","content":[doc]}]});
+        let request = engine.decode_request(Anthropic, &body, &policy)?.request;
+        let rebuilt = engine.encode_request(Anthropic, &request, &strict)?;
+        assert_eq!(rebuilt.body["messages"], body["messages"]);
+        let output = engine.encode_request(Responses, &request, &policy)?;
+        assert_eq!(
+            output.body["input"][0]["content"][0],
+            json!({"type":"input_file","file_url":url})
+        );
+        assert_eq!(output.diagnostics.len(), losses);
+        assert_eq!(
+            engine.encode_request(Responses, &request, &strict).is_err(),
+            losses > 0
+        );
+        for target in [Chat, Converse] {
+            let output = engine.encode_request(target, &request, &policy)?;
+            let extra = context.map_or(String::new(), |c| format!("Context: {c}\n"));
+            assert_eq!(
+                output.body["messages"][0]["content"][0]["text"],
+                format!("Filename: {filename}\n{extra}URL: {url}")
+            );
+            assert_eq!(output.diagnostics.len(), 1);
+            assert!(!output.diagnostics[0].message.contains("xyz"));
+            assert!(matches!(
+                engine.encode_request(target, &request, &strict),
+                Err(TranslationError::LossyConversion(_))
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn responses_file_detail_survives_rebuilding_and_reports_losses() -> TestResult {
+    use WireFormat::{AmazonConverse, AnthropicMessages, OpenAiChat, OpenAiResponses};
+
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    for file in [
+        json!({"type":"input_file","detail":"high","filename":"report.pdf",
+               "file_data":"data:application/pdf;base64,JVBERg=="}),
+        json!({"type":"input_file","detail":"low","file_url":"https://example.com/report.pdf"}),
+    ] {
+        let body = json!({"input":[{"role":"user","content":[
+            {"type":"input_text","text":"Read this."}, file
+        ]}]});
+        let request = engine
+            .decode_request(OpenAiResponses, &body, &policy)?
+            .request;
+        let block = serde_json::to_value(&request.messages[0].content[1])?;
+        assert_eq!(
+            block["source"]["data"]["extensions"]["fields"],
+            json!({"openai_responses":{"detail":file["detail"]}})
+        );
+        let rebuilt = engine.encode_request(OpenAiResponses, &request, &strict)?;
+        assert_eq!(rebuilt.body["input"][0]["content"][1], file);
+        for target in [OpenAiChat, AnthropicMessages, AmazonConverse] {
+            let output = engine.encode_request(target, &request, &policy)?;
+            let part = &output.body["messages"][0]["content"][1];
+            assert!(part.get("detail").is_none() && part["file"].get("detail").is_none());
+            assert!(
+                output
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("detail"))
+            );
+            assert!(matches!(
+                engine.encode_request(target, &request, &strict),
+                Err(TranslationError::LossyConversion(_))
+            ));
         }
     }
     Ok(())
