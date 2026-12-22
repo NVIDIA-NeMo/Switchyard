@@ -2708,7 +2708,7 @@ host's observations. Configure telemetry collection in your application and
 instrument model I/O performed by your own clients. See the
 <a href="../opentelemetry/#host-setup">OpenTelemetry reference</a>.</p>
 <p>For existing integrations, check <a href="../../integrations/nemo_relay/">NeMo Relay</a>
-or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/a54ef5c168d978c77391d5131fce3ec45cf73b90/examples/litellm/README.md#supported-algorithm-semantics">LiteLLM compatibility notes</a>.
+or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e3aac4636cda0824485ac1f29bd560fcb4982811/examples/litellm/README.md#supported-algorithm-semantics">LiteLLM compatibility notes</a>.
 The experimental LiteLLM plugin supports decision-only routing and cannot serve
 intermediate model calls.</p>
 <h2 id="serve-routing-time-calls">Serve routing-time calls<a class="headerlink" href="#serve-routing-time-calls" title="Permanent link">&para;</a></h2>
@@ -2717,7 +2717,7 @@ The shared client traits below are optional.</p>
 <details>
 <summary>Optional: adapt the shared client traits</summary>
 <h3 id="rust-api">Rust API<a class="headerlink" href="#rust-api" title="Permanent link">&para;</a></h3>
-<p>These adapters use the asynchronous reply API in Switchyard v0.4.0.
+<p>These adapters use the asynchronous reply API in Switchyard v0.5.0.
 Follow the <a href="../../getting_started/#install">Rust quickstart</a> for dependencies.</p>
 <p>When using
 <a href="../../rust/switchyard_protocol/client/trait.RoutedLlmClient.html"><code>RoutedLlmClient</code></a>
@@ -2744,16 +2744,16 @@ adapt errors to <a href="../../rust/switchyard_libsy/enum.LibsyError.html"><code
 </span></code></pre></div>
 </details>
 <h2 id="python-bindings">Python bindings<a class="headerlink" href="#python-bindings" title="Permanent link">&para;</a></h2>
-<p>The bindings run the same Rust algorithms. Install <code>nemo-switchyard==0.4.0</code>
+<p>The bindings run the same Rust algorithms. Install <code>nemo-switchyard==0.5.0</code>
 for the asynchronous callbacks, target requirements, and cleanup described below.
-See the complete <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/a54ef5c168d978c77391d5131fce3ec45cf73b90/examples/libsy.py">Python host example</a>.</p>
+See the complete <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e3aac4636cda0824485ac1f29bd560fcb4982811/examples/libsy.py">Python host example</a>.</p>
 <details>
 <summary>Python setup, callbacks, and metadata</summary>
 <p>With Python 3.10+ and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>,
 create a project and install the released package:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>uv<span class="w"> </span>init<span class="w"> </span>--bare<span class="w"> </span>switchyard-python-demo
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nb">cd</span><span class="w"> </span>switchyard-python-demo
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>uv<span class="w"> </span>add<span class="w"> </span><span class="s2">&quot;nemo-switchyard==0.4.0&quot;</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>uv<span class="w"> </span>add<span class="w"> </span><span class="s2">&quot;nemo-switchyard==0.5.0&quot;</span>
 </span></code></pre></div>
 <p>Save as <code>route.py</code>:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
@@ -2781,7 +2781,7 @@ create a project and install the released package:</p>
 </span></code></pre></div>
 <p><code>uv run route.py</code> prints <code>Selected: Efficient</code> without making a network call.</p>
 <h3 id="target-requirements">Target requirements<a class="headerlink" href="#target-requirements" title="Permanent link">&para;</a></h3>
-<p>With the v0.4.0 bindings, load deployment TOML that declares target
+<p>With the v0.5.0 bindings, load deployment TOML that declares target
 labels and route eligibility. Build once and reuse the returned handles:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">switchyard.libsy</span><span class="w"> </span><span class="kn">import</span> <span class="n">AlgorithmFactory</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
@@ -2798,7 +2798,7 @@ labels and route eligibility. Build once and reuse the returned handles:</p>
 <p>For each <code>Step.CallModel</code>, resolve the returned target before calling your client.
 Here <code>clients</code> is supplied by the gateway and keyed by the TOML client aliases,
 not a new Switchyard interface. Its clients follow the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/a54ef5c168d978c77391d5131fce3ec45cf73b90/examples/libsy.py">Python host example</a>: they accept a normalized request
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e3aac4636cda0824485ac1f29bd560fcb4982811/examples/libsy.py">Python host example</a>: they accept a normalized request
 and provider model ID, and return <code>LlmResponse.Agg</code> or <code>LlmResponse.Stream</code>.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">serve_model</span><span class="p">(</span><span class="n">call</span><span class="p">):</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="n">target</span> <span class="o">=</span> <span class="n">targets</span><span class="p">[</span><span class="n">call</span><span class="o">.</span><span class="n">models</span><span class="p">[</span><span class="mi">0</span><span class="p">]]</span>
@@ -2826,7 +2826,7 @@ Pass the coroutine itself to <code>respond</code>:</p>
 </span></code></pre></div>
 <p><code>respond</code> cancels and awaits the supplied provider work before returning.
 For concurrent algorithms, create handler tasks and cancel and await the remaining
-handlers when the run ends, as in the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/a54ef5c168d978c77391d5131fce3ec45cf73b90/examples/libsy.py">Python host example</a>.
+handlers when the run ends, as in the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/e3aac4636cda0824485ac1f29bd560fcb4982811/examples/libsy.py">Python host example</a>.
 Awaiting one handler at a time serializes execution. <code>call.fail(error)</code> is also
 awaitable; decision calls use the same reply pattern.</p>
 <p>For the shared cancellation behavior and upstream limits, see
