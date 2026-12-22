@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use switchyard_protocol::{
-    AggLlmResponse, ContentBlock, Message, ModelId, Request, Response, StopReason,
+    AggLlmResponse, CallPurpose, ContentBlock, Message, ModelId, Request, Response, StopReason,
 };
 
 use super::config::{ServingMode, VgrConfig};
@@ -193,7 +193,12 @@ impl Classifier for VgrClassifier {
         let attempted = self
             .within_budget(started, async {
                 let response = driver
-                    .call_model_with_error_recovery(request.clone(), vec![efficient.clone()], true)
+                    .call_model_with_purpose(
+                        request.clone(),
+                        vec![efficient.clone()],
+                        true,
+                        CallPurpose::Answer,
+                    )
                     .await?;
                 buffer_response(efficient.as_str(), response).await
             })
