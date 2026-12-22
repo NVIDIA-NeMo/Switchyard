@@ -3,15 +3,39 @@
 
 //! Response usage and full-turn latency metrics for routed requests.
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use opentelemetry::{KeyValue, global};
 use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
+use switchyard_translation::StreamCodecRegistry;
 
 use crate::SharedRoutingLog;
 use crate::routing_log::RoutingLogContext;
 use crate::stats::{StatsAccumulator, TokenUsage};
+
+static STREAM_CODECS: LazyLock<StreamCodecRegistry> =
+    LazyLock::new(StreamCodecRegistry::with_builtins);
+
+/// A dropped response is a request failure even if its backend dispatched successfully.
+struct RequestCompletion {
+    stats: Option<StatsAccumulator>,
+}
+
+impl RequestCompletion {
+    fn finish(&mut self) {
+        self.stats = None;
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if let Some(stats) = &self.stats {
+            stats.record_request_failure();
+        }
+    }
+}
 
 /// Observes a routed response without changing its aggregate or streaming contents.
 /// `model` is the served target; stats retain both target and provider aggregates.
@@ -41,6 +65,9 @@ pub(crate) fn observe(
             LlmResponse::Agg(agg)
         }
         LlmResponse::Stream(mut stream) => {
+            let mut completion = RequestCompletion {
+                stats: Some(stats.clone()),
+            };
             let wrapped = async_stream::stream! {
                 let mut latest_usage = None;
                 let mut terminal_seen = false;
@@ -75,6 +102,7 @@ pub(crate) fn observe(
                     }
                     if failed {
                         record_stream_error(&stats, &model);
+                        completion.finish();
                     }
                     // Responses clients may stop polling immediately after the terminal event.
                     // Commit first when that event already carries the final usage.
@@ -86,6 +114,18 @@ pub(crate) fn observe(
                             log.append(context.clone(), &model, &provider_model, None, usage);
                         }
                         recorded = true;
+                    }
+                    // A consumer can stop at the terminal event without polling EOF.
+                    if !failed && let Ok(event) = &item
+                    {
+                        let terminal = event.preservation().map_or(terminal_seen, |frame| {
+                            STREAM_CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
+                                codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
+                            })
+                        });
+                        if terminal {
+                            completion.finish();
+                        }
                     }
                     yield item;
                     if failed {
@@ -99,6 +139,7 @@ pub(crate) fn observe(
                         log.append(context, &model, &provider_model, None, &usage);
                     }
                 }
+                completion.finish();
             };
             LlmResponse::Stream(Box::pin(wrapped))
         }
@@ -248,6 +289,7 @@ mod tests {
         assert_eq!(routing["models"]["model/worker"]["completion_tokens"], 3);
 
         let process = stats.snapshot();
+        assert_eq!(process.total_errors, 0);
         assert_eq!(process.models["model/worker"].prompt_tokens, 10);
         assert_eq!(process.models["model/worker"].completion_tokens, 3);
     }
