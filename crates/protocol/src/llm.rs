@@ -163,12 +163,10 @@ pub enum ImageSource {
         /// MIME type, when supplied.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
-        /// AWS account ID of the bucket owner. Set only for `s3://` URLs.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bucket_owner: Option<String>,
         /// Image extensions grouped by provider (`openai`, `anthropic`, `amazon_converse`).
+        /// For S3 URLs, `fields.amazon_converse.bucket_owner` holds the owner's AWS account ID.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        metadata: Option<Value>,
+        extensions: Option<ProviderExtensions>,
     },
     /// Base64-encoded image bytes.
     Base64 {
@@ -181,7 +179,7 @@ pub enum ImageSource {
         detail: Option<String>,
         /// Image extensions grouped by provider (`openai`, `anthropic`, `amazon_converse`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        metadata: Option<Value>,
+        extensions: Option<ProviderExtensions>,
     },
     /// Provider image source with no normalized representation.
     Raw(Value),

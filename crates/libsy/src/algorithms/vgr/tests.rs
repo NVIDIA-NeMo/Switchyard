@@ -164,8 +164,7 @@ fn missing_or_unrepresentable_evidence_fails_closed() {
                 url: "https://example.test/a.png".into(),
                 detail: None,
                 media_type: None,
-                bucket_owner: None,
-                metadata: None,
+                extensions: None,
             },
         }],
     )]);
@@ -508,8 +507,7 @@ fn supported_image_only_request_has_an_attempt_to_verify() {
                 url: "https://example.test/invoice.png".into(),
                 detail: None,
                 media_type: None,
-                bucket_owner: None,
-                metadata: None,
+                extensions: None,
             },
         }],
     )]);

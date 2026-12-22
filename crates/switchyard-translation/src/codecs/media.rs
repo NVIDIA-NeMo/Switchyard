@@ -9,20 +9,34 @@ use serde_json::{Map, Value, json};
 use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::WireFormat;
-use crate::llm::{ContentBlock, FileSource, ImageSource, MediaSource};
+use crate::llm::{ContentBlock, FileSource, ImageSource, MediaSource, ProviderExtensions};
 use crate::policy::TranslationPolicy;
 use crate::util::{json_string, push_lossy};
 
-pub(super) fn image_provider_metadata<'a>(
+pub(super) fn image_extensions(provider: &str, fields: Value) -> ProviderExtensions {
+    let mut extensions = ProviderExtensions::default();
+    extensions.fields.insert(provider.into(), fields);
+    extensions
+}
+
+pub(super) fn image_provider_extension<'a>(
     source: &'a ImageSource,
-    path: &str,
+    provider: &str,
+    key: &str,
 ) -> Option<&'a Value> {
     match source {
-        ImageSource::Url { metadata, .. } | ImageSource::Base64 { metadata, .. } => {
-            metadata.as_ref()?.pointer(path)
+        ImageSource::Url { extensions, .. } | ImageSource::Base64 { extensions, .. } => {
+            extensions.as_ref()?.fields.get(provider)?.get(key)
         }
         ImageSource::Raw(_) => None,
     }
+}
+
+pub(super) fn image_bucket_owner(source: &ImageSource) -> Option<&str> {
+    let ImageSource::Url { .. } = source else {
+        return None;
+    };
+    image_provider_extension(source, "amazon_converse", "bucket_owner")?.as_str()
 }
 
 pub(super) fn openai_image_encode(format: WireFormat, source: &ImageSource) -> Option<Value> {
@@ -47,7 +61,7 @@ pub(super) fn openai_image_encode(format: WireFormat, source: &ImageSource) -> O
         ImageSource::Raw(_) => return None,
     };
     let mut part = openai_image(format, url, detail);
-    if let Some(marker) = image_provider_metadata(source, "/openai/prompt_cache_breakpoint") {
+    if let Some(marker) = image_provider_extension(source, "openai", "prompt_cache_breakpoint") {
         part["prompt_cache_breakpoint"] = marker.clone();
     }
     Some(part)
@@ -242,12 +256,7 @@ pub(super) fn check_image_loss(
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<()> {
-    if let ImageSource::Url {
-        bucket_owner: Some(_),
-        ..
-    } = source
-        && target != WireFormat::AmazonConverse
-    {
+    if target != WireFormat::AmazonConverse && image_bucket_owner(source).is_some() {
         push_lossy(
             diagnostics,
             policy,
@@ -272,7 +281,8 @@ pub(super) fn check_image_loss(
         )?;
     }
     if target != WireFormat::AnthropicMessages
-        && image_provider_metadata(source, "/anthropic/transformations/oversized_image")
+        && image_provider_extension(source, "anthropic", "transformations")
+            .and_then(|transformations| transformations.get("oversized_image"))
             .is_some_and(|mode| mode != "downsize")
     {
         push_lossy(
@@ -282,7 +292,7 @@ pub(super) fn check_image_loss(
         )?;
     }
     if target != WireFormat::AmazonConverse
-        && image_provider_metadata(source, "/amazon_converse/error").is_some()
+        && image_provider_extension(source, "amazon_converse", "error").is_some()
     {
         push_lossy(
             diagnostics,

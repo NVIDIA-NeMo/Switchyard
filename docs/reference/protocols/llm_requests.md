@@ -42,6 +42,10 @@ The content variants cover text, reasoning, media, tools, MCP activity, refusals
 and unknown provider blocks. An unknown block retains its source format and raw
 JSON. Its retention does not make it usable in a different API.
 
+`ImageSource::Url` and `ImageSource::Base64` retain provider-specific fields
+in `extensions`. Converse supports S3 image URLs. When `media_type` is absent,
+the Converse encoder infers the image format from the file extension.
+
 | Protocol field and type | Meaning | Anthropic Messages | OpenAI Responses | Chat Completions | Amazon Bedrock Converse |
 |---|---|---|---|---|---|
 | <a href="../../../rust/switchyard_protocol/llm/struct.ToolDefinition.html#structfield.parameters"><code>ToolDefinition.parameters: Value</code></a> | JSON Schema for function arguments. | `input_schema` | Function `parameters` | `tools[].function.parameters` | `toolSpec.inputSchema.json` |

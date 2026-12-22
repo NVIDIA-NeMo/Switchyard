@@ -13,8 +13,8 @@ use crate::codecs::common::{
     reasoning_text_from_blocks, reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    file_payload, file_source_text, image_source_text, openai_image_encode, split_base64_data_uri,
-    validate_media,
+    file_payload, file_source_text, image_extensions, image_source_text, openai_image_encode,
+    split_base64_data_uri, validate_media,
 };
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
@@ -742,15 +742,15 @@ pub(crate) fn decode_image_source(block: &Map<String, Value>) -> Option<ImageSou
         _ => return Some(ImageSource::Raw(Value::Object(block.clone()))),
     };
     let detail = detail.and_then(Value::as_str).map(str::to_owned);
-    let metadata = block
+    let extensions = block
         .get("prompt_cache_breakpoint")
-        .map(|marker| json!({"openai":{"prompt_cache_breakpoint":marker}}));
+        .map(|marker| image_extensions("openai", json!({"prompt_cache_breakpoint":marker})));
     if let Some((mime, data)) = split_base64_data_uri(url) {
         return Some(ImageSource::Base64 {
             media_type: Some(mime.into()),
             data: data.into(),
             detail,
-            metadata,
+            extensions,
         });
     }
 
@@ -758,8 +758,7 @@ pub(crate) fn decode_image_source(block: &Map<String, Value>) -> Option<ImageSou
         url: url.into(),
         detail,
         media_type: None,
-        bucket_owner: None,
-        metadata,
+        extensions,
     })
 }
 

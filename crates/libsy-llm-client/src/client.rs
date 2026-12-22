@@ -4645,8 +4645,7 @@ mod tests {
                         url: "https://example.invalid/missing.png".into(),
                         detail: None,
                         media_type: None,
-                        bucket_owner: None,
-                        metadata: None,
+                        extensions: None,
                     },
                 });
             assert!(matches!(

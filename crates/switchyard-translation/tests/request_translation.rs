@@ -9,9 +9,9 @@ use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use switchyard_translation::{
     ContentBlock, FileSource, FormatId, ImageSource, InstructionBlock, LlmRequest,
-    LossyConversionPolicy, MediaSource, Message, Role, TranslationEngine, TranslationError,
-    TranslationPolicy, WireFormat, decode_request, encode_request, prepare_request_for_target,
-    sanitize_anthropic_tool_use_id,
+    LossyConversionPolicy, MediaSource, Message, ProviderExtensions, Role, TranslationEngine,
+    TranslationError, TranslationPolicy, WireFormat, decode_request, encode_request,
+    prepare_request_for_target, sanitize_anthropic_tool_use_id,
 };
 
 use common::{REASONING_MODEL, normalized_policy, shell_tool_call};
@@ -2326,8 +2326,7 @@ fn anthropic_reports_dropped_instruction_content() -> TestResult {
             url: "https://example.test/layout.png".into(),
             detail: None,
             media_type: None,
-            bucket_owner: None,
-            metadata: None,
+            extensions: None,
         },
     };
     let text = ContentBlock::Text {
@@ -3847,7 +3846,7 @@ fn openai_data_uri_images_translate_to_anthropic_sources() -> TestResult {
                 ImageSource::Base64 {
                     media_type: Some(mime),
                     data,
-                    metadata: None,
+                    extensions: None,
                     ..
                 } => {
                     assert_eq!(mime, &expected["media_type"]);
@@ -3855,7 +3854,7 @@ fn openai_data_uri_images_translate_to_anthropic_sources() -> TestResult {
                 }
                 ImageSource::Url {
                     url,
-                    metadata: None,
+                    extensions: None,
                     ..
                 } => assert_eq!(url, &expected["url"]),
                 _ => panic!("unexpected image source for {format:?} {image_url}: {source:?}"),
@@ -6101,7 +6100,11 @@ fn openai_images_share_detail_and_breakpoints_across_formats() -> TestResult {
     let engine = TranslationEngine::default();
     let policy = normalized_policy();
     let marker = json!({"mode":"explicit","ttl":"12h"});
-    let meta = json!({"openai":{"prompt_cache_breakpoint":marker}});
+    let extensions = ProviderExtensions {
+        fields: [("openai".into(), json!({"prompt_cache_breakpoint":marker}))]
+            .into_iter()
+            .collect(),
+    };
     for url in [
         "https://example.org/image.png",
         "data:image/png;base64,YQ==",
@@ -6129,15 +6132,14 @@ fn openai_images_share_detail_and_breakpoints_across_formats() -> TestResult {
                     media_type: Some("image/png".into()),
                     data: "YQ==".into(),
                     detail: Some("auto".into()),
-                    metadata: Some(meta.clone()),
+                    extensions: Some(extensions.clone()),
                 }
             } else {
                 ImageSource::Url {
                     url: url.into(),
                     media_type: None,
-                    bucket_owner: None,
                     detail: Some("auto".into()),
-                    metadata: Some(meta.clone()),
+                    extensions: Some(extensions.clone()),
                 }
             };
             assert_eq!(
@@ -6169,7 +6171,7 @@ fn anthropic_base64_image_preserves_an_unspecified_media_type() -> TestResult {
             media_type: None,
             data: "YQ==".into(),
             detail: None,
-            metadata: None,
+            extensions: None,
         },
     };
     let request = LlmRequest {
@@ -6214,14 +6216,14 @@ fn anthropic_image_transformations_round_trip_and_follow_loss_policy() -> TestRe
             let ContentBlock::Image { source: decoded } = &request.messages[0].content[0] else {
                 panic!("missing image")
             };
-            let metadata = match decoded {
-                ImageSource::Url { metadata, .. } if source["type"] == "url" => metadata,
-                ImageSource::Base64 { metadata, .. } if source["type"] == "base64" => metadata,
+            let extensions = match decoded {
+                ImageSource::Url { extensions, .. } if source["type"] == "url" => extensions,
+                ImageSource::Base64 { extensions, .. } if source["type"] == "base64" => extensions,
                 _ => panic!("unexpected source for {source}"),
             };
             assert_eq!(
-                metadata.as_ref(),
-                Some(&json!({"anthropic":{"transformations":transformations}}))
+                json!(extensions),
+                json!({"fields":{"anthropic":{"transformations":transformations}}})
             );
             let rebuilt = engine.encode_request(AnthropicMessages, &request, &strict)?;
             assert_eq!(rebuilt.body["messages"][0]["content"][0], image);

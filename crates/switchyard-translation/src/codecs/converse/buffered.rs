@@ -16,7 +16,8 @@ use crate::codecs::common::{
     limited_stop_sequences, provider_extensions, scale_temperature,
 };
 use crate::codecs::media::{
-    check_image_loss, file_payload, image_provider_metadata, split_base64_data_uri,
+    check_image_loss, file_payload, image_bucket_owner, image_extensions, image_provider_extension,
+    split_base64_data_uri,
 };
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
@@ -1287,25 +1288,26 @@ fn format_for<'a>(formats: &'a [(&str, &str)], mime: &str) -> Result<&'a str> {
 
 fn decode_image_source(image: &Value) -> Option<ImageSource> {
     let media_type = Some(mime(IMAGES, image["format"].as_str()?)?.into());
-    let metadata = image
-        .get("error")
-        .map(|error| json!({"amazon_converse":{"error":error}}));
     let source = &image["source"];
+    let location = &source["s3Location"];
+    let mut fields = image.get("error").map(|error| json!({"error":error}));
+    if let Some(owner) = location["bucketOwner"].as_str() {
+        fields.get_or_insert_with(|| json!({}))["bucket_owner"] = owner.into();
+    }
+    let extensions = fields.map(|fields| image_extensions("amazon_converse", fields));
     if let Some(data) = source["bytes"].as_str() {
         return Some(ImageSource::Base64 {
             media_type,
             data: data.into(),
             detail: None,
-            metadata,
+            extensions,
         });
     }
-    let location = &source["s3Location"];
     Some(ImageSource::Url {
         url: location["uri"].as_str()?.into(),
         media_type,
-        bucket_owner: location["bucketOwner"].as_str().map(str::to_owned),
         detail: None,
-        metadata,
+        extensions,
     })
 }
 
@@ -1426,11 +1428,8 @@ fn encode_media(
 fn encode_image(source: &ImageSource) -> Result<Value> {
     let mut block = match source {
         ImageSource::Url {
-            url,
-            media_type,
-            bucket_owner,
-            ..
-        } => image_part(url, media_type.as_deref(), bucket_owner.as_deref())?,
+            url, media_type, ..
+        } => image_part(url, media_type.as_deref(), image_bucket_owner(source))?,
         ImageSource::Base64 {
             media_type: Some(mime),
             data,
@@ -1443,7 +1442,7 @@ fn encode_image(source: &ImageSource) -> Result<Value> {
             return Err(unsupported_media_source("image"));
         }
     };
-    if let Some(error) = image_provider_metadata(source, "/amazon_converse/error") {
+    if let Some(error) = image_provider_extension(source, "amazon_converse", "error") {
         block["image"]["error"] = error.clone();
     }
     Ok(block)

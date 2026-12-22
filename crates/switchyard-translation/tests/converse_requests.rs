@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use switchyard_translation::codecs::converse::{decode_request, encode_request};
 use switchyard_translation::{
     ContentBlock, FileSource, ImageSource, LossyConversionPolicy, MediaSource, PreservationPolicy,
-    Result, TranslationEngine, TranslationPolicy, WireFormat,
+    ProviderExtensions, Result, TranslationEngine, TranslationPolicy, WireFormat,
 };
 
 const TARGETS: [WireFormat; 3] = [
@@ -200,7 +200,7 @@ fn json_tool_results_translate_as_text_under_strict_policy() -> Result<()> {
 }
 
 #[test]
-fn s3_images_preserve_metadata_and_infer_missing_formats() -> Result<()> {
+fn s3_images_preserve_extensions_and_infer_missing_formats() -> Result<()> {
     let engine = TranslationEngine::default();
     // The explicit PNG format wins even when the object key suggests JPEG.
     for (uri, owner) in [
@@ -220,9 +220,12 @@ fn s3_images_preserve_metadata_and_infer_missing_formats() -> Result<()> {
                 source: ImageSource::Url {
                     url: uri.into(),
                     media_type: Some("image/png".into()),
-                    bucket_owner: owner.map(str::to_owned),
                     detail: None,
-                    metadata: None,
+                    extensions: owner.map(|owner| ProviderExtensions {
+                        fields: [("amazon_converse".into(), json!({"bucket_owner":owner}))]
+                            .into_iter()
+                            .collect(),
+                    }),
                 }
             }
         );
@@ -233,10 +236,16 @@ fn s3_images_preserve_metadata_and_infer_missing_formats() -> Result<()> {
 
         for target in TARGETS {
             let output = if owner.is_some() {
-                assert!(engine.encode_request(target, &request, &strict()).is_err());
                 let output = engine.encode_request(target, &request, &normalized())?;
                 assert_eq!(output.diagnostics.len(), 1);
-                assert_eq!(output.diagnostics[0].code, "lossy_conversion");
+                let warning = &output.diagnostics[0];
+                assert_eq!(warning.code, "lossy_conversion");
+                assert!(warning.message.contains("bucket owner"));
+                assert!(matches!(
+                    engine.encode_request(target, &request, &strict()),
+                    Err(switchyard_translation::TranslationError::LossyConversion(message))
+                        if message == warning.message
+                ));
                 output
             } else {
                 let output = engine.encode_request(target, &request, &strict())?;
@@ -249,7 +258,7 @@ fn s3_images_preserve_metadata_and_infer_missing_formats() -> Result<()> {
             assert!(matches!(
                 &decoded.messages[0].content[0],
                 ContentBlock::Image {
-                    source: ImageSource::Url { url, bucket_owner: None, .. }
+                    source: ImageSource::Url { url, extensions: None, .. }
                 } if url == uri
             ));
         }
@@ -628,7 +637,7 @@ fn inline_media_maps_to_content_blocks() -> Result<()> {
                 media_type: Some("image/png".into()),
                 data: "YQ==".into(),
                 detail: None,
-                metadata: None,
+                extensions: None,
             }
         }
     );
@@ -794,16 +803,29 @@ fn converse_image_errors_are_preserved_only_by_converse() -> Result<()> {
     for source in [
         json!({"bytes":"YQ=="}),
         json!({"s3Location":{"uri":"s3://example/photo"}}),
+        json!({"s3Location":{"uri":"s3://example/photo","bucketOwner":"111122223333"}}),
     ] {
+        let has_owner = source["s3Location"]["bucketOwner"].is_string();
         let body = user(json!([{"image":{"format":"png","source":source,"error":error}}]));
         let request = decode_request(&body, &strict())?.request;
         assert_eq!(encode_request(&request, &strict())?.body, body);
         for target in TARGETS {
-            assert!(engine.encode_request(target, &request, &strict()).is_err());
             let output = engine.encode_request(target, &request, &normalized())?;
-            assert_eq!(output.diagnostics.len(), 1);
-            assert!(output.diagnostics[0].message.contains("image error"));
-            assert!(!output.body.to_string().contains("Image processing failed"));
+            let warnings = &output.diagnostics;
+            assert_eq!(warnings.len(), 1 + usize::from(has_owner));
+            assert!(warnings.iter().any(|d| d.message.contains("image error")));
+            assert_eq!(
+                warnings.iter().any(|d| d.message.contains("bucket owner")),
+                has_owner
+            );
+            assert!(matches!(
+                engine.encode_request(target, &request, &strict()),
+                Err(switchyard_translation::TranslationError::LossyConversion(message))
+                    if message == warnings[0].message
+            ));
+            let encoded = output.body.to_string();
+            assert!(!encoded.contains("Image processing failed"));
+            assert!(!encoded.contains("111122223333"));
         }
     }
     Ok(())

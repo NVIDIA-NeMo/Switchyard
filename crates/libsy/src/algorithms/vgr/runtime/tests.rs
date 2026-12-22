@@ -396,8 +396,7 @@ async fn skipped_requests_leave_the_recovery_trial_available() -> Result<()> {
                         url: "https://example.test/image.png".into(),
                         detail: None,
                         media_type: None,
-                        bucket_owner: None,
-                        metadata: None,
+                        extensions: None,
                     },
                 }]
             }
@@ -790,8 +789,7 @@ fn handoff_preserves_existing_messages_and_non_text_content() {
                 url: "https://example.test/result.png".into(),
                 detail: None,
                 media_type: None,
-                bucket_owner: None,
-                metadata: None,
+                extensions: None,
             },
         });
     }
@@ -1460,8 +1458,7 @@ async fn attachment_verifiers_receive_the_evidence_even_without_user_text() -> R
             url: "https://example.test/invoice.png".into(),
             detail: None,
             media_type: None,
-            bucket_owner: None,
-            metadata: None,
+            extensions: None,
         },
     };
     for content in [
@@ -1569,8 +1566,7 @@ async fn every_verification_rung_receives_the_attachment() -> Result<()> {
             url: "https://example.test/invoice.png".into(),
             detail: None,
             media_type: None,
-            bucket_owner: None,
-            metadata: None,
+            extensions: None,
         },
     };
     let route = route(|config| config.efficient_supports_attachments = true)?;
@@ -1628,8 +1624,7 @@ async fn disabled_attachments_skip_all_media_and_prevent_efficient_stand_in() ->
                 url: "https://example.test/a.png".into(),
                 detail: None,
                 media_type: None,
-                bucket_owner: None,
-                metadata: None,
+                extensions: None,
             },
         },
         ContentBlock::File {

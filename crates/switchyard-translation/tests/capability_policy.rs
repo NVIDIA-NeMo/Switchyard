@@ -42,8 +42,7 @@ fn request_for(case: CapabilityCase) -> LlmRequest {
                 url: "https://example.test/image.png".to_string(),
                 detail: None,
                 media_type: None,
-                bucket_owner: None,
-                metadata: None,
+                extensions: None,
             },
         }),
         CapabilityCase::Audio => Some(ContentBlock::Audio {

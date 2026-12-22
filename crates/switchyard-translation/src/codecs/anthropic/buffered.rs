@@ -12,7 +12,7 @@ use crate::codecs::common::{
     is_known_role_name, provider_extensions, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    image_part, image_provider_metadata, split_base64_data_uri, validate_media,
+    image_extensions, image_part, image_provider_extension, split_base64_data_uri, validate_media,
 };
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
@@ -904,16 +904,15 @@ fn decode_tool_result_content(value: &Value) -> Vec<ContentBlock> {
 
 fn decode_anthropic_image(block: &Map<String, Value>) -> ImageSource {
     let source = block.get("source").unwrap_or(&Value::Null);
-    let metadata = block
+    let extensions = block
         .get("transformations")
-        .map(|value| json!({"anthropic":{"transformations":value}}));
+        .map(|value| image_extensions("anthropic", json!({"transformations":value})));
     match source["type"].as_str() {
         Some("url") if let Some(url) = source["url"].as_str() => ImageSource::Url {
             url: url.into(),
             media_type: None,
             detail: None,
-            bucket_owner: None,
-            metadata,
+            extensions,
         },
         Some("base64")
             if let (Some(mime), Some(data)) =
@@ -923,7 +922,7 @@ fn decode_anthropic_image(block: &Map<String, Value>) -> ImageSource {
                 media_type: Some(mime.into()),
                 data: data.into(),
                 detail: None,
-                metadata,
+                extensions,
             }
         }
         _ => ImageSource::Raw(Value::Object(block.clone())),
@@ -1336,7 +1335,8 @@ fn encode_anthropic_image(source: &ImageSource) -> Result<Value> {
             ));
         }
     };
-    if let Some(transformations) = image_provider_metadata(source, "/anthropic/transformations") {
+    if let Some(transformations) = image_provider_extension(source, "anthropic", "transformations")
+    {
         block["transformations"] = transformations.clone();
     }
     Ok(block)
