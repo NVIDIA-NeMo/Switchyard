@@ -141,10 +141,10 @@ fn rewrite_item(item: &mut Value, custom: &HashSet<String>) -> bool {
     if object.get("type").and_then(Value::as_str) != Some("function_call") {
         return false;
     }
-    let Some(name) = object.get("name").and_then(Value::as_str) else {
+    let Some(name) = crate::codex_namespaces::wire_tool_name(object) else {
         return false;
     };
-    if !custom.contains(name) {
+    if !custom.contains(&name) {
         return false;
     }
     let input = object
