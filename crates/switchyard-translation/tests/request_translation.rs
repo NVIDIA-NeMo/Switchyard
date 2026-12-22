@@ -4857,6 +4857,43 @@ fn responses_parallel_tool_calls_pair_with_their_outputs() -> TestResult {
 }
 
 #[test]
+fn responses_tool_images_follow_all_parallel_chat_results() -> TestResult {
+    let image = "https://example.com/chart.png";
+    let body = json!({"model": "route", "input": [
+        {"type": "function_call", "name": "chart", "call_id": "a", "arguments": "{}"},
+        {"type": "function_call", "name": "summary", "call_id": "b", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "a", "output": [
+            {"type": "input_text", "text": "Chart ready"},
+            {"type": "input_image", "image_url": image}
+        ]},
+        {"type": "function_call_output", "call_id": "b", "output": "Sales rose"},
+        {"type": "message", "role": "user", "content": "Explain the trend"}
+    ]});
+
+    let chat = TranslationEngine::default()
+        .translate_request(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["tool_calls"][0]["id"], "a");
+    assert_eq!(messages[0]["tool_calls"][1]["id"], "b");
+    assert_eq!(
+        &messages[1..],
+        &[
+            json!({"role": "tool", "tool_call_id": "a", "content": "Chart ready"}),
+            json!({"role": "tool", "tool_call_id": "b", "content": "Sales rose"}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": image}}]}),
+            json!({"role": "user", "content": "Explain the trend"}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn responses_codex_compaction_trigger_survives_round_trip() -> TestResult {
     let engine = TranslationEngine::default();
     let body = json!({
