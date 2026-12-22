@@ -4857,6 +4857,43 @@ fn responses_parallel_tool_calls_pair_with_their_outputs() -> TestResult {
 }
 
 #[test]
+fn responses_tool_images_follow_all_parallel_chat_results() -> TestResult {
+    let image = "https://example.com/chart.png";
+    let body = json!({"model": "route", "input": [
+        {"type": "function_call", "name": "chart", "call_id": "a", "arguments": "{}"},
+        {"type": "function_call", "name": "summary", "call_id": "b", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "a", "output": [
+            {"type": "input_text", "text": "Chart ready"},
+            {"type": "input_image", "image_url": image}
+        ]},
+        {"type": "function_call_output", "call_id": "b", "output": "Sales rose"},
+        {"type": "message", "role": "user", "content": "Explain the trend"}
+    ]});
+
+    let chat = TranslationEngine::default()
+        .translate_request(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["tool_calls"][0]["id"], "a");
+    assert_eq!(messages[0]["tool_calls"][1]["id"], "b");
+    assert_eq!(
+        &messages[1..],
+        &[
+            json!({"role": "tool", "tool_call_id": "a", "content": "Chart ready"}),
+            json!({"role": "tool", "tool_call_id": "b", "content": "Sales rose"}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": image}}]}),
+            json!({"role": "user", "content": "Explain the trend"}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn responses_codex_compaction_trigger_survives_round_trip() -> TestResult {
     let engine = TranslationEngine::default();
     let body = json!({
@@ -5045,6 +5082,102 @@ fn forced_custom_tool_choice_survives_responses_rebuild() -> TestResult {
         output.body["tool_choice"],
         json!({"type": "function", "name": "optional_lookup"})
     );
+    Ok(())
+}
+
+#[test]
+fn namespaced_custom_tools_keep_their_definition_and_history() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let tools = json!([
+        {"type": "function", "name": "exec", "description": "Plain", "parameters": {}},
+        {"type": "namespace", "name": "functions", "description": "Builtins", "tools": [
+            {"type": "custom", "name": "exec", "format": {"type": "text"}}
+        ]}
+    ]);
+    let call = json!({"type": "custom_tool_call", "name": "exec", "namespace": "functions",
+                      "input": "return 42", "call_id": "call_1"});
+    let choice = json!({"type": "custom", "name": "exec", "namespace": "functions"});
+    for lite in [true, false] {
+        let mut body = json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": "Test"},
+                call,
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "42"}
+            ],
+            "tool_choice": choice
+        });
+        if lite {
+            body["input"].as_array_mut().ok_or("input")?.insert(
+                0,
+                json!({"type": "additional_tools", "role": "developer", "tools": tools}),
+            );
+        } else {
+            body["tools"] = tools.clone();
+        }
+        let responses = WireFormat::OpenAiResponses;
+        let mut outbound = engine
+            .translate_request(responses, responses, &body, &TranslationPolicy::default())?
+            .body;
+        switchyard_translation::flatten_codex_namespaces_for_provider(&mut outbound);
+        if lite {
+            assert_eq!(outbound, body);
+            outbound["tools"] = json!([{"type": "file_search"}]);
+            switchyard_translation::flatten_codex_namespaces_for_provider(&mut outbound);
+            assert_eq!(outbound["input"][2], call);
+            assert_eq!(outbound["tool_choice"], choice);
+        } else {
+            assert_eq!(outbound["tools"][0]["name"], "exec");
+            assert_eq!(outbound["tools"][1]["name"], "functions__exec");
+            assert_eq!(outbound["input"][1]["name"], "functions__exec");
+            assert_eq!(outbound["tool_choice"]["name"], "functions__exec");
+        }
+        let chat = engine
+            .translate_request(responses, WireFormat::OpenAiChat, &body, &policy)?
+            .body;
+        assert_eq!(chat["tools"][1]["function"]["name"], "functions__exec");
+        assert_eq!(
+            chat["messages"][1]["tool_calls"][0]["function"]["name"],
+            "functions__exec"
+        );
+        assert_eq!(chat["tool_choice"]["function"]["name"], "functions__exec");
+        let same = engine
+            .translate_request(responses, responses, &body, &policy)?
+            .body;
+        if lite {
+            assert_eq!(same["input"][0], body["input"][0]);
+            assert!(same.get("tools").is_none());
+        } else {
+            assert_eq!(same["tools"], tools);
+        }
+        let index = usize::from(lite) + 1;
+        assert_eq!(same["input"][index], call);
+        assert_eq!(same["input"][index + 1]["type"], "custom_tool_call_output");
+        assert_eq!(same["tool_choice"], choice);
+    }
+    Ok(())
+}
+
+#[test]
+fn namespaced_custom_name_can_start_with_its_namespace() -> TestResult {
+    let request = json!({
+        "model": "m", "input": "Test",
+        "tools": [{"type": "namespace", "name": "a", "tools": [
+            {"type": "function", "name": "run", "parameters": {}},
+            {"type": "custom", "name": "a__run"}
+        ]}]
+    });
+    let chat = TranslationEngine::default()
+        .translate_request(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &request,
+            &normalized_policy(),
+        )?
+        .body;
+    assert_eq!(chat["tools"][0]["function"]["name"], "a__run");
+    assert_eq!(chat["tools"][1]["function"]["name"], "a__a__run");
     Ok(())
 }
 
