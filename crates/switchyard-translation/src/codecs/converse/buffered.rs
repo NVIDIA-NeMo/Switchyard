@@ -16,8 +16,8 @@ use crate::codecs::common::{
     limited_stop_sequences, provider_extensions, scale_temperature,
 };
 use crate::codecs::media::{
-    encode_document_options, encode_file_url, image_payload, openai_file_detail_for_target,
-    split_base64_data_uri, url_filename,
+    encode_document_options, encode_file_url, file_extensions, image_payload,
+    openai_file_detail_for_target, split_base64_data_uri, url_filename,
 };
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
@@ -1345,9 +1345,9 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
                 filename: Some(format.map_or_else(|| name.to_owned(), |f| format!("{name}.{f}"))),
                 citations,
                 context,
-                metadata: location
+                extensions: location
                     .get("bucketOwner")
-                    .map(|owner| json!({"amazon_converse": {"bucket_owner": owner}})),
+                    .map(|owner| file_extensions(FORMAT, json!({"bucket_owner": owner}))),
             }
         } else if let Some((format, mime)) = format.and_then(|f| mime(DOCUMENTS, f).map(|m| (f, m)))
             && let Some(data) = source["bytes"].as_str().map(Cow::Borrowed).or_else(|| {
@@ -1361,7 +1361,7 @@ fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock
                 citations,
                 context,
                 data: format!("data:{mime};base64,{data}"),
-                metadata: None,
+                extensions: None,
             }
         } else {
             FileSource::Raw(block.clone())
@@ -1462,10 +1462,10 @@ fn encode_media(
                     filename,
                     citations,
                     context,
-                    metadata,
+                    extensions,
                 },
         } => {
-            openai_file_detail_for_target(metadata.as_ref(), FORMAT, diagnostics, policy)?;
+            openai_file_detail_for_target(extensions.as_ref(), FORMAT, diagnostics, policy)?;
             let filename = filename.as_deref().unwrap_or("document");
             let (format, bytes) = if let Some((mime, data)) = split_base64_data_uri(data) {
                 (format_for(DOCUMENTS, mime)?, data)

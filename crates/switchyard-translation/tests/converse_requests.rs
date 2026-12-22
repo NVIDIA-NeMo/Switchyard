@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use switchyard_translation::codecs::converse::{decode_request, encode_request};
 use switchyard_translation::{
     ContentBlock, FileSource, ImageSource, LossyConversionPolicy, MediaSource, PreservationPolicy,
-    Result, TranslationEngine, TranslationPolicy, WireFormat,
+    ProviderExtensions, Result, TranslationEngine, TranslationPolicy, WireFormat,
 };
 
 const TARGETS: [WireFormat; 3] = [
@@ -382,7 +382,7 @@ fn inline_documents_preserve_citations_and_context() -> Result<()> {
                     filename: Some("report.pdf".into()),
                     citations,
                     context: context.map(str::to_owned),
-                    metadata: None,
+                    extensions: None,
                 }
             }
         );
@@ -757,7 +757,12 @@ fn s3_document_urls_keep_the_owner_only_in_converse() -> Result<()> {
                 filename: Some("Quarterly Report.csv".into()),
                 citations: None,
                 context: Some("Q3".into()),
-                metadata: Some(json!({"amazon_converse":{"bucket_owner":"123456789012"}})),
+                extensions: Some(ProviderExtensions {
+                    fields: Map::from_iter([(
+                        "amazon_converse".into(),
+                        json!({"bucket_owner":"123456789012"}),
+                    )]),
+                }),
             }
         }
     );

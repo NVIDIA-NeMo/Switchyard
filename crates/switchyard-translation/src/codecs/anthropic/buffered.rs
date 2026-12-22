@@ -12,8 +12,8 @@ use crate::codecs::common::{
     is_known_role_name, provider_extensions, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    encode_document_options, encode_file_url, image_part, openai_file_detail_for_target,
-    split_base64_data_uri, url_filename,
+    encode_document_options, encode_file_url, file_extensions, image_part,
+    openai_file_detail_for_target, split_base64_data_uri, url_filename,
 };
 use crate::codecs::openai_chat::decode_image_source;
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
@@ -923,7 +923,9 @@ fn decode_anthropic_file_source(block: &Map<String, Value>) -> FileSource {
             filename: Some(filename),
             citations,
             context,
-            metadata: title.map(|title| json!({"anthropic_messages": {"title": title}})),
+            extensions: title.map(|title| {
+                file_extensions(WireFormat::AnthropicMessages, json!({"title": title}))
+            }),
         };
     }
     let data = match (source["type"].as_str(), source["data"].as_str()) {
@@ -944,7 +946,7 @@ fn decode_anthropic_file_source(block: &Map<String, Value>) -> FileSource {
         filename: title.map(str::to_owned),
         citations,
         context,
-        metadata: None,
+        extensions: None,
     }
 }
 
@@ -1135,10 +1137,10 @@ fn encode_anthropic_file(
             filename,
             citations,
             context,
-            metadata,
+            extensions,
         } => {
             openai_file_detail_for_target(
-                metadata.as_ref(),
+                extensions.as_ref(),
                 WireFormat::AnthropicMessages,
                 diagnostics,
                 policy,

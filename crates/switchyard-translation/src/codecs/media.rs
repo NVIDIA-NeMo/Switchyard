@@ -9,7 +9,7 @@ use crate::codecs::converse::{s3_document, supported_document_extension};
 use crate::codecs::openai_chat::decode_image_source;
 use crate::error::{Result, TranslationError};
 use crate::format::WireFormat;
-use crate::llm::{ContentBlock, FileSource, ImageSource, MediaSource};
+use crate::llm::{ContentBlock, FileSource, ImageSource, MediaSource, ProviderExtensions};
 use crate::util::{json_string, push_lossy};
 use crate::{TranslationDiagnostic, TranslationPolicy};
 
@@ -183,13 +183,27 @@ fn openai_document_losses(
     Ok(())
 }
 
+pub(super) fn file_extensions(format: WireFormat, fields: Value) -> ProviderExtensions {
+    ProviderExtensions {
+        fields: Map::from_iter([(format.as_str().into(), fields)]),
+    }
+}
+
+fn file_extension_str<'a>(
+    extensions: Option<&'a ProviderExtensions>,
+    format: WireFormat,
+    key: &str,
+) -> Option<&'a str> {
+    extensions?.fields.get(format.as_str())?.get(key)?.as_str()
+}
+
 pub(super) fn openai_file_detail_for_target<'a>(
-    metadata: Option<&'a Value>,
+    extensions: Option<&'a ProviderExtensions>,
     target: WireFormat,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<Option<&'a str>> {
-    let detail = metadata.and_then(|m| m["openai_responses"]["detail"].as_str());
+    let detail = file_extension_str(extensions, WireFormat::OpenAiResponses, "detail");
     if detail.is_some() && target != WireFormat::OpenAiResponses {
         push_lossy(
             diagnostics,
@@ -212,15 +226,15 @@ pub(super) fn encode_file_url(
         filename,
         citations,
         context,
-        metadata,
+        extensions,
     } = source
     else {
         unreachable!("expected a file URL")
     };
-    let detail = openai_file_detail_for_target(metadata.as_ref(), target, diagnostics, policy)?;
-    let s3_bucket_owner = metadata
-        .as_ref()
-        .and_then(|m| m["amazon_converse"]["bucket_owner"].as_str());
+    let extensions = extensions.as_ref();
+    let detail = openai_file_detail_for_target(extensions, target, diagnostics, policy)?;
+    let s3_bucket_owner =
+        file_extension_str(extensions, WireFormat::AmazonConverse, "bucket_owner");
     if s3_bucket_owner.is_some() && target != WireFormat::AmazonConverse {
         push_lossy(
             diagnostics,
@@ -257,10 +271,7 @@ pub(super) fn encode_file_url(
                 .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"));
             if is_https && is_pdf {
                 let mut block = json!({"type":"document","source":{"type":"url","url":url}});
-                if let Some(title) = metadata
-                    .as_ref()
-                    .and_then(|m| m["anthropic_messages"]["title"].as_str())
-                {
+                if let Some(title) = file_extension_str(extensions, target, "title") {
                     block["title"] = title.into();
                 }
                 encode_document_options(&mut block, *citations, context.as_deref());
@@ -333,17 +344,17 @@ pub(super) fn decode_file_source(block: &Map<String, Value>) -> FileSource {
         .get("filename")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let metadata = block
+    let extensions = block
         .get("detail")
         .and_then(Value::as_str)
-        .map(|detail| json!({"openai_responses": {"detail": detail}}));
+        .map(|detail| file_extensions(WireFormat::OpenAiResponses, json!({"detail": detail})));
     if let Some(file_data) = block.get("file_data").and_then(Value::as_str) {
         return FileSource::FileData {
             data: file_data.to_string(),
             filename,
             citations: None,
             context: None,
-            metadata,
+            extensions,
         };
     }
     if let Some(url) = block.get("file_url").and_then(Value::as_str) {
@@ -352,7 +363,7 @@ pub(super) fn decode_file_source(block: &Map<String, Value>) -> FileSource {
             filename: filename.or_else(|| url_filename(url)),
             citations: None,
             context: None,
-            metadata,
+            extensions,
         };
     }
     FileSource::Raw(Value::Object(block.clone()))
@@ -379,11 +390,11 @@ pub(super) fn openai_file_part(
             filename,
             citations,
             context,
-            metadata,
+            extensions,
         } => {
             openai_document_losses(*citations, context.as_deref(), diagnostics, policy)?;
             if let Some(detail) =
-                openai_file_detail_for_target(metadata.as_ref(), target, diagnostics, policy)?
+                openai_file_detail_for_target(extensions.as_ref(), target, diagnostics, policy)?
             {
                 payload.insert("detail".into(), detail.into());
             }

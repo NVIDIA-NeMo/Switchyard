@@ -190,9 +190,9 @@ pub enum FileSource {
         /// Additional context describing the document.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
-        /// Provider-specific fields, such as `openai_responses.detail`.
+        /// File options grouped by wire format, such as `fields.openai_responses.detail`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        metadata: Option<Value>,
+        extensions: Option<ProviderExtensions>,
     },
     /// A remote document reference. Translation never fetches the document.
     FileUrl {
@@ -207,9 +207,9 @@ pub enum FileSource {
         /// Additional context describing the document.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
-        /// Provider-specific fields, such as `amazon_converse.bucket_owner`.
+        /// File options grouped by wire format, such as `fields.amazon_converse.bucket_owner`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        metadata: Option<Value>,
+        extensions: Option<ProviderExtensions>,
     },
     /// Provider file source with no normalized representation.
     Raw(Value),

@@ -6172,15 +6172,18 @@ fn file_urls_use_the_path_for_inference_and_keep_the_original_url() -> TestResul
         let body = json!({"input":[{"role":"user","content":[file]}]});
         let request = engine.decode_request(Responses, &body, &policy)?.request;
         let ContentBlock::File {
-            source: FileSource::FileUrl {
-                filename, metadata, ..
-            },
+            source:
+                FileSource::FileUrl {
+                    filename,
+                    extensions,
+                    ..
+                },
         } = &request.messages[0].content[0]
         else {
             return Err("expected a file URL".into());
         };
         assert_eq!(filename.as_deref(), name);
-        assert!(metadata.is_none());
+        assert!(extensions.is_none());
         let rebuilt = engine.encode_request(Responses, &request, &strict)?;
         assert_eq!(rebuilt.body["input"][0]["content"][0], file);
         let translated = engine.encode_request(Anthropic, &request, &policy)?;
@@ -6297,7 +6300,7 @@ fn responses_file_detail_survives_rebuilding_and_reports_losses() -> TestResult 
             .request;
         let block = serde_json::to_value(&request.messages[0].content[1])?;
         assert_eq!(
-            block["source"]["data"]["metadata"],
+            block["source"]["data"]["extensions"]["fields"],
             json!({"openai_responses":{"detail":file["detail"]}})
         );
         let rebuilt = engine.encode_request(OpenAiResponses, &request, &strict)?;
