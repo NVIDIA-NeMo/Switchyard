@@ -549,9 +549,11 @@ impl TranslatingLlmClient {
             + u64::from(
                 matches!(backend, Backend::OpenAiChat(_))
                     && body.get("chat_template_kwargs").is_some(),
-            );
+            )
+            + u64::from(matches!(backend, Backend::OpenAiChat(_)) && has_developer_message(body));
         let mut body = Cow::Borrowed(body);
         let mut template_retry = false;
+        let mut role_retry = false;
         let expires_at = backend
             .timeout()
             .map(|timeout| (tokio::time::sleep(timeout).deadline(), timeout));
@@ -577,9 +579,9 @@ impl TranslatingLlmClient {
                 "libsy.upstream_attempt",
                 model = %target_name,
                 wire_format = %backend.wire_format(),
-                attempt = attempt + 1 + u64::from(template_retry),
+                attempt = attempt + 1 + u64::from(template_retry) + u64::from(role_retry),
                 max_attempts,
-                retry = attempt > 0 || template_retry,
+                retry = attempt > 0 || template_retry || role_retry,
                 openinference.span.kind = "CHAIN",
                 outcome = tracing::field::Empty,
                 status_code = tracing::field::Empty,
@@ -608,7 +610,7 @@ impl TranslatingLlmClient {
                     span.record("outcome", "ok");
                     span.record("status_code", response.status());
                     span.record("will_retry", false);
-                    if attempt > 0 || template_retry {
+                    if attempt > 0 || template_retry || role_retry {
                         metrics::record_retry_recovered();
                     }
                     return Ok(match response {
@@ -629,8 +631,12 @@ impl TranslatingLlmClient {
                         && body.get("chat_template_kwargs")
                             == Some(&json!({"enable_thinking": false}))
                         && rejects_template_options(&failure.error);
-                    let will_retry =
-                        retry_without_template || (attempt < max_retries && failure.is_retryable());
+                    let retry_as_system = matches!(backend, Backend::OpenAiChat(_))
+                        && has_developer_message(&body)
+                        && rejects_developer_role(&failure.error);
+                    let will_retry = retry_without_template
+                        || retry_as_system
+                        || (attempt < max_retries && failure.is_retryable());
                     span.record("outcome", "error");
                     if let Some(status) = failure.status {
                         span.record("status_code", status.as_u16());
@@ -645,6 +651,12 @@ impl TranslatingLlmClient {
                             object.remove("chat_template_kwargs");
                         }
                         template_retry = true;
+                        span.record("retry_delay_ms", 0_u64);
+                        continue;
+                    }
+                    if retry_as_system {
+                        send_developer_messages_as_system(body.to_mut());
+                        role_retry = true;
                         span.record("retry_delay_ms", 0_u64);
                         continue;
                     }
@@ -1166,6 +1178,36 @@ fn normalize_codex_string_input(url: &str, body: &mut Value) {
     if codex && let Some(input @ Value::String(_)) = body.get_mut("input") {
         let text = input.take();
         *input = json!([{"type": "message", "role": "user", "content": text}]);
+    }
+}
+
+fn has_developer_message(body: &Value) -> bool {
+    let messages = body.get("messages").and_then(Value::as_array);
+    messages
+        .into_iter()
+        .flatten()
+        .any(|message| message["role"] == "developer")
+}
+
+// Some Chat providers, such as Mistral, accept `system` but reject the `developer` role.
+fn rejects_developer_role(error: &LlmClientError) -> bool {
+    let LlmClientError::UpstreamHttp { status, body, .. } = error else {
+        return false;
+    };
+    let body = body.to_ascii_lowercase();
+    matches!(
+        *status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) && body.contains("developer")
+        && body.contains("role")
+}
+
+fn send_developer_messages_as_system(body: &mut Value) {
+    let messages = body.get_mut("messages").and_then(Value::as_array_mut);
+    for message in messages.into_iter().flatten() {
+        if message["role"] == "developer" {
+            message["role"] = json!("system");
+        }
     }
 }
 
@@ -2914,6 +2956,47 @@ mod tests {
                 assert_eq!(serde_json::from_slice::<Value>(&call.body)?, expected);
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn developer_role_rejection_retries_once_as_system()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).expect("request JSON");
+                if has_developer_message(&body) {
+                    // Mistral's response to the `developer` role.
+                    ResponseTemplate::new(422).set_body_json(json!({"object": "error", "message": {"detail": [{
+                        "type": "union_tag_invalid", "loc": ["body", "messages", 0],
+                        "msg": "Input tag 'developer' found using 'role' does not match any of the expected tags"
+                    }]}}))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "1", "model": "mistral", "choices": [{"index": 0,
+                            "message": {"role": "assistant", "content": "yes"}, "finish_reason": "stop"}],
+                        "usage": {}
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        let client = TranslatingLlmClient::new(&chat_map(&format!("{}/v1", server.uri())))?;
+        let raw = json!({"model": "gpt", "messages": [
+            {"role": "developer", "content": "rules"}, {"role": "user", "content": "hi"}
+        ]});
+        client
+            .call_rewrite_model(
+                wire_request(raw, None, WireFormat::OpenAiChat)?,
+                Some(&ModelId::from("gpt")),
+            )
+            .await?;
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        assert_eq!(calls.len(), 2);
+        let retried: Value = serde_json::from_slice(&calls[1].body)?;
+        assert_eq!(retried["messages"][0]["role"], "system");
+        assert_eq!(retried["messages"][1]["role"], "user");
         Ok(())
     }
 
