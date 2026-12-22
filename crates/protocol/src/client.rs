@@ -213,6 +213,16 @@ pub trait RoutedLlmClient: Send + Sync {
 
     /// Make a request
     async fn call(&self, request: Request) -> Result<Response, LlmClientError>;
+
+    /// Calls with optional provider-attempt reporting. Hosts owning their transport
+    /// can override this method; the default preserves existing client behavior.
+    async fn call_with_usage_observer(
+        &self,
+        request: Request,
+        _context: Option<crate::CallUsageContext>,
+    ) -> Result<Response, LlmClientError> {
+        self.call(request).await
+    }
 }
 
 /// Serves typed decision calls over a host-owned transport.
@@ -221,4 +231,13 @@ pub trait RoutedLlmClient: Send + Sync {
 pub trait RoutedDecisionClient: Send + Sync {
     /// Evaluate the request using its selected model.
     async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse, LlmClientError>;
+
+    /// Calls with optional provider-attempt reporting, preserving existing clients.
+    async fn call_with_usage_observer(
+        &self,
+        request: DecisionRequest,
+        _context: Option<crate::CallUsageContext>,
+    ) -> Result<DecisionResponse, LlmClientError> {
+        self.call(request).await
+    }
 }
