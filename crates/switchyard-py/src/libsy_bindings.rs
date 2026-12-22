@@ -1029,6 +1029,15 @@ impl PyAlgorithmFactory {
         Ok(Self { inner })
     }
 
+    /// Look up a team's public model aliases and worker guidance.
+    fn team(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let members = self
+            .inner
+            .team(name)
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name.to_owned()))?;
+        to_python(py, members)
+    }
+
     /// Build independent configured handles keyed by each route's public ID.
     fn build(&self, py: Python<'_>) -> PyResult<BTreeMap<String, Py<PyConfiguredAlgorithm>>> {
         let algorithms = py

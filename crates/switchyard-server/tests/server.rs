@@ -7839,3 +7839,58 @@ efficient_supports_attachments = {enabled}
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn team_aliases_serve_lead_and_worker_with_ordinary_model_ids() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = format!(
+        r#"
+schema_version = 1
+[llm_clients.mock]
+format = "openai_chat"
+base_url = "{}"
+[targets]
+primary = {{ id = "model/lead", llm_client = "mock" }}
+fast = {{ id = "model/fast", llm_client = "mock" }}
+[teams.coding]
+lead = "primary"
+[teams.coding.roles.review]
+target = "fast"
+description = "Check regressions."
+when = "After implementation."
+"#,
+        upstream.base_url
+    );
+    let app = build_switchyard_router(load_test_config(&config)?);
+    let models = send(&app, "GET", "/v1/models", None).await?.json()?;
+    assert_eq!(models["data"][0]["id"], "coding.lead");
+    assert_eq!(models["data"][1]["id"], "coding.review");
+    assert!(!models.to_string().contains("Check regressions."));
+    for (model, message) in [
+        (
+            "coding.lead",
+            json!({"role":"user","content":"Fix the retry loop"}),
+        ),
+        (
+            "coding.review",
+            json!({"role":"user","content":"Check the patch"}),
+        ),
+        (
+            "coding.review",
+            json!({"role":"tool","tool_call_id":"call_1","content":"All tests passed"}),
+        ),
+        (
+            "coding.lead",
+            json!({"role":"user","content":"Summarize the review"}),
+        ),
+    ] {
+        let body = json!({"model":model,"messages":[message]});
+        let response = send(&app, "POST", "/v1/chat/completions", Some(body)).await?;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+    assert_eq!(
+        upstream.models().await,
+        ["model/lead", "model/fast", "model/fast", "model/lead"]
+    );
+    Ok(())
+}

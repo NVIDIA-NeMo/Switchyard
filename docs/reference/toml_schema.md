@@ -39,9 +39,9 @@ target. Only its `base_url` is used: caller end-to-end headers are forwarded, ho
 removed, and configured API keys, extra headers, format, and retries are not applied. When omitted,
 unmatched paths return `404`.
 
-`schema_version`, `[targets]`, and `[routes]` must all be present, even when a
-route reaches no upstream. A file without a `[targets]` table is rejected with
-`missing field targets`; an empty `[targets]` table satisfies it.
+`schema_version` and `[targets]` are required. An empty `[targets]` table
+works for routes that reach no upstream. Define routes with `[routes]`,
+[teams](#teams), or both.
 `[llm_clients]` defaults to empty and may be omitted.
 
 ## `[llm_clients.<name>]`
@@ -291,6 +291,108 @@ decision_client = "decisions"
 Each `decision_targets` entry pairs an upstream model `id` with a `decision_client`.
 Both formats receive the conversation messages, the question instructions, and
 the choice descriptions.
+
+## Teams
+
+Save this deployment as `routes.toml` and set `OPENROUTER_API_KEY`.
+Both roles use the [Responses API](https://openrouter.ai/docs/api/reference/responses/overview).
+
+```toml
+schema_version = 1
+
+[llm_clients.openrouter]
+format = "openai_responses"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[targets.astra]
+id = "openai/gpt-6-astra"
+llm_client = "openrouter"
+
+[targets.nemotron]
+id = "nvidia/nemotron-3-super-120b-a12b"
+llm_client = "openrouter"
+
+[teams.coding]
+lead = "astra"
+
+[teams.coding.roles.review]
+target = "nemotron"
+description = "Check a patch for regressions."
+when = "The patch and its tests are ready."
+```
+
+Switchyard routes `coding.lead` to `astra` and `coding.review` to `nemotron`.
+Both passthrough aliases appear in `GET /v1/models` and stay the same
+when you change targets and reload Switchyard.
+
+Team and role names must match `[a-z][a-z0-9_]*`. `lead` is reserved.
+Aliases must be distinct from existing route names and IDs.
+
+### Python bindings
+
+```python
+from pathlib import Path
+
+from switchyard.libsy import AlgorithmFactory
+
+factory = AlgorithmFactory.from_toml(Path("routes.toml").read_text())
+team = factory.team("coding")
+lead_model = team["lead"]["model"]  # "coding.lead"
+workers = {name: entry for name, entry in team.items() if name != "lead"}
+review_model = workers["review"]["model"]  # "coding.review"
+```
+
+Expose only worker names, `description` and `when` in the lead's delegation tool.
+Use `workers[role]["model"]` for every worker request, including tool follow-ups.
+Embedded hosts can use the same aliases in `factory.build_configured()`.
+
+### Harness examples
+
+Run Switchyard on port 4123 with the [coding team](#teams).
+
+#### Codex lead and provider
+
+```toml
+# ~/.codex/config.toml
+model = "coding.lead"
+model_provider = "switchyard"
+features.multi_agent_v2 = true
+
+[model_providers.switchyard]
+name = "Switchyard"
+base_url = "http://127.0.0.1:4123/v1"
+wire_api = "responses"
+```
+
+#### Codex reviewer for `spawn_agent`
+
+```toml
+# ~/.codex/agents/review.toml
+name = "review"
+description = "Check a patch for regressions once the tests are ready."
+developer_instructions = "Review the patch and report any regressions."
+model = "coding.review"
+```
+
+#### NOOA Atom model aliases
+
+`NOOA_MODEL=lead` selects `coding.lead`.
+`Subagent(..., model="review")` selects `coding.review`.
+
+```yaml
+# ~/.config/nooa/llm_config.yaml
+models:
+  lead: &lead
+    model_name: openai/coding.lead
+    client_type: responses
+    store: false
+    api_base: http://127.0.0.1:4123/v1
+    api_key_env: ""
+  review:
+    <<: *lead
+    model_name: openai/coding.review
+```
 
 ## `[routes.<name>]`
 
