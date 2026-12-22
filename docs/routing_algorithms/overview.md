@@ -45,6 +45,7 @@ quality, see [Examples](../tuning/examples.md).
 | [Prefill](prefill_routing.md) | `prefill_router` | A classifier you train on the prompt's hidden states picks the target. Experimental: Switchyard supplies no checkpoint, exporter, or encoder assets. |
 | [Random](random_routing.md) | `random` | A fixed traffic split. |
 | [Fixed](#direct-model-routes) | `passthrough` | One target, no decision. |
+| [Delegation](../reference/toml_schema.md#delegation) | `delegation` | The orchestrator can request a specialist through a tool the harness executes. |
 | [Sub-agent](subagent_routing.md) | `subagents` table | A separate policy for delegated sub-agent work on `passthrough`, `stage_router`, and `composite` routes. |
 
 ### Compare the strategies

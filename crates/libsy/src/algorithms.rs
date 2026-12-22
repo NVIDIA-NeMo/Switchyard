@@ -8,6 +8,7 @@
 
 pub mod advisor_gate;
 pub mod composite;
+pub mod delegation;
 mod escalation;
 pub mod fall_through;
 pub mod infra;

@@ -24,8 +24,8 @@ use super::llm_class::{
 use super::util::affinity::{ClassifyTrigger, has_new_user_turn};
 use super::util::cache_aware::CacheAware;
 use super::util::stage::{
-    DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, Tier, fall_open_tier,
-    record_routing_decision, score_signal,
+    DecisionSource, HandoffCondition, HandoffNoteConfig, PickerMode, StageClassifier, Tier,
+    fall_open_tier, record_routing_decision, score_signal,
 };
 use super::util::target_pool::TargetPool;
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
@@ -220,6 +220,8 @@ pub struct StageRouterConfig {
     pub recent_window: Option<usize>,
     /// Exact tool-name semantics added to the built-in coding vocabulary.
     pub tool_semantics: ToolSemantics,
+    /// Limits capable-first handoffs to a named tool and exact success result.
+    pub handoff_on: Option<HandoffCondition>,
     /// Escalate on context compaction. Enabled by default.
     pub compaction_override: bool,
     /// Requests to keep on the selected tier after switching to it. `0`
@@ -228,8 +230,8 @@ pub struct StageRouterConfig {
     /// Pin the capable tier after switching to it until the session resets.
     pub capable_sticky: bool,
     /// Pin the efficient tier after switching to it until the session resets.
-    /// `None` defaults to `true` under composite's capable-first profile,
-    /// otherwise `false`.
+    /// Defaults to `true` with `handoff_on` or composite's capable-first profile.
+    /// Otherwise defaults to `false`.
     pub efficient_sticky: Option<bool>,
     /// Note handed to the model on a signal-driven escalation, and on a
     /// hand-back to the efficient tier when a de-escalation note is configured.
@@ -263,6 +265,7 @@ impl StageRouterConfig {
             capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
+            handoff_on: None,
             compaction_override: true,
             hold_turns: 2,
             capable_sticky: false,
@@ -281,6 +284,7 @@ impl StageRouterConfig {
 /// the picker's default tier closes the cascade so a turn is never left unrouted.
 pub struct StageRouter {
     route: FallThrough,
+    explicit_handoff: bool,
 }
 
 impl StageRouter {
@@ -293,6 +297,7 @@ impl StageRouter {
     /// turn, so `classify_trigger` and `message_hash_fallback` would do nothing.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
         Ok(Self {
+            explicit_handoff: config.handoff_on.is_some(),
             route: build_stage_route(config, false)?,
         })
     }
@@ -322,7 +327,14 @@ impl Algorithm for StageRouter {
         driver: Driver,
         request: Request,
     ) -> Result<crate::RoutingOutcome> {
-        self.route.execute(driver, request).await
+        let mut outcome = self.route.execute(driver, request).await?;
+        if self.explicit_handoff {
+            // A retry on the opposite tier would bypass the handoff.
+            outcome.selected_model_ids.truncate(1);
+            outcome.candidate_requests.clear();
+            outcome.fallback_request = None;
+        }
+        Ok(outcome)
     }
 }
 
@@ -410,6 +422,23 @@ pub(crate) fn build_stage_route(
         });
     }
     config.tool_semantics.validate()?;
+    if let Some(gate) = &config.handoff_on {
+        if config.mode != PickerMode::CapableFirst
+            || config.pool.is_some()
+            || config.llm_fallback.is_some()
+            || config.categorical_fallback.is_some()
+            || reset_on_user_turn
+        {
+            return Err(LibsyError::AlgorithmError {
+                message: "handoff_on requires a standalone capable_first route without a pool or classifier".into(),
+            });
+        }
+        if gate.tool.trim().is_empty() || gate.output.trim().is_empty() {
+            return Err(LibsyError::AlgorithmError {
+                message: "handoff_on requires nonempty tool and output values".into(),
+            });
+        }
+    }
     if !(0..=i64::from(u32::MAX)).contains(&config.hold_turns) {
         let message = if config.hold_turns == -1 {
             "hold_turns = -1 is rejected; use capable_sticky or efficient_sticky, or use the pinned model directly instead".to_string()
@@ -433,7 +462,12 @@ pub(crate) fn build_stage_route(
         .with_compaction_override(config.compaction_override)
         .with_hold_turns(config.hold_turns)
         .with_capable_sticky(config.capable_sticky)
-        .with_efficient_sticky(config.efficient_sticky.unwrap_or(false));
+        .with_efficient_sticky(
+            config
+                .efficient_sticky
+                .unwrap_or(config.handoff_on.is_some()),
+        );
+    classifier.handoff_on = config.handoff_on;
     classifier.reset_on_user_turn = reset_on_user_turn;
     if config.cache_aware {
         classifier.cache_aware = Some(CacheAware::new(config.max_cache_penalty)?);
@@ -867,6 +901,112 @@ mod tests {
             call.name = "Write".to_string();
         }
         request
+    }
+
+    fn handoff_router(threshold: f64) -> Result<Arc<StageRouter>> {
+        let mut config = StageRouterConfig::new(PickerMode::CapableFirst, threshold);
+        config.capable_system_prompt = Some("Plan".into());
+        config.efficient_system_prompt = Some("Execute".into());
+        config.handoff_on = Some(HandoffCondition {
+            tool: "validate_plan".into(),
+            output: "READY".into(),
+        });
+        StageRouter::new(config).map(Arc::new)
+    }
+
+    fn tool_reply(name: &str, id: &str, output: &str, failed: bool) -> Request {
+        use switchyard_protocol::ContentBlock;
+        let mut request = turn_request(failed);
+        let messages = &mut request.llm_request.messages;
+        let ContentBlock::ToolCall(call) = &mut messages[1].content[0] else {
+            unreachable!()
+        };
+        call.name = name.into();
+        call.id = id.into();
+        let ContentBlock::ToolResult(reply) = &mut messages[2].content[0] else {
+            unreachable!()
+        };
+        reply.content = vec![ContentBlock::Text {
+            text: output.into(),
+        }];
+        request
+    }
+
+    async fn assert_handoff_target(
+        router: &Arc<StageRouter>,
+        request: Request,
+        model: &str,
+    ) -> Result<()> {
+        let (driver, _events) = Driver::new(
+            "stage_test",
+            Arc::new(crate::RuntimeModels::new(runtime_models())),
+        );
+        let outcome = router.clone().route(driver, request).await?;
+        assert_eq!(outcome.selected_model_ids, [ModelId::from(model)]);
+        assert!(outcome.candidate_requests.is_empty());
+        let prompt = if model == "strong" { "Plan" } else { "Execute" };
+        assert_eq!(first_instruction(&outcome), Some(prompt));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_requires_the_latest_matching_success_and_stays_in_its_session() -> Result<()> {
+        use switchyard_protocol::{Message, Role};
+        let router = handoff_router(0.0)?;
+        let ready = tool_reply("validate_plan", "call_1", "READY", false);
+        let mut stale = ready.clone();
+        stale
+            .llm_request
+            .messages
+            .push(Message::text(Role::User, "READY"));
+        let mut parallel = ready.clone();
+        let calls = &mut parallel.llm_request.messages[1].content;
+        calls.push(calls[0].clone());
+        for request in [
+            production_request(),
+            stale,
+            parallel,
+            tool_reply("Write", "call_1", "READY", false),
+            tool_reply("validate_plan", "other", "READY", false),
+            tool_reply("validate_plan", "call_1", "READY", true),
+            tool_reply("validate_plan", "call_1", "READY but incomplete", false),
+        ] {
+            assert_handoff_target(&router, request, "strong").await?;
+        }
+        assert_handoff_target(&router, ready, "weak").await?;
+        assert_handoff_target(&router, turn_request(true), "weak").await?;
+        let mut sibling = turn_request(false);
+        sibling.metadata.as_mut().unwrap().agent_id = Some("sibling".into());
+        assert_handoff_target(&router, sibling, "strong").await?;
+        let mut other = turn_request(false);
+        other.metadata.as_mut().unwrap().session_id = Some("another".into());
+        assert_handoff_target(&router, other, "strong").await
+    }
+
+    #[tokio::test]
+    async fn handoff_allows_a_trailing_checkpoint_only_during_compaction() -> Result<()> {
+        use switchyard_protocol::{ContentBlock, Message, Role};
+        let router = handoff_router(0.0)?;
+        let mut request = tool_reply("validate_plan", "call_1", "READY", false);
+        let ContentBlock::ToolResult(reply) = &mut request.llm_request.messages[2].content[0]
+        else {
+            unreachable!()
+        };
+        reply.content.insert(
+            0,
+            ContentBlock::Text {
+                text: "Wall time: 0.013 seconds\nOutput:".into(),
+            },
+        );
+        request.llm_request.messages.push(Message::text(
+            Role::User,
+            "You are performing a CONTEXT CHECKPOINT COMPACTION.",
+        ));
+        assert_handoff_target(&router, request.clone(), "strong").await?;
+        request.llm_request.is_compaction = true;
+        let fresh = handoff_router(1.0)?;
+        assert_handoff_target(&fresh, request, "weak").await?;
+        assert_handoff_target(&fresh, turn_request(false), "weak").await
     }
 
     /// Disabling compaction escalation preserves normal signals in both pickers.

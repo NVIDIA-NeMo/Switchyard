@@ -233,3 +233,119 @@ fn malformed_teams_and_alias_collisions_fail_at_load_time() {
         assert!(AlgorithmFactory::from_toml(&source).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn delegation_validates_targets_and_policy() {
+    let source = include_str!("../../../examples/delegation/routes.toml");
+    for (from, to, expected) in [
+        (
+            "target = \"translator\"",
+            "target = \"lead\"",
+            "cannot delegate to its orchestrator",
+        ),
+        (
+            "target = \"translator\"",
+            "target = \"missing\"",
+            "unknown target",
+        ),
+        (
+            r#"image_target = "vision""#,
+            r#"image_target = "lead""#,
+            "cannot delegate to its orchestrator",
+        ),
+        (
+            r#"image_target = "vision""#,
+            r#"image_target = "missing""#,
+            "unknown target",
+        ),
+        ("material", "unknown", "unknown variant"),
+        ("English to Spanish translation", " ", "nonempty"),
+    ] {
+        let err = AlgorithmFactory::from_toml(&source.replace(from, to))
+            .and_then(|factory| factory.build())
+            .err()
+            .expect("invalid delegation policy");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn delegation_scopes_guidance_and_respects_tool_choice()
+-> Result<(), Box<dyn std::error::Error>> {
+    use switchyard_protocol::ToolChoice;
+    let config = format!(
+        r#"{}
+[[routes.team.delegates]]
+target = "check"
+description = "Fact checking"
+when = "Check a citation"
+review = "verify"
+
+[[routes.team.delegates]]
+target = "quote"
+description = "Quotation"
+when = "Exact wording matters"
+reason = "Preserve the source"
+review = "preserve"
+
+[targets.check]
+id = "checker"
+llm_client = "local"
+
+[targets.quote]
+id = "quoter"
+llm_client = "local"
+"#,
+        include_str!("../../../examples/delegation/routes.toml")
+    );
+    let (algorithm, models) = AlgorithmFactory::from_toml(&config)?
+        .build()?
+        .remove("team")
+        .ok_or("missing route")?;
+    let models = Arc::new(models);
+    let prepare = |request| {
+        libsy::drive(algorithm.clone(), request, models.clone(), |_| async {
+            panic!("harness owns delegation")
+        })
+    };
+    let mut request = Request {
+        llm_request: text_request(Some("team".into()), "hi"),
+        ..Request::default()
+    };
+    for choice in [
+        ToolChoice::None,
+        ToolChoice::Required,
+        ToolChoice::Tool {
+            name: "lookup".into(),
+        },
+    ] {
+        request.llm_request.tool_choice = Some(choice);
+        let result = prepare(request.clone()).await?.request.llm_request;
+        assert!(result.tools.is_empty());
+        assert!(result.instructions.is_empty());
+    }
+    request.llm_request.tool_choice = Some(ToolChoice::Auto);
+    let prepared = prepare(request).await?.request;
+    let repeated = prepare(prepared).await?.request.llm_request;
+    assert_eq!(repeated.tools.len(), 1);
+    assert_eq!(repeated.instructions.len(), 1);
+    let prompt = serde_json::to_string(&repeated.instructions)?;
+    assert!(prompt.contains("Reduce inference cost"));
+    assert!(prompt.contains("Verify correctness"));
+    assert!(prompt.contains("Preserve the source"));
+    assert!(prompt.contains("verbatim"));
+    assert!(prompt.contains("switchyard_handback"));
+    let tool = repeated.tools[0].function().ok_or("missing tool")?;
+    assert_eq!(tool.strict, Some(false));
+    assert_eq!(
+        tool.parameters["required"],
+        serde_json::json!(["target", "assignment"])
+    );
+    assert!(tool.parameters["properties"].get("task").is_none());
+    assert!(tool.parameters["properties"].get("focus").is_none());
+    assert_eq!(
+        tool.parameters["properties"]["target"]["enum"],
+        serde_json::json!(["translator", "check", "quote"])
+    );
+    Ok(())
+}
