@@ -2719,14 +2719,12 @@
 
 
 <h1 id="evaluate-and-tune-routing-with-switchyard-sim">Evaluate and tune routing with Switchyard Sim<a class="headerlink" href="#evaluate-and-tune-routing-with-switchyard-sim" title="Permanent link">&para;</a></h1>
-<div class="admonition tip">
-<p class="admonition-title">Start here</p>
-<p>Use Switchyard Sim (SSIM) to answer: can routing reduce cost on my workload
-while preserving acceptable task quality?
-First collect comparable, scored outcomes for both candidates; then evaluate
-configurations, tune on development data, and validate a frozen candidate on
-held-out tasks.</p>
-</div>
+<blockquote>
+<p><strong>Start here.</strong> To find out whether routing can reduce cost while preserving
+task quality, collect comparable, scored outcomes for both models. Then
+evaluate configurations, tune on development data, and validate a frozen
+candidate on held-out tasks.</p>
+</blockquote>
 <p>SSIM evaluates routing configurations using recorded task outcomes from two models.
 It calls the configured judge for each task, then scores the selected model using
 its recorded reward and cost. This lets you compare routes and tune decision-model
@@ -2735,7 +2733,7 @@ prompts or cutoffs without rerunning the agent benchmark.</p>
 trajectory or measure how a new routing policy changes later steps in a run.</p>
 <h2 id="set-up">Set up<a class="headerlink" href="#set-up" title="Permanent link">&para;</a></h2>
 <p>SSIM runs from a Switchyard repository checkout. Install the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/f7cec277ecd08e2cb80d3b3ed37e0dfb9741626a/INSTALLATION.md#requirements">build prerequisites</a>, then run:</p>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3001d4b1106ec58be822118fe1d5a4b4b2b213d8/INSTALLATION.md#requirements">build prerequisites</a>, then run:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/NVIDIA-NeMo/Switchyard.git
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nb">cd</span><span class="w"> </span>Switchyard
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>uv<span class="w"> </span>sync
@@ -2998,10 +2996,12 @@ the estimated cost and the number of moves that the check stopped. The command
 calls no model and runs without Switchyard's Python bindings.</p>
 <p>SSIM does not record sessions. Run your tasks with <code>cache_aware = false</code> and
 build the <code>histories</code> file from your own logs, with one session on each line.
-This example session is wrapped for reading:</p>
-<div class="language-json highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="p">{</span><span class="nt">&quot;label&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;check-off&quot;</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;session&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;s1&quot;</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;complete&quot;</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span>
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="w"> </span><span class="nt">&quot;calls&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span><span class="nt">&quot;t&quot;</span><span class="p">:</span><span class="w"> </span><span class="mf">0.0</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;target&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;capable&quot;</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;conf&quot;</span><span class="p">:</span><span class="w"> </span><span class="mf">0.6</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;model&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;large&quot;</span><span class="p">,</span>
-</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">            </span><span class="nt">&quot;usage&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">&quot;input&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">20000</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;cached&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;written&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;output&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">500</span><span class="p">}}]}</span>
+The selected histories must include a complete session with a switch between
+the two models. Both calls must record usage. At that switch, the ratio of the
+capable model's input tokens to the efficient model's must be between 0.3 and
+1.5, inclusive. The replay uses these switches to estimate relative prompt sizes.</p>
+<p>Save this example as one line in <code>histories.jsonl</code>:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="p">{</span><span class="nt">&quot;label&quot;</span><span class="p">:</span><span class="s2">&quot;check-off&quot;</span><span class="p">,</span><span class="nt">&quot;session&quot;</span><span class="p">:</span><span class="s2">&quot;s1&quot;</span><span class="p">,</span><span class="nt">&quot;complete&quot;</span><span class="p">:</span><span class="kc">true</span><span class="p">,</span><span class="nt">&quot;calls&quot;</span><span class="p">:[{</span><span class="nt">&quot;t&quot;</span><span class="p">:</span><span class="mi">0</span><span class="p">,</span><span class="nt">&quot;target&quot;</span><span class="p">:</span><span class="s2">&quot;capable&quot;</span><span class="p">,</span><span class="nt">&quot;conf&quot;</span><span class="p">:</span><span class="mf">0.6</span><span class="p">,</span><span class="nt">&quot;model&quot;</span><span class="p">:</span><span class="s2">&quot;large&quot;</span><span class="p">,</span><span class="nt">&quot;usage&quot;</span><span class="p">:{</span><span class="nt">&quot;input&quot;</span><span class="p">:</span><span class="mi">20000</span><span class="p">,</span><span class="nt">&quot;cached&quot;</span><span class="p">:</span><span class="mi">0</span><span class="p">,</span><span class="nt">&quot;written&quot;</span><span class="p">:</span><span class="mi">0</span><span class="p">,</span><span class="nt">&quot;output&quot;</span><span class="p">:</span><span class="mi">500</span><span class="p">}},{</span><span class="nt">&quot;t&quot;</span><span class="p">:</span><span class="mi">30</span><span class="p">,</span><span class="nt">&quot;target&quot;</span><span class="p">:</span><span class="s2">&quot;efficient&quot;</span><span class="p">,</span><span class="nt">&quot;conf&quot;</span><span class="p">:</span><span class="mf">0.7</span><span class="p">,</span><span class="nt">&quot;model&quot;</span><span class="p">:</span><span class="s2">&quot;small&quot;</span><span class="p">,</span><span class="nt">&quot;usage&quot;</span><span class="p">:{</span><span class="nt">&quot;input&quot;</span><span class="p">:</span><span class="mi">18000</span><span class="p">,</span><span class="nt">&quot;cached&quot;</span><span class="p">:</span><span class="mi">0</span><span class="p">,</span><span class="nt">&quot;written&quot;</span><span class="p">:</span><span class="mi">0</span><span class="p">,</span><span class="nt">&quot;output&quot;</span><span class="p">:</span><span class="mi">350</span><span class="p">}}]}</span>
 </span></code></pre></div>
 <p><code>complete</code> is <code>true</code> when the line has every call of the session. The command
 skips a session whose <code>complete</code> is <code>false</code>. <code>t</code> is the call's start time in
