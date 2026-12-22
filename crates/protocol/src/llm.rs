@@ -170,8 +170,8 @@ pub enum ImageSource {
     },
     /// Base64-encoded image bytes.
     Base64 {
-        /// MIME type, when supplied.
-        media_type: Option<String>,
+        /// MIME type of the encoded image.
+        media_type: String,
         /// Base64-encoded bytes.
         data: String,
         /// Optional provider-specific image detail level.
@@ -819,13 +819,19 @@ mod tests {
     }
 
     #[test]
-    fn image_sources_preserve_existing_json_shapes() -> Result<(), serde_json::Error> {
+    fn image_sources_require_a_media_type_only_for_base64() -> Result<(), serde_json::Error> {
         for value in [
             json!({"type":"url","data":{"url":"https://example.org/photo","detail":"high"}}),
             json!({"type":"base64","data":{"media_type":"image/png","data":"YQ=="}}),
         ] {
             let source: ImageSource = serde_json::from_value(value.clone())?;
             assert_eq!(serde_json::to_value(source)?, value);
+        }
+        for value in [
+            json!({"type":"base64","data":{"data":"YQ=="}}),
+            json!({"type":"base64","data":{"media_type":null,"data":"YQ=="}}),
+        ] {
+            assert!(serde_json::from_value::<ImageSource>(value).is_err());
         }
         Ok(())
     }

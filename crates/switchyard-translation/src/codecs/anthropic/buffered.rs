@@ -3,6 +3,8 @@
 
 //! Buffered codec for Anthropic Messages request and response JSON.
 
+use std::fmt::Display;
+
 use serde_json::{Map, Value, json};
 use switchyard_protocol::MAX_IR_TEMPERATURE;
 
@@ -12,7 +14,8 @@ use crate::codecs::common::{
     is_known_role_name, provider_extensions, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    image_extensions, image_part, image_provider_extension, split_base64_data_uri, validate_media,
+    image_extensions, image_part, image_provider_extension, required_image_type,
+    split_base64_data_uri, validate_media,
 };
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
@@ -156,7 +159,7 @@ impl FormatCodec for AnthropicMessagesCodec {
                     message
                         .get("content")
                         .unwrap_or(&Value::String(String::new())),
-                    role,
+                    index,
                     generated_id,
                     &mut diagnostics,
                     policy,
@@ -434,9 +437,8 @@ impl FormatCodec for AnthropicMessagesCodec {
                 if let Some(block) = block.as_object() {
                     content.extend(decode_anthropic_content_block(
                         block,
-                        Role::Assistant,
+                        format_args!("$.content[{index}]"),
                         index + 1,
-                        &mut Vec::new(),
                         &TranslationPolicy::default(),
                         false,
                     )?);
@@ -732,7 +734,7 @@ fn decode_anthropic_system(value: &Value) -> Result<Option<Vec<ContentBlock>>> {
 // Decodes Anthropic message content into normalized content blocks.
 fn decode_anthropic_content(
     value: &Value,
-    role: Role,
+    message_index: usize,
     generated_counter: usize,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
@@ -755,9 +757,8 @@ fn decode_anthropic_content(
                 };
                 content.extend(decode_anthropic_content_block(
                     block,
-                    role,
+                    format_args!("$.messages[{message_index}].content[{index}]"),
                     generated_counter + index,
-                    diagnostics,
                     policy,
                     true,
                 )?);
@@ -778,9 +779,8 @@ fn decode_anthropic_content(
 // Decodes one Anthropic content block into one or more IR blocks.
 fn decode_anthropic_content_block(
     block: &Map<String, Value>,
-    _role: Role,
+    path: impl Display,
     generated_counter: usize,
-    _diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
     is_request: bool,
 ) -> Result<Vec<ContentBlock>> {
@@ -837,16 +837,19 @@ fn decode_anthropic_content_block(
                 .and_then(Value::as_str)
                 .map(decode_tool_id)
                 .unwrap_or_default(),
-            content: decode_tool_result_content(block.get("content").unwrap_or(&Value::Null)),
+            content: decode_tool_result_content(
+                block.get("content").unwrap_or(&Value::Null),
+                path,
+            )?,
             is_error: block.get("is_error").and_then(Value::as_bool),
         })],
         Some("image") => vec![ContentBlock::Image {
-            source: decode_anthropic_image(block),
+            source: decode_anthropic_image(block, path)?,
         }],
         Some("video") => vec![ContentBlock::Video {
             source: crate::codecs::media::decode_video_source(block),
         }],
-        Some("input_image") | Some("image_url") => decode_image_source(block)
+        Some("input_image") | Some("image_url") => decode_image_source(block, path)?
             .map(|source| vec![ContentBlock::Image { source }])
             .unwrap_or_default(),
         Some("input_file") | Some("file") => vec![ContentBlock::File {
@@ -863,12 +866,12 @@ fn decode_anthropic_content_block(
 }
 
 // Preserves supported Anthropic tool-result blocks in the neutral IR.
-fn decode_tool_result_content(value: &Value) -> Vec<ContentBlock> {
-    match value {
+fn decode_tool_result_content(value: &Value, path: impl Display) -> Result<Vec<ContentBlock>> {
+    Ok(match value {
         Value::String(text) => vec![ContentBlock::Text { text: text.clone() }],
         Value::Array(blocks) => {
             let mut content = Vec::new();
-            for block in blocks {
+            for (index, block) in blocks.iter().enumerate() {
                 if let Some(block) = block.as_object() {
                     match block.get("type").and_then(Value::as_str) {
                         Some("text") => content.push(ContentBlock::Text {
@@ -879,7 +882,10 @@ fn decode_tool_result_content(value: &Value) -> Vec<ContentBlock> {
                                 .to_string(),
                         }),
                         Some("image") => content.push(ContentBlock::Image {
-                            source: decode_anthropic_image(block),
+                            source: decode_anthropic_image(
+                                block,
+                                format_args!("{path}.content[{index}]"),
+                            )?,
                         }),
                         Some("document") => content.push(ContentBlock::File {
                             source: decode_anthropic_file_source(block),
@@ -899,34 +905,33 @@ fn decode_tool_result_content(value: &Value) -> Vec<ContentBlock> {
         other => vec![ContentBlock::Text {
             text: json_string(other),
         }],
-    }
+    })
 }
 
-fn decode_anthropic_image(block: &Map<String, Value>) -> ImageSource {
+fn decode_anthropic_image(block: &Map<String, Value>, path: impl Display) -> Result<ImageSource> {
     let source = block.get("source").unwrap_or(&Value::Null);
     let extensions = block
         .get("transformations")
         .map(|value| image_extensions("anthropic", json!({"transformations":value})));
-    match source["type"].as_str() {
+    Ok(match source["type"].as_str() {
         Some("url") if let Some(url) = source["url"].as_str() => ImageSource::Url {
             url: url.into(),
             media_type: None,
             detail: None,
             extensions,
         },
-        Some("base64")
-            if let (Some(mime), Some(data)) =
-                (source["media_type"].as_str(), source["data"].as_str()) =>
-        {
-            ImageSource::Base64 {
-                media_type: Some(mime.into()),
-                data: data.into(),
-                detail: None,
-                extensions,
-            }
-        }
+        Some("base64") if let Some(data) = source["data"].as_str() => ImageSource::Base64 {
+            media_type: required_image_type(
+                source["media_type"].as_str(),
+                format_args!("{path}.source.media_type"),
+            )?
+            .into(),
+            data: data.into(),
+            detail: None,
+            extensions,
+        },
         _ => ImageSource::Raw(Value::Object(block.clone())),
-    }
+    })
 }
 
 // Keeps Anthropic document fields together for same-format re-encoding.

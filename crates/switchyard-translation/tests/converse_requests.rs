@@ -634,7 +634,7 @@ fn inline_media_maps_to_content_blocks() -> Result<()> {
         content[0],
         ContentBlock::Image {
             source: ImageSource::Base64 {
-                media_type: Some("image/png".into()),
+                media_type: "image/png".into(),
                 data: "YQ==".into(),
                 detail: None,
                 extensions: None,

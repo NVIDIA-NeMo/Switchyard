@@ -1126,7 +1126,7 @@ fn anthropic_request_translates_to_openai_chat_without_anthropic_only_fields() -
                     "tool_use_id": "toolu_1",
                     "content": [
                         {"type": "text", "text": "72F"},
-                        {"type": "image", "source": {"type": "base64", "data": "abc"}}
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "YQ=="}}
                     ]
                 }]
             }
@@ -3818,10 +3818,6 @@ fn openai_data_uri_images_translate_to_anthropic_sources() -> TestResult {
             json!({"url": "data:image/png;base64,YQ%3D%3D"}),
             json!({"type": "url", "url": "data:image/png;base64,YQ%3D%3D"}),
         ),
-        (
-            json!({"url": "data:;base64,YQ=="}),
-            json!({"type": "url", "url": "data:;base64,YQ=="}),
-        ),
     ];
     let mut chat = vec![json!({"type":"text","text":"What color is this?"})];
     let mut responses = vec![json!({"type":"input_text","text":"What color is this?"})];
@@ -3844,12 +3840,12 @@ fn openai_data_uri_images_translate_to_anthropic_sources() -> TestResult {
             };
             match source {
                 ImageSource::Base64 {
-                    media_type: Some(mime),
+                    media_type,
                     data,
                     extensions: None,
                     ..
                 } => {
-                    assert_eq!(mime, &expected["media_type"]);
+                    assert_eq!(media_type, &expected["media_type"]);
                     assert_eq!(data, &expected["data"]);
                 }
                 ImageSource::Url {
@@ -6129,7 +6125,7 @@ fn openai_images_share_detail_and_breakpoints_across_formats() -> TestResult {
             let request = engine.decode_request(*format, &body, &policy)?.request;
             let expected = if url.starts_with("data:") {
                 ImageSource::Base64 {
-                    media_type: Some("image/png".into()),
+                    media_type: "image/png".into(),
                     data: "YQ==".into(),
                     detail: Some("auto".into()),
                     extensions: Some(extensions.clone()),
@@ -6161,32 +6157,6 @@ fn openai_images_share_detail_and_breakpoints_across_formats() -> TestResult {
             );
         }
     }
-    Ok(())
-}
-
-#[test]
-fn anthropic_base64_image_preserves_an_unspecified_media_type() -> TestResult {
-    let image = ContentBlock::Image {
-        source: ImageSource::Base64 {
-            media_type: None,
-            data: "YQ==".into(),
-            detail: None,
-            extensions: None,
-        },
-    };
-    let request = LlmRequest {
-        messages: vec![Message::new(Role::User, vec![image])],
-        ..LlmRequest::default()
-    };
-    let output = TranslationEngine::default().encode_request(
-        WireFormat::AnthropicMessages,
-        &request,
-        &normalized_policy(),
-    )?;
-    assert_eq!(
-        output.body["messages"][0]["content"][0]["source"],
-        json!({"type":"base64","media_type":null,"data":"YQ=="})
-    );
     Ok(())
 }
 
@@ -6244,4 +6214,46 @@ fn anthropic_image_transformations_round_trip_and_follow_loss_policy() -> TestRe
         }
     }
     Ok(())
+}
+
+#[test]
+fn base64_images_require_an_image_type_on_decode() {
+    use WireFormat::{AmazonConverse, AnthropicMessages, OpenAiChat, OpenAiResponses};
+
+    let engine = TranslationEngine::default();
+    for (format, key, image, field) in [
+        (
+            OpenAiChat,
+            "messages",
+            json!({"type":"image_url","image_url":{"url":"data:;base64,YQ=="}}),
+            "image_url.url",
+        ),
+        (
+            OpenAiResponses,
+            "input",
+            json!({"type":"input_image","image_url":"data:;charset=binary;base64,YQ=="}),
+            "image_url",
+        ),
+        (
+            AnthropicMessages,
+            "messages",
+            json!({"type":"image","source":{"type":"base64","data":"YQ=="}}),
+            "source.media_type",
+        ),
+        (
+            AmazonConverse,
+            "messages",
+            json!({"image":{"source":{"bytes":"YQ=="}}}),
+            "image.format",
+        ),
+    ] {
+        let body = json!({(key):[{"role":"user","content":[image]}]});
+        let err = engine
+            .decode_request(format, &body, &TranslationPolicy::default())
+            .expect_err("missing Base64 image type");
+        let TranslationError::InvalidValue { path, .. } = err else {
+            panic!("{format:?}: {err}");
+        };
+        assert_eq!(path, format!("$.{key}[0].content[0].{field}"));
+    }
 }

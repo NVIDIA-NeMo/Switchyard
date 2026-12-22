@@ -17,7 +17,7 @@ use crate::codecs::common::{
 };
 use crate::codecs::media::{
     check_image_loss, file_payload, image_bucket_owner, image_extensions, image_provider_extension,
-    split_base64_data_uri,
+    required_image_type, split_base64_data_uri,
 };
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
@@ -1287,7 +1287,7 @@ fn format_for<'a>(formats: &'a [(&str, &str)], mime: &str) -> Result<&'a str> {
 }
 
 fn decode_image_source(image: &Value) -> Option<ImageSource> {
-    let media_type = Some(mime(IMAGES, image["format"].as_str()?)?.into());
+    let media_type = mime(IMAGES, image["format"].as_str()?)?.into();
     let source = &image["source"];
     let location = &source["s3Location"];
     let mut fields = image.get("error").map(|error| json!({"error":error}));
@@ -1305,7 +1305,7 @@ fn decode_image_source(image: &Value) -> Option<ImageSource> {
     }
     Some(ImageSource::Url {
         url: location["uri"].as_str()?.into(),
-        media_type,
+        media_type: Some(media_type),
         detail: None,
         extensions,
     })
@@ -1313,6 +1313,12 @@ fn decode_image_source(image: &Value) -> Option<ImageSource> {
 
 fn decode_media(block: &Value, path: impl Display) -> Result<Option<ContentBlock>> {
     if let Some(image) = block.get("image") {
+        if image["source"]["bytes"].is_string() {
+            required_image_type(
+                image["format"].as_str(),
+                format_args!("{path}.image.format"),
+            )?;
+        }
         return Ok(Some(ContentBlock::Image {
             source: decode_image_source(image).unwrap_or_else(|| ImageSource::Raw(block.clone())),
         }));
@@ -1431,16 +1437,9 @@ fn encode_image(source: &ImageSource) -> Result<Value> {
             url, media_type, ..
         } => image_part(url, media_type.as_deref(), image_bucket_owner(source))?,
         ImageSource::Base64 {
-            media_type: Some(mime),
-            data,
-            ..
-        } => inline_image_bytes(mime, data)?,
-        ImageSource::Raw(_)
-        | ImageSource::Base64 {
-            media_type: None, ..
-        } => {
-            return Err(unsupported_media_source("image"));
-        }
+            media_type, data, ..
+        } => inline_image_bytes(media_type, data)?,
+        ImageSource::Raw(_) => return Err(unsupported_media_source("image")),
     };
     if let Some(error) = image_provider_extension(source, "amazon_converse", "error") {
         block["image"]["error"] = error.clone();

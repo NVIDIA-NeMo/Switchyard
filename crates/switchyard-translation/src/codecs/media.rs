@@ -3,6 +3,8 @@
 
 //! Media source parsing and content blocks shared by codecs and outgoing request preparation.
 
+use std::fmt::Display;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
@@ -48,7 +50,7 @@ pub(super) fn openai_image_encode(format: WireFormat, source: &ImageSource) -> O
             detail,
             ..
         } => (
-            format!("data:{};base64,{data}", media_type.as_deref()?),
+            format!("data:{media_type};base64,{data}"),
             detail.as_deref(),
         ),
         ImageSource::Raw(raw)
@@ -445,18 +447,24 @@ pub(super) fn video_part(source: &MediaSource) -> Value {
     }
 }
 
-// Splits `data:<media type>[;<parameter>...];base64,<payload>`, the form OpenAI-compatible
-// clients use for inline images. A percent-encoded payload has to be decoded before it is
-// base64, and a data URI with no media type leaves Anthropic's `media_type` with nothing to
-// carry, so both keep the handling they had before and are relayed as-is.
-pub(super) fn split_base64_data_uri(url: &str) -> Option<(&str, &str)> {
+pub(super) fn required_image_type(value: Option<&str>, path: impl Display) -> Result<&str> {
+    value
+        .filter(|ty| !ty.trim().is_empty())
+        .ok_or_else(|| TranslationError::InvalidValue {
+            path: path.to_string(),
+            message: "Base64 images require an image type".into(),
+        })
+}
+
+// Keep an empty MIME type distinct from an external URL so image decoders can report it.
+pub(super) fn base64_data_uri_parts(url: &str) -> Option<(&str, &str)> {
     let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
     let parameters = metadata.strip_suffix(";base64")?;
-    let media_type = parameters
-        .split_once(';')
-        .map_or(parameters, |(media_type, _)| media_type);
-    if media_type.is_empty() || data.contains('%') {
-        return None;
-    }
+    let media_type = parameters.split(';').next()?;
     Some((media_type, data))
+}
+
+// Percent-encoded payloads need decoding before they can be used as Base64.
+pub(super) fn split_base64_data_uri(url: &str) -> Option<(&str, &str)> {
+    base64_data_uri_parts(url).filter(|(mime, data)| !mime.is_empty() && !data.contains('%'))
 }
