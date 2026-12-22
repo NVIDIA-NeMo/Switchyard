@@ -20,6 +20,7 @@ pub use error::{DriverError, LibsyError, Result};
 mod algorithms;
 pub use algorithms::advisor_gate::{AdvisorGate, AdvisorGateConfig, GateTrigger};
 pub use algorithms::composite::{CompositeJudgeConfig, CompositeRouter};
+pub use algorithms::delegation::{Delegate, Delegation, Review};
 pub use algorithms::infra::InfraPolicy;
 pub use algorithms::llm_class::{
     CapabilityJudgeConfig, CustomClassifierConfig, CustomClassifierPolicy, DEFAULT_UNMATCHED_STEPS,
@@ -47,9 +48,9 @@ pub use algorithms::vgr::{
 // Stage-router scoring and tier selection — the shared signal-driven routing
 // core (scorer, picker, and the `StageClassifier`).
 pub use algorithms::util::stage::{
-    CodingAgentDimensions, DecisionSource, HandoffNoteConfig, PickOutcome, PickerMode, ScoreResult,
-    StageClassifier, Tier, clear_fall_open, dimensions_from_signal, pick_tier, score_signal,
-    set_fall_open,
+    CodingAgentDimensions, DecisionSource, HandoffCondition, HandoffNoteConfig, PickOutcome,
+    PickerMode, ScoreResult, StageClassifier, Tier, clear_fall_open, dimensions_from_signal,
+    pick_tier, score_signal, set_fall_open,
 };
 
 mod observability;

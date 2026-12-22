@@ -339,3 +339,46 @@ async fn approved_judges_are_served_by_the_host() {
         );
     }
 }
+
+#[tokio::test]
+async fn delegation_offers_only_the_approved_specialist_binding() {
+    let source = deployment(
+        "request",
+        r#"
+type = "delegation"
+orchestrator_target = "capable"
+image_target = "judge"
+delegates = [{target = "fast", description = "Summaries", when = "Short notes"}]
+"#,
+        r#"judge = ["approved_judge"]"#,
+    );
+    let configured = AlgorithmFactory::from_toml(&source)
+        .expect("deployment")
+        .build_configured()
+        .expect("configured host");
+    let route = &configured["switchyard/coding"];
+    let stream = route
+        .run_stream(request(None, Some(&["private"])), State::default())
+        .expect("private lane");
+    let result = outcome(stream).await;
+    assert_eq!(
+        result.selected_model_ids,
+        [switchyard_protocol::ModelId::from("private_capable")]
+    );
+    let tool = result.request.llm_request.tools[0]
+        .function()
+        .expect("delegate");
+    assert_eq!(
+        tool.parameters["properties"]["target"]["enum"],
+        json!(["private_fast"])
+    );
+    assert_eq!(
+        result.metadata.unwrap().evidence.unwrap()["image_target"],
+        "approved_judge"
+    );
+    let image = &route.target_models()[&switchyard_protocol::ModelId::from("approved_judge")];
+    assert_eq!(image.client, "approved");
+    let specialist = &route.target_models()[&switchyard_protocol::ModelId::from("private_fast")];
+    assert_eq!(specialist.client, "approved");
+    assert_eq!(specialist.id.as_str(), "shared-model");
+}
