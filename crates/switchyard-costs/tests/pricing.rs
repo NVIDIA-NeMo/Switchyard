@@ -194,6 +194,8 @@ fn bundled_provider_prices_and_optional_rates_stay_distinct() -> TestResult {
     for (model, expected) in [
         ("gemini-3.8-flash", 0.75),
         ("google/gemini-3.8-flash", 0.825),
+        ("MiniMax-M4", 0.8),
+        ("minimax/minimax-m4", 0.8),
     ] {
         assert_eq!(
             prices.estimate(model, &usage).ok_or("missing model")?.usd,
