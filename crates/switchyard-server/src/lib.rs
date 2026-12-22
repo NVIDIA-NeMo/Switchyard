@@ -44,7 +44,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use switchyard_llm_client::observed_translation;
 use switchyard_llm_client::{AuxiliaryOperation, RunObservation, RunObserver};
-use switchyard_protocol::{LlmClientError, Metadata, ModelId, ProviderExtensions, Request, Usage};
+use switchyard_protocol::{
+    LlmClientError, Metadata, ModelId, ProviderExtensions, Request, RequestUsageContext, Usage,
+};
 use switchyard_runner::{
     CallerAuthKind, DecisionTarget, ModelCapabilities, ModelInfo, Route, RunOutput, Runner,
     RunnerError,
@@ -261,6 +263,31 @@ impl SharedRoutingLog {
         }
     }
 
+    /// Retains the log and request pricing until every provider attempt has terminated.
+    fn usage_context(
+        &self,
+        context: routing_log::RoutingLogContext,
+        route: Route,
+        pricing: Option<Arc<switchyard_costs::Pricing>>,
+    ) -> (routing_log::RoutingLogContext, RequestUsageContext) {
+        let log = self.clone();
+        let attempt_context = context.clone();
+        let pricing = pricing.unwrap_or_else(|| Arc::clone(&self.writer.lock().pricing));
+        let usage = RequestUsageContext::new(Arc::new(move |attempt| {
+            let context = attempt_context.clone().with_reasoning_effort(
+                attempt
+                    .target
+                    .as_ref()
+                    .and_then(|target| route.target(target))
+                    .and_then(|target| target.reasoning_effort.as_deref()),
+            );
+            if let Err(error) = log.writer.lock().append_attempt(context, attempt, &pricing) {
+                tracing::warn!(path = %log.path.display(), %error, "provider attempt append failed");
+            }
+        }));
+        (context.with_request_id(usage.request_id.clone()), usage)
+    }
+
     fn snapshot_session(
         &self,
         session_id: &str,
@@ -322,7 +349,7 @@ impl ServerState {
     pub fn with_routing_log(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
         let log = SharedRoutingLog::new(path.into())?;
         if let Some(pricing) = &self.deployment.read().pricing {
-            log.writer.lock().pricing = (**pricing).clone();
+            log.writer.lock().pricing = Arc::clone(pricing);
         }
         self.routing_log = Some(log);
         Ok(self)
@@ -338,10 +365,10 @@ impl ServerState {
     }
 
     fn set_pricing(&self, deployment: &mut ActiveDeployment, pricing: switchyard_costs::Pricing) {
-        if let Some(log) = &self.routing_log {
-            log.writer.lock().pricing = pricing.clone();
-        }
         let pricing = Arc::new(pricing);
+        if let Some(log) = &self.routing_log {
+            log.writer.lock().pricing = Arc::clone(&pricing);
+        }
         Arc::make_mut(&mut deployment.runner).set_pricing(Arc::clone(&pricing));
         deployment.pricing = Some(pricing);
     }
@@ -961,14 +988,16 @@ async fn decision(
     body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
 ) -> Response {
     let span = observability::request_span(&headers);
-    decision_inner(state, deployment.runner, started, headers, body)
+    decision_inner(state, deployment, started, headers, body)
         .instrument(span)
         .await
 }
 
 async fn decision_inner(
     state: ServerState,
-    runner: Arc<Runner>,
+    ActiveDeployment {
+        runner, pricing, ..
+    }: ActiveDeployment,
     started: RequestStart,
     headers: HeaderMap,
     body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
@@ -1002,16 +1031,28 @@ async fn decision_inner(
         .map(ModelId::from)
         .unwrap_or_default();
 
-    let routing_log = state.routing_log.as_ref().map(|log| {
-        let context = routing_log::RoutingLogContext::from_metadata(
-            request.metadata.as_ref().unwrap_or(&Metadata::default()),
-        )
-        .with_route(route_model.to_string(), route.algorithm_name());
-        (log.clone(), context)
-    });
+    let (routing_log, usage_context) = match state.routing_log.as_ref() {
+        Some(log) => {
+            let context = routing_log::RoutingLogContext::from_metadata(
+                request.metadata.as_ref().unwrap_or(&Metadata::default()),
+            )
+            .with_route(route_model.to_string(), route.algorithm_name());
+            let (context, usage) = log.usage_context(context, route.clone(), pricing);
+            (Some((log.clone(), context)), Some(usage))
+        }
+        None => (None, None),
+    };
     let stats = state.stats.for_route(route.clone());
     let observer = stats_observer(stats.clone(), routing_log.clone(), route.clone());
-    let mut outcome = match route.decide_with_observer(request, Some(observer)).await {
+    let result = match usage_context {
+        Some(context) => {
+            route
+                .decide_with_usage_observer(request, Some(observer), context)
+                .await
+        }
+        None => route.decide_with_observer(request, Some(observer)).await,
+    };
+    let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => return runner_error(error),
     };
@@ -1118,7 +1159,8 @@ async fn openai_responses_input_tokens(
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
     openai_responses_auxiliary(
-        deployment.runner,
+        deployment,
+        None,
         headers,
         body,
         AuxiliaryOperation::ResponsesInputTokens,
@@ -1127,12 +1169,14 @@ async fn openai_responses_input_tokens(
 }
 
 async fn openai_responses_compact(
+    State(state): State<ServerState>,
     Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
     openai_responses_auxiliary(
-        deployment.runner,
+        deployment,
+        state.routing_log,
         headers,
         body,
         AuxiliaryOperation::ResponsesCompact,
@@ -1142,7 +1186,10 @@ async fn openai_responses_compact(
 
 // Resolves route aliases and configured credentials before calling a model-bearing Responses API.
 async fn openai_responses_auxiliary(
-    runner: Arc<Runner>,
+    ActiveDeployment {
+        runner, pricing, ..
+    }: ActiveDeployment,
+    routing_log: Option<SharedRoutingLog>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
     operation: AuxiliaryOperation,
@@ -1165,7 +1212,24 @@ async fn openai_responses_auxiliary(
         Ok(resolved) => resolved,
         Err(response) => return render_error_response(response, WireFormat::OpenAiResponses),
     };
-    let result = route.call_auxiliary(request, operation).await;
+    let usage_context = routing_log.map(|log| {
+        let context = routing_log::RoutingLogContext::from_metadata(
+            request.metadata.as_ref().unwrap_or(&Metadata::default()),
+        )
+        .with_route(
+            request.llm_request.model.as_deref().unwrap_or_default(),
+            route.algorithm_name(),
+        );
+        log.usage_context(context, route.clone(), pricing).1
+    });
+    let result = match usage_context {
+        Some(context) => {
+            route
+                .call_auxiliary_with_usage_observer(request, operation, context)
+                .await
+        }
+        None => route.call_auxiliary(request, operation).await,
+    };
     render_error_response(
         match result {
             Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
@@ -1389,7 +1453,10 @@ fn resolve_route(
 async fn handle_llm_request(
     state: ServerState,
     ActiveDeployment {
-        runner, redactor, ..
+        runner,
+        redactor,
+        pricing,
+        ..
     }: ActiveDeployment,
     started: RequestStart,
     metadata: Metadata,
@@ -1409,6 +1476,14 @@ async fn handle_llm_request(
             route.algorithm_name(),
         )
     });
+    let (routing_log_context, usage_context) =
+        match state.routing_log.as_ref().zip(routing_log_context) {
+            Some((log, context)) => {
+                let (context, usage) = log.usage_context(context, route.clone(), pricing);
+                (Some(context), Some(usage))
+            }
+            None => (None, None),
+        };
     // Only the Codex namespace mapping is needed downstream, not the whole request.
     let request_extensions = request.llm_request.extensions.clone();
     let stats = state.stats.for_route(route.clone());
@@ -1418,7 +1493,15 @@ async fn handle_llm_request(
         route.clone(),
     );
 
-    let output = match route.execute(request, Some(observer)).await {
+    let result = match usage_context {
+        Some(context) => {
+            route
+                .execute_with_usage_observer(request, Some(observer), context)
+                .await
+        }
+        None => route.execute(request, Some(observer)).await,
+    };
+    let output = match result {
         Ok(output) => output,
         Err(error) => {
             if let RunnerError::Algorithm(LibsyError::ClientCall {
@@ -2251,6 +2334,86 @@ targets = ["only"]
             run_span.span_context.trace_id(),
             request_span.span_context.trace_id()
         );
+    }
+
+    /// Pending attempt callbacks retain their original pricing and writer after request state drops.
+    #[test]
+    fn provider_attempt_callback_retains_request_pricing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("routing.jsonl");
+        let log = SharedRoutingLog::new(path.clone())?;
+        log.writer.lock().pricing = Arc::new(switchyard_costs::Pricing::parse(
+            br#"{"provider-model":{"input":1,"output":1,"cache_read":1,"cache_write":1}}"#,
+        )?);
+        let runner = Runner::from_toml(
+            r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://localhost:1/v1"
+[targets.worker]
+id = "provider-model"
+llm_client = "upstream"
+[routes.only]
+id = "route"
+type = "passthrough"
+target = "worker"
+"#,
+        )?;
+        let context = routing_log::RoutingLogContext::from_metadata(&Metadata {
+            session_id: Some("pending-session".to_string()),
+            ..Metadata::default()
+        })
+        .with_route("route", "passthrough");
+        let (logical_context, usage) = log.usage_context(
+            context,
+            runner.route("route").expect("configured route").clone(),
+            None,
+        );
+        let call = usage.call(
+            "worker".into(),
+            "provider-model".into(),
+            switchyard_protocol::CallPurpose::Answer,
+        );
+        let mut attempt = call.attempt();
+        attempt.usage = Some(Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            ..Usage::default()
+        });
+        attempt.usage_final = true;
+        attempt.outcome = switchyard_protocol::AttemptOutcome::Success;
+        log.append(
+            logical_context,
+            "worker",
+            "provider-model",
+            None,
+            attempt.usage.as_ref().expect("usage"),
+        );
+        log.writer.lock().pricing = Arc::new(switchyard_costs::Pricing::parse(
+            br#"{"provider-model":{"input":100,"output":100,"cache_read":100,"cache_write":100}}"#,
+        )?);
+        drop(log);
+        drop(usage);
+        drop(runner);
+        call.report(attempt);
+        drop(call);
+
+        let stats = routing_log::snapshot(&path, "pending-session")?.expect("pending session");
+        let value = serde_json::to_value(stats)?;
+        assert!(
+            (value["cost"]["known_usd"].as_f64().expect("known cost") - 0.000015).abs() < 1e-12
+        );
+        assert_eq!(value["cost"]["estimated_calls"], 1);
+        assert_eq!(value["cost"]["unknown_calls"], 0);
+        assert_eq!(value["total_calls"], 1);
+        assert_eq!(value["attempts"]["total_attempts"], 1);
+        // A fresh reader uses persisted amounts instead of its current catalog.
+        let reopened = SharedRoutingLog::new(path)?;
+        let reread = serde_json::to_value(reopened.snapshot_session("pending-session")?)?;
+        assert_eq!(reread, value);
+        Ok(())
     }
 
     /// The observer logs judge calls with their model IDs, classifier tier, and
