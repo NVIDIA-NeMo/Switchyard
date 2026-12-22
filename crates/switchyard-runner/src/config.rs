@@ -2816,6 +2816,99 @@ task_typing = false
         assert!(error_message(&escalation).contains("mode escalation cannot use judge_max_images"));
     }
 
+    #[test]
+    fn classifier_judge_char_budget_applies_in_every_mode() -> RunnerResult<()> {
+        let custom_fields = concat!(
+            "mode = \"custom\"\nprompt = \"Select a target.\"\n",
+            "response_schema = '{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"enum\":[\"capable\",\"efficient\"]}},\"required\":[\"target\"],\"additionalProperties\":false}'\n",
+            "policy = { type = \"target_selector\", selector = \"/target\" }\n",
+            "judge_char_budget = 1000",
+        );
+        let decision = decision_eligibility_config();
+        let cases = [
+            (
+                "capability",
+                VALID_CONFIG.replace(
+                    "base_threshold = 0.5",
+                    "base_threshold = 0.5\njudge_char_budget = 1000",
+                ),
+            ),
+            (
+                "decision_capability",
+                decision.replace(
+                    "classifier_target = \"standard\"",
+                    "classifier_target = \"standard\"\njudge_char_budget = 1000",
+                ),
+            ),
+            (
+                "escalation",
+                VALID_CONFIG.replace(
+                    "base_threshold = 0.5",
+                    "mode = \"escalation\"\nescalation = { confirmations = 1 }\njudge_char_budget = 1000",
+                ),
+            ),
+            (
+                "custom",
+                format!(
+                    "{VALID_CONFIG}\n[routes.custom_budget]\nid = \"switchyard/custom-budget\"\ntype = \"llm_classifier\"\nmodels = {{ judge = [\"classifier\"], capable = [\"strong\"], efficient = [\"weak\"], any = [\"strong\", \"weak\"] }}\ndefault_target = \"efficient\"\n{custom_fields}\n"
+                ),
+            ),
+            (
+                "direct",
+                format!(
+                    "{decision}\n[routes.direct_budget]\nid = \"switchyard/direct-budget\"\ntype = \"llm_classifier\"\nmode = \"direct\"\nmodels = {{ judge = [\"standard\"], capable = [\"strong\"], efficient = [\"weak\"], any = [\"strong\", \"weak\"] }}\ndefault_target = \"efficient\"\njudge_char_budget = 1000\n"
+                ),
+            ),
+            (
+                "subagent",
+                with_subagent_llm_classifier(
+                    &stage_config(),
+                    "stage",
+                    "\njudge_char_budget = 1000\n",
+                ),
+            ),
+            (
+                "stage",
+                format!("{}\njudge_char_budget = 1000\n", stage_config()),
+            ),
+            (
+                "stage_pool",
+                stage_config()
+                    .replace(
+                        "[targets.stage_judge]",
+                        "[targets.mid]\nid = \"mid/model\"\nllm_client = \"primary\"\n[targets.stage_judge]",
+                    )
+                    .replace(
+                        "confidence_threshold = 1.0",
+                        "confidence_threshold = 0.5\npool = { targets = [\"weak\", \"mid\", \"strong\"] }",
+                    )
+                    .replace(
+                        "target = \"stage_judge\"\nbase_threshold = 0.5",
+                        "target = \"stage_judge\"\njudge_char_budget = 1000",
+                    ),
+            ),
+            (
+                "composite_custom",
+                composite_config().replace(
+                    "target = \"tier_judge\"\nbase_threshold = 0.5",
+                    &format!("target = \"tier_judge\"\n{custom_fields}"),
+                ),
+            ),
+        ];
+
+        for (label, ok_toml) in cases {
+            runner_from_toml(&ok_toml)
+                .unwrap_or_else(|error| panic!("{label} valid budget failed: {error}"));
+            let bad_toml = ok_toml.replace("judge_char_budget = 1000", "judge_char_budget = 100");
+            let error = error_message(&bad_toml);
+            assert!(
+                error.contains("judge_char_budget must be at least 256"),
+                "{label}: {error}"
+            );
+        }
+        Ok(())
+    }
+
     fn with_subagent_llm_classifier(config: &str, route: &str, extra: &str) -> String {
         let mut configured = config.to_string();
         configured.push_str(&format!("\n[routes.{route}.subagents]\n"));

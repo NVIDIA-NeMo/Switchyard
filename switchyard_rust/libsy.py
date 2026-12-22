@@ -66,7 +66,8 @@ if TYPE_CHECKING:
     class CustomClassifierConfig:
         """Configure schema-validated routing across runtime model groups.
 
-        ``max_output_tokens`` must be positive. Enabling ``message_hash_fallback``
+        ``max_output_tokens`` must be positive, ``judge_char_budget`` defaults
+        to 18000 and must be at least 256, and enabling ``message_hash_fallback``
         requires ``session_affinity``.
         """
 
@@ -80,6 +81,7 @@ if TYPE_CHECKING:
             message_hash_fallback: bool = False,
             recent_turn_window: int | None = None,
             judge_max_images: int | None = None,
+            judge_char_budget: int = 18_000,
             max_output_tokens: int = 4096,
         ) -> None: ...
 
@@ -106,8 +108,9 @@ if TYPE_CHECKING:
     class EscalationClassifierConfig:
         """Configure response-based escalation between two targets.
 
-        Counts and token limits must be positive, and ``window_message_chars``
-        must be at least 50.
+        Counts and token limits must be positive, ``window_message_chars`` must
+        be at least 50, and ``judge_char_budget`` defaults to 18000 and must be
+        at least 256.
         """
 
         def __init__(
@@ -117,6 +120,7 @@ if TYPE_CHECKING:
             recent_turn_window: int = 28,
             window_message_chars: int = 500,
             deescalation: DeescalationConfig | None = None,
+            judge_char_budget: int = 18_000,
             max_output_tokens: int = 4096,
             prompt: str | None = None,
             response_format_type: Literal["json_schema", "json_object"] = "json_schema",
@@ -206,7 +210,8 @@ if TYPE_CHECKING:
         """Configure capability classification between efficient and capable targets.
 
         Thresholds must remain within ``[0, 1]``, ``max_output_tokens`` must be
-        positive, and ``message_hash_fallback`` requires ``session_affinity``.
+        positive, ``judge_char_budget`` defaults to 18000 and must be at least
+        256, and ``message_hash_fallback`` requires ``session_affinity``.
         """
 
         @staticmethod
@@ -234,6 +239,7 @@ if TYPE_CHECKING:
             message_hash_fallback: bool = False,
             recent_turn_window: int | None = None,
             judge_max_images: int | None = None,
+            judge_char_budget: int = 18_000,
             max_output_tokens: int = 4096,
             judge_deadline_ms: int | None = None,
             prompt: str | None = None,
