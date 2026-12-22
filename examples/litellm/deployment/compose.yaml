@@ -3,11 +3,12 @@ services:
     build:
       context: ../../..
       dockerfile: examples/litellm/deployment/Dockerfile
-    image: switchyard-litellm:1.102.0
+    image: switchyard-litellm:1.108.33
     command:
       - --config
       - /app/deployment/litellm.yaml
     environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY}
       SWITCHYARD_LITELLM_CONFIG: /app/deployment/switchyard.toml
     ports:
