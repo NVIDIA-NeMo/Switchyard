@@ -60,7 +60,7 @@ Runtime varies with endpoint load, model latency, and retries.
 
 ### How the requests are wired
 
-Gym's `litellm_model` adapter connects to the local proxy through `policy_base_url`. The runner requests `--model fixed`, then `--model routed`; these are the model-group names in [litellm.yaml](litellm.yaml):
+Gym's `litellm_model` adapter connects to the local proxy through `policy_base_url`. The runner generates a fresh proxy key for each run and passes it to Gym through the environment. The runner requests `--model fixed`, then `--model routed`. These are the model-group names in [litellm.yaml](litellm.yaml).
 
 | Group | Available models |
 |---|---|
