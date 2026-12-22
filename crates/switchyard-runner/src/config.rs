@@ -245,15 +245,25 @@ fn check_distinct_pool_targets(
     if !has_overrides {
         return Ok(());
     }
-    let (kind, pool_names): (&str, &[String]) = match algorithm {
-        AlgorithmSpec::Random { targets, .. } => ("random", targets),
+    let handoff_targets: [String; 2];
+    let (kind, entries, pool_names): (&str, &str, &[String]) = match algorithm {
+        AlgorithmSpec::Random { targets, .. } => ("random", "pool entries", targets),
         AlgorithmSpec::StageRouter {
             pool: Some(pool), ..
-        } => ("stage_router", &pool.targets),
+        } => ("stage_router", "pool entries", &pool.targets),
         AlgorithmSpec::Composite { stage, .. } => match &stage.pool {
-            Some(pool) => ("composite", &pool.targets),
+            Some(pool) => ("composite", "pool entries", &pool.targets),
             None => return Ok(()),
         },
+        // A handoff to the same target would never change the answering model.
+        AlgorithmSpec::Handoff {
+            capable_target,
+            efficient_target,
+            ..
+        } => {
+            handoff_targets = [capable_target.clone(), efficient_target.clone()];
+            ("handoff", "capable and efficient roles", &handoff_targets)
+        }
         _ => return Ok(()),
     };
     let mut models = BTreeSet::new();
@@ -262,7 +272,7 @@ fn check_distinct_pool_targets(
         if !models.insert(target) {
             return Err(LlmClientError::InvalidRequest {
                 message: format!(
-                    "{kind} route alternatives map multiple pool entries to target {target}; use distinct targets"
+                    "{kind} route alternatives map multiple {entries} to target {target}; use distinct targets"
                 ),
             }
             .into());

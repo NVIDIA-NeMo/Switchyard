@@ -670,7 +670,7 @@ async fn call_first_available<'a>(
             {
                 Some(RoutingFallbackReason::Unavailable)
             } else {
-                fallback_reason(&error, fallback_request.is_none())
+                fallback_reason(&error, fallback_request.is_none() && algorithm != "handoff")
             } {
                 Some(reason) => tracing::info!(
                     from = %target,
@@ -873,9 +873,7 @@ fn fallback_reason(
             Some(RoutingFallbackReason::Unavailable)
         }
         LlmClientError::UpstreamHttp { status, body, .. } => {
-            let policy_denial = serde_json::from_str::<Value>(body).is_ok_and(|value| {
-                value["error"]["code"].as_str() == Some("content_policy_violation")
-            });
+            let policy_denial = crate::error::is_policy_denial(body);
             if policy_denial && !allow_policy_fallback {
                 return None;
             }
