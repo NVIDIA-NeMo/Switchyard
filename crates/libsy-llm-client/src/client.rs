@@ -4644,6 +4644,8 @@ mod tests {
                     source: ImageSource::Url {
                         url: "https://example.invalid/missing.png".into(),
                         detail: None,
+                        media_type: None,
+                        extensions: None,
                     },
                 });
             assert!(matches!(

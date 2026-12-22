@@ -163,6 +163,8 @@ fn missing_or_unrepresentable_evidence_fails_closed() {
             source: ImageSource::Url {
                 url: "https://example.test/a.png".into(),
                 detail: None,
+                media_type: None,
+                extensions: None,
             },
         }],
     )]);
@@ -504,6 +506,8 @@ fn supported_image_only_request_has_an_attempt_to_verify() {
             source: switchyard_protocol::ImageSource::Url {
                 url: "https://example.test/invoice.png".into(),
                 detail: None,
+                media_type: None,
+                extensions: None,
             },
         }],
     )]);

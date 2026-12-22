@@ -4,6 +4,7 @@
 //! Buffered codec for OpenAI Responses request and response JSON.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 
 use serde_json::{Map, Value, json};
 use switchyard_protocol::MAX_IR_TEMPERATURE;
@@ -16,7 +17,7 @@ use crate::codecs::common::{
     reasoning_text_from_blocks, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
+    file_payload, file_source_text, image_source_text, openai_image_encode, validate_media,
 };
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
@@ -27,9 +28,9 @@ use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::{
-    AggLlmResponse, ContentBlock, FileSource, ImageSource, LlmRequest, MediaSource, Message,
-    OutputParams, ProviderExtensions, ReasoningParams, ResponseOutput, Role, SamplingParams,
-    StopReason, Tool, ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
+    AggLlmResponse, ContentBlock, FileSource, LlmRequest, MediaSource, Message, OutputParams,
+    ProviderExtensions, ReasoningParams, ResponseOutput, Role, SamplingParams, StopReason, Tool,
+    ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
 };
 use crate::policy::{DeterministicIdPolicy, TranslationPolicy};
 use crate::util::{
@@ -354,8 +355,9 @@ impl FormatCodec for OpenAiResponsesCodec {
         let mut url_citations = Vec::new();
         let mut text_offset = 0;
         if let Some(items) = body.get("output").and_then(Value::as_array) {
-            for item in items {
-                if let Some(output) = decode_responses_output_item(item, &mut diagnostics, policy)?
+            for (index, item) in items.iter().enumerate() {
+                if let Some(output) =
+                    decode_responses_output_item(item, index, &mut diagnostics, policy)?
                 {
                     has_output = true;
                     role = output.role;
@@ -547,7 +549,10 @@ fn decode_responses_input(
                                     .to_string(),
                             });
                         }
-                        let mut content = decode_responses_content(content_value);
+                        let mut content = decode_responses_content(
+                            content_value,
+                            format_args!("$.input[{index}].content"),
+                        )?;
                         // Inline instructions wait behind an open tool block or pending
                         // reasoning. They never split tool calls from their outputs, and
                         // reasoning keeps its place before them.
@@ -669,7 +674,10 @@ fn decode_responses_input(
                         // A structured output keeps its typed text, image, and file parts;
                         // any other shape rides through as one text block.
                         let content = match item.get("output") {
-                            Some(output @ Value::Array(_)) => decode_responses_content(output),
+                            Some(output @ Value::Array(_)) => decode_responses_content(
+                                output,
+                                format_args!("$.input[{index}].output"),
+                            )?,
                             output => vec![ContentBlock::Text {
                                 text: output.map(json_string).unwrap_or_default(),
                             }],
@@ -943,12 +951,12 @@ fn decode_responses_reasoning_item(item: &Map<String, Value>) -> Vec<ContentBloc
 }
 
 // Decodes Responses content arrays or strings into normalized content blocks.
-fn decode_responses_content(value: &Value) -> Vec<ContentBlock> {
-    match value {
+fn decode_responses_content(value: &Value, path: impl Display) -> Result<Vec<ContentBlock>> {
+    Ok(match value {
         Value::String(text) => vec![ContentBlock::Text { text: text.clone() }],
         Value::Array(blocks) => {
             let mut out = Vec::new();
-            for block in blocks {
+            for (index, block) in blocks.iter().enumerate() {
                 let Some(block) = block.as_object() else {
                     continue;
                 };
@@ -981,7 +989,9 @@ fn decode_responses_content(value: &Value) -> Vec<ContentBlock> {
                         });
                     }
                     Some("input_image") => {
-                        if let Some(source) = decode_image_source(block) {
+                        if let Some(source) =
+                            decode_image_source(block, format_args!("{path}[{index}]"))?
+                        {
                             out.push(ContentBlock::Image { source });
                         }
                     }
@@ -1013,7 +1023,7 @@ fn decode_responses_content(value: &Value) -> Vec<ContentBlock> {
         other => vec![ContentBlock::Text {
             text: string_value(other).unwrap_or_default(),
         }],
-    }
+    })
 }
 
 // Decodes Responses role strings into normalized roles. Used for decoding
@@ -1624,22 +1634,26 @@ fn encode_responses_content(
     }
     let mut blocks = Vec::new();
     for block in content {
+        validate_media(block, WireFormat::OpenAiResponses, diagnostics, policy)?;
         match block {
             ContentBlock::Text { text } => blocks.push(json!({"type": "input_text", "text": text})),
             ContentBlock::Refusal { text } => {
                 blocks.push(json!({"type": "refusal", "refusal": text}));
             }
-            ContentBlock::Image { source } => match responses_image_part(source) {
-                Some(part) => blocks.push(part),
-                None => {
-                    push_lossy(
-                        diagnostics,
-                        policy,
-                        "Responses codec could not map image content",
-                    )?;
-                    blocks.push(json!({"type": "input_text", "text": image_source_text(source)}));
+            ContentBlock::Image { source } => {
+                match openai_image_encode(WireFormat::OpenAiResponses, source) {
+                    Some(part) => blocks.push(part),
+                    None => {
+                        push_lossy(
+                            diagnostics,
+                            policy,
+                            "Responses codec could not map image content",
+                        )?;
+                        blocks
+                            .push(json!({"type": "input_text", "text": image_source_text(source)}));
+                    }
                 }
-            },
+            }
             ContentBlock::Audio { source } => {
                 blocks.push(crate::codecs::media::audio_part(source)?);
             }
@@ -1704,17 +1718,6 @@ fn encode_responses_tool_output(
         return Ok(Value::String(text_from_blocks(content, " ")));
     }
     encode_responses_content(content, diagnostics, policy)
-}
-
-fn responses_image_part(source: &ImageSource) -> Option<Value> {
-    if let ImageSource::Raw(raw) = source
-        && raw.get("type").and_then(Value::as_str) == Some("input_image")
-        && raw.get("file_id").and_then(Value::as_str).is_some()
-    {
-        return Some(raw.clone());
-    }
-    let ImagePayload { url, detail } = image_payload(source)?;
-    image_part(WireFormat::OpenAiResponses, &url, detail.as_deref()).ok()
 }
 
 fn responses_file_part(source: &FileSource) -> Option<Value> {
@@ -1831,6 +1834,7 @@ fn encode_responses_tool_choice(choice: &ToolChoice, request: &LlmRequest) -> Re
 // Decodes one Responses output item into a normalized response output.
 fn decode_responses_output_item(
     item: &Value,
+    index: usize,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<Option<ResponseOutput>> {
@@ -1844,7 +1848,10 @@ fn decode_responses_output_item(
     };
     match item.get("type").and_then(Value::as_str) {
         Some("message") => {
-            let content = decode_responses_content(item.get("content").unwrap_or(&Value::Null));
+            let content = decode_responses_content(
+                item.get("content").unwrap_or(&Value::Null),
+                format_args!("$.output[{index}].content"),
+            )?;
             let stop_reason = if content
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Refusal { .. }))

@@ -3,6 +3,8 @@
 
 //! Buffered codec for OpenAI Chat Completions request and response JSON.
 
+use std::fmt::Display;
+
 use serde_json::{Map, Value, json};
 use switchyard_protocol::MAX_IR_TEMPERATURE;
 
@@ -13,7 +15,8 @@ use crate::codecs::common::{
     reasoning_text_from_blocks, reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
+    base64_data_uri_parts, file_payload, file_source_text, image_extensions, image_source_text,
+    openai_image_encode, required_image_type, validate_media,
 };
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
@@ -683,7 +686,9 @@ pub(crate) fn decode_openai_content(
                         });
                     }
                     Some("image_url") | Some("input_image") => {
-                        if let Some(source) = decode_image_source(block) {
+                        if let Some(source) =
+                            decode_image_source(block, format_args!("{path}[{index}]"))?
+                        {
                             content.push(ContentBlock::Image { source });
                         }
                     }
@@ -731,41 +736,46 @@ pub(crate) fn decode_openai_content(
 }
 
 /// Decodes OpenAI image block shapes into normalized image sources.
-pub(crate) fn decode_image_source(block: &Map<String, Value>) -> Option<ImageSource> {
-    if let Some(image_url) = block.get("image_url") {
-        if let Some(url) = image_url.as_str() {
-            return Some(ImageSource::Url {
-                url: url.to_string(),
-                detail: block
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            });
+pub(crate) fn decode_image_source(
+    block: &Map<String, Value>,
+    path: impl Display,
+) -> Result<Option<ImageSource>> {
+    let (url, detail, field) = match block.get("image_url") {
+        Some(Value::String(url)) => (url.as_str(), block.get("detail"), "image_url"),
+        Some(Value::Object(image)) => {
+            let Some(url) = image.get("url").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            (
+                url,
+                image.get("detail").or_else(|| block.get("detail")),
+                "image_url.url",
+            )
         }
-        if let Some(payload) = image_url.as_object() {
-            return payload
-                .get("url")
-                .and_then(Value::as_str)
-                .map(|url| ImageSource::Url {
-                    url: url.to_string(),
-                    detail: payload
-                        .get("detail")
-                        .or_else(|| block.get("detail"))
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                });
+        _ => return Ok(Some(ImageSource::Raw(Value::Object(block.clone())))),
+    };
+    let detail = detail.and_then(Value::as_str).map(str::to_owned);
+    let extensions = block
+        .get("prompt_cache_breakpoint")
+        .map(|marker| image_extensions("openai", json!({"prompt_cache_breakpoint":marker})));
+    if let Some((mime, data)) = base64_data_uri_parts(url) {
+        let mime = required_image_type(Some(mime), format_args!("{path}.{field}"))?;
+        if !data.contains('%') {
+            return Ok(Some(ImageSource::Base64 {
+                media_type: mime.into(),
+                data: data.into(),
+                detail,
+                extensions,
+            }));
         }
     }
-    if let Some(image_url) = block.get("image_url").and_then(Value::as_str) {
-        return Some(ImageSource::Url {
-            url: image_url.to_string(),
-            detail: block
-                .get("detail")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        });
-    }
-    Some(ImageSource::Raw(Value::Object(block.clone())))
+
+    Ok(Some(ImageSource::Url {
+        url: url.into(),
+        detail,
+        media_type: None,
+        extensions,
+    }))
 }
 
 /// Decodes OpenAI file block shapes into normalized file sources.
@@ -1216,21 +1226,23 @@ pub(crate) fn encode_openai_content(
     }
     let mut blocks = Vec::new();
     for block in content {
-        crate::codecs::media::validate_media(block, WireFormat::OpenAiChat)?;
+        validate_media(block, WireFormat::OpenAiChat, diagnostics, policy)?;
         match block {
             ContentBlock::Text { text } => blocks.push(json!({"type": "text", "text": text})),
             ContentBlock::Refusal { text } => blocks.push(json!({"type": "text", "text": text})),
-            ContentBlock::Image { source } => match openai_image_part(source) {
-                Some(part) => blocks.push(part),
-                None => {
-                    push_lossy(
-                        diagnostics,
-                        policy,
-                        "OpenAI Chat codec could not map image content",
-                    )?;
-                    blocks.push(openai_text_part(&image_source_text(source)));
+            ContentBlock::Image { source } => {
+                match openai_image_encode(WireFormat::OpenAiChat, source) {
+                    Some(part) => blocks.push(part),
+                    None => {
+                        push_lossy(
+                            diagnostics,
+                            policy,
+                            "OpenAI Chat codec could not map image content",
+                        )?;
+                        blocks.push(openai_text_part(&image_source_text(source)));
+                    }
                 }
-            },
+            }
             ContentBlock::File { source } => match openai_file_part(source) {
                 Some(part) => blocks.push(part),
                 None => {
@@ -1273,11 +1285,6 @@ pub(crate) fn encode_openai_content(
 // Builds an OpenAI text content part.
 fn openai_text_part(text: &str) -> Value {
     json!({"type": "text", "text": text})
-}
-
-fn openai_image_part(source: &ImageSource) -> Option<Value> {
-    let ImagePayload { url, detail } = image_payload(source)?;
-    image_part(WireFormat::OpenAiChat, &url, detail.as_deref()).ok()
 }
 
 fn openai_file_part(source: &FileSource) -> Option<Value> {

@@ -4417,6 +4417,8 @@ mod tests {
                     source: ImageSource::Url {
                         url: "https://example.test/red.bmp".into(),
                         detail: None,
+                        media_type: None,
+                        extensions: None,
                     },
                 });
             }
@@ -4547,6 +4549,8 @@ mod tests {
                 source: ImageSource::Url {
                     url: "https://example.invalid/image.png".into(),
                     detail: None,
+                    media_type: None,
+                    extensions: None,
                 },
             });
         let result = run(
