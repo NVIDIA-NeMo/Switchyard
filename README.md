@@ -18,7 +18,7 @@ Switchyard is an open-source library that chooses a model for each request your 
 Start with the [Rust example](#route-requests-in-rust) or [Python example](#route-requests-in-python). Switchyard also has [TypeScript](bindings/typescript/README.md) and [Go](bindings/go/README.md) bindings.
 
 <p align="center">
-  <a href="https://nvidia-nemo.github.io/Switchyard/">Documentation</a> ·
+  <a href="https://docs.nvidia.com/nemo/switchyard/home">Documentation</a> ·
   <a href="docs/benchmarks.md">Benchmarks</a> ·
   <a href="#whats-new">What’s new</a> ·
   <a href="https://github.com/NVIDIA-NeMo/Switchyard/issues/1457">Roadmap</a> ·
@@ -41,8 +41,8 @@ Start with the [Rust example](#route-requests-in-rust) or [Python example](#rout
 | Gateway | Start here | Deployment and limits |
 | --- | --- | --- |
 | **Agent Router** | [Agent Router](https://github.com/tetratelabs/built-on-envoy/blob/main/extensions/switchyard/README.md) | Open-source and self-hosted. It provides an OpenAI-compatible API and runs on Envoy. |
-| **LiteLLM** | [Run the Switchyard routing-plugin example](examples/litellm/README.md#quick-start-with-the-local-proxy) | Experimental and checkout-only. The example pins LiteLLM 1.102.0 and supports Stage routing based on request history, plus Random routing. It cannot service intermediate model calls required by classifier or escalation algorithms. |
-| **NeMo Relay** | [Build and configure the native plugin](crates/switchyard-nemo-relay-plugin/README.md#build-from-source) | Requires Relay `>=0.10.1, <1.0.0`. The source-build path requires a Rust toolchain and Python 3. |
+| **LiteLLM** | [Run the Switchyard routing-plugin example](examples/litellm/README.md#quick-start-with-the-local-proxy) | Experimental and checkout-only. The example pins LiteLLM 1.108.33 and supports Stage routing based on request history, plus Random routing. It cannot service intermediate model calls required by classifier or escalation algorithms. |
+| **NeMo Relay** | [Build and configure the native plugin](crates/switchyard-nemo-relay-plugin/README.md#build-from-source) | Requires Relay `>=1.0.0, <2.0.0`. The source-build path requires a Rust toolchain and Python 3. |
 | **OpenRouter** | [Use Switchyard through OpenRouter](https://openrouter.ai/docs/guides/routing/routers/switchyard-router) | Hosted by OpenRouter. Set `model` to `nvidia/switchyard` in API requests. |
 
 Relay 0.8.x and 0.9.0 can lose upstream error status and details when the plugin
@@ -93,7 +93,7 @@ Run the [Rust quickstart](docs/getting_started.md) to see how a tool failure cha
 
 #### Route requests in Python
 
-Run `pip install nemo-switchyard==0.4.0`. Replace `fast` and `strong` with model IDs your async OpenAI-compatible client supports.
+Run `pip install nemo-switchyard==0.5.0`. Replace `fast` and `strong` with model IDs your async OpenAI-compatible client supports.
 
 ```python
 from switchyard.libsy import Step, algorithms

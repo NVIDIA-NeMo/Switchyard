@@ -301,10 +301,17 @@ pub(super) fn tool_result_failed(result: &ToolResult) -> bool {
         .and_then(|object| object.get("exit_code"))
         .and_then(Value::as_i64)
         == Some(0);
-    (result.is_error == Some(true)
-        || object.is_some_and(|object| object.contains_key("error"))
-        || classify_text(&text).0 > 0.0)
-        && !exit_ok
+    // An `error` field reports a failure only when it holds one: harnesses
+    // without an `exit_code` also send `"error": null` or `""` on success.
+    let error_set =
+        object
+            .and_then(|object| object.get("error"))
+            .is_some_and(|error| match error {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(message) => !message.trim().is_empty(),
+                _ => true,
+            });
+    (result.is_error == Some(true) || error_set || classify_text(&text).0 > 0.0) && !exit_ok
 }
 
 impl ToolRecord {

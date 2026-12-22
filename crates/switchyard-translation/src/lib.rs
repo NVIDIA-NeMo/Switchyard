@@ -19,7 +19,7 @@ pub mod util;
 pub use codecs::common::is_prompt_caching_explicit;
 pub use codecs::responses::is_anthropic_thinking_envelope;
 pub use switchyard_protocol::stream::{
-    LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, LlmStreamError,
+    ContentBlockKind, LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, LlmStreamError,
     ProviderStreamEvent,
 };
 pub use switchyard_protocol::{format, llm};

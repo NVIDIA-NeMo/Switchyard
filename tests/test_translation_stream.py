@@ -131,6 +131,24 @@ async def test_stream_translation_preserves_ir_and_restores_extensions():
     translated = engine.translate_stream("openai_chat", "anthropic_messages", byte_stream(events))
     assert [event async for event in translated] == output
 
+    async with engine.decode_stream(
+        "anthropic_messages", byte_stream(output, terminal=False)
+    ) as decoded:
+        blocks = [event async for event in decoded]
+    assert [
+        chunk
+        for event in blocks
+        for chunk in event["normalized"]
+        if "ContentBlockStart" in chunk or "ContentBlockStop" in chunk
+    ] == [
+        {"ContentBlockStart": {"kind": "Text", "index": 0}},
+        {"ContentBlockStop": {"kind": "Text", "index": 0}},
+        {"ContentBlockStart": {"kind": "ToolCall", "index": 1}},
+        {"ContentBlockStop": {"kind": "ToolCall", "index": 1}},
+    ]
+    async with engine.encode_stream("anthropic_messages", items(blocks)) as replay:
+        assert [event async for event in replay] == output
+
     # A decoded stream can also be consumed by the existing libsy response adapter.
     classifier = algorithms.llm_classifier(
         LlmClassifierConfig.custom(

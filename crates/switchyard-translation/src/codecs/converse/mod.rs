@@ -22,6 +22,9 @@ pub(crate) const CONVERSE_NATIVE_FIELDS_KEY: &str = "switchyard_converse_fields"
 // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InferenceConfiguration.html#bedrock-Type-runtime_InferenceConfiguration-temperature
 pub(crate) const MAX_TEMPERATURE: f64 = 1.0;
 
+// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InferenceConfiguration.html
+const MAX_STOP_SEQUENCES: usize = 2_500;
+
 // Converse omits a response ID, so assign one to each decoded response.
 fn new_response_id() -> String {
     format!("converse_id_{}", uuid::Uuid::now_v7())

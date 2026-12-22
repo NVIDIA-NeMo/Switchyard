@@ -10,14 +10,10 @@ algorithm construction, retry policy, and route validation.
 
 ## Install
 
-The plugin uses `nemo-relay-plugin` 0.10.1 and requires NeMo Relay
-`>=0.10.1, <1.0.0`. Relay 0.10 changed the native callback layout; 0.10.1 adds
-the HTTP-error status handling used by this build. The manifest's native plugin
-API label stays `1`.
+The plugin built from this checkout uses `nemo-relay-plugin` `1.0.0` and
+requires NeMo Relay `>=1.0.0, <2.0.0`. Its native plugin API is `v1.0`.
+Rebuild older plugin libraries before loading them into Relay 1.0.
 
-Relay 0.8.x and 0.9.0 can lose upstream error status and details when this native
-plugin is enabled, including for models outside its configured routes. This is
-a known issue on those older hosts. This build requires Relay 0.10.1 or later.
 See the [upstream error compatibility note](../../docs/integrations/nemo_relay.md#upstream-error-compatibility).
 
 ### Install a released bundle
@@ -34,12 +30,14 @@ where required, including for credentials used by `gh`. An HTTP 404 can mean
 that your account or credentials lack access; it does not prove that a bundle
 is missing.
 
-1. Select a published `switchyard-plugin-<version>` release for Switchyard
-   `0.3.0`. Plugin versions are managed separately and can match the Switchyard
-   version. Confirm the source commit in the release notes and `.json` metadata
-   rather than relying on the version number alone. A Switchyard release does
-   not itself publish a plugin bundle. If no matching published bundle is
-   available, use [Build from source](#build-from-source).
+1. Run `nemo-relay --version` and select a published
+   `switchyard-plugin-<version>` bundle whose supported Relay range includes
+   your host version. Use the range in the release notes if it is narrower
+   than the range in the bundle manifest. For example, Relay `0.9.2` can use
+   bundle `0.3.0`, and Relay `0.10.2` can use bundle `0.4.0`.
+   Confirm the Switchyard source commit in the release notes and `.json`
+   metadata. If no published bundle matches your host and source version,
+   [build from a compatible Switchyard checkout](#build-from-source).
 2. Download the archive for your platform and its matching `.sha256` and `.json`
    sidecars. For Linux x86_64, the archive is named
    `switchyard-plugin-<version>-linux-x86_64.tar.gz`. Check the metadata's
@@ -140,17 +138,24 @@ switchyard_config_path = "/etc/switchyard/routes.toml"
 
 [plugins.policy.overrides."nvidia.switchyard"]
 attestation = "integrity_only"
+artifact_sha256 = "sha256:<approved-library-sha256>"
 ```
 
-The policy override is required. The generated manifest carries a SHA-256
-digest but no signature, and Relay refuses to activate an unsigned dynamic
-plugin at gateway start unless its host policy says otherwise; `plugins
-validate` still passes without the override, so the failure only shows up at
-startup as `requires integrity.signature under host policy`. Native plugins
+The generated manifest carries a SHA-256 digest but no signature. Relay 1.0
+also requires your host policy to approve the unsigned library. Set
+`artifact_sha256` to `sha256:` followed by the 64 hexadecimal digits of the
+SHA-256 digest of the library you reviewed. This is the file named by
+`source.artifact` in the bundle manifest. Relay checks the library against
+both the approved digest and the manifest digest. Update this approval after
+each rebuild of the library.
+
+Without an approved digest or a verified signature, validation reports a
+trust policy failure and Relay refuses to activate the plugin. Native plugins
 run inside the Relay process without a sandbox, so only install a bundle you
-built or obtained from a source you trust. To require a signature instead, sign
-the artifact with an Ed25519 key and list it in `trusted_public_keys`; see
-Relay's
+built or obtained from a source you trust. To require a signature instead,
+remove `artifact_sha256`, set `attestation = "signature_required"`, sign the
+artifact with an Ed25519 key, and list its public key in `trusted_public_keys`.
+See Relay's
 [discoverable plugins guide](https://github.com/NVIDIA/NeMo-Relay/blob/main/docs/configure-plugins/discoverable-plugins.mdx)
 for the policy keys.
 
