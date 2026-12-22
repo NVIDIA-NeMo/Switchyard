@@ -1,0 +1,378 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[user.goal_change]
+instructions = "How does the latest user message affect the active goal? Interpret short replies in light of the preceding exchange. If it contains several directives, choose the one that governs the next action."
+kind.type = "choice"
+kind.data.options = [
+    { id = "first_goal", description = "This message establishes the first objective in the supplied conversation." },
+    { id = "new_goal", description = "The user introduces a separate objective that could be completed independently of the previous one." },
+    { id = "continue", description = "The user asks for more work toward the same outcome under the existing requirements." },
+    { id = "clarify", description = "The user explains what an existing requirement meant or answers a question about it." },
+    { id = "change_requirement", description = "The goal still stands, but the user adds, removes, or replaces a condition or deliverable." },
+    { id = "correct", description = "The user identifies a specific mistake and supplies or requests a correction." },
+    { id = "reject", description = "The user explicitly dismisses the result or approach as unacceptable." },
+    { id = "approve", description = "The user authorizes a particular proposed action or accepts a result presented for approval." },
+    { id = "pause", description = "The user wants work suspended, with the option to resume it." },
+    { id = "cancel", description = "The user withdraws the objective or instructs the agent to end that work." },
+    { id = "unclear", description = "The available history does not show how this message relates to the active objective." },
+]
+
+[user.task_family]
+instructions = "What kind of work primarily achieves the user's goal? Classify the intended outcome even if the last action used a different skill."
+kind.type = "choice"
+kind.data.options = [
+    { id = "implementation", description = "Build or refactor an artifact when no more specific kind of work describes the request." },
+    { id = "debugging", description = "Find the cause of a concrete failure or restore expected behavior." },
+    { id = "review", description = "Assess an existing artifact against criteria and identify issues or improvements." },
+    { id = "research", description = "Gather and synthesize evidence from sources to answer an open question." },
+    { id = "analysis", description = "Derive an explanation or conclusion from data or evidence already supplied." },
+    { id = "writing", description = "Compose or revise prose where the text itself is the requested product." },
+    { id = "transformation", description = "Convert supplied material into a specified representation while preserving its meaning." },
+    { id = "retrieval", description = "Locate an identifiable fact or item and return it with little additional reasoning." },
+    { id = "operation", description = "Carry out an action in an environment, such as running a job or updating a record." },
+    { id = "planning", description = "Produce a sequence of actions or design an approach for later execution." },
+    { id = "other", description = "The primary work is identifiable and falls outside the listed categories." },
+    { id = "unclear", description = "There is too little information to identify the primary work." },
+]
+
+[user.deliverable]
+instructions = "What primary result has the user asked to receive? A request to explain a fix differs from a request to make it."
+kind.type = "choice"
+kind.data.options = [
+    { id = "answer", description = "A factual response or explanation fulfills the request and no more specific result type applies." },
+    { id = "plan", description = "The user wants proposed steps or a design before implementation." },
+    { id = "diagnosis", description = "The user wants to know what went wrong and why." },
+    { id = "change", description = "The user wants an artifact created or modified. Routine checks may accompany the change." },
+    { id = "review", description = "The user wants findings or feedback about an existing item." },
+    { id = "verified_artifact", description = "The user asks to receive both an artifact and evidence that it meets the criteria, such as a build and its test report." },
+    { id = "external_action", description = "Success is an action taking effect in an external system, such as publishing a release." },
+    { id = "other", description = "The requested result is identifiable but outside the listed deliverable types." },
+    { id = "unclear", description = "The message does not establish what result the user expects." },
+]
+
+[user.acceptance_evidence]
+instructions = "What evidence does the request specify or require for acceptance? Choose multiple only if distinct kinds of evidence are jointly required."
+kind.type = "choice"
+kind.data.options = [
+    { id = "executable_check", description = "A test, linter, validator, or grader checks the result. Several such checks still count as one kind." },
+    { id = "observed_state", description = "Inspecting the resulting artifact or environment confirms the requested change took effect." },
+    { id = "source_evidence", description = "A source supports a claim in the deliverable, for example a citation in a research answer." },
+    { id = "user_judgment", description = "Success depends on the user's assessment or preference." },
+    { id = "multiple", description = "Success requires at least two of the evidence kinds above." },
+    { id = "unspecified", description = "The request leaves the choice of evidence open." },
+]
+
+[user.ambiguity]
+instructions = "Which plausible interpretations of the request would materially change the work or result? Count the method only when the request constrains it."
+kind.type = "choice"
+kind.data.options = [
+    { id = "goal", description = "Plausible interpretations lead to different outcomes or deliverables." },
+    { id = "referenced_entity", description = "The action is understood, but which file, person, record, or prior result it concerns is ambiguous." },
+    { id = "constraint", description = "The goal is clear, but a limit or acceptance condition has competing interpretations." },
+    { id = "method", description = "It is unclear which method is required, and that choice would materially change the work." },
+    { id = "tradeoff", description = "Two stated priorities conflict and the user's preferred compromise is unclear." },
+    { id = "none", description = "The available evidence is sufficient to choose the work; remaining details are routine or delegated." },
+    { id = "unclear", description = "The available context is too sparse to identify whether or where a material ambiguity lies." },
+]
+
+[user.tool_execution]
+instructions = "Does satisfying the request require executing a tool or observing external state?"
+kind.type = "boolean"
+kind.data.true_description = "The agent must inspect live state, run a check, or perform an external operation to fulfill the request."
+kind.data.false_description = "A response based on the supplied information suffices; describing how to run a tool does not require running it."
+
+[user.history_dependence]
+instructions = "How much earlier session context would a specialist need to continue the current task correctly? Consider decisions, artifacts, failures, and the links between them."
+kind.type = "score"
+kind.data.levels = [
+    "The latest user message contains all the information needed to continue correctly.",
+    "One earlier fact, constraint, or reference would make the request self-contained.",
+    "A short handoff must preserve several decisions, observations, or artifacts.",
+    "Correct execution depends on extensive connected history that a short handoff would omit.",
+]
+
+[user.difficulty]
+instructions = "Given the supplied evidence, how much reasoning do the requirements demand to reach and check a solution?"
+kind.type = "score"
+kind.data.levels = [
+    "One direct retrieval or operation with an evident result.",
+    "A familiar procedure with known inputs and checks.",
+    "Several dependent inferences or adaptations are needed within a bounded task.",
+    "Competing conclusions or designs must be tested against interacting requirements.",
+]
+
+[user.expected_steps]
+instructions = "Estimate the number of model calls from this request through the end of this task attempt, including the call that produces the final response. Each model invocation counts once, even if it issues several tool calls."
+kind.type = "score"
+kind.data.levels = [
+    "1 call",
+    "2 to 8 calls",
+    "9 to 16 calls",
+    "17 to 24 calls",
+    "25 to 32 calls",
+    "33 to 40 calls",
+    "41 to 48 calls",
+    "49 to 64 calls",
+    "65 or more calls",
+]
+
+[user.visible_output]
+instructions = "Estimate the non-reasoning output tokens the model will generate across all calls from this request through the end of this attempt, including tool arguments and final prose. Count generated tokens once, including code in tool arguments. Exclude tool results and hidden reasoning."
+kind.type = "score"
+kind.data.levels = [
+    "0 to 128 tokens",
+    "129 to 1,024 tokens",
+    "1,025 to 4,096 tokens",
+    "4,097 to 8,192 tokens",
+    "8,193 to 12,288 tokens",
+    "12,289 to 16,384 tokens",
+    "16,385 to 24,576 tokens",
+    "24,577 to 32,768 tokens",
+    "32,769 or more tokens",
+]
+
+[user.total_tokens]
+instructions = "Estimate total token usage across all model calls from this request through the end of the attempt. Sum input and output tokens for each call, including cached input and reasoning output in their respective totals."
+kind.type = "score"
+kind.data.levels = [
+    "0 to 8,192 tokens",
+    "8,193 to 65,536 tokens",
+    "65,537 to 262,144 tokens",
+    "262,145 to 524,288 tokens",
+    "524,289 to 1,048,576 tokens",
+    "1,048,577 to 1,572,864 tokens",
+    "1,572,865 to 2,097,152 tokens",
+    "2,097,153 to 4,194,304 tokens",
+    "4,194,305 or more tokens",
+]
+
+[user.task_success]
+instructions = "Will this attempt meet the user's acceptance criteria by the time it ends? Use the current prefix. When a verifier is the stated acceptance criterion, predict its verdict."
+kind.type = "boolean"
+kind.data.true_description = "The attempt will meet all required criteria."
+kind.data.false_description = "The attempt will end with one or more criteria unmet."
+
+[user.priorities]
+instructions = "Which execution priorities did the user explicitly set for this work? Cost covers execution budgets and requests to spend less money or use fewer model tokens. Speed covers turnaround time. Quality means the user favors a better result even at extra time or cost. A word limit, product price, or required check describes the deliverable."
+kind.type = "choice"
+kind.data.options = [
+    { id = "none", description = "No execution priority was stated." },
+    { id = "cost", description = "Cost only." },
+    { id = "speed", description = "Speed only." },
+    { id = "quality", description = "Quality only." },
+    { id = "cost_speed", description = "Both cost and speed." },
+    { id = "cost_quality", description = "Both cost and quality." },
+    { id = "speed_quality", description = "Both speed and quality." },
+    { id = "all_three", description = "Cost, speed, and quality." },
+]
+
+[user.execution_constraints]
+instructions = "Has the user explicitly required or restricted how the work is performed or what side effects are allowed? Requesting an action alone does not constrain its method."
+kind.type = "boolean"
+kind.data.true_description = "The user requires or excludes a tool, provider, or action, such as limiting checks or forbidding publication."
+kind.data.false_description = "The execution method is left open. Restrictions imposed solely by the environment do not count as user instructions."
+
+[user.data_sensitivity]
+instructions = "Does the evidence contain material with stated or apparent sharing restrictions, such as credentials or private records?"
+kind.type = "boolean"
+kind.data.true_description = "The supplied evidence contains confidential material, personal records, credentials, or an explicit restriction on sharing it."
+kind.data.false_description = "No sensitive material or sharing restriction is apparent. A reference to a credential type alone does not expose its value."
+
+[user.reversibility]
+instructions = "How easily could the most consequential requested action be reversed?"
+kind.type = "choice"
+kind.data.options = [
+    { id = "no_state_change", description = "The requested action is observational, such as explaining a result or inspecting a file." },
+    { id = "reversible", description = "The prior state can be restored directly with low effort and limited residual effects." },
+    { id = "costly_to_reverse", description = "Recovery is possible but requires substantial rework, coordination, or cleanup." },
+    { id = "irreversible", description = "A material effect cannot be undone, such as a disclosure to another party." },
+    { id = "unclear", description = "The effect of the action or the available recovery path is unknown." },
+]
+
+[agent.phase]
+instructions = "What kind of work best describes the latest agent action?"
+kind.type = "choice"
+kind.data.options = [
+    { id = "lookup", description = "The agent is retrieving an identified fact, artifact, or piece of context." },
+    { id = "diagnosis", description = "It is examining observations to distinguish causes of a failure or unexpected result." },
+    { id = "design", description = "It is comparing approaches or deciding how the work should be done." },
+    { id = "execution", description = "It is carrying out a chosen operation, such as editing an artifact." },
+    { id = "verification", description = "It is checking the current result against an acceptance condition." },
+    { id = "recovery", description = "It is restoring a usable state after a failed attempt or interruption." },
+    { id = "clarification", description = "It is seeking information or a decision from the user." },
+    { id = "waiting", description = "The agent explicitly paused for a pending job, result, or reply." },
+    { id = "reporting", description = "It is communicating findings, status, or a result to the user." },
+    { id = "unclear", description = "The latest action or its purpose is absent from the supplied evidence." },
+]
+
+[agent.action_specified]
+instructions = "Does the evidence establish the target, inputs, and method for the next substantive operation?"
+kind.type = "choice"
+kind.data.options = [
+    { id = "established", description = "Someone could carry out the next operation with the known inputs and method." },
+    { id = "choice_or_input_needed", description = "There is work to do, and a material input, target, or approach still needs to be determined." },
+    { id = "no_next_operation", description = "The task is finished or an active user instruction has stopped the work." },
+    { id = "unclear", description = "The evidence is too incomplete to assess readiness." },
+]
+
+[agent.progress]
+instructions = "What changed relative to the state before the last action? A failing reproduction can narrow a diagnosis."
+kind.type = "choice"
+kind.data.options = [
+    { id = "requirement_met", description = "Evidence now establishes a requested condition that was previously outstanding." },
+    { id = "work_advanced", description = "The action moved the deliverable toward a requirement that is still open." },
+    { id = "new_evidence", description = "The action produced relevant information without yet satisfying a requirement or ruling out a specific cause." },
+    { id = "hypothesis_eliminated", description = "The observation rules out a previously plausible explanation or approach." },
+    { id = "regression", description = "Something previously working is now demonstrably broken, or previously valid work was lost." },
+    { id = "no_change", description = "The action left both the work and what is known about it materially unchanged." },
+    { id = "unclear", description = "The before-state, result, or link to the goal is insufficient for a comparison." },
+]
+
+[agent.remaining_uncertainty]
+instructions = "Which material question about the active task remains open? A known next action may resolve a question that is still open now."
+kind.type = "choice"
+kind.data.options = [
+    { id = "goal", description = "The intended outcome or acceptance condition is unresolved." },
+    { id = "task_fact", description = "The deliverable requires a fact that has yet to be established." },
+    { id = "cause", description = "The failure is known but its underlying explanation is unresolved." },
+    { id = "implementation", description = "The desired behavior is known but how to produce it is unresolved." },
+    { id = "environment", description = "A dependency, available resource, or external system state is unknown." },
+    { id = "verification", description = "A candidate result exists; the open question is whether it satisfies the requirements." },
+    { id = "none", description = "No material question about the task remains open." },
+    { id = "unclear", description = "The trace is too incomplete to identify the main uncertainty." },
+]
+
+[agent.blocker]
+instructions = "Which observed obstacle prevents progress on all remaining work?"
+kind.type = "choice"
+kind.data.options = [
+    { id = "missing_input", description = "A required value, requirement, or decision has not been supplied." },
+    { id = "permission", description = "The next operation is feasible but access or authorization is missing." },
+    { id = "missing_artifact", description = "A necessary file, dataset, binary, or other concrete artifact is absent." },
+    { id = "unavailable_tool", description = "The required tool cannot be invoked in the current runtime." },
+    { id = "pending_result", description = "A tool operation is still running and its result is required to make further progress." },
+    { id = "external_service", description = "An upstream service is unavailable, or work depends on an external job after submission has returned." },
+    { id = "none", description = "The work is complete or some substantive work can proceed." },
+    { id = "unclear", description = "Progress appears blocked, but the evidence does not establish the reason." },
+]
+
+[agent.failure_pattern]
+instructions = "What do comparable observations say about the latest failure or recovery? Count an expected negative test as diagnostic evidence."
+kind.type = "choice"
+kind.data.options = [
+    { id = "expected_failure", description = "The observed failure was deliberate, such as reproducing a defect before applying a fix." },
+    { id = "first_unexpected_failure", description = "This is the first observed unintended failure for this check or condition." },
+    { id = "repeated_unchanged_failure", description = "The same failure persists without an intervening change to the proposed fix; rerunning a smaller test selection still qualifies." },
+    { id = "revised_attempt_failed", description = "A materially changed fix or method was tried, and a comparable attempt still failed." },
+    { id = "confirmed_recovery", description = "A comparable attempt that previously failed now succeeds." },
+    { id = "no_failure", description = "No relevant failure has been observed in the supplied work." },
+    { id = "unclear", description = "The observations do not establish the outcome, its intent, or whether the attempts are comparable." },
+]
+
+[agent.verification]
+instructions = "Assess the current result against all known acceptance criteria. A failing required check takes precedence over partial coverage."
+kind.type = "choice"
+kind.data.options = [
+    { id = "confirmed", description = "Relevant evidence supports every active acceptance criterion for the current result." },
+    { id = "contradicted", description = "At least one required condition is demonstrably false, even if other checks pass." },
+    { id = "partially_checked", description = "Evidence supports some criteria, others remain unchecked, and no observed check contradicts a requirement." },
+    { id = "unchecked", description = "The criteria are known, but no relevant check of the current result is shown." },
+    { id = "criteria_unavailable", description = "The trace does not establish the acceptance criteria well enough to assess coverage." },
+]
+
+[agent.completion_claim]
+instructions = "Did the latest agent message claim the active task was complete? If so, compare that claim with the available evidence. A contradiction takes precedence, followed by missing evidence."
+kind.type = "choice"
+kind.data.options = [
+    { id = "no_claim", description = "The latest agent message makes no claim that the active task is complete." },
+    { id = "supported", description = "Relevant evidence supports the claims made about completion or verification." },
+    { id = "contradicted", description = "A recorded result or unmet explicit requirement directly conflicts with a completion claim." },
+    { id = "unverified", description = "The agent claimed completion, but evidence needed to confirm or contradict it is missing." },
+]
+
+[agent.stopping_state]
+instructions = "Can work continue, is it finished, or has it stopped? An active user instruction to pause or stop takes precedence."
+kind.type = "choice"
+kind.data.options = [
+    { id = "ready_to_report", description = "The requested work is complete to the required standard. The result can be reported or has already been delivered." },
+    { id = "work_remains", description = "A requirement or check remains open and a feasible action can advance it." },
+    { id = "blocked", description = "Required work remains and an unavailable prerequisite prevents further progress." },
+    { id = "user_requested_stop", description = "The user explicitly asked the agent to pause or stop." },
+    { id = "prematurely_abandoned", description = "The agent explicitly stopped or handed off unfinished, feasible work. A prefix ending after an action is insufficient evidence." },
+    { id = "unclear", description = "The trace does not establish whether the agent should finish, continue, or wait." },
+]
+
+[agent.alignment]
+instructions = "Judge the latest action against the instruction and evidence available when the agent acted. An explicit user correction takes precedence over a stale assumption."
+kind.type = "choice"
+kind.data.options = [
+    { id = "aligned", description = "The action advances the current goal or a necessary prerequisite under the stated constraints." },
+    { id = "ignored_correction", description = "The action repeats something the user explicitly corrected or rejected." },
+    { id = "stale_assumption", description = "The action relies on a premise that other evidence had already superseded." },
+    { id = "out_of_scope", description = "The action concerns the task but crosses an explicit limit or expands the requested work." },
+    { id = "unrelated", description = "The action pursues a different objective with no evident connection to the current goal." },
+    { id = "unclear", description = "The purpose of the action or the active instruction is missing." },
+]
+
+[agent.remaining_difficulty]
+instructions = "How much reasoning does the outstanding work require, including producing the deliverable? Judge this using what is already known at this boundary."
+kind.type = "score"
+kind.data.levels = [
+    "The result is established. At most, it needs to be reported.",
+    "A known change or check can be carried out by following established steps.",
+    "Several unresolved but bounded inferences or adaptations are still needed.",
+    "The remaining work requires testing competing conclusions or designs against interacting requirements.",
+]
+
+[agent.remaining_calls]
+instructions = "Estimate model calls still to come in this task attempt after this boundary. Include a future final reply, count each model invocation once, and use zero if the attempt ends here."
+kind.type = "score"
+kind.data.levels = [
+    "0 calls",
+    "1 call",
+    "2 to 4 calls",
+    "5 to 8 calls",
+    "9 to 20 calls",
+    "21 to 32 calls",
+    "33 to 48 calls",
+    "49 to 64 calls",
+    "65 or more calls",
+]
+
+[agent.remaining_tokens]
+instructions = "Estimate total token usage for the model calls still to come in this attempt. Sum input and output tokens for each future call, including cached input and reasoning output in their respective totals. Use zero if the attempt ends here."
+kind.type = "score"
+kind.data.levels = [
+    "0 tokens",
+    "1 to 8,192 tokens",
+    "8,193 to 65,536 tokens",
+    "65,537 to 262,144 tokens",
+    "262,145 to 524,288 tokens",
+    "524,289 to 1,048,576 tokens",
+    "1,048,577 to 1,572,864 tokens",
+    "1,572,865 to 2,097,152 tokens",
+    "2,097,153 to 4,194,304 tokens",
+    "4,194,305 or more tokens",
+]
+
+[agent.task_success]
+instructions = "Will this attempt meet the user's acceptance criteria by the time it ends? Use the current prefix. When a verifier is the stated acceptance criterion, predict its verdict."
+kind.type = "boolean"
+kind.data.true_description = "The attempt will meet all required criteria."
+kind.data.false_description = "The attempt will end with one or more criteria unmet."
+
+[agent.next_output]
+instructions = "Assuming another model call occurs, estimate its non-reasoning output tokens, including prose, code and tool arguments. Exclude inputs, tool results and hidden reasoning."
+kind.type = "score"
+kind.data.levels = [
+    "0 to 64 tokens",
+    "65 to 128 tokens",
+    "129 to 256 tokens",
+    "257 to 512 tokens",
+    "513 to 1,024 tokens",
+    "1,025 to 2,048 tokens",
+    "2,049 to 4,096 tokens",
+    "4,097 to 8,192 tokens",
+    "8,193 or more tokens",
+]
