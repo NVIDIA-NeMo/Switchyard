@@ -106,3 +106,83 @@ async fn user_turn_updates_preserve_other_sessions_at_capacity() {
     assert!(matches!(steps.next().await, Some(Ok(Step::Done(_)))));
     assert!(steps.next().await.is_none());
 }
+
+struct LruEvictionReproducer;
+
+#[async_trait]
+impl Algorithm for LruEvictionReproducer {
+    fn name(&self) -> &str {
+        "retained-lru-eviction-reproducer"
+    }
+
+    async fn route(self: Arc<Self>, driver: Driver, input: Request) -> Result<RoutingOutcome> {
+        let router = AffinityRouter::new();
+        let mut state = State::default();
+        let original = ModelId::from("model-a");
+        let newer = ModelId::from("model-b");
+
+        for index in 0..4096 {
+            router
+                .process(
+                    &mut state,
+                    Event::Decision {
+                        request: &mut request(index),
+                        selected_model_id: &original,
+                        category: None,
+                        driver: &driver,
+                    },
+                )
+                .await?;
+        }
+
+        // Refresh session-0 via an active continuation lookup so session-1 becomes LRU.
+        let (hit, _) = router.score(&mut state, &mut request(0), &driver).await?;
+        let Classification::Scores(scores) = hit else {
+            panic!("affinity must return scores");
+        };
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].target, original);
+
+        // Admitting one new identity must evict inactive session-1, preserving active session-0.
+        router
+            .process(
+                &mut state,
+                Event::Decision {
+                    request: &mut request(4096),
+                    selected_model_id: &newer,
+                    category: None,
+                    driver: &driver,
+                },
+            )
+            .await?;
+
+        let (kept, _) = router.score(&mut state, &mut request(0), &driver).await?;
+        let Classification::Scores(kept_scores) = kept else {
+            panic!("affinity must return scores");
+        };
+        assert_eq!(kept_scores.len(), 1, "active session-0 must not be evicted");
+        assert_eq!(kept_scores[0].target, original);
+
+        let (evicted, _) = router.score(&mut state, &mut request(1), &driver).await?;
+        let Classification::Scores(evicted_scores) = evicted else {
+            panic!("affinity must return scores");
+        };
+        assert!(
+            evicted_scores.is_empty(),
+            "least-recently-used session-1 must be evicted"
+        );
+
+        Ok(RoutingOutcome::route_to(newer, Vec::new(), input))
+    }
+}
+
+#[tokio::test]
+async fn capacity_eviction_discards_least_recently_used_session() {
+    let mut steps = Arc::new(LruEvictionReproducer).run_stream(
+        request(0),
+        Arc::new(RuntimeModels::default()),
+        State::default(),
+    );
+    assert!(matches!(steps.next().await, Some(Ok(Step::Done(_)))));
+    assert!(steps.next().await.is_none());
+}
