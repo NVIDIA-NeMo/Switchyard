@@ -3307,6 +3307,22 @@ fn anthropic_max_tokens_stop_translates_to_responses_incomplete_event() -> TestR
     Ok(())
 }
 
+#[test]
+fn missing_incomplete_reason_preserves_usage_without_inventing_a_limit() {
+    let source = WireFormat::OpenAiResponses;
+    let mut state = StreamTranslationState::new(source, WireFormat::OpenAiChat);
+    let event = json!({"type":"response.incomplete","response":{
+        "status":"incomplete","usage":{"input_tokens":9,"output_tokens":3},
+        "output":[{"type":"function_call","call_id":"call_1","name":"write","arguments":"{}"}]
+    }});
+    let chunks = decode_stream_event(&mut state, source, &event);
+    assert!(matches!(
+        chunks.as_slice(),
+        [LlmResponseChunk::Usage(usage), LlmResponseChunk::StreamError { .. }]
+            if usage.output_tokens == Some(3)
+    ));
+}
+
 // Verifies a streamed response.incomplete from a Responses upstream reaches a Chat client.
 #[test]
 fn responses_incomplete_event_translates_to_chat_length_finish() -> TestResult {
@@ -3457,7 +3473,9 @@ fn responses_terminal_discriminators_preserve_stop_reasons() -> TestResult {
             for is_incomplete in [false, true] {
                 for discriminator in ["type", "event"] {
                     let mut state = StreamTranslationState::new(source, target);
+                    let mut response = json!({"output": [item]});
                     let terminal = if is_incomplete {
+                        response["incomplete_details"] = json!({"reason": "max_output_tokens"});
                         "response.incomplete"
                     } else {
                         "response.completed"
@@ -3466,7 +3484,7 @@ fn responses_terminal_discriminators_preserve_stop_reasons() -> TestResult {
                     for input in [
                         json!({"type": "response.created", "response": {"id": "resp_one", "model": "fixture"}}),
                         json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-                        json!({discriminator: terminal, "response": {"output": [item]}}),
+                        json!({discriminator: terminal, "response": response}),
                     ] {
                         events.extend(engine.translate_event(&mut state, source, target, &input)?);
                     }
@@ -4704,6 +4722,24 @@ fn responses_custom_tool_calls_decode_from_the_finished_item() -> TestResult {
             })
             .collect();
         assert_eq!(arguments, r#"{"input":"ls"}"#, "{shape}");
+    }
+    Ok(())
+}
+
+#[test]
+fn namespaced_custom_calls_use_qualified_names_in_the_stream() -> TestResult {
+    let engine = TranslationEngine::default();
+    let source = WireFormat::OpenAiResponses;
+    let item = json!({"type": "custom_tool_call", "name": "exec", "namespace": "functions",
+                      "call_id": "call_1", "input": "return 42"});
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        let mut state = StreamTranslationState::new(source, WireFormat::OpenAiChat);
+        let event = json!({"type": kind, "output_index": 0, "item": item});
+        let decoded = engine.decode_stream_event(&mut state, source, event)?;
+        assert!(decoded.normalized().iter().any(|chunk| matches!(
+            chunk,
+            LlmResponseChunk::ToolCallDelta { name: Some(name), .. } if name == "functions__exec"
+        )));
     }
     Ok(())
 }

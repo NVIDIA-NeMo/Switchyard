@@ -1,0 +1,30 @@
+schema_version = 1
+
+[llm_clients.local]
+format = "openai_chat"
+base_url = "http://127.0.0.1:8000/v1"
+
+[targets.lead]
+id = "frontier"
+llm_client = "local"
+
+[targets.translator]
+id = "small"
+llm_client = "local"
+
+[targets.vision]
+id = "small-vision"
+llm_client = "local"
+
+[routes.team]
+id = "team"
+type = "delegation"
+orchestrator_target = "lead"
+image_target = "vision"
+
+[[routes.team.delegates]]
+target = "translator"
+description = "English to Spanish translation"
+when = "The text is self-contained and uses everyday language."
+reason = "Reduce the cost of long translations."
+review = "material"

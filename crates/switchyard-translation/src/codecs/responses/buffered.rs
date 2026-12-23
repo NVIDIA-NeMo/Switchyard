@@ -23,6 +23,7 @@ use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
 };
+use crate::codex_namespaces::wire_tool_name;
 use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
@@ -390,7 +391,11 @@ impl FormatCodec for OpenAiResponsesCodec {
             {
                 Some("max_output_tokens") => stop_reason = Some(StopReason::MaxTokens),
                 Some("content_filter") => stop_reason = Some(StopReason::ContentFilter),
-                _ => {}
+                _ => {
+                    return Err(TranslationError::UpstreamFailure {
+                        error: json!({"message": "incomplete response without a recognized reason"}),
+                    });
+                }
             }
         }
         let outputs = vec![if has_output {
@@ -615,7 +620,7 @@ fn decode_responses_input(
                         }
                         pending_reasoning.extend(decode_responses_reasoning_item(item));
                     }
-                    Some("function_call") => {
+                    Some("function_call" | "custom_tool_call") => {
                         if !pending_tool_outputs.is_empty() {
                             flush_responses_tool_block(
                                 &mut messages,
@@ -636,27 +641,9 @@ fn decode_responses_input(
                                 }
                                 DeterministicIdPolicy::Preserve => String::new(),
                             });
-                        // History has to spell a tool the way its definition
-                        // does, or the transcript teaches the model a name the
-                        // upstream was never offered.
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let name = match item
-                            .get("namespace")
-                            .and_then(Value::as_str)
-                            .filter(|namespace| !namespace.is_empty())
-                        {
-                            Some(namespace) => {
-                                crate::codex_namespaces::qualified_tool_name(namespace, &name)
-                            }
-                            None => name,
-                        };
                         pending_tool_calls.push(ToolCall {
                             id,
-                            name,
+                            name: wire_tool_name(item).unwrap_or_default(),
                             arguments: decode_tool_arguments(item),
                         });
                     }
@@ -706,45 +693,6 @@ fn decode_responses_input(
                             tool_call_id,
                             content,
                             is_error: None,
-                        });
-                    }
-                    Some("custom_tool_call") => {
-                        // A freeform call carries a raw `input` string; it rides through the IR
-                        // as the single `input` argument of a function-style call.
-                        if !pending_tool_outputs.is_empty() {
-                            flush_responses_tool_block(
-                                &mut messages,
-                                &mut pending_tool_calls,
-                                &mut pending_tool_outputs,
-                                &mut deferred_messages,
-                                &mut pending_reasoning,
-                            );
-                        }
-                        let id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty())
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| match &policy.deterministic_ids {
-                                DeterministicIdPolicy::GenerateStable { prefix } => {
-                                    stable_id(prefix, index + 1)
-                                }
-                                DeterministicIdPolicy::Preserve => String::new(),
-                            });
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let input = item
-                            .get("input")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        pending_tool_calls.push(ToolCall {
-                            id,
-                            name,
-                            arguments: json!({crate::codex_custom_tools::INPUT_ARGUMENT: input}),
                         });
                     }
                     None => {
@@ -1074,12 +1022,15 @@ fn decode_responses_tools(
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty());
             let description = tool.get("description").and_then(Value::as_str);
-            for mut child in decode_responses_tools(tool.get("tools"), namespaces, custom_tools) {
-                // A nested container already qualified its own children, and the
-                // innermost name is the one that identifies the tool.
-                let already_qualified = namespaces.contains_key(&child.name);
+            // A sibling's wire name can also be a valid bare child name.
+            let mut nested = Map::new();
+            let mut local_custom = Map::new();
+            let children =
+                decode_responses_tools(tool.get("tools"), &mut nested, &mut local_custom);
+            for mut child in children {
+                let custom = local_custom.remove(&child.name);
                 if let Some(container) = container
-                    && !already_qualified
+                    && !nested.contains_key(&child.name)
                 {
                     let qualified =
                         crate::codex_namespaces::qualified_tool_name(container, &child.name);
@@ -1091,15 +1042,14 @@ fn decode_responses_tools(
                     );
                     child.name = qualified;
                 }
+                if let Some(custom) = custom {
+                    custom_tools.insert(child.name.clone(), custom);
+                }
                 out.push(child);
             }
+            namespaces.extend(nested);
         } else if tool.get("type").and_then(Value::as_str) == Some("custom") {
-            // A freeform tool takes a raw string, not JSON arguments. The IR sees it as a
-            // function with a single `input` argument; the verbatim definition is kept so a
-            // Responses upstream still receives the freeform tool. The definition is keyed by
-            // the tool's own name: Codex defines its freeform tools at the top level, so a
-            // custom tool nested in a namespace container (which would be renamed above) is
-            // not restored verbatim and goes upstream as the equivalent function tool.
+            // Chat uses a single input argument. Responses needs the original definition.
             if let Some(name) = tool
                 .get("name")
                 .and_then(Value::as_str)
@@ -1207,31 +1157,13 @@ fn decode_responses_tool_choice(value: &Value) -> Option<ToolChoice> {
         Value::String(text) if text == "auto" => Some(ToolChoice::Auto),
         Value::String(text) if text == "required" => Some(ToolChoice::Required),
         Value::String(text) if text == "none" => Some(ToolChoice::None),
-        Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("custom") => {
-            object
-                .get("name")
-                .and_then(Value::as_str)
-                .map(|name| ToolChoice::Tool {
-                    name: name.to_string(),
-                })
-        }
-        Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("function") => {
-            // A forced tool has to name the same thing its definition does, or
-            // the upstream rejects a choice naming a tool it was never offered.
-            object.get("name").and_then(Value::as_str).map(|name| {
-                match object
-                    .get("namespace")
-                    .and_then(Value::as_str)
-                    .filter(|namespace| !namespace.is_empty())
-                {
-                    Some(namespace) => ToolChoice::Tool {
-                        name: crate::codex_namespaces::qualified_tool_name(namespace, name),
-                    },
-                    None => ToolChoice::Tool {
-                        name: name.to_string(),
-                    },
-                }
-            })
+        Value::Object(object)
+            if matches!(
+                object.get("type").and_then(Value::as_str),
+                Some("custom" | "function")
+            ) =>
+        {
+            wire_tool_name(object).map(|name| ToolChoice::Tool { name })
         }
         Value::Object(object)
             if object.get("type").and_then(Value::as_str) == Some("allowed_tools") =>
@@ -1505,16 +1437,6 @@ fn encode_responses_special_input(
             signature: None,
             details,
         } => encode_responses_reasoning_input(text, details),
-        ContentBlock::ToolCall(call) if custom_tools.contains(&call.name) => {
-            // A freeform tool call replays as `custom_tool_call` with its raw input.
-            custom_call_ids.insert(call.id.clone());
-            Some(json!({
-                "type": "custom_tool_call",
-                "call_id": call.id,
-                "name": call.name,
-                "input": crate::codex_custom_tools::input_from_arguments(&call.arguments),
-            }))
-        }
         ContentBlock::ToolCall(call) => {
             // A Responses client dispatches on name plus namespace, so undo the
             // qualification this request applied for a flat upstream.
@@ -1525,12 +1447,22 @@ fn encode_responses_special_input(
                 .map_or((call.name.as_str(), None), |(name, namespace)| {
                     (name, Some(namespace))
                 });
-            let mut item = json!({
-                "type": "function_call",
-                "call_id": call.id,
-                "name": name,
-                "arguments": json_string(&call.arguments),
-            });
+            let mut item = if custom_tools.contains(&call.name) {
+                custom_call_ids.insert(call.id.clone());
+                json!({
+                    "type": "custom_tool_call",
+                    "call_id": call.id,
+                    "name": name,
+                    "input": crate::codex_custom_tools::input_from_arguments(&call.arguments),
+                })
+            } else {
+                json!({
+                    "type": "function_call",
+                    "call_id": call.id,
+                    "name": name,
+                    "arguments": json_string(&call.arguments),
+                })
+            };
             if let Some(namespace) = namespace {
                 item["namespace"] = Value::String(namespace.to_string());
             }
@@ -1741,20 +1673,21 @@ fn encode_responses_tools(
                 "MCP and provider tool encoding is not implemented".into(),
             )
         })?;
-        // A freeform tool goes back out exactly as the client defined it.
-        if let Some(custom) = custom_tools.and_then(|custom| custom.get(&tool.name)) {
-            out.push(custom.clone());
-            continue;
-        }
-        let mut item = json!({
-            "type": "function",
-            "name": tool.name,
-            "description": tool.description.clone().unwrap_or_default(),
-            "parameters": tool.parameters,
-        });
-        if let Some(strict) = tool.strict {
-            item["strict"] = Value::Bool(strict);
-        }
+        let mut item = if let Some(custom) = custom_tools.and_then(|custom| custom.get(&tool.name))
+        {
+            custom.clone()
+        } else {
+            let mut item = json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description.clone().unwrap_or_default(),
+                "parameters": tool.parameters,
+            });
+            if let Some(strict) = tool.strict {
+                item["strict"] = Value::Bool(strict);
+            }
+            item
+        };
         let split = namespaces.and_then(|namespaces| {
             crate::codex_namespaces::split_qualified_name(namespaces, &tool.name)
         });
@@ -1795,20 +1728,22 @@ fn encode_responses_tool_choice(choice: &ToolChoice, request: &LlmRequest) -> Re
         ToolChoice::Required => json!("required"),
         ToolChoice::None => json!("none"),
         ToolChoice::Tool { name } => {
-            if crate::codex_custom_tools::custom_tools(&request.extensions)
+            let kind = if crate::codex_custom_tools::custom_tools(&request.extensions)
                 .is_some_and(|tools| tools.contains_key(name))
             {
-                return Ok(json!({"type": "custom", "name": name}));
-            }
+                "custom"
+            } else {
+                "function"
+            };
             let namespaces = crate::codex_namespaces::tool_namespaces(&request.extensions);
             let split = namespaces.and_then(|namespaces| {
                 crate::codex_namespaces::split_qualified_name(namespaces, name)
             });
             match split {
                 Some((tool, namespace)) => {
-                    json!({"type": "function", "name": tool, "namespace": namespace})
+                    json!({"type": kind, "name": tool, "namespace": namespace})
                 }
-                None => json!({"type": "function", "name": name}),
+                None => json!({"type": kind, "name": name}),
             }
         }
         ToolChoice::Raw(value) => {
@@ -1860,7 +1795,7 @@ fn decode_responses_output_item(
                 stop_reason: Some(stop_reason),
             }))
         }
-        Some("function_call") => Ok(Some(ResponseOutput {
+        Some("function_call" | "custom_tool_call") => Ok(Some(ResponseOutput {
             url_citations: Vec::new(),
             role: Role::Assistant,
             content: vec![ContentBlock::ToolCall(ToolCall {
@@ -1869,33 +1804,8 @@ fn decode_responses_output_item(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                name: item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                name: wire_tool_name(item).unwrap_or_default(),
                 arguments: decode_tool_arguments(item),
-            })],
-            stop_reason: Some(StopReason::ToolUse),
-        })),
-        Some("custom_tool_call") => Ok(Some(ResponseOutput {
-            url_citations: Vec::new(),
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolCall(ToolCall {
-                id: item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                name: item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                arguments: json!({
-                    crate::codex_custom_tools::INPUT_ARGUMENT:
-                        item.get("input").and_then(Value::as_str).unwrap_or_default()
-                }),
             })],
             stop_reason: Some(StopReason::ToolUse),
         })),
@@ -2168,6 +2078,13 @@ fn encode_responses_reasoning_output(
 }
 
 fn decode_tool_arguments(item: &Map<String, Value>) -> Value {
+    if item.get("type").and_then(Value::as_str) == Some("custom_tool_call") {
+        let input = item
+            .get("input")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return json!({crate::codex_custom_tools::INPUT_ARGUMENT: input});
+    }
     item.get("arguments")
         .map(|value| {
             value
@@ -2208,7 +2125,7 @@ fn json_string_python_style(value: &Value) -> String {
 }
 
 // Normalizes Responses usage fields.
-fn decode_responses_usage(value: Option<&Value>) -> Usage {
+pub(crate) fn decode_responses_usage(value: Option<&Value>) -> Usage {
     let Some(value) = value.and_then(Value::as_object) else {
         return Usage::default();
     };
@@ -2258,7 +2175,7 @@ fn decode_responses_usage(value: Option<&Value>) -> Usage {
             .or_else(|| {
                 aggregate_input_tokens
                     .zip(output_tokens)
-                    .map(|(input, output)| input + output)
+                    .and_then(|(input, output)| input.checked_add(output))
             }),
         reasoning_tokens: value
             .get("output_tokens_details")

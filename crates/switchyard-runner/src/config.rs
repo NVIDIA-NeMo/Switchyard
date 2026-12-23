@@ -370,6 +370,7 @@ struct DecisionTargetMapping<'a> {
 #[derive(Clone, Copy)]
 #[cfg(not(target_os = "wasi"))]
 struct ResolvedDecisionTarget<'a> {
+    name: &'a str,
     model: &'a ModelId,
     client: &'a Arc<dyn RoutedDecisionClient>,
 }
@@ -845,6 +846,11 @@ impl DeploymentConfig {
                     )));
                 }
             }
+            if matches!(config.algorithm, AlgorithmSpec::Delegation { .. }) && config.tool_calling == Some(false) {
+                return Err(RunnerError::configuration(format!(
+                    "delegation route {route_name} requires tool calling"
+                )));
+            }
             if config.context_window == Some(0) {
                 return Err(RunnerError::configuration(format!(
                     "route {route_name} context_window must be greater than zero"
@@ -1117,11 +1123,12 @@ impl DeploymentConfig {
             .into_iter()
             .map(|name| {
                 let bound = bound_target(name, overrides);
-                let target = self.decision_targets.get(bound).ok_or_else(|| {
-                    RunnerError::configuration(format!(
-                        "route {route_name} requires unknown decision target {bound}"
-                    ))
-                })?;
+                let (resolved_name, target) =
+                    self.decision_targets.get_key_value(bound).ok_or_else(|| {
+                        RunnerError::configuration(format!(
+                            "route {route_name} requires unknown decision target {bound}"
+                        ))
+                    })?;
                 let client = clients.get(&target.decision_client).ok_or_else(|| {
                     RunnerError::configuration(format!(
                         "decision target {bound} references unknown decision client {}",
@@ -1131,6 +1138,7 @@ impl DeploymentConfig {
                 Ok((
                     name,
                     ResolvedDecisionTarget {
+                        name: resolved_name.as_str(),
                         model: &target.id,
                         client,
                     },
@@ -1379,8 +1387,18 @@ impl DeploymentConfig {
         let mut has_mixed_families = false;
         let mut forwarding_origins = BTreeSet::new();
         let mut decisions_by_model = HashMap::new();
+        let mut decision_usage_targets: HashMap<ModelId, Option<ModelId>> = HashMap::new();
         for name in route.callable_target_names() {
             if let Some(target) = decisions.get(name) {
+                let alias = ModelId::from(target.name);
+                decision_usage_targets
+                    .entry(target.model.clone())
+                    .and_modify(|previous| {
+                        if previous.as_ref() != Some(&alias) {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(Some(alias));
                 if let Some(previous) =
                     decisions_by_model.insert(target.model.clone(), Arc::clone(target.client))
                     && !Arc::ptr_eq(&previous, target.client)
@@ -1442,6 +1460,7 @@ impl DeploymentConfig {
             routing_answer_target,
             &completion_targets,
         )
+        .with_decision_usage_targets(decision_usage_targets)
         .without_rate_limit_fallback(
             route
                 .routing_target_names()
@@ -3126,6 +3145,29 @@ classify_trigger"#,
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn stage_validates_handoff_on() {
+        let config = stage_config().replace(
+            r#"picker = "efficient_first""#,
+            r#"picker = "capable_first"
+handoff_on = { tool = "validate_plan", output = "READY" }"#,
+        );
+        assert!(error_message(&config).contains("without a pool or classifier"));
+        let route = config
+            .split("[routes.stage.tool_semantics]")
+            .next()
+            .unwrap();
+        assert!(runner_from_toml(route).is_ok());
+        assert!(
+            error_message(&route.replace("capable_first", "efficient_first"))
+                .contains("requires a standalone capable_first")
+        );
+        for value in ["READY", "validate_plan"] {
+            assert!(error_message(&route.replace(value, " ")).contains("nonempty"));
+        }
+        assert!(error_message(&route.replace("output =", "typo =")).contains("typo"));
     }
 
     #[test]

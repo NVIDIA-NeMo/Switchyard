@@ -32,7 +32,7 @@ use crate::core::processor::{Event, Processor};
 use crate::core::state::{State, StateValue};
 use crate::observability::meter;
 use crate::{LibsyError, Result};
-use switchyard_protocol::{Category, Request};
+use switchyard_protocol::{Category, ContentBlock, Request, Role};
 
 /// Turn depth below which stall signals stay quiet — early no-write turns are
 /// normal exploration, not a stall.
@@ -111,6 +111,34 @@ impl Tier {
     }
 }
 
+/// Why the host discarded a complete answer before executing any tools.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RejectedOutput {
+    /// The provider explicitly reported an output token limit.
+    OutputLimit,
+    /// The answer had no text or tool calls, or contained a malformed call.
+    Unusable,
+}
+
+/// Selects a retry for a host that runs two-tier Stage or Composite routing.
+///
+/// Count consecutive rejected samples for one logical request, starting at one.
+/// Never count transport failures, interrupted streams, or tool execution errors.
+/// When this switches tiers, keep the capable tier for the rest of the user turn.
+/// `None` means stop. The host must still enforce its own budget and deadline.
+pub fn retry_tier(tier: Tier, reason: RejectedOutput, rejected: usize) -> Option<Tier> {
+    // A different model may fit the same limit. After a capable retry fails,
+    // another sample with the same limit has no new recovery strategy.
+    match (tier, reason, rejected) {
+        (_, _, 3..) => None,
+        (Tier::Efficient, RejectedOutput::OutputLimit, _) | (Tier::Efficient, _, 2) => {
+            Some(Tier::Capable)
+        }
+        (Tier::Capable, RejectedOutput::OutputLimit, 2) => None,
+        _ => Some(tier),
+    }
+}
+
 /// Which tier to default to when the scorer is not confident.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,6 +203,10 @@ pub enum DecisionSource {
     EfficientHold,
     /// A recent switch is being held on an intermediate target in a pool.
     PoolHold,
+    /// The route is waiting for the configured tool result.
+    AwaitingHandoff,
+    /// The configured tool returned the handoff signal.
+    Handoff,
     /// Scorer crossed `confidence_threshold`.
     Dimensions,
     /// Scorer was not confident, so the signals did not decide this turn.
@@ -193,6 +225,8 @@ impl DecisionSource {
             Self::CapableHold => "capable_hold",
             Self::EfficientHold => "efficient_hold",
             Self::PoolHold => "pool_hold",
+            Self::AwaitingHandoff => "awaiting_handoff",
+            Self::Handoff => "handoff",
             Self::Dimensions => "dimensions",
             Self::Ambiguous => "ambiguous",
             Self::LlmClassifier => "llm-classifier",
@@ -515,6 +549,91 @@ fn ratio(numerator: u32, denominator: u32) -> f64 {
     }
 }
 
+/// A tool result that hands execution from the capable model to the efficient model.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffCondition {
+    /// Full name of the tool as it appears in the request.
+    pub tool: String,
+    /// Exact text returned by the tool on success.
+    pub output: String,
+}
+
+impl HandoffCondition {
+    fn matches_shell(&self, text: &str) -> bool {
+        // Match the complete Codex header so a running command cannot signal success.
+        static SUCCESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"\A(?:Chunk ID: [^\n]+\n)?",
+                r"Wall time: [0-9]+(?:\.[0-9]+)? seconds\n",
+                r"Process exited with code 0\n",
+                r"(?:Original token count: [0-9]+\n)?Output:\n",
+            ))
+            .expect("constant Codex header pattern")
+        });
+        let Some(header) = SUCCESS.find(text) else {
+            return false;
+        };
+        let output = &text[header.end()..];
+        output.strip_suffix('\n').unwrap_or(output) == self.output
+    }
+
+    fn matches(&self, request: &Request) -> bool {
+        // Codex may request a checkpoint immediately after a successful tool reply.
+        let mut messages = request.llm_request.messages.as_slice();
+        if request.llm_request.is_compaction
+            && let [prior @ .., checkpoint] = messages
+            && checkpoint.role == Role::User
+            && let [ContentBlock::Text { text }] = checkpoint.content.as_slice()
+            && text.starts_with("You are performing a CONTEXT CHECKPOINT")
+        {
+            messages = prior;
+        }
+        let [.., invocation, reply] = messages else {
+            return false;
+        };
+        if invocation.role != Role::Assistant || !matches!(reply.role, Role::Tool | Role::User) {
+            return false;
+        }
+        let [ContentBlock::ToolResult(result)] = reply.content.as_slice() else {
+            return false;
+        };
+        let mut calls = invocation.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolCall(call) => Some(call),
+            _ => None,
+        });
+        let (Some(call), None) = (calls.next(), calls.next()) else {
+            return false;
+        };
+        if call.name != self.tool
+            || call.id.trim().is_empty()
+            || call.id != result.tool_call_id
+            || result.is_error == Some(true)
+        {
+            return false;
+        }
+        if self.tool == "exec_command" {
+            return matches!(result.content.as_slice(), [ContentBlock::Text { text }] if self.matches_shell(text));
+        }
+        match result.content.as_slice() {
+            [ContentBlock::Text { text }] => text == &self.output,
+            // Codex may put a timing header in a separate text block.
+            [
+                ContentBlock::Text { text: header },
+                ContentBlock::Text { text },
+            ] => {
+                text == &self.output
+                    && header
+                        .strip_prefix("Wall time: ")
+                        .and_then(|s| s.strip_suffix(" seconds\nOutput:"))
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .is_some_and(|s| s.is_finite() && s >= 0.0)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The notes a stage router hands the model it routed to, and the gate deciding
 /// which one a turn earns.
 ///
@@ -596,6 +715,7 @@ pub struct StageClassifier {
     pub(crate) tier_targets: Option<[switchyard_protocol::ModelId; 2]>,
     pool: Option<TargetPool>,
     signals: ToolSignalProcessor,
+    pub(crate) handoff_on: Option<HandoffCondition>,
     handoff_notes: Option<HandoffNoteConfig>,
 }
 
@@ -616,6 +736,7 @@ impl StageClassifier {
             tier_targets: None,
             pool: None,
             signals: ToolSignalProcessor::default(),
+            handoff_on: None,
             handoff_notes: None,
         }
     }
@@ -797,6 +918,10 @@ impl Processor for StageClassifier {
                 state.tool_signals = None;
                 return Ok(());
             }
+            // Explicit handoffs use the latest tool result directly.
+            if self.handoff_on.is_some() {
+                return Ok(());
+            }
             // Only endpoint holds skip signal extraction; pool holds still
             // extract signals so hard overrides can escalate immediately.
             let hold_key = Self::agent_key(request, HOLD_TURNS_KEY);
@@ -836,8 +961,13 @@ impl Processor for StageClassifier {
             let previous = state
                 .extra
                 .insert(previous_key, StateValue::String(label.clone()));
-            // The initial choice is not a switch. Held turns must not rearm themselves.
-            if matches!(previous, Some(StateValue::String(ref prev)) if prev != &label) {
+            // A session can start with a tool result in the supplied history.
+            let initial_handoff = self.handoff_on.is_some()
+                && previous.is_none()
+                && category == Some(Category::Efficient);
+            if initial_handoff
+                || matches!(previous, Some(StateValue::String(ref prev)) if prev != &label)
+            {
                 Self::set_hold(state, &hold_key, sticky, self.hold_turns);
             } else if state.tool_signals.is_some() && category != Some(Category::Capable) {
                 // A cost veto can cancel a capable hold armed during scoring even
@@ -858,11 +988,9 @@ impl Classifier for StageClassifier {
         driver: &Driver,
     ) -> Result<(Classification, Option<switchyard_protocol::Response>)> {
         let hold_key = Self::agent_key(request, HOLD_TURNS_KEY);
-        if Self::is_hold_active(state, &hold_key) {
+        let locked = if Self::is_hold_active(state, &hold_key) {
             let previous_key = Self::agent_key(request, PREVIOUS_TIER_KEY);
-            let held = if let Some(name) =
-                Self::held_pool_target(state, &previous_key).map(str::to_owned)
-            {
+            if let Some(name) = Self::held_pool_target(state, &previous_key).map(str::to_owned) {
                 let has_override = state.tool_signals.as_ref().is_some_and(|signal| {
                     let mut signal = signal.clone();
                     signal.compacted &= self.compaction_override;
@@ -894,23 +1022,41 @@ impl Classifier for StageClassifier {
                 Some((target, Some(category), source))
             } else {
                 None
-            };
-            if let Some((target, category, source)) = held {
-                // Pool holds extract signals only to check hard overrides; clear
-                // them once held so Event::Decision keeps the remaining hold.
-                state.tool_signals = None;
-                record_routing_decision(source, driver.provider_model(&target));
-                driver.set_evidence(serde_json::json!({"source": source.as_str()}));
-                return Ok((
-                    Classification::Scores(vec![Score {
-                        target,
-                        confidence: 1.0,
-                        category,
-                        target_locked: true,
-                    }]),
-                    None,
-                ));
             }
+        } else if let Some(condition) = &self.handoff_on {
+            let (category, tier, source) = if condition.matches(request) {
+                (
+                    Category::Efficient,
+                    Tier::Efficient,
+                    DecisionSource::Handoff,
+                )
+            } else {
+                (
+                    Category::Capable,
+                    Tier::Capable,
+                    DecisionSource::AwaitingHandoff,
+                )
+            };
+            let target = driver.first_model_for(&category)?;
+            self.record_handoff_note(state, request, target, tier, source);
+            Some((target.clone(), Some(category), source))
+        } else {
+            None
+        };
+        if let Some((target, category, source)) = locked {
+            // Clear any pool signals so the decision keeps the remaining hold.
+            state.tool_signals = None;
+            record_routing_decision(source, driver.provider_model(&target));
+            driver.set_evidence(serde_json::json!({"source": source.as_str()}));
+            return Ok((
+                Classification::Scores(vec![Score {
+                    target,
+                    confidence: 1.0,
+                    category,
+                    target_locked: true,
+                }]),
+                None,
+            ));
         }
         let Some(mut signal) = state.tool_signals.clone() else {
             // No tool activity yet — nothing to score, so the signals have no
@@ -1112,6 +1258,33 @@ mod tests {
     use std::sync::Arc;
     use switchyard_protocol::{Metadata, ModelId, Request, WireFormat, text_request};
 
+    #[test]
+    fn shell_handoff_needs_a_complete_successful_command() {
+        let gate = HandoffCondition {
+            tool: "exec_command".into(),
+            output: "READY".into(),
+        };
+        let valid = "Chunk ID: 37ab\nWall time: 0.002 seconds\nProcess exited with code 0\nOriginal token count: 1\nOutput:\nREADY\n";
+        assert!(gate.matches_shell(valid));
+        assert!(!gate.matches_shell("READY"));
+        for (from, to) in [
+            ("code 0", "code 1"),
+            ("code 0", "code 00"),
+            (
+                "Process exited with code 0",
+                "Process running with session ID 1",
+            ),
+            ("READY", "not READY"),
+            ("READY", "more\nREADY"),
+            ("READY", "READY\nextra"),
+            ("READY", "READY\n"),
+            ("READY", "READY\nOutput:\nREADY"),
+            ("0.002", "NaN"),
+        ] {
+            assert!(!gate.matches_shell(&valid.replace(from, to)));
+        }
+    }
+
     fn driver() -> Driver {
         Driver::new(
             "stage_test",
@@ -1137,6 +1310,18 @@ mod tests {
             ..Default::default()
         };
         ToolSignals::from_request(&request, None)
+    }
+
+    #[test]
+    fn rejected_samples_do_not_cycle_between_tiers() {
+        use RejectedOutput::{OutputLimit, Unusable};
+        use Tier::{Capable, Efficient};
+
+        assert_eq!(retry_tier(Efficient, OutputLimit, 1), Some(Capable));
+        assert_eq!(retry_tier(Capable, OutputLimit, 2), None);
+        assert_eq!(retry_tier(Efficient, Unusable, 1), Some(Efficient));
+        assert_eq!(retry_tier(Efficient, Unusable, 2), Some(Capable));
+        assert_eq!(retry_tier(Capable, Unusable, 3), None);
     }
 
     #[test]

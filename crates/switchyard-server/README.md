@@ -120,8 +120,8 @@ for equal weighting. The optional `seed` reproduces the selection sequence for t
 
 ## Session routing log
 
-Pass `--routing-log-file PATH` to append one JSON record after each completed routed response.
-Streaming responses are recorded after the stream drains. Each record names the client-facing
+Pass `--routing-log-file PATH` to append logical-call and provider-attempt JSON records.
+Completed response records name the client-facing
 `route_id`, routing `algorithm`, served `model`, tier, and token usage so routes sharing a backend
 remain distinguishable. When enabled,
 `GET /v1/routing/session-stats?session_id=ID` rescans the durable log and returns call and token
@@ -129,6 +129,25 @@ totals for that normalized session ID, normally supplied as `x-switchyard-sessio
 served model. The legacy `proxy_x_session_id` remains a fallback when no normalized session ID is
 present. The endpoint returns `404` when the session has no records and is not registered when
 routing logging is disabled.
+
+Rows with `record_type: "provider_attempt"` record each native provider dispatch, including retries,
+errors, and cancelled calls or streams. They include internal request, logical-call, and attempt
+IDs; provider model; configured target when known; call purpose; outcome; available usage; and
+whether that usage is final. These records can arrive after the route returns a stream.
+Decision-only requests and provider-side Responses compaction also report attempts. Token-count
+endpoints do not contribute generation spend. When several configured decision target names
+share one provider key, the attempt's target is null rather than inferred.
+
+Spend totals count each attempt ID once for observed request and target pairs. Other targets retain
+their legacy charges, including mixed native/custom requests. Older logs remain readable. Partial
+usage contributes a provider-reported charge, including zero; otherwise its spend stays unknown.
+The `attempts` section groups counts and spend by model, purpose, and outcome. Logical call and
+token totals stay separate. Top-level `answer_cost`, `routing_cost`, and `auxiliary_cost` partition
+session spend. Each attempt retains the pricing selected when its request began.
+
+Process request counters count each accepted incoming inference request once across model fallbacks.
+Backend counters retain candidate-level failures and latency. A recovered fallback does not count as
+a failed request.
 
 The routing log saves each call's reported charge in USD. When the upstream reports no
 charge, the server estimates it using [bundled rates](../switchyard-costs/prices.toml).
@@ -180,6 +199,43 @@ the agent identity from the request metadata: `agent_id`, `parent_agent_id`, `ag
 `agent_role`, and `delegated` (`true` when the request carries delegated sub-agent work). When the client
 cannot identify its child agents, the record has `"subagent_identity_unsupported": true`. Each of
 these fields is left out when it is not set, so records without agent identity are unchanged.
+
+For each observed model call, `latency_ms` measures dispatch through completion, including
+stream consumption. The server estimates `started_ts` by subtracting that duration from
+the log timestamp. Buffered routing decisions can delay logging. Synthesized answers
+without an observed dispatch have no timing. `success` records the outcome and
+`usage_complete` says whether the provider supplied both input and output counts.
+For answer calls, `prompt_bytes` measures the normalized incoming prompt before routing.
+Use comparable prompts for calibration. Tool rewrites or provider-held history can change
+the relationship between this size and the number of tokens billed.
+
+`GET /v1/routing/session-stats` reports `total_reasoning_tokens`, `total_llm_latency_ms`
+and `calls_with_latency`. The latency sum covers timed calls only and can exceed elapsed
+time when calls overlap. `agents` groups calls by ID and `agent_roles` groups them by role.
+A call with both fields contributes to both views, but only once to the session total.
+
+### Quote calls without changing recorded charges
+
+Build `cargo build -p switchyard-costs --bin switchyard-quote`. The command reads one JSON
+object from standard input. It uses bundled rates unless you pass `--pricing-file PATH`.
+
+```bash
+echo '{"calls":[{"model":"claude-haiku-4-5","prompt_tokens":1000,"cached_tokens":200,"completion_tokens":50,"provider_reported_usd":0}],"alternatives":["claude-sonnet-4-5"]}' \
+  | target/debug/switchyard-quote
+```
+
+`prompt_tokens` includes cache reads and writes. `cache_creation_1h_tokens` is part of
+`cache_creation_tokens`. Report unknown counts as `null`. The quote keeps
+`provider_reported_usd` separate from `estimated_usd`, even for a reported zero.
+`no_cache_usd` prices the same prompt without caching. Alternatives hold usage fixed;
+they do not predict a different model's behavior.
+
+To predict a next call, include `session_id`, `target`, `agent_id` (null for the root),
+`success` and `prompt_bytes` on previous calls in order. Add a top-level request such as
+`"next_call":{"session_id":"example","prompt_bytes":4500,"targets":[{"target":"fast","model":"claude-haiku-4-5"}]}`.
+The predictor needs at least three measured prompts and two matching cache samples.
+A comparison uses input only if either output estimate is unavailable. The command
+does not send prompts or make provider requests.
 
 An `llm_classifier` route sends each task to `classifier_target` for a capability verdict, then
 routes to `weak_target` or `strong_target`. Beyond the three targets it accepts these keys; only
@@ -369,6 +425,20 @@ deciding. When they do, the endpoint includes the buffered answer as `response`,
 `input_format`; otherwise the field is omitted. When the algorithm attaches outcome metadata, the
 endpoint returns it as `metadata`, with the outcome ID, the algorithm name and the algorithm's
 evidence.
+
+After the first dispatch, `GET /v1/stats` includes `provider_usage` even without a
+routing log. `total`, `models` and `purposes` describe the same attempts. Don't add
+them together. `attempts` includes retries, failed calls and dropped streams.
+`duration_ms` sums call times, which can overlap. Each token count has a `known`
+subtotal and an `observations` count. `missing_final_usage` counts partial or
+missing receipts. `reported` and `estimated` show provider charges and independent
+rate estimates. A missing charge or rate leaves the corresponding total unknown.
+
+The server keeps no per-request history for these counters. It groups at most
+128 models with IDs up to 256 bytes and counts the rest in `ungrouped_attempts`.
+`POST /v1/stats/reset` clears them. Calls still in flight count when they finish.
+Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before startup to disable `provider_usage`.
+Existing request statistics and explicitly configured routing logs are unchanged.
 
 For `stage_router`, `algorithm_stats.stage_router` groups routing decisions by source and semantic
 target and summarizes its score, confidence, and input-dimension histograms. These values reset

@@ -20,8 +20,10 @@
 //! answer call from the routing outcome when needed. A host that just wants the answer does not
 //! have to drive the step stream itself.
 
+mod attempt_usage;
 pub mod backend;
 pub mod client;
+mod decision_usage;
 pub mod error;
 #[cfg(feature = "media")]
 mod media;
@@ -33,6 +35,7 @@ mod payload_capture;
 mod responses_reasoning;
 pub mod run;
 mod system_one;
+pub mod usage_stats;
 
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
