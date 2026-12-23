@@ -68,11 +68,12 @@ requests in that scope return the executor's answer without review, even with
 `fail_open = false`. If the gate evicts that scope at its 1,024-scope limit,
 the failure count resets and reviews can resume.
 
-Long sessions are truncated middle-out before the consult: the transcript keeps
-the task statement at the start and the most recent work at the end, marked
-`...<middle of the conversation truncated>...`, capped at
-`transcript_max_chars`. `fail_open` (default `true`) lets the buffered executor
-turn through when the advisor call fails after its client's retries or deadline,
+Before a consult, long conversation histories are trimmed from the middle.
+`transcript_max_chars` limits the retained history JSON characters, keeping the
+beginning and end. The marker `...<middle of the conversation truncated>...`
+and wrapper text add characters. The latest executor turn is appended in full.
+`fail_open` (default `true`) lets the buffered executor turn through when the
+advisor call fails after its client's retries or deadline,
 and `/v1/stats` counts the failure under `advisor_gate.consult_failures`. With
 `fail_open = false` the request stops with a server error instead.
 
@@ -113,7 +114,7 @@ gate_min_tool_results = 3
 | `gate_min_tool_results` | `0` | Minimum tool results before a `no_tool_call` turn is reviewable. |
 | `advisor_max_tokens` | `2048` | Output cap for each advisor consult. |
 | `advisor_temperature` | unset | Sampling temperature for consults; omitted when unset. |
-| `transcript_max_chars` | `200000` | Middle-out cap on the serialized transcript (~50k tokens). |
+| `transcript_max_chars` | `200000` | Character budget for retained history JSON (~50k history tokens by default). The truncation marker and wrapper text are additional; the latest executor turn is appended in full. |
 | `fail_open` | `true` | If an advisor call fails, return the executor's answer (`true`) or a server error (`false`). After three failures in the same scope, both settings skip review. |
 | `reviewer_system_prompt` | built-in | Overrides the APPROVE/REDO reviewer contract. |
 | `redo_feedback_prefix` | built-in | Overrides the prefix injected before a REDO plan. |
