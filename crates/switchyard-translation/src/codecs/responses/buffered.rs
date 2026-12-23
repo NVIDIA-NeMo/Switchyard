@@ -390,7 +390,11 @@ impl FormatCodec for OpenAiResponsesCodec {
             {
                 Some("max_output_tokens") => stop_reason = Some(StopReason::MaxTokens),
                 Some("content_filter") => stop_reason = Some(StopReason::ContentFilter),
-                _ => {}
+                _ => {
+                    return Err(TranslationError::UpstreamFailure {
+                        error: json!({"message": "incomplete response without a recognized reason"}),
+                    });
+                }
             }
         }
         let outputs = vec![if has_output {

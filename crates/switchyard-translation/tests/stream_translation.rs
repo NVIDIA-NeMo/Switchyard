@@ -3307,6 +3307,22 @@ fn anthropic_max_tokens_stop_translates_to_responses_incomplete_event() -> TestR
     Ok(())
 }
 
+#[test]
+fn missing_incomplete_reason_preserves_usage_without_inventing_a_limit() {
+    let source = WireFormat::OpenAiResponses;
+    let mut state = StreamTranslationState::new(source, WireFormat::OpenAiChat);
+    let event = json!({"type":"response.incomplete","response":{
+        "status":"incomplete","usage":{"input_tokens":9,"output_tokens":3},
+        "output":[{"type":"function_call","call_id":"call_1","name":"write","arguments":"{}"}]
+    }});
+    let chunks = decode_stream_event(&mut state, source, &event);
+    assert!(matches!(
+        chunks.as_slice(),
+        [LlmResponseChunk::Usage(usage), LlmResponseChunk::StreamError { .. }]
+            if usage.output_tokens == Some(3)
+    ));
+}
+
 // Verifies a streamed response.incomplete from a Responses upstream reaches a Chat client.
 #[test]
 fn responses_incomplete_event_translates_to_chat_length_finish() -> TestResult {
