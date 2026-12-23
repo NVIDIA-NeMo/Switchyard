@@ -23,6 +23,7 @@ use crate::{LlmClientError, Result};
 
 /// Serves decision requests through a System One endpoint, such as TypeSafe's Jev API.
 pub struct SystemOneClient {
+    usage: crate::usage_stats::UsageStats,
     client: reqwest::Client,
     endpoint: Url,
     /// Sent as a bearer token. `None` sends no `Authorization` header.
@@ -46,10 +47,16 @@ impl SystemOneClient {
             .build()
             .map_err(convert_reqwest_error)?;
         Ok(Self {
+            usage: Default::default(),
             client,
             endpoint,
             api_key,
         })
+    }
+
+    /// Counts direct decisions that do not already have a host observer.
+    pub fn usage_stats(&self) -> &crate::usage_stats::UsageStats {
+        &self.usage
     }
 
     // Start observation only after encoding and building a dispatchable request.
@@ -67,7 +74,12 @@ impl SystemOneClient {
             .json(&encode(&request)?)
             .build()
             .map_err(convert_reqwest_error)?;
-        *attempt = AttemptUsageGuard::new(context);
+        *attempt = AttemptUsageGuard::new(context.or_else(|| {
+            self.usage.call(
+                request.model.as_ref()?,
+                switchyard_protocol::CallPurpose::Decision,
+            )
+        }));
         let (status, headers, body) =
             send_decision_request(&self.client, outgoing, attempt, system_one_usage).await?;
         if !status.is_success() {

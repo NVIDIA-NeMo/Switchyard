@@ -124,6 +124,24 @@ async fn mount_stream(server: &MockServer, events: &[Value]) {
         .await;
 }
 
+#[tokio::test]
+async fn direct_stream_drop_keeps_partial_usage_without_a_full_estimate() -> TestResult {
+    let server = MockServer::start().await;
+    mount_stream(
+        &server,
+        &[anthropic_start(), json!({"type":"message_stop"})],
+    )
+    .await;
+    let client = client(Backend::Anthropic(config(server.uri(), 0)))?;
+    drop(client.call(request(true)).await?);
+    let stats = client.usage_stats().snapshot().ok_or("missing counters")?;
+    assert_eq!(stats.total.cancelled, 1);
+    assert_eq!(stats.total.uncached_input.known, 10);
+    assert_eq!(stats.total.output.observations, 0);
+    assert_eq!(stats.total.estimated.total_usd, None);
+    Ok(())
+}
+
 /// Billed failures remain separate from the successful retry, including explicit zero cost.
 #[tokio::test]
 async fn retry_reports_billed_failure_and_success_with_shared_logical_identity() -> TestResult {
@@ -173,6 +191,8 @@ async fn retry_reports_billed_failure_and_success_with_shared_logical_identity()
     );
     assert_eq!(reports[0].logical_call_id, reports[1].logical_call_id);
     assert_ne!(reports[0].attempt_id, reports[1].attempt_id);
+    assert!(!reports[0].retry);
+    assert!(reports[1].retry);
     for report in reports.iter() {
         assert_eq!(report.request_id, request_id);
         assert_eq!(

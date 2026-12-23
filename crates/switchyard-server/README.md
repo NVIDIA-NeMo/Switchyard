@@ -389,6 +389,20 @@ deciding. When they do, the endpoint includes the buffered answer as `response`,
 endpoint returns it as `metadata`, with the outcome ID, the algorithm name and the algorithm's
 evidence.
 
+After the first dispatch, `GET /v1/stats` includes `provider_usage` even without a
+routing log. `total`, `models` and `purposes` describe the same attempts. Don't add
+them together. `attempts` includes retries, failed calls and dropped streams.
+`duration_ms` sums call times, which can overlap. Each token count has a `known`
+subtotal and an `observations` count. `missing_final_usage` counts partial or
+missing receipts. `reported` and `estimated` show provider charges and independent
+rate estimates. A missing charge or rate leaves the corresponding total unknown.
+
+The server keeps no per-request history for these counters. It groups at most
+128 models with IDs up to 256 bytes and counts the rest in `ungrouped_attempts`.
+`POST /v1/stats/reset` clears them. Calls still in flight count when they finish.
+Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before startup to disable `provider_usage`.
+Existing request statistics and explicitly configured routing logs are unchanged.
+
 For `stage_router`, `algorithm_stats.stage_router` groups routing decisions by source and semantic
 target and summarizes its score, confidence, and input-dimension histograms. These values reset
 with `/v1/stats/reset`; the process-lifetime counters on `/metrics` remain cumulative.

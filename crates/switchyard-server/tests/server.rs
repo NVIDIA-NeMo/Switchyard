@@ -1527,6 +1527,7 @@ async fn stats_reset_returns_confirmation_and_clears_all_stats() -> TestResult {
     assert_eq!(stats["total_errors"], 0);
     assert_eq!(stats["total_tokens"], empty_token_totals());
     assert_eq!(stats["models"], json!({}));
+    assert!(stats.get("provider_usage").is_none());
     assert_eq!(stats["routing_overhead"]["count"], 0);
     assert_eq!(stats["classifier"]["total_requests"], 0);
     assert_eq!(stats["classifier"]["models"], json!({}));
@@ -2772,6 +2773,11 @@ classify_trigger = "new_session"
             let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
             assert_eq!(stats["total_requests"], answers);
             assert_eq!(stats["classifier"]["total_requests"], classifiers);
+            let usage = &stats["provider_usage"]["total"];
+            assert_eq!(usage["attempts"], expected.len());
+            assert_eq!(usage["estimated"]["estimated_calls"], expected.len());
+            assert_eq!(usage["uncached_input"]["known"], expected.len() * 3);
+            assert_eq!(usage["cache_read"]["known"], expected.len() * 7);
             assert_eq!(
                 stats["classifier"]["models"]["model/classifier"]["calls"],
                 classifiers

@@ -124,6 +124,7 @@ pub async fn run_with_session_observer(
 ) -> Result<(ModelId, Response)> {
     let algorithm_name = algorithm.name().to_string();
     let run_started = Instant::now();
+    let clients = clients.with_default_usage();
     let routing_clients = clients.clone();
     // This says if we have an observer, put Some(..) in routing_observations.
     // No observer means we don't want any routing_observations.
@@ -461,6 +462,7 @@ pub async fn decide_with_observer(
     models: Arc<RuntimeModels>,
     observer: Option<RunObserver>,
 ) -> Result<RoutingOutcome> {
+    let clients = clients.with_default_usage();
     let routing_clients = clients.clone();
     let routing_observations = observer.as_ref().map(|_| Arc::new(Mutex::new(Vec::new())));
     let mut outcome = match clients.stored_state_owner(&request) {
@@ -1076,6 +1078,7 @@ pub struct ClientRouter {
 }
 
 struct ClientRouting {
+    usage: crate::usage_stats::UsageStats,
     routing: Routing,
     decision_clients: HashMap<ModelId, Arc<dyn RoutedDecisionClient>>,
     target_prompts: HashMap<ModelId, String>,
@@ -1163,6 +1166,7 @@ impl ClientRouter {
             decision_usage_targets: Arc::default(),
             usage_context: None,
             inner: Arc::new(ClientRouting {
+                usage: Default::default(),
                 routing: Routing::ByModel(by_model),
                 decision_clients,
                 target_prompts,
@@ -1192,6 +1196,7 @@ impl ClientRouter {
             decision_usage_targets: Arc::default(),
             usage_context: None,
             inner: Arc::new(ClientRouting {
+                usage: Default::default(),
                 routing: Routing::Single(client),
                 decision_clients,
                 target_prompts: HashMap::new(),
@@ -1209,6 +1214,18 @@ impl ClientRouter {
     /// so later calls are not skipped with a generic cooldown error.
     pub fn without_rate_limit_fallback(mut self, models: HashSet<ModelId>) -> Self {
         self.rate_limit_fallback_disabled = Arc::new(models);
+        self
+    }
+
+    /// Clones of this router share the counters, not the request identity.
+    pub fn usage_stats(&self) -> &crate::usage_stats::UsageStats {
+        &self.inner.usage
+    }
+
+    fn with_default_usage(mut self) -> Self {
+        if self.usage_context.is_none() {
+            self.usage_context = self.usage_stats().request(None).map(Arc::new);
+        }
         self
     }
 

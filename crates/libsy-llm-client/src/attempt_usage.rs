@@ -49,6 +49,14 @@ impl AttemptUsageGuard {
         }
     }
 
+    pub(crate) fn dispatched(context: CallUsageContext, retry: bool) -> Self {
+        let mut guard = Self::new(Some(context));
+        if let Some(pending) = &mut guard.pending {
+            pending.record.retry = retry;
+        }
+        guard
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
         self.pending.is_some()
     }

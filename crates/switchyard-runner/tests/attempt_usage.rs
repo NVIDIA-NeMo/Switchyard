@@ -76,6 +76,10 @@ target = "fast"
     right_result?;
     // Using the original API must not retain either execution's callback.
     route.execute(Request::default(), None).await?;
+    let usage = route.usage_stats().snapshot().ok_or("missing counters")?;
+    assert_eq!(usage.total.attempts, 1);
+    assert_eq!(usage.models["provider/model"].output.known, 2);
+    assert_eq!(usage.total.reported.total_usd, None);
     assert_ne!(left_id, right_id);
     assert_eq!(session_calls.lock().len(), 1);
     assert!(

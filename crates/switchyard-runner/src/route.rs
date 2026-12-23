@@ -266,6 +266,22 @@ impl Route {
         &self.standard.models
     }
 
+    /// All execution lanes use the route's counters unless a host supplies its own observer.
+    pub fn usage_stats(&self) -> &switchyard_llm_client::usage_stats::UsageStats {
+        self.standard.clients.usage_stats()
+    }
+
+    fn observed_clients(
+        &self,
+        clients: ClientRouter,
+        context: Option<RequestUsageContext>,
+    ) -> ClientRouter {
+        match context.or_else(|| self.usage_stats().request(self.pricing.clone())) {
+            Some(context) => clients.with_usage_observer(context),
+            None => clients,
+        }
+    }
+
     pub(crate) fn set_pricing(&mut self, pricing: Arc<Pricing>) {
         self.pricing = Some(pricing);
     }
@@ -333,10 +349,7 @@ impl Route {
     ) -> Result<RunOutput, RunnerError> {
         let lane = self.select_lane(&request)?;
         let models = self.routing_models(&lane, &request);
-        let clients = match usage_context {
-            Some(context) => lane.clients.clone().with_usage_observer(context),
-            None => lane.clients.clone(),
-        };
+        let clients = self.observed_clients(lane.clients.clone(), usage_context);
         let (selected_model, response) = switchyard_llm_client::run_with_session_observer(
             Arc::clone(&lane.algorithm),
             clients,
@@ -386,10 +399,7 @@ impl Route {
     ) -> Result<RoutingOutcome, RunnerError> {
         let lane = self.select_lane(&request)?;
         let models = self.routing_models(&lane, &request);
-        let clients = match usage_context {
-            Some(context) => lane.clients.clone().with_usage_observer(context),
-            None => lane.clients.clone(),
-        };
+        let clients = self.observed_clients(lane.clients.clone(), usage_context);
         switchyard_llm_client::decide_with_observer(
             Arc::clone(&lane.algorithm),
             clients,
@@ -451,7 +461,7 @@ impl Route {
         let lane = self.select_lane(&request)?;
         switchyard_llm_client::decide(
             Arc::clone(&lane.algorithm),
-            ClientRouter::single(client),
+            self.observed_clients(ClientRouter::single(client), None),
             request,
             Arc::clone(&lane.models),
         )
@@ -495,6 +505,12 @@ impl Route {
         }
         .as_ref()
         .ok_or(RunnerError::AuxiliaryUnsupported)?;
+        let usage_context = usage_context.or_else(|| match operation {
+            AuxiliaryOperation::ResponsesCompact => {
+                self.usage_stats().request(self.pricing.clone())
+            }
+            _ => None,
+        });
         let context = usage_context.map(|context| {
             context.call(
                 target.model.clone(),

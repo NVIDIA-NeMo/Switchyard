@@ -35,6 +35,7 @@ mod payload_capture;
 mod responses_reasoning;
 pub mod run;
 mod system_one;
+pub mod usage_stats;
 
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};

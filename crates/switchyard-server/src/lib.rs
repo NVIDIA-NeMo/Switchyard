@@ -269,11 +269,13 @@ impl SharedRoutingLog {
         context: routing_log::RoutingLogContext,
         route: Route,
         pricing: Option<Arc<switchyard_costs::Pricing>>,
+        stats: switchyard_llm_client::usage_stats::UsageStats,
     ) -> (routing_log::RoutingLogContext, RequestUsageContext) {
         let log = self.clone();
         let attempt_context = context.clone();
         let pricing = pricing.unwrap_or_else(|| Arc::clone(&self.writer.lock().pricing));
         let usage = RequestUsageContext::new(Arc::new(move |attempt| {
+            stats.record(&attempt, Some(&pricing));
             let context = attempt_context.clone().with_reasoning_effort(
                 attempt
                     .target
@@ -1037,10 +1039,11 @@ async fn decision_inner(
                 request.metadata.as_ref().unwrap_or(&Metadata::default()),
             )
             .with_route(route_model.to_string(), route.algorithm_name());
-            let (context, usage) = log.usage_context(context, route.clone(), pricing);
+            let (context, usage) =
+                log.usage_context(context, route.clone(), pricing, state.stats.usage.clone());
             (Some((log.clone(), context)), Some(usage))
         }
-        None => (None, None),
+        None => (None, state.stats.usage.request(pricing)),
     };
     let stats = state.stats.for_route(route.clone());
     let observer = stats_observer(stats.clone(), routing_log.clone(), route.clone());
@@ -1176,7 +1179,7 @@ async fn openai_responses_compact(
 ) -> Response {
     openai_responses_auxiliary(
         deployment,
-        state.routing_log,
+        Some(state),
         headers,
         body,
         AuxiliaryOperation::ResponsesCompact,
@@ -1189,7 +1192,7 @@ async fn openai_responses_auxiliary(
     ActiveDeployment {
         runner, pricing, ..
     }: ActiveDeployment,
-    routing_log: Option<SharedRoutingLog>,
+    state: Option<ServerState>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
     operation: AuxiliaryOperation,
@@ -1212,7 +1215,10 @@ async fn openai_responses_auxiliary(
         Ok(resolved) => resolved,
         Err(response) => return render_error_response(response, WireFormat::OpenAiResponses),
     };
-    let usage_context = routing_log.map(|log| {
+    let usage_context = state.and_then(|state| {
+        let Some(log) = state.routing_log else {
+            return state.stats.usage.request(pricing);
+        };
         let context = routing_log::RoutingLogContext::from_metadata(
             request.metadata.as_ref().unwrap_or(&Metadata::default()),
         )
@@ -1220,7 +1226,10 @@ async fn openai_responses_auxiliary(
             request.llm_request.model.as_deref().unwrap_or_default(),
             route.algorithm_name(),
         );
-        log.usage_context(context, route.clone(), pricing).1
+        Some(
+            log.usage_context(context, route.clone(), pricing, state.stats.usage)
+                .1,
+        )
     });
     let result = match usage_context {
         Some(context) => {
@@ -1479,10 +1488,11 @@ async fn handle_llm_request(
     let (routing_log_context, usage_context) =
         match state.routing_log.as_ref().zip(routing_log_context) {
             Some((log, context)) => {
-                let (context, usage) = log.usage_context(context, route.clone(), pricing);
+                let (context, usage) =
+                    log.usage_context(context, route.clone(), pricing, state.stats.usage.clone());
                 (Some(context), Some(usage))
             }
-            None => (None, None),
+            None => (None, state.stats.usage.request(pricing)),
         };
     // Only the Codex namespace mapping is needed downstream, not the whole request.
     let request_extensions = request.llm_request.extensions.clone();
@@ -2371,6 +2381,7 @@ target = "worker"
             context,
             runner.route("route").expect("configured route").clone(),
             None,
+            Default::default(),
         );
         let call = usage.call(
             "worker".into(),

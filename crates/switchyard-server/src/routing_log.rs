@@ -747,6 +747,7 @@ mod tests {
             request_id: "observed".to_string(),
             logical_call_id: "logical-call".to_string(),
             attempt_id: id.to_string(),
+            retry: false,
             purpose: CallPurpose::Answer,
             target: Some(model.into()),
             provider_model: model.into(),

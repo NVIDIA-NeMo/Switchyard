@@ -44,6 +44,9 @@ pub struct AttemptUsage {
     pub logical_call_id: String,
     /// Unique identity of this actual provider dispatch.
     pub attempt_id: String,
+    /// The transport dispatched this attempt after an earlier attempt of this logical call.
+    #[serde(default)]
+    pub retry: bool,
     /// Reason for issuing the call.
     pub purpose: CallPurpose,
     /// Configured Switchyard target, or unknown when dispatch keys identify several aliases.
@@ -124,6 +127,7 @@ impl CallUsageContext {
             request_id: self.request_id.clone(),
             logical_call_id: self.logical_call_id.clone(),
             attempt_id: uuid::Uuid::now_v7().to_string(),
+            retry: false,
             purpose: self.purpose,
             target: self.target.clone(),
             provider_model: self.provider_model.clone(),

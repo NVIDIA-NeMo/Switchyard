@@ -24,6 +24,18 @@ resize images, and decode video frames. The client formats the result for each p
 
 ## Provider-attempt usage
 
+`TranslatingLlmClient`, `SystemOneClient`, `OpenAiDecisionClient`, `ClientRouter` and
+`Route` keep local totals by default. Read `usage_stats().snapshot()` after consuming
+or dropping the response. In Python, `switchyard.runner.Runner.usage_stats()` returns
+the same totals for the calls the runner makes. An external answer client owns its
+own usage. A custom observer takes precedence over the default collector.
+
+Each owner keeps totals and up to 128 provider model IDs of at most 256 bytes each.
+Additional IDs increase `ungrouped_attempts` and still contribute to totals.
+`reset()` clears the counters. Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before creating
+clients to disable automatic counters. This does not change explicit observers.
+No local counters write files or send telemetry.
+
 For request-scoped usage reporting, create a protocol `RequestUsageContext` with a `UsageObserver`
 and attach it to a `ClientRouter` clone with `with_usage_observer`. The configured runner exposes
 `Route::execute_with_usage_observer` and `Route::decide_with_usage_observer` for the same purpose.

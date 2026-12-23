@@ -32,6 +32,7 @@ pub(crate) struct TokenUsage {
 /// Thread-safe process-local stats store.
 #[derive(Clone)]
 pub(crate) struct StatsAccumulator {
+    pub(crate) usage: switchyard_llm_client::usage_stats::UsageStats,
     inner: Arc<Mutex<StatsAccumulatorInner>>,
     route: Option<Route>,
     request_failed: Option<Arc<AtomicBool>>,
@@ -51,6 +52,7 @@ impl StatsAccumulator {
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(StatsAccumulatorInner::new(registry, algorithms))),
+            usage: Default::default(),
             route: None,
             request_failed: None,
         }
@@ -65,6 +67,7 @@ impl StatsAccumulator {
     pub(crate) fn for_route(&self, route: Route) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            usage: self.usage.clone(),
             route: Some(route),
             request_failed: self.request_failed.clone(),
         }
@@ -198,12 +201,18 @@ impl StatsAccumulator {
 
     /// Returns a serializable point-in-time snapshot.
     pub(crate) fn snapshot(&self) -> StatsSnapshot {
-        self.lock().snapshot()
+        let mut snapshot = self.lock().snapshot();
+        snapshot.provider_usage = self
+            .usage
+            .snapshot()
+            .filter(|usage| usage.total.attempts != 0);
+        snapshot
     }
 
     /// Clears all accumulated stats.
     pub(crate) fn reset(&self) {
         self.lock().reset();
+        self.usage.reset();
     }
 
     fn lock(&self) -> MutexGuard<'_, StatsAccumulatorInner> {
@@ -274,6 +283,7 @@ impl StatsAccumulatorInner {
         classifier.targets =
             build_target_snapshots(&self.by_classifier_target, self.classifier_requests);
         StatsSnapshot {
+            provider_usage: None,
             targets: build_target_snapshots(&self.by_target, self.total_requests),
             total_requests: self.total_requests,
             total_errors: self.total_errors,
@@ -462,6 +472,8 @@ impl LatencyHistogram {
 /// Full JSON stats snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct StatsSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_usage: Option<switchyard_llm_client::usage_stats::UsageSnapshot>,
     pub total_requests: u64,
     pub total_errors: u64,
     pub total_tokens: TokenTotals,

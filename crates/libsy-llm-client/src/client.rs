@@ -167,6 +167,7 @@ impl AuxiliaryOperation {
 /// [`reqwest::Client`], and decodes the response back to the neutral IR (buffered
 /// or streamed).
 pub struct TranslatingLlmClient {
+    usage: crate::usage_stats::UsageStats,
     configs_by_target: HashMap<ModelId, ModelConfig>,
     client: reqwest::Client,
     forward_auth_client: reqwest::Client,
@@ -237,6 +238,7 @@ impl TranslatingLlmClient {
         Ok(Self {
             #[cfg(feature = "media")]
             media_processors,
+            usage: Default::default(),
             configs_by_target,
             client,
             forward_auth_client,
@@ -244,6 +246,11 @@ impl TranslatingLlmClient {
             cooldown_epoch: Instant::now(),
             unavailable_until,
         })
+    }
+
+    /// Counts direct calls that do not already have a host observer.
+    pub fn usage_stats(&self) -> &crate::usage_stats::UsageStats {
+        &self.usage
     }
 
     /// Disable HTTP 429 cooldown so subsequent calls can receive the upstream error.
@@ -545,6 +552,16 @@ impl TranslatingLlmClient {
         record_gen_ai_request(&url, provider_model_id, streaming);
         // Omitted model fields can be reinstated through extra_body, so billing follows
         // the final JSON model. Converse selects its model in the URL instead.
+        let usage_context = usage_context.or_else(|| {
+            let purpose = match endpoint {
+                UpstreamEndpoint::Completion => switchyard_protocol::CallPurpose::Answer,
+                UpstreamEndpoint::Auxiliary(AuxiliaryOperation::ResponsesCompact) => {
+                    switchyard_protocol::CallPurpose::Auxiliary
+                }
+                UpstreamEndpoint::Auxiliary(_) => return None,
+            };
+            self.usage.call(provider_model_id, purpose)
+        });
         let usage_context = usage_context.map(|mut context| {
             if !is_converse && let Some(model) = body.get("model").and_then(Value::as_str) {
                 context.provider_model = model.into();
@@ -652,7 +669,7 @@ impl TranslatingLlmClient {
                 }
                 result = async {
                     attempt_started = true;
-                    self.send_once(call, body.as_ref(), &mut usage_guard).await
+                    self.send_once(call, body.as_ref(), &mut usage_guard, attempt > 0 || template_retry).await
                 }.instrument(span.clone()) => result,
             };
             // The retained handle updates this same attempt span with its outcome.
@@ -733,6 +750,7 @@ impl TranslatingLlmClient {
         call: PreparedCall<'_>,
         body: &Value,
         usage_guard: &mut Option<AttemptUsageGuard>,
+        retry: bool,
     ) -> std::result::Result<EncodedResponse, AttemptFailure> {
         let PreparedCall {
             url,
@@ -760,7 +778,7 @@ impl TranslatingLlmClient {
             }
             *usage_guard = usage_context
                 .cloned()
-                .map(|context| AttemptUsageGuard::new(Some(context)));
+                .map(|context| AttemptUsageGuard::dispatched(context, retry));
             client.execute(request).await
         }
         .await
