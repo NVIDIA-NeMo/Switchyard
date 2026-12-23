@@ -490,6 +490,56 @@ jobs:
       release_candidate: true
       publish: true
 
+  node-distributions:
+    name: Build Node distributions
+    needs: [validate-release-ref]
+    if: ${{ github.event_name == 'push' && github.repository == 'NVIDIA-NeMo/Switchyard' && needs.validate-release-ref.outputs.is_alpha == 'false' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/node-packaging.yml
+
+  publish-node-bindings:
+    name: Publish Node bindings
+    needs: [validate-release-ref, node-distributions, publish]
+    if: ${{ github.event_name == 'push' && github.repository == 'NVIDIA-NeMo/Switchyard' && needs.validate-release-ref.outputs.is_alpha == 'false' }}
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.24.0"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: switchyard-node-*
+          path: node-packages
+      - name: Publish native packages, then the wrapper
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          publish_archive() {
+            local name="$1" archive="$2" integrity published
+            integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+            if published="$(npm view "${name}@${version}" dist.integrity --json --registry=https://registry.npmjs.org 2>/dev/null)"; then
+              if [[ "$(jq -er 'select(type == "string")' <<<"$published")" != "$integrity" ]]; then
+                echo "${name}@${version} already exists with different contents" >&2
+                exit 1
+              fi
+              echo "${name}@${version} matches; skipping"
+            else
+              npm publish "./$archive" --access public
+            fi
+          }
+          for platform in linux-x64-gnu linux-arm64-gnu linux-x64-musl linux-arm64-musl darwin-x64 darwin-arm64; do
+            archive="node-packages/switchyard-node-${platform}/switchyard-libsy-${platform}-${version}.tgz"
+            publish_archive "@switchyard/libsy-${platform}" "$archive"
+          done
+          archive="node-packages/switchyard-node-linux-x64-gnu/switchyard-libsy-${version}.tgz"
+          publish_archive "@switchyard/libsy" "$archive"
+
   publish-rust-crates:
     name: Publish Rust crates
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate-release-ref.outputs.is_alpha == 'false' }}

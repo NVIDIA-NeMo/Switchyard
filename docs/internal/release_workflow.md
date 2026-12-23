@@ -1,6 +1,6 @@
 # Release Workflow
 
-Audience: Switchyard maintainers who need temporary wheel artifacts or an official PyPI release.
+Audience: Switchyard maintainers who need temporary artifacts or an official release.
 
 Switchyard currently follows the OSS-style NeMo path for GitHub builds:
 
@@ -8,7 +8,7 @@ Switchyard currently follows the OSS-style NeMo path for GitHub builds:
 - manual dev builds create one Linux x86_64 wheel as a one-day GitHub Actions artifact;
 - manual dev matrix builds create the full sdist and wheel set as GitHub Actions artifacts;
 - root `vMAJOR.MINOR.PATCH` tags run the complete release validation and wheel matrix;
-- public PyPI, crates.io, and GitHub publishing happens only from approved
+- public PyPI, crates.io, npm, and GitHub publishing happens only from approved
   `vMAJOR.MINOR.PATCH` tag releases.
 
 Wheel metadata uses the public distribution name `nemo-switchyard`, while the Python import and CLI
@@ -125,7 +125,10 @@ fails, rerun its failed jobs or use the manual recovery steps in the
 ## Node Bindings
 
 The **Node distributions** workflow builds and tests npm package artifacts on pull
-requests and manual runs. It does not publish packages or create release tags.
+requests and manual runs. Those runs do not publish packages or create release tags.
+Stable root release tags also call this workflow before publishing to npm.
+The Node package version in `bindings/typescript/package.json` must match the root
+release version. Alpha releases skip Node publication.
 
 Source metadata stays private to prevent publishing an incomplete source package.
 Packaging creates a public JavaScript package and six matching native packages for
@@ -139,9 +142,31 @@ packages into a clean consumer with install scripts disabled and checks routing,
 translation, and TypeScript. The test also repeats `npm ci` offline using its
 generated lockfile.
 
-Node builds and primary tests use Node 24.24.0 and its bundled npm. The package
-keeps its Node 22.19.0 minimum. One compatibility job installs the Linux x64 GNU
-release package on that exact version without rebuilding it.
+Node builds, primary tests, and publication use Node 24.24.0 and its bundled npm.
+The package keeps its Node 22.19.0 minimum. One compatibility job installs the
+Linux x64 GNU release package on that exact version without rebuilding it.
+
+After the existing release checks and all Node package tests pass, `publish.yml`
+publishes the native packages first and `@switchyard/libsy` last. It uses npm
+Trusted Publishing with the GitHub `npm` environment and `id-token: write`.
+There is no long-lived npm token in the workflow.
+
+Before the first npm release:
+
+1. Confirm NVIDIA controls the `@switchyard` npm scope and can publish all seven
+   package names. Bootstrap new packages using an approved maintainer process;
+   the workflow alone does not create npm ownership or trusted-publisher settings.
+2. Create the GitHub `npm` environment with the team's release reviewers.
+3. Configure a trusted publisher on the wrapper and each native package:
+   owner `NVIDIA-NeMo`, repository `Switchyard`, workflow `publish.yml`, environment
+   `npm`. Allow direct `npm publish`. Node 24.24.0 includes a compatible npm CLI.
+4. Verify a manual artifact build before approving the next stable release tag.
+
+The existing `v0.4.0` tag will not run the new workflow retroactively. Use the next
+approved stable release rather than moving or recreating that tag. If npm
+publication stops partway through, rerun the failed job. Existing versions are
+skipped only when their registry integrity matches the local archive. A content
+mismatch fails the job. Do not change the contents of a published version.
 
 ## Relay Plugin Bundles
 
