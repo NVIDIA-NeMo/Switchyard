@@ -111,6 +111,34 @@ impl Tier {
     }
 }
 
+/// Why the host discarded a complete answer before executing any tools.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RejectedOutput {
+    /// The provider explicitly reported an output token limit.
+    OutputLimit,
+    /// The answer had no text or tool calls, or contained a malformed call.
+    Unusable,
+}
+
+/// Selects a retry for a host that runs two-tier Stage or Composite routing.
+///
+/// Count consecutive rejected samples for one logical request, starting at one.
+/// Never count transport failures, interrupted streams, or tool execution errors.
+/// When this switches tiers, keep the capable tier for the rest of the user turn.
+/// `None` means stop. The host must still enforce its own budget and deadline.
+pub fn retry_tier(tier: Tier, reason: RejectedOutput, rejected: usize) -> Option<Tier> {
+    // A different model may fit the same limit. After a capable retry fails,
+    // another sample with the same limit has no new recovery strategy.
+    match (tier, reason, rejected) {
+        (_, _, 3..) => None,
+        (Tier::Efficient, RejectedOutput::OutputLimit, _) | (Tier::Efficient, _, 2) => {
+            Some(Tier::Capable)
+        }
+        (Tier::Capable, RejectedOutput::OutputLimit, 2) => None,
+        _ => Some(tier),
+    }
+}
+
 /// Which tier to default to when the scorer is not confident.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1137,6 +1165,18 @@ mod tests {
             ..Default::default()
         };
         ToolSignals::from_request(&request, None)
+    }
+
+    #[test]
+    fn rejected_samples_do_not_cycle_between_tiers() {
+        use RejectedOutput::{OutputLimit, Unusable};
+        use Tier::{Capable, Efficient};
+
+        assert_eq!(retry_tier(Efficient, OutputLimit, 1), Some(Capable));
+        assert_eq!(retry_tier(Capable, OutputLimit, 2), None);
+        assert_eq!(retry_tier(Efficient, Unusable, 1), Some(Efficient));
+        assert_eq!(retry_tier(Efficient, Unusable, 2), Some(Capable));
+        assert_eq!(retry_tier(Capable, Unusable, 3), None);
     }
 
     #[test]
