@@ -23,8 +23,15 @@ pub struct TeamMember {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Team {
-    lead: String,
+    lead: Destination,
     roles: BTreeMap<String, Role>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Destination {
+    Target(String),
+    Route { route: String },
 }
 
 #[derive(Deserialize)]
@@ -80,15 +87,15 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
             )));
         }
         let members = catalog.entry(name.clone()).or_default();
-        let mut add = |role: &str, target, route, description, when| {
+        let mut add = |role: &str, destination, description, when| {
             let model = format!("{name}.{role}");
             if routes.contains_key(&model) {
                 return Err(RunnerError::configuration(format!(
                     "duplicate route {model}"
                 )));
             }
-            let mut config = match (target, route) {
-                (Some(target), None) => {
+            let mut config = match destination {
+                Destination::Target(target) => {
                     if !targets.contains_key(&target) {
                         return Err(RunnerError::configuration(format!(
                             "team member {model} references unknown target {target}"
@@ -99,7 +106,7 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
                         ("target".to_owned(), Value::String(target)),
                     ])
                 }
-                (None, Some(route)) => routes
+                Destination::Route { route } => routes
                     .get(&route)
                     .and_then(Value::as_table)
                     .cloned()
@@ -108,11 +115,6 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
                             "team member {model} references unknown route {route}"
                         ))
                     })?,
-                _ => {
-                    return Err(RunnerError::configuration(format!(
-                        "team member {model} requires exactly one of target or route"
-                    )));
-                }
             };
             config.insert("id".to_owned(), Value::String(model.clone()));
             aliases.insert(model.clone(), Value::Table(config));
@@ -126,7 +128,7 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
             );
             Ok(())
         };
-        add("lead", Some(team.lead), None, None, None)?;
+        add("lead", team.lead, None, None)?;
         for (role, spec) in team.roles {
             check_name(&role)?;
             if spec.description.trim().is_empty() || spec.when.trim().is_empty() {
@@ -134,13 +136,16 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
                     "team {name} role {role} requires nonempty description and when"
                 )));
             }
-            add(
-                &role,
-                spec.target,
-                spec.route,
-                Some(spec.description),
-                Some(spec.when),
-            )?;
+            let destination = match (spec.target, spec.route) {
+                (Some(target), None) => Destination::Target(target),
+                (None, Some(route)) => Destination::Route { route },
+                _ => {
+                    return Err(RunnerError::configuration(format!(
+                        "team member {name}.{role} requires exactly one of target or route"
+                    )));
+                }
+            };
+            add(&role, destination, Some(spec.description), Some(spec.when))?;
         }
     }
     routes.extend(aliases);

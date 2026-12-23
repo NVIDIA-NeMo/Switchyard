@@ -216,19 +216,28 @@ fn team_aliases_share_the_route_catalog_without_reading_credentials() {
 }
 
 #[test]
-fn team_role_uses_a_named_route_under_its_own_alias() {
-    let team = TEAM.replace(r#"target = "fast""#, r#"route = "classifier""#);
+fn lead_and_worker_get_independent_instances_of_a_named_route() {
+    let team = TEAM
+        .replace(r#"lead = "capable""#, "lead = { route = 'classifier' }")
+        .replace(r#"target = "fast""#, "route = 'classifier'");
     let factory = AlgorithmFactory::from_toml(&format!("{DEPLOYMENT}{team}")).unwrap();
     let algorithms = factory.build().unwrap();
-    let alias = &factory.team("coding").unwrap()["review"].model;
-    assert_eq!(alias, "coding.review");
-    let (algorithm, models) = &algorithms[alias];
-    assert_eq!(algorithm.name(), "llm_task_classifier");
-    assert_eq!(
-        models.models_for(&Category::Judge),
-        [ModelId::from("upstream/judge")]
-    );
-    assert!(!Arc::ptr_eq(algorithm, &algorithms["public/classify"].0));
+    let members = factory.team("coding").unwrap();
+    for role in ["lead", "review"] {
+        let alias = &members[role].model;
+        assert_eq!(alias, &format!("coding.{role}"));
+        let (algorithm, models) = &algorithms[alias];
+        assert_eq!(algorithm.name(), "llm_task_classifier");
+        assert_eq!(
+            models.models_for(&Category::Judge),
+            [ModelId::from("upstream/judge")]
+        );
+        assert!(!Arc::ptr_eq(algorithm, &algorithms["public/classify"].0));
+    }
+    assert!(!Arc::ptr_eq(
+        &algorithms["coding.lead"].0,
+        &algorithms["coding.review"].0
+    ));
 }
 
 #[test]
@@ -238,6 +247,11 @@ fn malformed_teams_and_alias_collisions_fail_at_load_time() {
         TEAM.replace("roles.review", "roles.lead"),
         TEAM.replace("roles.review", "roles.\"two.parts\""),
         TEAM.replace("capable", "missing"),
+        TEAM.replace(r#"lead = "capable""#, "lead = { route = 'missing' }"),
+        TEAM.replace(
+            r#"lead = "capable""#,
+            "lead = { route = 'classifier', target = 'fast' }",
+        ),
         TEAM.replace("fast", "missing"),
         TEAM.replace("After implementation.", " "),
         TEAM.replace("description", "instructions"),
