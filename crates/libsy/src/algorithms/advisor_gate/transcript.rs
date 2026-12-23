@@ -26,12 +26,11 @@ pub(super) enum Verdict {
 
 // ── Transcript and verdict ──────────────────────────────────────────────────
 
-/// Serializes the conversation for the advisor. The JSON body is capped with
-/// a middle drop — the head keeps the task statement, the tail keeps the
-/// recent evidence a completeness review is about — while the terminal turn
-/// is appended uncapped. `cap` is the route's `transcript_max_chars`: a
-/// character budget on the serialized JSON (~4 chars per token, so the 200k
-/// default is ~50k tokens of advisor input).
+/// Serializes the conversation for the advisor. `cap` is the route's
+/// `transcript_max_chars`: a character budget for retained history JSON,
+/// keeping the head and tail (~50k history tokens at the 200k default).
+/// The truncation marker and wrapper text are additional; the latest executor
+/// turn is appended uncapped.
 pub(super) fn review_transcript(
     messages: &[Message],
     review_tail: Option<&str>,

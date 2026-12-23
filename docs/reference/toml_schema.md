@@ -793,7 +793,7 @@ advisor's plan. See
 | `gate_min_tool_results` | No | `0` | Tool results a conversation needs before a `no_tool_call` turn is reviewable. |
 | `advisor_max_tokens` | No | `2048` | Maximum output tokens per review. Must be at least `1`. |
 | `advisor_temperature` | No | unset | Sampling temperature for reviews. Omitted from the request when unset. |
-| `transcript_max_chars` | No | `200000` | Cap on the transcript sent to the advisor; longer transcripts are trimmed from the middle. Must be at least `256`. |
+| `transcript_max_chars` | No | `200000` | Character budget for retained history JSON; longer histories are trimmed from the middle. The truncation marker and wrapper text are additional; the latest executor turn is appended in full. Must be at least `256`. |
 | `fail_open` | No | `true` | Lets the gated turn through when the advisor fails, instead of returning an error. |
 | `reviewer_system_prompt` | No | packaged prompt | Replaces the APPROVE/REDO reviewer prompt. |
 | `redo_feedback_prefix` | No | packaged prompt | Replaces the text put in front of a REDO plan fed back to the executor. |
