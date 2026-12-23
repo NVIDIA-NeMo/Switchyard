@@ -759,10 +759,16 @@ async fn upstream_responses_silo(
         let mut created = response.clone();
         created["status"] = json!("in_progress");
         created["output"] = json!([]);
+        let terminal = if body.to_string().contains("unknown-stop") {
+            response["status"] = json!("incomplete");
+            json!({"type": "response.incomplete", "response": response})
+        } else {
+            json!({"type": "response.completed", "response": response})
+        };
         let events = [
             json!({"type": "response.created", "response": created}),
             json!({"type": "response.output_text.delta", "output_index": 0, "delta": text}),
-            json!({"type": "response.completed", "response": response}),
+            terminal,
         ];
         let stream = futures_util::stream::iter(events.into_iter().map(|event| {
             Ok::<Event, Infallible>(
@@ -6625,6 +6631,42 @@ async fn streaming_error_records_error_without_usage_or_latency() -> TestResult 
     assert_eq!(stats["models"][MODEL]["errors"], 1);
     assert_eq!(stats["models"][MODEL]["total_latency"]["count"], 0);
     assert_eq!(stats["routing_overhead"]["count"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_stream_keeps_terminal_usage_and_counts_the_error() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let dir = tempfile::tempdir()?;
+    let state = load_test_config(&state_silo_config(&upstream.base_url))?
+        .with_routing_log(dir.path().join("routing.jsonl"))?;
+    let app = build_switchyard_router(state);
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "route/dynamic",
+            "messages": [{"role": "user", "content": "unknown-stop"}],
+            "stream": true
+        })),
+        &[("x-switchyard-session-id", "incomplete")],
+    )
+    .await?;
+    assert!(response.text()?.contains("incomplete response"));
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    let model = &stats["models"]["model/provider-a"];
+    assert_eq!(model["errors"], 1);
+    assert_eq!(model["completion_tokens"], 1);
+    let session = send(
+        &app,
+        "GET",
+        "/v1/routing/session-stats?session_id=incomplete",
+        None,
+    )
+    .await?
+    .json()?;
+    assert_eq!(session["models"]["model/provider-a"]["prompt_tokens"], 1);
     Ok(())
 }
 

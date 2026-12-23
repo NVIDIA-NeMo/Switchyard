@@ -56,6 +56,11 @@ pub(crate) fn observe(
                             )
                         }),
                     };
+                    if failed {
+                        // Only usage in the error event is final. Earlier counts can be partial.
+                        latest_usage = None;
+                        stats.record_response_error(model.as_str());
+                    }
                     if let Ok(event) = &item {
                         for chunk in event.normalized() {
                             match chunk {
@@ -69,23 +74,17 @@ pub(crate) fn observe(
                             }
                         }
                     }
-                    if failed && !recorded
-                        && let Some((log, context)) = routing_log.as_ref() {
-                        log.append(context.clone(), &model, &provider_model, None, &Usage::default());
-                    }
-                    if failed {
-                        record_stream_error(&stats, &model);
-                    }
-                    // Responses clients may stop polling immediately after the terminal event.
-                    // Commit first when that event already carries the final usage.
-                    if !failed && !recorded && terminal_seen
-                        && let Some(usage) = latest_usage.as_ref()
-                    {
-                        record_terminal(&stats, usage, &model, started, cache_eligible);
-                        if let Some((log, context)) = routing_log.as_ref() {
-                            log.append(context.clone(), &model, &provider_model, None, usage);
+                    // A client can stop polling as soon as it receives the terminal event.
+                    if !recorded && (failed || terminal_seen) {
+                        if let Some(usage) = latest_usage.as_ref() {
+                            record_terminal(&stats, usage, &model, started, cache_eligible);
+                            if let Some((log, context)) = routing_log.as_ref() {
+                                log.append(context.clone(), &model, &provider_model, None, usage);
+                            }
+                            recorded = true;
+                        } else if failed && let Some((log, context)) = routing_log.as_ref() {
+                            log.append(context.clone(), &model, &provider_model, None, &Usage::default());
                         }
-                        recorded = true;
                     }
                     yield item;
                     if failed {
@@ -109,11 +108,6 @@ pub(crate) fn observe(
         metadata,
         upstream_headers,
     }
-}
-
-// Records a terminal stream failure after the routed call was already counted.
-fn record_stream_error(stats: &StatsAccumulator, model: &str) {
-    stats.record_response_error(model);
 }
 
 pub(crate) fn token_usage(usage: &Usage) -> TokenUsage {

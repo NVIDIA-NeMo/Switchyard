@@ -104,7 +104,7 @@ impl StatsAccumulator {
         }
     }
 
-    /// Records usage and terminal latency after a successful routed call.
+    /// Records final usage and latency, even when the last event reports an error.
     pub(crate) fn record_usage(
         &self,
         model: impl Into<ModelId>,
