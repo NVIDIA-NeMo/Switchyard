@@ -14,7 +14,7 @@ use libsy::{
     CategoricalFallback, ClassifierContractConfig, ClassifierResponseFormat, ClassifyTrigger,
     CompositeJudgeConfig, CompositeRouter, CustomClassifierConfig, CustomClassifierPolicy,
     DEFAULT_UNMATCHED_STEPS, DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig,
-    EscalationJudgeConfig, GateTrigger, HandoffNoteConfig, LlmCapabilityConfig,
+    EscalationJudgeConfig, GateTrigger, HandoffCondition, HandoffNoteConfig, LlmCapabilityConfig,
     LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, Passthrough, PickerMode, Random,
     RuntimeModels, StageRouter, StageRouterConfig, SubagentRouter, SubagentRouterConfig,
     TargetPool, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
@@ -424,6 +424,9 @@ pub enum AlgorithmSpec {
         efficient_target: String,
         #[serde(default)]
         capable_first_threshold: f64,
+        /// Switch to efficient when a named tool returns the configured text.
+        #[serde(default)]
+        handoff_on: Option<HandoffCondition>,
         /// Enables the switch-cost check on this standalone Stage route.
         #[serde(default)]
         cache_aware: bool,
@@ -2120,6 +2123,7 @@ fn build_algorithm(
             capable_target,
             efficient_target,
             capable_first_threshold,
+            handoff_on,
             cache_aware,
             max_cache_penalty,
             settings,
@@ -2152,6 +2156,7 @@ fn build_algorithm(
             if let Some(limit) = max_cache_penalty {
                 config.max_cache_penalty = *limit;
             }
+            config.handoff_on = handoff_on.clone();
             config.capable_first_threshold = *capable_first_threshold;
             config.pool = resolved_pool;
             // The judge is called through its own target, so it is not a routing

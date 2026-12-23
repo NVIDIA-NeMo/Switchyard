@@ -622,7 +622,8 @@ the signals work and for tuning.
 | `compaction_override` | No | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
 | `hold_turns` | No | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after a switch. Signal-driven capable decisions also start finite holds. Active endpoint holds skip signal processing and classification; intermediate pool holds allow hard overrides to escalate. `0` disables. |
 | `capable_sticky` | No | `false` | When `true`, pins to capable after a switch until the session resets. |
-| `efficient_sticky` | No | `false` | When `true`, pins to efficient after a switch until the session resets. |
+| `efficient_sticky` | No | `true` with `handoff_on`, otherwise `false` | When `true`, pins to efficient after a switch until the session resets. |
+| `handoff_on` | No | unset | Switch to efficient when `tool` returns exactly `output`. Requires standalone `capable_first` without a pool or judge. Disables cross-tier retries. |
 | `tool_semantics.observe` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as read-only investigation. |
 | `tool_semantics.mutate` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as state-changing production. |
 | `tool_semantics.plan` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as planning or task decomposition. |

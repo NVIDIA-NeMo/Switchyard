@@ -3129,6 +3129,29 @@ classify_trigger"#,
     }
 
     #[test]
+    fn stage_validates_handoff_on() {
+        let config = stage_config().replace(
+            r#"picker = "efficient_first""#,
+            r#"picker = "capable_first"
+handoff_on = { tool = "validate_plan", output = "READY" }"#,
+        );
+        assert!(error_message(&config).contains("without a pool or classifier"));
+        let route = config
+            .split("[routes.stage.tool_semantics]")
+            .next()
+            .unwrap();
+        assert!(runner_from_toml(route).is_ok());
+        assert!(
+            error_message(&route.replace("capable_first", "efficient_first"))
+                .contains("requires a standalone capable_first")
+        );
+        for value in ["READY", "validate_plan"] {
+            assert!(error_message(&route.replace(value, " ")).contains("nonempty"));
+        }
+        assert!(error_message(&route.replace("output =", "typo =")).contains("typo"));
+    }
+
+    #[test]
     fn stage_rejects_ambiguous_or_non_additive_tool_semantics() {
         for (configured, expected) in [
             (
