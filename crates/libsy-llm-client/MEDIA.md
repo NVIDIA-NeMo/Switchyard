@@ -4,6 +4,10 @@ Configure `[targets.<name>.media]` to prepare images and videos for an endpoint.
 Each judge, answer, and fallback call is prepared separately from the original
 request. Without a media table, media is sent unchanged.
 
+Omit the media table for targets whose client format is `amazon_converse`.
+With the table present, requests fail before reaching the provider, even if
+they contain only text.
+
 ## Build with media processing
 
 The `media` Cargo feature is off by default. Default builds do not include
@@ -41,8 +45,9 @@ video_max_frames = 8
 frame_max_edge = 768
 ```
 
-For a text-only target, set `max_images = 0` and `video = "omit"`. The route
-setting `judge_max_images` limits only images; use these target settings for video.
+For a text-only target that supports media preparation, set `max_images = 0`
+and `video = "omit"`. The route setting `judge_max_images` limits only images;
+use these target settings for video.
 
 | Setting | Default | Behavior |
 |---|---|---|
