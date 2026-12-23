@@ -3,16 +3,13 @@
 
 //! Initialize and reuse one Dynamo download pool per target.
 
-use std::sync::Arc;
-
 use dynamo_multimodal::MmError;
 use dynamo_multimodal::fetch::{FetchPolicy, MediaFetcher};
-use tokio::sync::Semaphore;
 
 use super::{MediaConfig, MediaError, MediaProcessor, Result};
 
 impl MediaProcessor {
-    pub(crate) fn new(config: MediaConfig, slots: Arc<Semaphore>) -> Result<Self> {
+    pub(crate) fn new(config: MediaConfig) -> Result<Self> {
         let mut policy = FetchPolicy::default();
         policy.allow_direct_ip = true;
         policy.allow_direct_port = true;
@@ -23,11 +20,7 @@ impl MediaProcessor {
         policy.timeout = None;
         let fetcher = MediaFetcher::new(policy)
             .map_err(|_| MediaError::Invalid("cannot create media fetcher"))?;
-        Ok(Self {
-            config,
-            fetcher,
-            slots,
-        })
+        Ok(Self { config, fetcher })
     }
 
     pub(super) async fn load(&self, source: String) -> Result<Vec<u8>> {
@@ -54,15 +47,11 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_target_limits_and_redacts_errors() {
-        let slots = Arc::new(Semaphore::new(2));
         let target = |max_input_bytes| {
-            MediaProcessor::new(
-                MediaConfig {
-                    max_input_bytes,
-                    ..Default::default()
-                },
-                slots.clone(),
-            )
+            MediaProcessor::new(MediaConfig {
+                max_input_bytes,
+                ..Default::default()
+            })
             .unwrap()
         };
         let fetcher = target(3);

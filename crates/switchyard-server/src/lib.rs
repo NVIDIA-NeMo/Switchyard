@@ -1418,7 +1418,14 @@ async fn handle_llm_request(
         route.clone(),
     );
 
-    let output = match route.execute(request, Some(observer)).await {
+    let execution = route.execute(request, Some(observer));
+    let result = if observability::capture_trace_content() {
+        let redactor = Arc::clone(&redactor);
+        switchyard_llm_client::with_trace_content(execution, move |json| redactor.json(json)).await
+    } else {
+        execution.await
+    };
+    let output = match result {
         Ok(output) => output,
         Err(error) => {
             if let RunnerError::Algorithm(LibsyError::ClientCall {

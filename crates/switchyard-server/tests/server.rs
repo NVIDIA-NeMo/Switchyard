@@ -786,6 +786,476 @@ fn responses_body(id: &str, model: &str, text: &str) -> Value {
     })
 }
 
+#[tokio::test]
+async fn responses_passthrough_mirror_preserves_primary_stream_and_history() -> TestResult {
+    check_responses_passthrough_mirrors(&["mirror"]).await
+}
+
+#[tokio::test]
+async fn responses_passthrough_mirrors_share_slots_but_finish_independently() -> TestResult {
+    check_responses_passthrough_mirrors(&["mirror", "clean"]).await
+}
+
+async fn check_responses_passthrough_mirrors(targets: &[&str]) -> TestResult {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use std::time::Duration;
+    use tokio::sync::{Semaphore, mpsc};
+    use tokio::time::timeout;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("mirror-test")));
+    // Keep tracing's callsite cache from using its single-dispatch shortcut. Other
+    // test threads may first hit these callsites while their dispatcher is disabled.
+    let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (calls, mut received) = mpsc::unbounded_channel();
+    let release_mirror = Arc::new(Semaphore::new(0));
+    let upstream = Router::new().route("/{target}/responses", post({
+        let release = Arc::clone(&release_mirror);
+        move |Path(target): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+            let calls = calls.clone();
+            let release = Arc::clone(&release);
+            async move {
+                calls.send((target.clone(), body.clone(), headers.contains_key("authorization"))).unwrap();
+                let should_fail = body["input"] == format!("fail-{target}");
+                if should_fail {
+                    return (StatusCode::FORBIDDEN, Json(json!({"error":{"message":"test failure"}}))).into_response();
+                }
+                let model = body["model"].as_str().unwrap();
+                let mut response = responses_body(&format!("resp_{target}"), model, &target);
+                response["output"] = json!([{
+                    "type": "function_call", "id": format!("fc_{target}"),
+                    "call_id": format!("call_{target}"), "name": format!("{target}_tool"),
+                    "arguments": format!(r#"{{"location":"{target}","value":"synthetic\u002dtoken"}}"#), "status":"completed"
+                }, {
+                    "type":"function_call", "id":"fc_invalid", "call_id":"call_invalid",
+                    "name":"invalid_tool", "arguments":r#"{"value":"synthetic\u002dtoken""#, "status":"completed"
+                }]);
+                if body["stream"] == true {
+                    let event = |kind, body: Value| Ok::<_, Infallible>(Event::default().event(kind).data(body.to_string()));
+                    let mut created = response.clone();
+                    created["status"] = json!("in_progress");
+                    created["output"] = json!([]);
+                    let stream = async_stream::stream! {
+                        yield event("response.created", json!({"type":"response.created", "response":created}));
+                        if target == "mirror" {
+                            release.acquire().await.unwrap().forget();
+                        } else if target == "primary" && body["input"] == "cancel primary" {
+                            std::future::pending::<()>().await;
+                        }
+                        let delta = "response.function_call_arguments.delta";
+                        yield event(delta, json!({"type":delta, "output_index":0, "item_id":format!("fc_{target}"), "delta":"{\"location\":"}));
+                        yield event("response.completed", json!({"type":"response.completed", "response":response}));
+                    };
+                    return Sse::new(stream).into_response();
+                }
+                Json(response).into_response()
+            }
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, upstream).await });
+    let deployment = format!(
+        r#"
+schema_version = 1
+[llm_clients.clean]
+format = 'openai_responses'
+base_url = 'http://{address}/clean'
+max_retries = 0
+[targets.clean]
+id = 'model-clean'
+llm_client = 'clean'
+[llm_clients.primary]
+format = 'openai_responses'
+base_url = 'http://{address}/primary'
+max_retries = 0
+[llm_clients.mirror]
+format = 'openai_responses'
+base_url = 'http://{address}/mirror'
+max_retries = 0
+[targets.primary]
+id = 'model-primary'
+llm_client = 'primary'
+[targets.mirror]
+id = 'model-mirror'
+llm_client = 'mirror'
+reasoning_effort_map = {{ high = 'low' }}
+[routes.agent]
+id = 'agent'
+type = 'passthrough'
+target = 'primary'
+mirror_targets = {targets:?}
+"#
+    );
+    let proxy = build_llm_router(ServerState::from_runner(Runner::from_toml(&deployment)?)?);
+    let send = |body: Value, trace: &str| {
+        proxy.clone().oneshot(
+            HttpRequest::post("/v1/responses")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer inbound-test-credential")
+                .header("traceparent", format!("00-{trace}-00f067aa0ba902b7-01"))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let tools = json!([
+        {"type":"function", "name":"primary_tool", "parameters":{"type":"object"}},
+        {"type":"function", "name":"mirror_tool", "parameters":{"type":"object"}},
+        {"type":"function", "name":"clean_tool", "parameters":{"type":"object"}}
+    ]);
+    let first_trace = "a1111111111111111111111111111111";
+    let second_trace = "a2222222222222222222222222222222";
+    let duration = Duration::from_secs(3);
+    let first = json!({"model":"agent","stream":true,"store":false,"max_output_tokens":128,
+                       "input":[{"role":"user","content":"Check the location"}], "tools":tools});
+    let response = timeout(
+        duration,
+        switchyard_llm_client::with_trace_content(send(first.clone(), first_trace), |json| {
+            json.replace("synthetic-token", "[REDACTED]")
+        }),
+    )
+    .await
+    .expect("primary response headers arrived")?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    timeout(duration, async {
+        while let Some(frame) = body.frame().await {
+            if frame?.data_ref().is_some_and(|data| {
+                String::from_utf8_lossy(data).contains("response.function_call_arguments.delta")
+            }) {
+                return Ok::<_, axum::Error>(());
+            }
+        }
+        panic!("primary did not stream an argument delta");
+    })
+    .await
+    .expect("primary argument delta arrived")?;
+    let contents = timeout(duration, body.collect())
+        .await
+        .expect("primary stream completed")?
+        .to_bytes();
+    let contents = std::str::from_utf8(&contents)?;
+    assert!(contents.contains("response.completed") && contents.contains("primary_tool"));
+    assert!(contents.contains(r"synthetic\\u002dtoken"));
+    assert!(!contents.contains("mirror_tool") && !contents.contains("clean_tool"));
+
+    let mut assert_pair = async |history: &Value, streaming: bool| {
+        let mut pair = BTreeMap::new();
+        for _ in 0..=targets.len() {
+            let (target, mut body, has_authorization) =
+                timeout(duration, received.recv()).await.unwrap().unwrap();
+            assert_eq!(body["model"], format!("model-{target}"));
+            assert_eq!(body["input"], *history);
+            assert_eq!(body["stream"].as_bool().unwrap_or(false), streaming);
+            assert!(!has_authorization);
+            body.as_object_mut().unwrap().remove("model");
+            assert!(pair.insert(target, body).is_none());
+        }
+        for target in targets {
+            assert_eq!(pair["primary"], pair[*target]);
+        }
+    };
+    assert_pair(&first["input"], true).await;
+    let has_attr = |attrs: &[opentelemetry::KeyValue], key: &str, value: &str| {
+        attrs
+            .iter()
+            .any(|attr| attr.key.as_str() == key && attr.value.as_str() == value)
+    };
+    let wait_for_span = async |trace: &str, name: &str, target: &str| {
+        timeout(duration, async {
+            loop {
+                if let Some(span) =
+                    exporter
+                        .get_finished_spans()
+                        .unwrap()
+                        .into_iter()
+                        .find(|span| {
+                            span.span_context.trace_id().to_string() == trace
+                                && span.name == name
+                                && (target.is_empty()
+                                    || has_attr(&span.attributes, "selected_target", target))
+                        })
+                {
+                    return span;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing span {name} for {trace} / {target}"))
+    };
+    let wait_for_attempt = async |trace: &str, target: &str, outcome: &str| {
+        let attempt = wait_for_span(trace, "switchyard.mirror", target).await;
+        let primary = wait_for_span(trace, "chat model-primary", "").await;
+        assert_eq!(attempt.parent_span_id, primary.span_context.span_id());
+        assert!(
+            has_attr(&attempt.attributes, "switchyard.mirror.outcome", outcome),
+            "expected {outcome}, got {:?}",
+            attempt.attributes
+        );
+        assert!(has_attr(
+            &attempt.attributes,
+            "gen_ai.request.model",
+            &format!("model-{target}")
+        ));
+        attempt
+    };
+    if targets.contains(&"clean") {
+        wait_for_attempt(first_trace, "clean", "ok").await;
+        assert!(!exporter.get_finished_spans()?.iter().any(|span| {
+            span.span_context.trace_id().to_string() == first_trace
+                && span.name == "chat model-mirror"
+        }));
+    }
+    release_mirror.add_permits(1);
+
+    let history = json!([
+        {"role":"user","content":"Check the location"},
+        {"type":"function_call","call_id":"call_primary","name":"primary_tool","arguments":r#"{"location":"primary","value":"synthetic\u002dtoken"}"#},
+        {"type":"function_call","call_id":"call_invalid","name":"invalid_tool","arguments":"not JSON"},
+        {"type":"function_call_output","call_id":"call_primary","output":"Primary tool result"}
+    ]);
+    let response = switchyard_llm_client::with_trace_content(
+        send(
+            json!({"model":"agent","store":false,"input":history,"tools":tools}),
+            second_trace,
+        ),
+        |json| json.replace("synthetic-token", "[REDACTED]"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_pair(&history, false).await;
+    let buffered: Value =
+        serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(
+        buffered["output"][0]["arguments"],
+        r#"{"location":"primary","value":"synthetic\u002dtoken"}"#
+    );
+    assert_eq!(
+        buffered["output"][1]["arguments"],
+        r#"{"value":"synthetic\u002dtoken""#
+    );
+
+    // Both turns retain distinct trace IDs, including the delayed mirror's final tool arguments.
+    let spans = timeout(duration, async {
+        loop {
+            let spans = exporter.get_finished_spans().unwrap();
+            if spans
+                .iter()
+                .filter(|span| span.name.starts_with("chat model-"))
+                .count()
+                >= 2 * (1 + targets.len())
+            {
+                break spans;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let names: Vec<_> = exporter
+            .get_finished_spans()
+            .unwrap()
+            .into_iter()
+            .map(|span| (span.span_context.trace_id(), span.name))
+            .collect();
+        panic!("both model calls should finish for both turns; exported: {names:?}");
+    });
+    for trace in [first_trace, second_trace] {
+        for target in std::iter::once("primary").chain(targets.iter().copied()) {
+            let span = spans
+                .iter()
+                .find(|span| {
+                    span.span_context.trace_id().to_string() == trace
+                        && span.name == format!("chat model-{target}")
+                })
+                .unwrap();
+            let attr = |key| {
+                span.attributes
+                    .iter()
+                    .find(|entry| entry.key.as_str() == key)
+                    .map(|entry| entry.value.to_string())
+                    .unwrap()
+            };
+            let role = if target == "primary" {
+                "primary"
+            } else {
+                "mirror"
+            };
+            assert_eq!(attr("switchyard.call_role"), role);
+            if role == "mirror" {
+                let attempt = wait_for_attempt(trace, target, "ok").await;
+                assert_eq!(span.parent_span_id, attempt.span_context.span_id());
+            } else {
+                assert_eq!(attr("switchyard.mirror.outcome"), "admitted");
+            }
+            if trace == second_trace {
+                let input: Value = serde_json::from_str(&attr("input.value"))?;
+                let items = &input["input"];
+                let args: Value = serde_json::from_str(items[1]["arguments"].as_str().unwrap())?;
+                assert_eq!(args, json!({"location":"primary","value":"[REDACTED]"}));
+                assert_eq!(items[2]["call_id"], "call_invalid");
+                assert!(items[2].get("arguments").is_none());
+            }
+            let output: Value = serde_json::from_str(&attr("output.value"))?;
+            assert_eq!(output[0]["name"], format!("{target}_tool"));
+            let arguments: Value = serde_json::from_str(output[0]["arguments"].as_str().unwrap())?;
+            assert_eq!(arguments["location"], target);
+            assert_eq!(arguments["value"], "[REDACTED]");
+            assert_eq!(output[1]["name"], "invalid_tool");
+            assert!(output[1].get("arguments").is_none());
+        }
+    }
+
+    for (index, failure, status, outcome) in [
+        (3, "mirror", StatusCode::OK, "error"),
+        (4, "primary", StatusCode::FORBIDDEN, "ok"),
+    ] {
+        let trace = format!("{index:032x}");
+        let body = json!({"model":"agent","store":false,"input":format!("fail-{failure}")});
+        let response = timeout(duration, send(body, &trace)).await??;
+        assert_eq!(response.status(), status);
+        wait_for_attempt(&trace, "mirror", outcome).await;
+        if targets.contains(&"clean") {
+            wait_for_attempt(&trace, "clean", "ok").await;
+        }
+    }
+
+    for (index, body, outcome) in [
+        (
+            5,
+            json!({"model":"agent","input":"test","tools":[{"type":"web_search"}]}),
+            "provider_tools",
+        ),
+        (
+            6,
+            json!({"model":"agent","input":[{"type":"item_reference","id":"msg_test"}]}),
+            "provider_state",
+        ),
+        (
+            7,
+            json!({"model":"agent","input":[{"type":"reasoning","id":"rs_test","summary":[]}]}),
+            "provider_state",
+        ),
+        (
+            8,
+            json!({"model":"agent","input":"test","reasoning":{"effort":"high"}}),
+            "different_request_body",
+        ),
+    ] {
+        let trace = format!("{index:032x}");
+        let response = timeout(duration, send(body, &trace)).await??;
+        assert_eq!(response.status(), StatusCode::OK);
+        wait_for_attempt(&trace, "mirror", outcome).await;
+        if targets.contains(&"clean") {
+            wait_for_attempt(&trace, "clean", if index == 8 { "ok" } else { outcome }).await;
+        }
+        assert!(!exporter.get_finished_spans()?.iter().any(|span| {
+            span.span_context.trace_id().to_string() == trace && span.name == "chat model-mirror"
+        }));
+    }
+
+    // Keep all eight mirror slots occupied while their primaries complete.
+    for index in 9..17 {
+        let body = json!({"model":"agent","stream":true,"input":"hold mirror open"});
+        let trace = format!("{index:032x}");
+        let response = timeout(duration, send(body, &trace)).await??;
+        assert_eq!(response.status(), StatusCode::OK);
+        timeout(duration, response.into_body().collect()).await??;
+        if targets.contains(&"clean") {
+            // The fast target can finish while the slow target keeps its permit.
+            wait_for_attempt(
+                &trace,
+                "clean",
+                if index == 16 { "overloaded" } else { "ok" },
+            )
+            .await;
+            if index == 16 {
+                let primary = wait_for_span(&trace, "chat model-primary", "").await;
+                assert!(has_attr(
+                    &primary.attributes,
+                    "switchyard.mirror.outcome",
+                    "partially_admitted"
+                ));
+            }
+        }
+    }
+    let overflow_trace = format!("{:032x}", 17);
+    let response = timeout(
+        duration,
+        send(json!({"model":"agent","input":"overflow"}), &overflow_trace),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    for target in targets {
+        wait_for_attempt(&overflow_trace, target, "overloaded").await;
+    }
+    let span = wait_for_span(&overflow_trace, "chat model-primary", "").await;
+    assert!(has_attr(
+        &span.attributes,
+        "switchyard.mirror.outcome",
+        "overloaded"
+    ));
+    assert!(
+        !span
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr.key.as_str(), "input.value" | "output.value"))
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(46)).await;
+    tokio::time::resume();
+    for index in 9..17 {
+        wait_for_attempt(&format!("{index:032x}"), "mirror", "timeout").await;
+    }
+    let recovered_trace = format!("{:032x}", 18);
+    let response = timeout(
+        duration,
+        send(
+            json!({"model":"agent","input":"recovered"}),
+            &recovered_trace,
+        ),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    for target in targets {
+        wait_for_attempt(&recovered_trace, target, "ok").await;
+    }
+
+    let cancelled_trace = format!("{:032x}", 19);
+    let response = timeout(
+        duration,
+        send(
+            json!({"model":"agent","stream":true,"input":"cancel primary"}),
+            &cancelled_trace,
+        ),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    let primary = wait_for_span(&cancelled_trace, "chat model-primary", "").await;
+    assert!(has_attr(&primary.attributes, "outcome", "cancelled"));
+    assert!(has_attr(
+        &primary.attributes,
+        "switchyard.mirror.outcome",
+        "admitted"
+    ));
+    release_mirror.add_permits(1);
+    for target in targets {
+        wait_for_attempt(&cancelled_trace, target, "ok").await;
+    }
+    upstream_task.abort();
+    Ok(())
+}
+
 async fn upstream_redirect_capture(
     State(calls): State<Arc<Mutex<Vec<Value>>>>,
     headers: HeaderMap,

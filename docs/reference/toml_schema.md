@@ -453,6 +453,34 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 |---|:---:|---|
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
 | `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
+| `mirror_targets` | No | List of targets that receive eligible Responses requests in the background. The caller always receives the primary response. |
+
+```toml
+[routes.agent]
+id = "agent-route"
+type = "passthrough"
+target = "primary"
+mirror_targets = ["qwen", "luna"]
+```
+
+Use a one-item list for one mirror. To update an older configuration, replace
+`mirror_target = "qwen"` with `mirror_targets = ["qwen"]`. Omit the key or use
+an empty list to disable mirroring.
+
+All targets must use OpenAI Responses clients with their own configured transport
+and the same target system prompt. Each mirror must use a different model ID from
+the primary. The list cannot repeat a target or include aliases for the same
+endpoint and model. Mirroring is available through `Runner` and the server on
+routes without sub-agent routing, caller credential forwarding, or target
+eligibility rules. Each mirror's final upstream body must match the primary's
+apart from `model`. Switchyard skips requests with provider-side state or hosted
+tools. It consumes mirror streams in the background and never executes proposed tools.
+
+Each route shares eight in-flight slots across all its mirror targets. It checks
+targets in list order, without a waiting queue. Each admitted mirror has its own
+45-second deadline, including stream consumption. See
+[OpenTelemetry](opentelemetry.md#request-mirroring) for per-target results, skip
+reasons, and optional content capture.
 
 ### `random`
 
