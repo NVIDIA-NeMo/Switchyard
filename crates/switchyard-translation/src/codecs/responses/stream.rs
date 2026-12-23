@@ -349,6 +349,26 @@ fn decode_responses_stream(
         }
         Some("response.completed" | "response.incomplete") => {
             let mut out = Vec::new();
+            // An incomplete snapshot can contain a tool call. Check the reason before
+            // forwarding that call or assuming that the provider hit a token limit.
+            let incomplete = if event_type == Some("response.incomplete") {
+                match event
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                {
+                    Some("max_output_tokens") => Some("max_tokens".to_string()),
+                    Some("content_filter") => Some("content_filter".to_string()),
+                    _ => {
+                        decode_terminal_usage(state, event, &mut out);
+                        out.push(LlmResponseChunk::StreamError {
+                            message: "incomplete response without a recognized reason".to_string(),
+                        });
+                        return out;
+                    }
+                }
+            } else {
+                None
+            };
             // Some providers send output only in the final snapshot. Reconcile it with
             // decoded deltas before emitting the stop, without repeating streamed content.
             if let Some(items) = event
@@ -376,21 +396,9 @@ fn decode_responses_stream(
             // use for such output; the stream must too, or stop-reason-driven tool loops
             // (Anthropic `tool_use`, Chat `tool_calls`) stop without running the tool.
             // Carries the Anthropic spelling because every encoder already maps it.
-            let reason = if event_type == Some("response.incomplete") {
-                let reason = match event
-                    .pointer("/response/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                {
-                    Some("content_filter") => "content_filter",
-                    _ => "max_tokens",
-                };
-                Some(reason.to_string())
-            } else {
-                state
-                    .stop_reason
-                    .clone()
-                    .or_else(|| state.decoded_tool_call.then(|| "tool_use".to_string()))
-            };
+            let reason = incomplete
+                .or_else(|| state.stop_reason.clone())
+                .or_else(|| state.decoded_tool_call.then(|| "tool_use".to_string()));
             out.push(LlmResponseChunk::MessageStop { reason });
             out
         }
@@ -1518,7 +1526,11 @@ fn responses_usage(usage: &serde_json::Map<String, Value>) -> Usage {
         total_tokens: usage
             .get("total_tokens")
             .and_then(Value::as_u64)
-            .or_else(|| Some(aggregate_input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0))),
+            .or_else(|| {
+                aggregate_input_tokens
+                    .unwrap_or(0)
+                    .checked_add(output_tokens.unwrap_or(0))
+            }),
         reasoning_tokens: usage
             .get("output_tokens_details")
             .and_then(|details| details.get("reasoning_tokens"))

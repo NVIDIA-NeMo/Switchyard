@@ -15,6 +15,31 @@ Model-call fallback happens after the routing decision. Eligible context-window
 or availability failures can try the route's other completion target. See
 [Context-Window Handling](../operations/context_window.md).
 
+## Retrying a discarded answer in an embedded client
+
+A discarded answer adds no tool results. Running Stage again on the same
+history can select the same model. Rust clients that run two-tier Stage or
+Composite can call `switchyard_libsy::retry_tier` instead. Pass the tier that
+served the answer, the reason you discarded it, and the number of consecutive
+rejections for this request, including this one.
+
+- `RejectedOutput::OutputLimit` switches from efficient to capable on the
+  first confirmed token limit. Keep the caller's limit. If the capable retry
+  also hits it, stop and report the limit.
+- `RejectedOutput::Unusable` allows one retry on the same tier for an empty
+  answer or malformed tool call. A second rejection switches from efficient
+  to capable. A third rejection stops retries, even if the reason changed.
+
+Retry only when the deadline and budget allow another paid call. Discard the
+whole rejected answer before running any tools. Keep the original task and
+accepted history. After a switch, keep the capable model until the next user
+turn, without another judge call. Count rejections separately for each agent
+and reset the count after an accepted answer.
+
+The server does not replay a response that it has already sent. Clients must
+not report a network interruption, missing usage, or a tool error as an output
+limit.
+
 ## How it works
 
 A tool-using agent's run moves through stages that call for different amounts of

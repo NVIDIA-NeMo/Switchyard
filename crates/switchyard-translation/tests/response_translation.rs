@@ -1810,6 +1810,25 @@ fn incomplete_responses_source_survives_translation() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn unknown_incomplete_reason_does_not_authorize_a_tool_call() -> TestResult {
+    let body = json!({
+        "status":"incomplete", "incomplete_details":{"reason":"other"},
+        "output":[{"type":"function_call","call_id":"call_1","name":"write","arguments":"{}"}]
+    });
+    let error = TranslationEngine::default()
+        .translate_response(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &body,
+            &TranslationPolicy::default(),
+        )
+        .err()
+        .ok_or("accepted an incomplete tool call")?;
+    assert_eq!(error.kind(), "UpstreamFailure");
+    Ok(())
+}
+
 // Incomplete responses can carry a stop reason even when the output list is empty.
 #[test]
 fn incomplete_responses_reason_reaches_other_clients() -> TestResult {
