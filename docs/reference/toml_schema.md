@@ -329,6 +329,21 @@ when you change targets and reload Switchyard.
 Team and role names must match `[a-z][a-z0-9_]*`. `lead` is reserved.
 Aliases must be distinct from existing route names and IDs.
 
+Each worker sets either `target` or `route`. To let [Auto](#auto) choose the
+reviewer's model, replace `target = "nemotron"` with `route = "review_policy"`
+and add this route to the file.
+
+```toml
+[routes.review_policy]
+id = "smart-review"
+type = "auto"
+efficient_target = "nemotron"
+capable_target = "astra"
+```
+
+`route` names a table under `[routes]`. The worker keeps its `coding.review`
+alias and runs its own instance of the algorithm. The lead still uses a fixed target.
+
 ### Python bindings
 
 ```python

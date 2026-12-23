@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Expand team definitions into ordinary passthrough routes at load time.
+//! Expand team definitions into ordinary routes at load time.
 
 use std::collections::BTreeMap;
 
@@ -30,7 +30,8 @@ struct Team {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Role {
-    target: String,
+    target: Option<String>,
+    route: Option<String>,
     description: String,
     when: String,
 }
@@ -68,6 +69,8 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
         .get("targets")
         .and_then(Value::as_table)
         .ok_or_else(|| RunnerError::configuration("teams require a targets table"))?;
+    // Only explicitly configured routes can be referenced, regardless of team order.
+    let mut aliases = Table::new();
     let mut catalog = Teams::new();
     for (name, team) in teams {
         check_name(&name)?;
@@ -77,24 +80,42 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
             )));
         }
         let members = catalog.entry(name.clone()).or_default();
-        let mut add = |role: &str, target: String, description, when| {
+        let mut add = |role: &str, target, route, description, when| {
             let model = format!("{name}.{role}");
-            if !targets.contains_key(&target) {
-                return Err(RunnerError::configuration(format!(
-                    "team member {model} references unknown target {target}"
-                )));
-            }
             if routes.contains_key(&model) {
                 return Err(RunnerError::configuration(format!(
                     "duplicate route {model}"
                 )));
             }
-            let route = Table::from_iter([
-                ("id".to_owned(), Value::String(model.clone())),
-                ("type".to_owned(), Value::String("passthrough".to_owned())),
-                ("target".to_owned(), Value::String(target)),
-            ]);
-            routes.insert(model.clone(), Value::Table(route));
+            let mut config = match (target, route) {
+                (Some(target), None) => {
+                    if !targets.contains_key(&target) {
+                        return Err(RunnerError::configuration(format!(
+                            "team member {model} references unknown target {target}"
+                        )));
+                    }
+                    Table::from_iter([
+                        ("type".to_owned(), Value::String("passthrough".to_owned())),
+                        ("target".to_owned(), Value::String(target)),
+                    ])
+                }
+                (None, Some(route)) => routes
+                    .get(&route)
+                    .and_then(Value::as_table)
+                    .cloned()
+                    .ok_or_else(|| {
+                        RunnerError::configuration(format!(
+                            "team member {model} references unknown route {route}"
+                        ))
+                    })?,
+                _ => {
+                    return Err(RunnerError::configuration(format!(
+                        "team member {model} requires exactly one of target or route"
+                    )));
+                }
+            };
+            config.insert("id".to_owned(), Value::String(model.clone()));
+            aliases.insert(model.clone(), Value::Table(config));
             members.insert(
                 role.to_owned(),
                 TeamMember {
@@ -105,7 +126,7 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
             );
             Ok(())
         };
-        add("lead", team.lead, None, None)?;
+        add("lead", Some(team.lead), None, None, None)?;
         for (role, spec) in team.roles {
             check_name(&role)?;
             if spec.description.trim().is_empty() || spec.when.trim().is_empty() {
@@ -113,9 +134,16 @@ pub(crate) fn expand(document: &mut Table, definitions: Value) -> Result<Teams, 
                     "team {name} role {role} requires nonempty description and when"
                 )));
             }
-            add(&role, spec.target, Some(spec.description), Some(spec.when))?;
+            add(
+                &role,
+                spec.target,
+                spec.route,
+                Some(spec.description),
+                Some(spec.when),
+            )?;
         }
     }
+    routes.extend(aliases);
     document.insert("routes".to_owned(), Value::Table(routes));
     Ok(catalog)
 }
