@@ -941,10 +941,10 @@ fn decode_responses_output_item_added(
         .get("call_id")
         .or_else(|| item.get("id"))
         .and_then(Value::as_str);
-    let name = item.get("name").and_then(Value::as_str);
+    let name = crate::codex_namespaces::wire_tool_name(item);
     let tool = state.tool_states.entry(index).or_default();
     tool.has_decoded_identity |=
-        id.is_some_and(|id| !id.is_empty()) && name.is_some_and(|name| !name.is_empty());
+        id.is_some_and(|id| !id.is_empty()) && name.as_ref().is_some_and(|name| !name.is_empty());
     let custom = item_type == Some("custom_tool_call");
     tool.decoded_custom_call |= custom;
     // A freeform call's `input` becomes the single `input` argument; it is only complete on
@@ -963,7 +963,7 @@ fn decode_responses_output_item_added(
     vec![LlmResponseChunk::ToolCallDelta {
         index,
         id: id.map(ToOwned::to_owned),
-        name: name.map(ToOwned::to_owned),
+        name,
         arguments_delta,
     }]
 }
@@ -1036,15 +1036,15 @@ fn decode_responses_completed_item(
         .get("call_id")
         .or_else(|| item.get("id"))
         .and_then(Value::as_str);
-    let name = item.get("name").and_then(Value::as_str);
+    let name = crate::codex_namespaces::wire_tool_name(item);
     let needs_identity = !tool.has_decoded_identity;
     tool.has_decoded_identity |=
-        id.is_some_and(|id| !id.is_empty()) && name.is_some_and(|name| !name.is_empty());
+        id.is_some_and(|id| !id.is_empty()) && name.as_ref().is_some_and(|name| !name.is_empty());
     if needs_identity || arguments_delta.is_some() {
         return vec![LlmResponseChunk::ToolCallDelta {
             index,
             id: id.filter(|_| needs_identity).map(ToOwned::to_owned),
-            name: name.filter(|_| needs_identity).map(ToOwned::to_owned),
+            name: name.filter(|_| needs_identity),
             arguments_delta,
         }];
     }
