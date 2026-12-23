@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use switchyard_protocol::{Category, Metadata, ModelId, Request, text_request};
+use futures_util::StreamExt;
+use libsy::{State, Step};
+use switchyard_protocol::{Category, Message, Metadata, ModelId, Request, Role, text_request};
 use switchyard_runner::{AlgorithmFactory, Runner};
 
 const MISSING_KEY: &str = "SWITCHYARD_FACTORY_TEST_KEY_THAT_IS_NOT_SET";
@@ -215,6 +217,59 @@ fn team_aliases_share_the_route_catalog_without_reading_credentials() {
     );
 }
 
+#[tokio::test]
+async fn lead_and_worker_get_independent_instances_of_a_named_route() {
+    let team = TEAM
+        .replace(r#"lead = "capable""#, "lead = { route = 'classifier' }")
+        .replace(r#"target = "fast""#, "route = 'classifier'");
+    let factory = AlgorithmFactory::from_toml(&format!("{DEPLOYMENT}{team}")).unwrap();
+    let algorithms = factory.build().unwrap();
+    let members = factory.team("coding").unwrap();
+    for role in ["lead", "review"] {
+        let alias = &members[role].model;
+        assert_eq!(alias, &format!("coding.{role}"));
+        let (algorithm, models) = &algorithms[alias];
+        assert_eq!(algorithm.name(), "llm_task_classifier");
+        assert_eq!(
+            models.models_for(&Category::Judge),
+            [ModelId::from("upstream/judge")]
+        );
+        assert!(!Arc::ptr_eq(algorithm, &algorithms["public/classify"].0));
+    }
+    assert!(!Arc::ptr_eq(
+        &algorithms["coding.lead"].0,
+        &algorithms["coding.review"].0
+    ));
+
+    let handles = factory.build_configured().unwrap();
+    for (alias, context) in [
+        ("public/classify", None),
+        ("coding.lead", Some("Team role coding.lead")),
+        (
+            "coding.review",
+            Some(
+                "Team role coding.review\nCheck regressions.\n\nDelegation guidance\nAfter implementation.",
+            ),
+        ),
+    ] {
+        let request = Request {
+            llm_request: text_request(None, "Inspect the patch"),
+            ..Request::default()
+        };
+        let mut stream = handles[alias]
+            .run_stream(request, State::default())
+            .unwrap();
+        let Step::CallDecision(call) = stream.next().await.unwrap().unwrap() else {
+            panic!("expected a decision for {alias}");
+        };
+        let mut expected = vec![Message::text(Role::User, "Inspect the patch")];
+        if let Some(text) = context {
+            expected.insert(0, Message::text(Role::Developer, text));
+        }
+        assert_eq!(call.request.input, serde_json::json!(expected));
+    }
+}
+
 #[test]
 fn malformed_teams_and_alias_collisions_fail_at_load_time() {
     for invalid in [
@@ -222,10 +277,18 @@ fn malformed_teams_and_alias_collisions_fail_at_load_time() {
         TEAM.replace("roles.review", "roles.lead"),
         TEAM.replace("roles.review", "roles.\"two.parts\""),
         TEAM.replace("capable", "missing"),
+        TEAM.replace(r#"lead = "capable""#, "lead = { route = 'missing' }"),
+        TEAM.replace(
+            r#"lead = "capable""#,
+            "lead = { route = 'classifier', target = 'fast' }",
+        ),
         TEAM.replace("fast", "missing"),
         TEAM.replace("After implementation.", " "),
         TEAM.replace("description", "instructions"),
         TEAM.replace("target", "route"),
+        TEAM.replace(r#"target = "fast""#, ""),
+        TEAM.replace(r#"target = "fast""#, r#"route = "coding.lead""#),
+        format!("{TEAM}\nroute = 'classifier'"),
         format!("{TEAM}\n[routes.\"coding.review\"]\nid = 'other'\ntype = 'noop'"),
         format!("{TEAM}\n[routes.other]\nid = 'coding.lead'\ntype = 'noop'"),
     ] {

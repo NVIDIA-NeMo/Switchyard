@@ -29,6 +29,7 @@ use crate::eligibility::{EligibilityPolicy, validate_labels};
 use crate::route::ExecutionLane;
 #[cfg(not(target_os = "wasi"))]
 use crate::runner::ModelPropertiesProbe;
+use crate::teams::{Teams, with_role_context};
 #[cfg(not(target_os = "wasi"))]
 use crate::{
     AlgorithmFactory, AuxiliaryTarget, CallerAuthKind, DecisionTarget, ModelCapabilities, Route,
@@ -165,7 +166,7 @@ pub(crate) struct DeploymentConfig {
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
     routes: BTreeMap<String, RouteConfig>,
     #[serde(skip)]
-    pub(crate) teams: crate::teams::Teams,
+    pub(crate) teams: Teams,
     /// The source document, kept to show each route's configuration in its model description.
     #[serde(skip)]
     pub(crate) source: toml::Table,
@@ -273,6 +274,7 @@ fn check_distinct_pool_targets(
 
 // Routing uses target names; telemetry uses provider IDs.
 fn build_resolved_algorithm<'a>(
+    teams: &Teams,
     route_name: &str,
     algorithm: &AlgorithmSpec,
     targets: &LaneTargets<'_>,
@@ -290,6 +292,7 @@ fn build_resolved_algorithm<'a>(
         .values()
         .map(|target| (ModelId::from(target.name), target.config.id.clone()))
         .collect();
+    let models = with_role_context(teams, route_name, models);
     Ok((algorithm, models.with_provider_models(provider_models)))
 }
 
@@ -632,7 +635,7 @@ impl DeploymentConfig {
             .into_iter()
             .map(|mapping| (mapping.target_name, mapping.model_id));
         let (algorithm, models) =
-            build_resolved_algorithm(route_name, &algorithm, &targets, decisions)?;
+            build_resolved_algorithm(&self.teams, route_name, &algorithm, &targets, decisions)?;
         Ok((algorithm, models.with_target_restriction()))
     }
 
@@ -882,7 +885,7 @@ impl DeploymentConfig {
                 route_name: route_name.as_str(),
                 config,
                 algorithm,
-                models,
+                models: with_role_context(&self.teams, route_name, models),
             })
         })
     }
@@ -1153,6 +1156,7 @@ impl DeploymentConfig {
             built
         } else {
             build_resolved_algorithm(
+                &self.teams,
                 route_name,
                 route,
                 targets,
