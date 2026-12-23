@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use switchyard_protocol::{Category, Metadata, ModelId, Request, text_request};
+use futures_util::StreamExt;
+use libsy::{State, Step};
+use switchyard_protocol::{Category, Message, Metadata, ModelId, Request, Role, text_request};
 use switchyard_runner::{AlgorithmFactory, Runner};
 
 const MISSING_KEY: &str = "SWITCHYARD_FACTORY_TEST_KEY_THAT_IS_NOT_SET";
@@ -215,8 +217,8 @@ fn team_aliases_share_the_route_catalog_without_reading_credentials() {
     );
 }
 
-#[test]
-fn lead_and_worker_get_independent_instances_of_a_named_route() {
+#[tokio::test]
+async fn lead_and_worker_get_independent_instances_of_a_named_route() {
     let team = TEAM
         .replace(r#"lead = "capable""#, "lead = { route = 'classifier' }")
         .replace(r#"target = "fast""#, "route = 'classifier'");
@@ -238,6 +240,34 @@ fn lead_and_worker_get_independent_instances_of_a_named_route() {
         &algorithms["coding.lead"].0,
         &algorithms["coding.review"].0
     ));
+
+    let handles = factory.build_configured().unwrap();
+    for (alias, context) in [
+        ("public/classify", None),
+        ("coding.lead", Some("Team role coding.lead")),
+        (
+            "coding.review",
+            Some(
+                "Team role coding.review\nCheck regressions.\n\nDelegation guidance\nAfter implementation.",
+            ),
+        ),
+    ] {
+        let request = Request {
+            llm_request: text_request(None, "Inspect the patch"),
+            ..Request::default()
+        };
+        let mut stream = handles[alias]
+            .run_stream(request, State::default())
+            .unwrap();
+        let Step::CallDecision(call) = stream.next().await.unwrap().unwrap() else {
+            panic!("expected a decision for {alias}");
+        };
+        let mut expected = vec![Message::text(Role::User, "Inspect the patch")];
+        if let Some(text) = context {
+            expected.insert(0, Message::text(Role::Developer, text));
+        }
+        assert_eq!(call.request.input, serde_json::json!(expected));
+    }
 }
 
 #[test]

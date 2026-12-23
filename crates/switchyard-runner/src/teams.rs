@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
-use crate::RunnerError;
+use crate::{RunnerError, RuntimeModels};
 
 /// One public model alias and the guidance a harness can show the lead.
 #[derive(Debug, Serialize)]
@@ -44,6 +44,26 @@ struct Role {
 }
 
 pub(crate) type Teams = BTreeMap<String, BTreeMap<String, TeamMember>>;
+
+pub(crate) fn with_role_context(
+    teams: &Teams,
+    alias: &str,
+    models: RuntimeModels,
+) -> RuntimeModels {
+    let Some(member) = alias
+        .split_once('.')
+        .and_then(|(team, role)| teams.get(team)?.get(role))
+    else {
+        return models;
+    };
+    let context = match (&member.description, &member.when) {
+        (Some(description), Some(when)) => {
+            format!("Team role {alias}\n{description}\n\nDelegation guidance\n{when}")
+        }
+        _ => format!("Team role {alias}"),
+    };
+    models.with_decision_context(context)
+}
 
 fn check_name(name: &str) -> Result<(), RunnerError> {
     if !name.starts_with(|c: char| c.is_ascii_lowercase())

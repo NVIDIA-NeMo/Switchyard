@@ -329,28 +329,39 @@ when you change targets and reload Switchyard.
 Team and role names must match `[a-z][a-z0-9_]*`. `lead` is reserved.
 Aliases must be distinct from existing route names and IDs.
 
-The lead and each worker can independently use a fixed target or a routing
-algorithm. To let [Auto](#auto) choose the model for both, replace the team
-section above with the following configuration.
+The lead and each worker can use a fixed target or a routing algorithm.
+`route` names a table under `[routes]`. Each alias runs its own instance of
+the algorithm, even when several roles reference the same route.
+
+### Choose a model when a worker starts
+
+To let a [Decision model](../routing_algorithms/llm_classifier_routing.md#direct-selection)
+pick the reviewer, add the `judge` configuration from the Decision clients example
+above. Replace the reviewer's `target = "nemotron"` with `route = "select"` and
+add this route.
 
 ```toml
-[teams.coding]
-lead = { route = "adaptive" }
+[routes.select]
+id = "select-model"
+type = "llm_classifier"
+mode = "direct"
+classify_trigger = "new_session"
+default_target = "astra"
 
-[teams.coding.roles.review]
-route = "adaptive"
-description = "Check a patch for regressions."
-when = "The patch and its tests are ready."
-
-[routes.adaptive]
-id = "smart-coding"
-type = "auto"
-efficient_target = "nemotron"
-capable_target = "astra"
+[routes.select.models]
+judge = ["judge"]
+any = ["astra", "nemotron"]
+astra = ["astra"]
+nemotron = ["nemotron"]
 ```
 
-`route` names a table under `[routes]`. Each alias runs its own instance of the
-algorithm, so a switch for `coding.review` leaves `coding.lead` unchanged.
+On the first request, the judge receives the role alias, `description`, `when`,
+task messages and candidate groups. Switchyard adds role guidance only to the
+decision input. To reuse the choice across tool calls, send a stable session ID
+and a distinct agent ID for each [worker](../routing_algorithms/subagent_routing.md).
+
+To route the lead too, use `lead = { route = "select" }`. The lead's judge
+receives `coding.lead` and the lead's own task.
 
 ### Python bindings
 

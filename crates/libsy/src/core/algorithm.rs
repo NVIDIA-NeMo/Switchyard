@@ -53,6 +53,7 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
+    decision_context: Option<String>,
     /// The host's override for estimated model charges.
     pricing: Option<Arc<switchyard_costs::Pricing>>,
 }
@@ -62,11 +63,14 @@ impl RuntimeModels {
     pub fn new(by_category: HashMap<Category, Vec<ModelId>>) -> Self {
         Self {
             by_category,
-            subagent: None,
-            has_target_restriction: false,
-            provider_models: HashMap::new(),
-            pricing: None,
+            ..Self::default()
         }
+    }
+
+    /// Adds context to model selection requests sent to a decision service.
+    pub fn with_decision_context(mut self, context: String) -> Self {
+        self.decision_context = Some(context);
+        self
     }
 
     /// Supplies provider identities for telemetry while routing keeps using target keys.
@@ -668,6 +672,10 @@ impl Driver {
 
     pub(crate) fn pricing(&self) -> Option<&switchyard_costs::Pricing> {
         self.models.pricing.as_deref()
+    }
+
+    pub(crate) fn decision_context(&self) -> Option<&str> {
+        self.models.decision_context.as_deref()
     }
 
     /// Narrows stage selection and completion fallbacks for the rest of this request.
