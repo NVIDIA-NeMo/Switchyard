@@ -7123,12 +7123,19 @@ async fn advisor_route_redo_client_error_and_stats_projection() -> TestResult {
 
     // REDO: the gated turn is discarded, the advisor plan is fed back, and
     // the executor continues. Each flow gets its own budget scope so the
-    // second one is still reviewable.
+    // second one is still reviewable. The caller's generation settings must
+    // survive the rebuilt continuation request, stop sequences included.
+    let stops = json!(["<END_LEDGER>", "<DONE>"]);
+    let mut redo_body = advisor_chat_body("please-redo");
+    redo_body["max_tokens"] = json!(64);
+    redo_body["temperature"] = json!(0.2);
+    redo_body["top_p"] = json!(0.9);
+    redo_body["stop"] = stops.clone();
     let response = send_with_headers(
         &app,
         "POST",
         "/v1/chat/completions",
-        Some(advisor_chat_body("please-redo")),
+        Some(redo_body),
         &[("proxy_x_session_id", "redo-flow")],
     )
     .await?;
@@ -7143,6 +7150,11 @@ async fn advisor_route_redo_client_error_and_stats_projection() -> TestResult {
         .as_array()
         .ok_or("redo call has messages")?
         .clone();
+    assert_eq!(calls[0]["stop"], stops);
+    assert_eq!(calls[2]["stop"], stops);
+    assert_eq!(calls[2]["max_completion_tokens"], 64);
+    assert_eq!(calls[2]["temperature"], 0.2);
+    assert_eq!(calls[2]["top_p"], 0.9);
     drop(calls);
     assert_eq!(redo_messages.len(), 3);
     assert_eq!(redo_messages[1]["role"], "assistant");
@@ -7883,5 +7895,61 @@ efficient_supports_attachments = {enabled}
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn team_aliases_serve_lead_and_worker_with_ordinary_model_ids() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = format!(
+        r#"
+schema_version = 1
+[llm_clients.mock]
+format = "openai_chat"
+base_url = "{}"
+timeout_ms = 5000
+[targets]
+primary = {{ id = "model/lead", llm_client = "mock" }}
+fast = {{ id = "model/fast", llm_client = "mock" }}
+[teams.coding]
+lead = "primary"
+[teams.coding.roles.review]
+target = "fast"
+description = "Check regressions."
+when = "After implementation."
+"#,
+        upstream.base_url
+    );
+    let app = build_switchyard_router(load_test_config(&config)?);
+    let models = send(&app, "GET", "/v1/models", None).await?.json()?;
+    assert_eq!(models["data"][0]["id"], "coding.lead");
+    assert_eq!(models["data"][1]["id"], "coding.review");
+    assert!(!models.to_string().contains("Check regressions."));
+    for (model, message) in [
+        (
+            "coding.lead",
+            json!({"role":"user","content":"Fix the retry loop"}),
+        ),
+        (
+            "coding.review",
+            json!({"role":"user","content":"Check the patch"}),
+        ),
+        (
+            "coding.review",
+            json!({"role":"tool","tool_call_id":"call_1","content":"All tests passed"}),
+        ),
+        (
+            "coding.lead",
+            json!({"role":"user","content":"Summarize the review"}),
+        ),
+    ] {
+        let body = json!({"model":model,"messages":[message]});
+        let response = send(&app, "POST", "/v1/chat/completions", Some(body)).await?;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+    assert_eq!(
+        upstream.models().await,
+        ["model/lead", "model/fast", "model/fast", "model/lead"]
+    );
     Ok(())
 }

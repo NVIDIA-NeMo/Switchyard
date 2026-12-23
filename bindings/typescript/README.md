@@ -5,12 +5,28 @@ The host handles model and decision calls. `AlgorithmFactory` builds configured
 algorithms from deployment TOML; `CompositeRouter` provides the smaller composite
 routing API.
 
-Requires Node.js 22.19 or newer and the repository's Rust toolchain. The package
-is private. Its native addon is built for the local host. Linux is covered in CI.
+Requires Node.js 22.19 or newer.
+
+## Install a release
+
+These instructions apply to versions published on npm. For an unreleased version,
+use the source build below.
+
+```bash
+npm install @switchyard/libsy
+```
+
+Release packages include a prebuilt Rust addon. npm selects the matching platform
+package through optional dependencies, which must remain enabled. Installation
+does not run build scripts or download binaries from GitHub.
+
+Supported release platforms are Linux x64 and arm64 (glibc 2.36+ or Alpine 3.24+),
+and macOS x64 and arm64. Alpine Linux uses the musl package. Other platforms
+require a source build.
 
 ## Build
 
-From the repository root:
+Source builds require the repository's Rust toolchain. From the repository root:
 
 ```bash
 npm --prefix bindings/typescript ci
@@ -20,8 +36,8 @@ npm --prefix bindings/typescript test
 ```
 
 The build uses Cargo's development profile and copies the addon and license files
-into the package. Rebuild after changing Rust code. Tests use local callbacks and
-HTTP fixtures.
+into the package. Use `run build:release` for an optimized build. Rebuild after
+changing Rust code. Tests use local callbacks and HTTP fixtures.
 
 Install the built package in a local Node project:
 

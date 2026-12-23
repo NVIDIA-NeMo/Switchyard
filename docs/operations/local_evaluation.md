@@ -9,7 +9,7 @@ You need Rust 1.96.1+, a native build toolchain, `curl`, and an OpenRouter API k
 Install the released server:
 
 ```bash
-cargo install --locked switchyard-server --version 0.4.0
+cargo install --locked switchyard-server --version 0.5.0
 switchyard-server --help
 ```
 

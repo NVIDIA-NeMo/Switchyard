@@ -34,7 +34,7 @@ use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
-use switchyard_protocol::{Category, Request, Response};
+use switchyard_protocol::{Category, Request, Response, SessionKey};
 
 /// Telemetry name for a router this module assembles.
 const STAGE_ROUTER: &str = "stage_router";
@@ -309,8 +309,12 @@ impl Algorithm for StageRouter {
         self.route.tracks_calls(request)
     }
 
-    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
-        self.route.observe_call(session_id, call).await;
+    async fn observe_call(
+        &self,
+        session_key: &SessionKey,
+        call: switchyard_costs::session::SessionCall,
+    ) {
+        self.route.observe_call(session_key, call).await;
     }
 
     async fn route(
@@ -701,7 +705,7 @@ mod tests {
             assert_eq!(run("s", None).await?.0.as_str(), pick);
             // The host reports the agent's calls.
             for call in cache_history(current, pick) {
-                router.observe_call("s", call).await;
+                router.observe_call(&SessionKey::new("s", None), call).await;
             }
             assert_eq!(run("s", None).await?.0.as_str(), current);
             // Another agent in the same session and another session have no history.
@@ -1470,6 +1474,53 @@ mod tests {
                 expected_prompt,
                 "target={expected_target}"
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn intermediate_pool_hold_lasts_all_hold_turns_and_allows_override() -> Result<()> {
+        let sequences = [
+            // Hold lasts both turns against opposing non-override signals, then expires.
+            vec![
+                (production_request(), "weak", "dimensions"),
+                (turn_request(false), "middle", "dimensions"),
+                (production_request(), "middle", "pool_hold"),
+                (production_request(), "middle", "pool_hold"),
+                (production_request(), "weak", "dimensions"),
+            ],
+            // A hard override still breaks through on the second held turn.
+            vec![
+                (production_request(), "weak", "dimensions"),
+                (turn_request(false), "middle", "dimensions"),
+                (production_request(), "middle", "pool_hold"),
+                (turn_request(true), "strong", "override"),
+            ],
+        ];
+        for turns in sequences {
+            let mut config = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+            config.pool = Some(three_target_pool());
+            config.hold_turns = 2;
+            let router = Arc::new(StageRouter::new(config)?);
+            let recorder = Arc::new(Recorder::default());
+            for (request, expected_target, expected_source) in turns {
+                let outcome = crate::core::testing::test_drive_with_state(
+                    router.clone(),
+                    request,
+                    pool_models(),
+                    State::default(),
+                    recorder.serve(),
+                )
+                .await?;
+                assert_eq!(outcome.selected_model_id()?.as_str(), expected_target);
+                let source = outcome
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.evidence.as_ref())
+                    .and_then(|evidence| evidence.get("source"))
+                    .and_then(|value| value.as_str());
+                assert_eq!(source, Some(expected_source));
+            }
         }
         Ok(())
     }

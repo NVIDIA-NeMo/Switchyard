@@ -1666,6 +1666,12 @@ fn client_error(error: &LlmClientError) -> Response {
             "upstream_configuration_error",
         ),
         LlmClientError::ContextWindowExceeded { message, .. } => {
+            let body = serde_json::from_str::<Value>(message).unwrap_or_default();
+            let message = [&body["error"]["message"], &body["message"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .find(|text| !text.is_empty())
+                .unwrap_or(message);
             let mut response = error_response(
                 StatusCode::BAD_REQUEST,
                 message,
@@ -2672,6 +2678,26 @@ target = "judge"
                 .map(|error| error.0.as_str()),
             Some("invalid request")
         );
+    }
+
+    #[test]
+    fn context_overflow_returns_the_provider_message() {
+        for message in [
+            r#"{"error":{"message":"Input exceeds 8192 tokens","code":400}}"#,
+            r#"{"message":"Input exceeds 8192 tokens"}"#,
+            r#"{"error":{"message":""},"message":"Input exceeds 8192 tokens"}"#,
+            "Input exceeds 8192 tokens",
+        ] {
+            let response = client_error(&LlmClientError::ContextWindowExceeded {
+                model: ModelId::from("strong"),
+                message: message.into(),
+            });
+            let error = response.extensions().get::<ApiError>().unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(error.error_type, "invalid_request_error");
+            assert_eq!(error.code, "context_length_exceeded");
+            assert_eq!(error.message, "Input exceeds 8192 tokens");
+        }
     }
 
     // The provider's message can quote request content, so the request log

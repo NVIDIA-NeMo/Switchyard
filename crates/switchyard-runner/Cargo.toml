@@ -17,7 +17,7 @@ media = ["switchyard-llm-client/media"]
 prefill-router = ["dep:prefill-router"]
 
 [dependencies]
-libsy = { package = "switchyard-libsy", path = "../libsy", version = "0.4.0" }
+libsy = { package = "switchyard-libsy", path = "../libsy", version = "0.5.0" }
 parking_lot.workspace = true
 prefill-router = { workspace = true, optional = true }
 serde.workspace = true

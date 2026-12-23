@@ -8,9 +8,9 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, first_nonempty_string,
-    is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    reasoning_text_from_details, scale_temperature, text_from_blocks,
+    OPENAI_REQUEST_KEY, apply_anthropic_cache_control_if_target, decode_stop_sequences,
+    first_nonempty_string, is_known_role_name, limited_stop_sequences, provider_extensions,
+    reasoning_text_from_blocks, reasoning_text_from_details, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
@@ -74,6 +74,7 @@ impl FormatCodec for OpenAiChatCodec {
                 top_k: None,
             },
             output: OutputParams {
+                stop_sequences: body.get("stop").and_then(decode_stop_sequences),
                 max_output_tokens: body
                     .get("max_completion_tokens")
                     .or_else(|| body.get("max_tokens"))
@@ -187,6 +188,7 @@ impl FormatCodec for OpenAiChatCodec {
                 "temperature",
                 "top_p",
                 "max_completion_tokens",
+                "stop",
                 "max_tokens",
                 "response_format",
                 "reasoning_effort",
@@ -253,9 +255,27 @@ impl FormatCodec for OpenAiChatCodec {
                 "content": text_from_blocks(&instruction.content, "\n\n"),
             }));
         }
+        // Images from parallel tool calls must follow the entire group of replies.
+        let mut deferred_messages = Vec::new();
         for message in &request.messages {
-            messages.extend(encode_message_to_openai(message, &mut diagnostics, policy)?);
+            if message_has_tool_results(message) {
+                encode_message_with_tool_results_to_openai(
+                    message,
+                    &mut messages,
+                    &mut deferred_messages,
+                    &mut diagnostics,
+                    policy,
+                )?;
+            } else {
+                messages.append(&mut deferred_messages);
+                messages.push(encode_message_without_tool_results_to_openai(
+                    message,
+                    &mut diagnostics,
+                    policy,
+                )?);
+            }
         }
+        messages.append(&mut deferred_messages);
         body.insert("messages".to_string(), Value::Array(messages));
 
         if !tools.is_empty() {
@@ -266,6 +286,18 @@ impl FormatCodec for OpenAiChatCodec {
         }
         if let Some(value) = request.output.max_output_tokens {
             body.insert("max_completion_tokens".to_string(), json!(value));
+        }
+        if let Some(stops) = &request.output.stop_sequences {
+            let stop = limited_stop_sequences(
+                stops,
+                WireFormat::OpenAiChat,
+                super::MAX_STOP_SEQUENCES,
+                &mut diagnostics,
+                policy,
+            )?;
+            if stop.as_array().is_some_and(|values| !values.is_empty()) {
+                body.insert("stop".into(), stop);
+            }
         }
         if let Some(value) = request.sampling.temperature {
             let value = scale_temperature(value, MAX_IR_TEMPERATURE, MAX_TEMPERATURE);
@@ -406,17 +438,18 @@ impl FormatCodec for OpenAiChatCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         super::super::responses::validate_response_output(response, WireFormat::OpenAiChat)?;
         if let Some(body) =
-            exact_preserved_response(&response.preservation, WireFormat::OpenAiChat, _policy)
+            exact_preserved_response(&response.preservation, WireFormat::OpenAiChat, policy)
         {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
         }
+        let mut diagnostics = Vec::new();
         let output = response.first_output();
         let mut content = String::new();
         let mut refusal = None::<String>;
@@ -443,8 +476,14 @@ impl FormatCodec for OpenAiChatCodec {
                         }
                         url_citations.retain(|citation| citation.start_index < citation.end_index);
                     }
-                    ContentBlock::Unknown { raw, .. } => {
-                        if let Some(text) = raw.as_str() {
+                    ContentBlock::Unknown { provider, raw } => {
+                        if super::super::responses::is_hosted_output_block(provider, raw) {
+                            push_lossy(
+                                &mut diagnostics,
+                                policy,
+                                "Responses hosted output item omitted from OpenAI Chat",
+                            )?;
+                        } else if let Some(text) = raw.as_str() {
                             content.push_str(text);
                             content_offset += text.chars().count();
                         }
@@ -523,8 +562,8 @@ impl FormatCodec for OpenAiChatCodec {
             "usage": encode_openai_usage(&response.usage),
         });
         Ok(EncodedResponse {
-            body: embed_preservation(body, &response.preservation, _policy),
-            diagnostics: Vec::new(),
+            body: embed_preservation(body, &response.preservation, policy),
+            diagnostics,
         })
     }
 }
@@ -572,7 +611,19 @@ fn prepend_openai_reasoning_blocks(content: &mut Vec<ContentBlock>, object: &Map
     }
 }
 
-// Returns structured reasoning details in their original order.
+// Returns true when a detail is a Responses reasoning item without an opaque encrypted payload.
+fn is_unencrypted_responses_reasoning_item(detail: &Value) -> bool {
+    detail.as_object().is_some_and(|item| {
+        item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && !item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|data| !data.is_empty())
+    })
+}
+
+// Returns structured reasoning details in their original order, omitting Responses-only
+// reasoning items that carry no encrypted payload.
 fn reasoning_details_from_blocks(content: &[ContentBlock]) -> Vec<Value> {
     content
         .iter()
@@ -581,6 +632,7 @@ fn reasoning_details_from_blocks(content: &[ContentBlock]) -> Vec<Value> {
             _ => None,
         })
         .flatten()
+        .filter(|detail| !is_unencrypted_responses_reasoning_item(detail))
         .cloned()
         .collect()
 }
@@ -894,30 +946,14 @@ pub(crate) fn decode_openai_tool_choice(value: &Value) -> ToolChoice {
     }
 }
 
-/// Encodes one normalized message into one or more OpenAI messages.
-pub(crate) fn encode_message_to_openai(
-    message: &Message,
-    diagnostics: &mut Vec<TranslationDiagnostic>,
-    policy: &TranslationPolicy,
-) -> Result<Vec<Value>> {
-    if message_has_tool_results(message) {
-        return encode_message_with_tool_results_to_openai(message, diagnostics, policy);
-    }
-
-    Ok(vec![encode_message_without_tool_results_to_openai(
-        message,
-        diagnostics,
-        policy,
-    )?])
-}
-
 // Splits mixed content so OpenAI tool-result messages stay separate.
 fn encode_message_with_tool_results_to_openai(
     message: &Message,
+    out: &mut Vec<Value>,
+    deferred_messages: &mut Vec<Value>,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
-) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
+) -> Result<()> {
     let mut pending_content = Vec::new();
 
     for block in &message.content {
@@ -952,13 +988,12 @@ fn encode_message_with_tool_results_to_openai(
     }
 
     push_pending_openai_message(
-        &mut out,
+        deferred_messages,
         message.role,
         &mut pending_content,
         diagnostics,
         policy,
-    )?;
-    Ok(out)
+    )
 }
 
 // Flushes accumulated non-tool-result content as a normal OpenAI message.
@@ -1074,12 +1109,20 @@ fn encode_openai_message_structured_reasoning(
     let fallback = content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Reasoning { text, details, .. }
-                if !details.is_empty()
-                    && reasoning_text_from_details(details).as_deref() != Some(text.as_str())
-                    && !text.is_empty() =>
-            {
-                Some(text.as_str())
+            ContentBlock::Reasoning {
+                text,
+                signature,
+                details,
+            } if !text.is_empty() => {
+                let has_emitted_detail = details
+                    .iter()
+                    .any(|detail| !is_unencrypted_responses_reasoning_item(detail));
+                if has_emitted_detail {
+                    (reasoning_text_from_details(details).as_deref() != Some(text.as_str()))
+                        .then_some(text.as_str())
+                } else {
+                    signature.is_none().then_some(text.as_str())
+                }
             }
             _ => None,
         })
@@ -1123,9 +1166,6 @@ fn copy_openai_chat_request_extensions(
             body.entry(field.to_string())
                 .or_insert_with(|| value.clone());
         }
-    }
-    if let Some(stop_sequences) = extensions.get("stop_sequences") {
-        body.entry("stop").or_insert_with(|| stop_sequences.clone());
     }
 }
 
@@ -1378,6 +1418,10 @@ pub(crate) fn openai_finish_reason(reason: StopReason) -> &'static str {
         StopReason::MaxTokens => "length",
         StopReason::ToolUse => "tool_calls",
         StopReason::ContentFilter => "content_filter",
-        StopReason::EndTurn | StopReason::Unknown | StopReason::Error => "stop",
+        // Chat defines `stop` for both natural completion and a matched stop sequence.
+        StopReason::EndTurn
+        | StopReason::StopSequence
+        | StopReason::Unknown
+        | StopReason::Error => "stop",
     }
 }

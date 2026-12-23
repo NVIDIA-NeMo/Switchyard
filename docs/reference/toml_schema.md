@@ -40,9 +40,9 @@ target. Only its `base_url` is used: caller end-to-end headers are forwarded, ho
 removed, and configured API keys, extra headers, format, and retries are not applied. When omitted,
 unmatched paths return `404`.
 
-`schema_version`, `[targets]`, and `[routes]` must all be present, even when a
-route reaches no upstream. A file without a `[targets]` table is rejected with
-`missing field targets`; an empty `[targets]` table satisfies it.
+`schema_version` and `[targets]` are required. An empty `[targets]` table
+works for routes that reach no upstream. Define routes with `[routes]`,
+[teams](#teams), or both.
 `[llm_clients]` defaults to empty and may be omitted.
 
 ## `[llm_clients.<name>]`
@@ -294,6 +294,109 @@ Each `decision_targets` entry pairs an upstream model `id` with a `decision_clie
 Both formats receive the conversation messages, the question instructions, and
 the choice descriptions.
 
+## Teams
+
+Save this deployment as `routes.toml` and set `OPENROUTER_API_KEY`.
+Both roles use the [Responses API](https://openrouter.ai/docs/api/reference/responses/overview).
+
+```toml
+schema_version = 1
+
+[llm_clients.openrouter]
+format = "openai_responses"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+timeout_ms = 600000
+
+[targets.astra]
+id = "openai/gpt-6-astra"
+llm_client = "openrouter"
+
+[targets.nemotron]
+id = "nvidia/nemotron-3-super-120b-a12b"
+llm_client = "openrouter"
+
+[teams.coding]
+lead = "astra"
+
+[teams.coding.roles.review]
+target = "nemotron"
+description = "Check a patch for regressions."
+when = "The patch and its tests are ready."
+```
+
+Switchyard routes `coding.lead` to `astra` and `coding.review` to `nemotron`.
+Both passthrough aliases appear in `GET /v1/models` and stay the same
+when you change targets and reload Switchyard.
+
+Team and role names must match `[a-z][a-z0-9_]*`. `lead` is reserved.
+Aliases must be distinct from existing route names and IDs.
+
+### Python bindings
+
+```python
+from pathlib import Path
+
+from switchyard.libsy import AlgorithmFactory
+
+factory = AlgorithmFactory.from_toml(Path("routes.toml").read_text())
+team = factory.team("coding")
+lead_model = team["lead"]["model"]  # "coding.lead"
+workers = {name: entry for name, entry in team.items() if name != "lead"}
+review_model = workers["review"]["model"]  # "coding.review"
+```
+
+Expose only worker names, `description` and `when` in the lead's delegation tool.
+Use `workers[role]["model"]` for every worker request, including tool follow-ups.
+Embedded hosts can use the same aliases in `factory.build_configured()`.
+
+### Harness examples
+
+Run Switchyard on port 4123 with the [coding team](#teams).
+
+#### Codex lead and provider
+
+```toml
+# ~/.codex/config.toml
+model = "coding.lead"
+model_provider = "switchyard"
+features.multi_agent_v2 = true
+
+[model_providers.switchyard]
+name = "Switchyard"
+base_url = "http://127.0.0.1:4123/v1"
+wire_api = "responses"
+```
+
+#### Codex reviewer for `spawn_agent`
+
+```toml
+# ~/.codex/agents/review.toml
+name = "review"
+description = "Check a patch for regressions once the tests are ready."
+developer_instructions = "Review the patch and report any regressions."
+model = "coding.review"
+```
+
+#### NOOA Atom model aliases
+
+`NOOA_MODEL=lead` selects `coding.lead`.
+`Subagent(..., model="review")` selects `coding.review`.
+
+```yaml
+# ~/.config/nooa/llm_config.yaml
+models:
+  lead: &lead
+    model_name: openai/coding.lead
+    client_type: responses
+    store: false
+    api_base: http://127.0.0.1:4123/v1
+    api_key_env: ""
+  review:
+    <<: *lead
+    model_name: openai/coding.review
+```
+
 ## `[routes.<name>]`
 
 Every route takes the common keys below, plus the keys for its type.
@@ -516,7 +619,7 @@ the signals work and for tuning.
 | `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. `efficient_first_threshold` is accepted as an alias. |
 | `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
-| `cache_aware` | No | `false` | Checks the estimated cost of proposed switches. Holds and hard overrides take precedence. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches). |
+| `cache_aware` | No | `false` | Checks the estimated cost of proposed switches. Holds and hard overrides take precedence. Accepted only on a standalone `stage_router` route. See [Cache-aware switches](../routing_algorithms/stage_router_routing.md#cache-aware-switches) and [Set up the check](../routing_algorithms/stage_router_routing.md#set-up-the-check). |
 | `max_cache_penalty` | No | `2.5` | Maximum cold-cache cost multiplier allowed on a switch to a pricier model (used with `cache_aware = true`). For example, `2.5` blocks a switch when losing cache makes the destination call cost more than 2.5× its warm-cache bill at the destination's rates. Switches that cost no more than staying, or whose penalty equals the limit, always go through. Finite number, `1` or greater. See [Choosing a limit](../routing_algorithms/stage_router_routing.md#choosing-a-limit). |
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
@@ -724,6 +827,8 @@ verification policy, tool turns, handoff behavior, and serving modes.
 | `efficient_turn_budget_seconds` | No | unset | Wall-clock budget for efficient work within one user turn, including tool execution. Must be finite and greater than zero. |
 | `latch_escalation` | No | `false` | Retain escalation across later user turns. In `shadow` mode, the hold ends at the next user turn. |
 | `efficient_supports_attachments` | No | `false` | Allow the efficient tier to attempt requests containing attachments. The model must support the input. |
+| `verifier_reasoning_tokens` | No | `0` | Extra output tokens for the typing call and the scored yes/no checks, for an efficient verifier that always reasons before answering. When greater than zero, the score is read at the token of the visible answer instead of the first token. |
+| `turn_judge_single_message` | No | `false` | Send the turn judge its condensed session as one user message instead of alternating messages, for an efficient verifier that continues the transcript instead of answering. |
 
 Start with the [route configuration](../routing_algorithms/vgr_routing.md#configure-a-route)
 or the [complete local-server example](../../examples/vgr-local-servers.toml).

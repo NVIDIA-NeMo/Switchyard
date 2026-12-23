@@ -18,12 +18,17 @@ a configured Switchyard route. For example, if the route is `switchyard/core`
 and its target is `azure/openai/gpt-5.5`, requesting the target name directly
 still delegates the request to Relay.
 
-This plugin build uses `nemo-relay-plugin` 0.10.1 and requires Relay
-`>=0.10.1, <1.0.0`. Relay 0.10 changed the native callback layout; 0.10.1 adds
-the HTTP-error status handling used by this build. If you use an older plugin
-build on Relay 0.8.x or 0.9.0, send unmanaged traffic through a separate Relay
-instance with the plugin disabled. Upgrading Switchyard alone does not upgrade
-the Relay host.
+The published Switchyard plugin 0.4.0 on Relay 0.10.2 can also rewrite errors
+for unmanaged models. An upstream 403 can become a generic 400 for a buffered
+request, or HTTP 200 followed by an aborted body for a streaming request.
+If you need to preserve the upstream status for unmanaged traffic on these
+setups, send that traffic through a separate Relay instance with the plugin
+disabled.
+
+This plugin build uses `nemo-relay-plugin` `1.0.0` and requires Relay
+`>=1.0.0, <2.0.0`. Relay 1.0 uses native plugin API `v1.0`.
+Rebuild older plugin libraries before loading them into Relay 1.0.
+Upgrading Switchyard alone does not upgrade the Relay host.
 
 For managed routes, known upstream HTTP errors retain their status through
 Relay's HTTP-error API. The client receives the generic message
@@ -154,8 +159,7 @@ and
 
 ## Set Up the Plugin
 
-For Switchyard `0.3.0`, select a matching published `switchyard-plugin` bundle
-from the
+Select a published `switchyard-plugin` bundle from the
 [NeMo Relay Plugins releases](https://github.com/NVIDIA/NeMo-Relay-Plugins/releases).
 Confirm its Switchyard source commit in the release metadata. Plugin versions
 are managed separately and can match the Switchyard version. The bundle
@@ -179,12 +183,18 @@ the plugin, and restart Relay. Relay documents how to
 and how it
 [validates the package before loading code](https://docs.nvidia.com/nemo/relay/configure-plugins/discoverable-plugins#validate-before-loading-code).
 
-!!! note "Relay compatibility"
+Check the Relay host version against the published bundle you plan to install:
 
-    The plugin requires `relay = ">=0.10.1, <1.0.0"` and native plugin API `1`.
-    The packaged
-    [`relay-plugin.toml`](../../crates/switchyard-nemo-relay-plugin/relay-plugin.toml)
-    is the source of truth.
+- [Bundle 0.3.0](https://github.com/NVIDIA/NeMo-Relay-Plugins/releases/tag/switchyard-plugin-0.3.0)
+  supports Relay `>=0.8.0, <0.10`. The release notes give the supported range
+  for this bundle.
+- [Bundle 0.4.0](https://github.com/NVIDIA/NeMo-Relay-Plugins/releases/tag/switchyard-plugin-0.4.0)
+  requires Relay `>=0.10.1, <1.0.0` and native plugin API `1`, as specified in
+  its packaged `relay-plugin.toml`.
+
+For other bundles, see the release notes and packaged manifest. Builds from
+this checkout require Relay `>=1.0.0, <2.0.0` and native plugin API `v1.0`.
+For a source build, see the [manifest in your checkout](../../crates/switchyard-nemo-relay-plugin/relay-plugin.toml).
 
 Configure exactly one Switchyard deployment source: either
 `switchyard_config_path`, which points to the TOML used by `switchyard-server`,
@@ -296,7 +306,7 @@ Subscribers and log or trace exporters can read them, but Relay does not copy
 them into exported metric attributes.
 
 These values come from request headers rather than Relay's active scope. Relay's
-[session and subagent headers](https://docs.nvidia.com/nemo/relay/nemo-relay-cli/basic-usage#runtime-mapping)
+[session and subagent headers](https://docs.nvidia.com/nemo/relay/v0.11.3/nemo-relay-cli/basic-usage#runtime-mapping)
 can populate them for correlation. They do not by themselves mark a request as
 delegated work for Switchyard's
 [`subagents` router](../routing_algorithms/subagent_routing.md). For algorithms

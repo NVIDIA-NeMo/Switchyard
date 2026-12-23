@@ -43,7 +43,7 @@ const MAX_CONFIGURED_RETRIES: u32 = 10;
 /// This function returns a deployment's declared credential variable names without reading their values.
 /// It parses the deployment and checks its schema version before returning names from LLM and decision clients.
 pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> {
-    let config: DeploymentConfig = toml::from_str(source).map_err(|_| {
+    let config = DeploymentConfig::parse(source).map_err(|_| {
         RunnerError::configuration(
             "Could not parse the server config to read credential references.",
         )
@@ -111,9 +111,7 @@ pub struct TargetModel {
 /// This function lists each route's targets without building clients or reading credentials.
 /// It returns the same parse error the server reports for a config that does not match the schema.
 pub fn route_targets(source: &str) -> Result<Vec<RouteTargets>, RunnerError> {
-    let config: DeploymentConfig = toml::from_str(source).map_err(|error| {
-        RunnerError::configuration_source(format!("failed to parse TOML: {error}"), error)
-    })?;
+    let config = DeploymentConfig::parse(source)?;
     config.check_schema_version()?;
     Ok(config
         .routes
@@ -166,8 +164,9 @@ pub(crate) struct DeploymentConfig {
     #[serde(default)]
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
     routes: BTreeMap<String, RouteConfig>,
+    #[serde(skip)]
+    pub(crate) teams: crate::teams::Teams,
     /// The source document, kept to show each route's configuration in its model description.
-    /// A second parse keeps field-level error locations in the typed parse.
     #[serde(skip)]
     pub(crate) source: toml::Table,
 }
@@ -459,6 +458,25 @@ impl RouteConfig {
 }
 
 impl DeploymentConfig {
+    pub(crate) fn parse(source: &str) -> RunnerResult<Self> {
+        let parse_error = |error: toml::de::Error| {
+            RunnerError::configuration_source(format!("failed to parse TOML: {error}"), error)
+        };
+        let mut document: toml::Table = toml::from_str(source).map_err(parse_error)?;
+        let mut config: Self = if let Some(definitions) = document.remove("teams") {
+            let teams = crate::teams::expand(&mut document, definitions)?;
+            let mut config: Self = document.clone().try_into().map_err(parse_error)?;
+            config.teams = teams;
+            config.validate()?;
+            config
+        } else {
+            // Keep field-level error locations for ordinary deployments.
+            toml::from_str(source).map_err(parse_error)?
+        };
+        config.source = document;
+        Ok(config)
+    }
+
     /// Judges called through a decision target use the default decision settings
     /// when the route omits a `decision` table.
     pub(crate) fn infer_decision_judges(&mut self) {
@@ -2870,6 +2888,22 @@ task_typing = false
                 panic!("expected VGR route");
             };
             assert_eq!(config.compact_handoff, setting.ends_with("= true"));
+            assert!(runner_from_toml(&source)?.route("switchyard/vgr").is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vgr_verifier_reply_settings_are_opt_in_from_toml() -> RunnerResult<()> {
+        let explicit = "verifier_reasoning_tokens = 512\nturn_judge_single_message = true";
+        for (settings, tokens, single) in [("", 0, false), (explicit, 512, true)] {
+            let source = format!("{}\n{settings}\n", vgr_config());
+            let parsed: DeploymentConfig = toml::from_str(&source).expect("valid VGR config");
+            let AlgorithmSpec::Vgr { config } = &parsed.routes["vgr"].algorithm else {
+                panic!("expected VGR route");
+            };
+            assert_eq!(config.verifier_reasoning_tokens, tokens);
+            assert_eq!(config.turn_judge_single_message, single);
             assert!(runner_from_toml(&source)?.route("switchyard/vgr").is_some());
         }
         Ok(())
