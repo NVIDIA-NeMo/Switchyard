@@ -3473,7 +3473,9 @@ fn responses_terminal_discriminators_preserve_stop_reasons() -> TestResult {
             for is_incomplete in [false, true] {
                 for discriminator in ["type", "event"] {
                     let mut state = StreamTranslationState::new(source, target);
+                    let mut response = json!({"output": [item]});
                     let terminal = if is_incomplete {
+                        response["incomplete_details"] = json!({"reason": "max_output_tokens"});
                         "response.incomplete"
                     } else {
                         "response.completed"
@@ -3482,7 +3484,7 @@ fn responses_terminal_discriminators_preserve_stop_reasons() -> TestResult {
                     for input in [
                         json!({"type": "response.created", "response": {"id": "resp_one", "model": "fixture"}}),
                         json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-                        json!({discriminator: terminal, "response": {"output": [item]}}),
+                        json!({discriminator: terminal, "response": response}),
                     ] {
                         events.extend(engine.translate_event(&mut state, source, target, &input)?);
                     }
