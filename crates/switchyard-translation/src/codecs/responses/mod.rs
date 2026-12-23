@@ -7,6 +7,7 @@ mod buffered;
 mod stream;
 
 pub use buffered::OpenAiResponsesCodec;
+pub(crate) use buffered::decode_responses_usage;
 pub use stream::OpenAiResponsesStreamCodec;
 
 // Temperature range: 0.0..=2.0.

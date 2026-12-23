@@ -62,6 +62,11 @@ impl PyRunner {
         })
     }
 
+    /// Return local provider totals, or None if local accounting is off.
+    fn usage_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::py_serde::to_python(py, &self.route.usage_stats().snapshot())
+    }
+
     /// Completion target keys exposed by the loaded route.
     #[getter]
     fn targets(&self) -> Vec<String> {

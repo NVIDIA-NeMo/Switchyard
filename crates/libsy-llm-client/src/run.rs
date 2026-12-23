@@ -33,9 +33,10 @@ use switchyard_libsy::{
 };
 use switchyard_observability::{ModelCallObservation, ObservedCall, RunObservation, RunObserver};
 use switchyard_protocol::{
-    AggLlmResponse, LlmClientError, LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream,
-    Message, Metadata, ModelId, Request, Response, ResponseAccumulator, RoutedDecisionClient,
-    RoutedLlmClient, RoutingFallbackReason, SessionKey, Usage, WireFormat,
+    AggLlmResponse, CallPurpose, CallUsageContext, LlmClientError, LlmRequest, LlmResponse,
+    LlmResponseChunk, LlmResponseStream, Message, Metadata, ModelId, Request, RequestUsageContext,
+    Response, ResponseAccumulator, RoutedDecisionClient, RoutedLlmClient, RoutingFallbackReason,
+    SessionKey, Usage, WireFormat,
 };
 use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
 
@@ -123,6 +124,7 @@ pub async fn run_with_session_observer(
 ) -> Result<(ModelId, Response)> {
     let algorithm_name = algorithm.name().to_string();
     let run_started = Instant::now();
+    let clients = clients.with_default_usage();
     let routing_clients = clients.clone();
     // This says if we have an observer, put Some(..) in routing_observations.
     // No observer means we don't want any routing_observations.
@@ -460,6 +462,7 @@ pub async fn decide_with_observer(
     models: Arc<RuntimeModels>,
     observer: Option<RunObserver>,
 ) -> Result<RoutingOutcome> {
+    let clients = clients.with_default_usage();
     let routing_clients = clients.clone();
     let routing_observations = observer.as_ref().map(|_| Arc::new(Mutex::new(Vec::new())));
     let mut outcome = match clients.stored_state_owner(&request) {
@@ -508,9 +511,21 @@ async fn serve_decision(
     let client = clients.route_decision(&call.model);
     let model = call.model.clone();
     let request = call.request.clone();
+    let usage_context = clients.usage_context.as_ref().map(|context| {
+        let mut context = context.call(model.clone(), model.clone(), CallPurpose::Decision);
+        if let Some(target) = clients.decision_usage_targets.get(&model) {
+            context.target = target.clone();
+        }
+        context
+    });
     call.respond(async {
         let started = Instant::now();
-        let result = async { client?.call(request).await }.await;
+        let result = async {
+            client?
+                .call_with_usage_observer(request, usage_context)
+                .await
+        }
+        .await;
         tracing::Span::current().record("outcome", if result.is_ok() { "ok" } else { "error" });
         if let Some(observations) = observations {
             observations
@@ -572,6 +587,7 @@ async fn serve(
     let request = clients.prepare_routing_request(call.request.clone(), &target);
     let algorithm = call.algorithm.clone();
     let candidates = call.models.len();
+    let purpose = call.purpose();
     call.respond(async {
         let sent_request = routing_requests
             .as_ref()
@@ -584,7 +600,7 @@ async fn serve(
             &observe,
             0,
             candidates,
-            CallPhase::Routing,
+            CallPhase::Routing(purpose),
         )
         .await?;
         if let Some((requests, sent_request)) = routing_requests.zip(sent_request) {
@@ -691,15 +707,22 @@ async fn call_first_available<'a>(
 /// distinct from the `routing`/`answer` role assigned after the outcome is known.
 #[derive(Clone, Copy)]
 enum CallPhase {
-    Routing,
+    Routing(CallPurpose),
     Completion,
 }
 
 impl CallPhase {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Routing => "routing",
+            Self::Routing(_) => "routing",
             Self::Completion => "completion",
+        }
+    }
+
+    const fn purpose(self) -> CallPurpose {
+        match self {
+            Self::Routing(purpose) => purpose,
+            Self::Completion => CallPurpose::Answer,
         }
     }
 }
@@ -759,7 +782,7 @@ async fn call_one(
     count: usize,
     phase: CallPhase,
 ) -> Result<Response> {
-    let is_routing = matches!(phase, CallPhase::Routing);
+    let is_routing = matches!(phase, CallPhase::Routing(_));
     let span = tracing::Span::current();
     observability::record_gen_ai_request(&span, &request.llm_request);
     if let Some(session_id) = request
@@ -772,12 +795,17 @@ async fn call_one(
     // Resolved before the clock starts: picking the client is Switchyard's work, not
     // the provider's, so it belongs in the routing overhead.
     let client = clients.route(model_id);
+    let usage_context = clients.call_usage_context(model_id, phase.purpose());
     let started = Instant::now();
     let mut routing_usage = None;
     let result = async {
-        let response = async { client?.call(request).await }
-            .await
-            .map_err(|source| LibsyError::client_call(model_id.clone(), source));
+        let response = async {
+            client?
+                .call_with_usage_observer(request, usage_context)
+                .await
+        }
+        .await
+        .map_err(|source| LibsyError::client_call(model_id.clone(), source));
         // Observe dispatch and live I/O once; buffering must not re-observe replay.
         let mut response = observability::observe_client_call(response)?;
         if is_routing && let LlmResponse::Stream(chunks) = response.llm_response {
@@ -1045,9 +1073,12 @@ fn conversation_id(fields: &serde_json::Map<String, Value>) -> Option<&str> {
 pub struct ClientRouter {
     inner: Arc<ClientRouting>,
     rate_limit_fallback_disabled: Arc<HashSet<ModelId>>,
+    decision_usage_targets: Arc<HashMap<ModelId, Option<ModelId>>>,
+    usage_context: Option<Arc<RequestUsageContext>>,
 }
 
 struct ClientRouting {
+    usage: crate::usage_stats::UsageStats,
     routing: Routing,
     decision_clients: HashMap<ModelId, Arc<dyn RoutedDecisionClient>>,
     target_prompts: HashMap<ModelId, String>,
@@ -1132,7 +1163,10 @@ impl ClientRouter {
             .is_some_and(|first| clients.any(|client| !Arc::ptr_eq(first, client)));
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            decision_usage_targets: Arc::default(),
+            usage_context: None,
             inner: Arc::new(ClientRouting {
+                usage: Default::default(),
                 routing: Routing::ByModel(by_model),
                 decision_clients,
                 target_prompts,
@@ -1159,7 +1193,10 @@ impl ClientRouter {
     ) -> Self {
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            decision_usage_targets: Arc::default(),
+            usage_context: None,
             inner: Arc::new(ClientRouting {
+                usage: Default::default(),
                 routing: Routing::Single(client),
                 decision_clients,
                 target_prompts: HashMap::new(),
@@ -1178,6 +1215,44 @@ impl ClientRouter {
     pub fn without_rate_limit_fallback(mut self, models: HashSet<ModelId>) -> Self {
         self.rate_limit_fallback_disabled = Arc::new(models);
         self
+    }
+
+    /// Clones of this router share the counters, not the request identity.
+    pub fn usage_stats(&self) -> &crate::usage_stats::UsageStats {
+        &self.inner.usage
+    }
+
+    fn with_default_usage(mut self) -> Self {
+        if self.usage_context.is_none() {
+            self.usage_context = self.usage_stats().request(None).map(Arc::new);
+        }
+        self
+    }
+
+    /// Attaches reporting to this execution's clone, without changing shared clients.
+    pub fn with_usage_observer(mut self, context: RequestUsageContext) -> Self {
+        self.usage_context = Some(Arc::new(context));
+        self
+    }
+
+    /// Supplies configured decision targets separately from their provider dispatch keys.
+    /// `None` marks keys shared by several aliases, whose originating target is unknown.
+    pub fn with_decision_usage_targets(
+        mut self,
+        targets: HashMap<ModelId, Option<ModelId>>,
+    ) -> Self {
+        self.decision_usage_targets = Arc::new(targets);
+        self
+    }
+
+    fn call_usage_context(
+        &self,
+        target: &ModelId,
+        purpose: CallPurpose,
+    ) -> Option<CallUsageContext> {
+        self.usage_context.as_ref().map(|context| {
+            context.call(target.clone(), self.provider_model(target).clone(), purpose)
+        })
     }
 
     /// Resolves a target for model telemetry, including calls that fail before a response.

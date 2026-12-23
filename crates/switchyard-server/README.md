@@ -120,8 +120,8 @@ for equal weighting. The optional `seed` reproduces the selection sequence for t
 
 ## Session routing log
 
-Pass `--routing-log-file PATH` to append one JSON record after each completed routed response.
-Streaming responses are recorded after the stream drains. Each record names the client-facing
+Pass `--routing-log-file PATH` to append logical-call and provider-attempt JSON records.
+Completed response records name the client-facing
 `route_id`, routing `algorithm`, served `model`, tier, and token usage so routes sharing a backend
 remain distinguishable. When enabled,
 `GET /v1/routing/session-stats?session_id=ID` rescans the durable log and returns call and token
@@ -129,6 +129,25 @@ totals for that normalized session ID, normally supplied as `x-switchyard-sessio
 served model. The legacy `proxy_x_session_id` remains a fallback when no normalized session ID is
 present. The endpoint returns `404` when the session has no records and is not registered when
 routing logging is disabled.
+
+Rows with `record_type: "provider_attempt"` record each native provider dispatch, including retries,
+errors, and cancelled calls or streams. They include internal request, logical-call, and attempt
+IDs; provider model; configured target when known; call purpose; outcome; available usage; and
+whether that usage is final. These records can arrive after the route returns a stream.
+Decision-only requests and provider-side Responses compaction also report attempts. Token-count
+endpoints do not contribute generation spend. When several configured decision target names
+share one provider key, the attempt's target is null rather than inferred.
+
+Spend totals count each attempt ID once for observed request and target pairs. Other targets retain
+their legacy charges, including mixed native/custom requests. Older logs remain readable. Partial
+usage contributes a provider-reported charge, including zero; otherwise its spend stays unknown.
+The `attempts` section groups counts and spend by model, purpose, and outcome. Logical call and
+token totals stay separate. Top-level `answer_cost`, `routing_cost`, and `auxiliary_cost` partition
+session spend. Each attempt retains the pricing selected when its request began.
+
+Process request counters count each accepted incoming inference request once across model fallbacks.
+Backend counters retain candidate-level failures and latency. A recovered fallback does not count as
+a failed request.
 
 The routing log saves each call's reported charge in USD. When the upstream reports no
 charge, the server estimates it using [bundled rates](../switchyard-costs/prices.toml).
@@ -406,6 +425,20 @@ deciding. When they do, the endpoint includes the buffered answer as `response`,
 `input_format`; otherwise the field is omitted. When the algorithm attaches outcome metadata, the
 endpoint returns it as `metadata`, with the outcome ID, the algorithm name and the algorithm's
 evidence.
+
+After the first dispatch, `GET /v1/stats` includes `provider_usage` even without a
+routing log. `total`, `models` and `purposes` describe the same attempts. Don't add
+them together. `attempts` includes retries, failed calls and dropped streams.
+`duration_ms` sums call times, which can overlap. Each token count has a `known`
+subtotal and an `observations` count. `missing_final_usage` counts partial or
+missing receipts. `reported` and `estimated` show provider charges and independent
+rate estimates. A missing charge or rate leaves the corresponding total unknown.
+
+The server keeps no per-request history for these counters. It groups at most
+128 models with IDs up to 256 bytes and counts the rest in `ungrouped_attempts`.
+`POST /v1/stats/reset` clears them. Calls still in flight count when they finish.
+Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before startup to disable `provider_usage`.
+Existing request statistics and explicitly configured routing logs are unchanged.
 
 For `stage_router`, `algorithm_stats.stage_router` groups routing decisions by source and semantic
 target and summarizes its score, confidence, and input-dimension histograms. These values reset

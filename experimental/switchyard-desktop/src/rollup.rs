@@ -318,10 +318,18 @@ mod tests {
     fn reads_calls_among_outcomes_and_retries_an_unfinished_line() {
         use std::io::Write;
 
-        let outcome = r#"{"session_id":"s","outcome":{"ts":"2026-09-28T10:00:00Z","route_id":"smart","judgments":[]}}"#;
-        let first = line("2026-09-28T10:00:00.000", "luna", "", 100, 10);
+        let outcome = r#"{"session_id":"s","request_id":"r","outcome":{"ts":"2026-09-28T10:00:00Z","route_id":"smart","judgments":[]}}"#;
+        let attempt = concat!(
+            r#"{"record_type":"provider_attempt","request_id":"r","logical_call_id":"c","attempt_id":"a","purpose":"answer","provider_model":"luna","outcome":"error","#,
+            r#""usage_final":false,"duration_ms":1,"cost":{"usd":0.1,"source":"provider_reported"}}"#,
+        );
+        let mut first: serde_json::Value =
+            serde_json::from_str(&line("2026-09-28T10:00:00.000", "luna", "", 100, 10))
+                .expect("call");
+        first["cost"] = serde_json::json!({"usd": 0.25, "source": "provider_reported"});
+        let first = first.to_string();
         let second = line("2026-09-28T10:00:01.000", "terra", "classifier", 30, 1);
-        let (_dir, path) = log(&format!("{outcome}\n{first}\n{outcome}\n"));
+        let (_dir, path) = log(&format!("{attempt}\n{outcome}\n{first}\n{outcome}\n"));
         let today = date("2026-09-28");
         let mut reader = Reader::default();
         assert_eq!(reader.read(&path, today).expect("read").today.tokens(), 110);
@@ -351,6 +359,12 @@ mod tests {
         assert_eq!(usage.today.tokens(), 141);
         assert_eq!(usage.today.requests(), 1);
         assert_eq!(usage.today.classifier["terra"].requests, 1);
+        let saved_cost = usage.today.cost();
+        assert_eq!(saved_cost.known_usd, 0.25);
+        writeln!(file, "{attempt}").expect("late attempt");
+        let late = reader.read(&path, today).expect("read late attempt");
+        assert_eq!(late.today.cost(), saved_cost);
+        assert_eq!(late.today.requests(), 1);
         assert_eq!(reader.read(&path, today).expect("reread").all, usage.all);
     }
 
@@ -362,6 +376,7 @@ mod tests {
             "{\"outcome\":{},\"prompt_tokens\":100}\n",
             "{\"outcome\":{},\"cost\":{}}\n",
             "{\"outcome\":{},\"ts\":\"2026-09-28T10:00:00Z\",\"model\":42}\n",
+            "{\"record_type\":\"provider_attempt\"}\n",
         ] {
             let (_dir, path) = log(contents);
             let error = Reader::default()

@@ -346,10 +346,12 @@ def test_route_validation_and_rewritten_input(judge, tmp_path):
         deployment(url).replace("[targets.a]", '[targets.a]\nsystem_prompt = "changed"')
     )
     tasks = pair_baselines({"a": [Record("id", "easy", 1, 1)], "b": [Record("id", "easy", 1, 3)]})
-    report = evaluate(tasks, Runner.load(path))
+    runner = Runner.load(path)
+    report = evaluate(tasks, runner)
     assert not report["complete"]
     assert report["counts"]["scored"] == 0
     assert "rewritten" in report["results"][0]["error"]
+    assert runner.usage_stats()["total"]["attempts"] == 1
     with pytest.raises(ValueError, match="baseline targets"):
         evaluate(
             pair_baselines({"x": [Record("id", "easy", 1, 1)], "y": [Record("id", "easy", 1, 3)]}),

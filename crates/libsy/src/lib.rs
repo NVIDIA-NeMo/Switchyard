@@ -49,8 +49,8 @@ pub use algorithms::vgr::{
 // core (scorer, picker, and the `StageClassifier`).
 pub use algorithms::util::stage::{
     CodingAgentDimensions, DecisionSource, HandoffCondition, HandoffNoteConfig, PickOutcome,
-    PickerMode, ScoreResult, StageClassifier, Tier, clear_fall_open, dimensions_from_signal,
-    pick_tier, score_signal, set_fall_open,
+    PickerMode, RejectedOutput, ScoreResult, StageClassifier, Tier, clear_fall_open,
+    dimensions_from_signal, pick_tier, retry_tier, score_signal, set_fall_open,
 };
 
 mod observability;

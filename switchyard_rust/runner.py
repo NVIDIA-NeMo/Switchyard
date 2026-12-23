@@ -33,6 +33,10 @@ if TYPE_CHECKING:
             """Return the resolved classifier mode, or None for other algorithms."""
             ...
 
+        def usage_stats(self) -> dict[str, object] | None:
+            """Return local provider totals, or None if local accounting is off."""
+            ...
+
         def decide(
             self,
             request: Mapping[str, object],

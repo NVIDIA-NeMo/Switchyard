@@ -13,7 +13,8 @@ use switchyard_llm_client::{
     AuxiliaryOperation, ClientRouter, RunObserver, SessionCallObserver, TranslatingLlmClient,
 };
 use switchyard_protocol::{
-    LlmClientError, ModelId, Request, Response, RoutedLlmClient, WireFormat,
+    CallPurpose, LlmClientError, ModelId, Request, RequestUsageContext, Response, RoutedLlmClient,
+    WireFormat,
 };
 
 use crate::config::EligibleLanes;
@@ -265,6 +266,22 @@ impl Route {
         &self.standard.models
     }
 
+    /// All execution lanes use the route's counters unless a host supplies its own observer.
+    pub fn usage_stats(&self) -> &switchyard_llm_client::usage_stats::UsageStats {
+        self.standard.clients.usage_stats()
+    }
+
+    fn observed_clients(
+        &self,
+        clients: ClientRouter,
+        context: Option<RequestUsageContext>,
+    ) -> ClientRouter {
+        match context.or_else(|| self.usage_stats().request(self.pricing.clone())) {
+            Some(context) => clients.with_usage_observer(context),
+            None => clients,
+        }
+    }
+
     pub(crate) fn set_pricing(&mut self, pricing: Arc<Pricing>) {
         self.pricing = Some(pricing);
     }
@@ -306,11 +323,36 @@ impl Route {
         observer: Option<RunObserver>,
         session_observer: Option<SessionCallObserver>,
     ) -> Result<RunOutput, RunnerError> {
+        self.execute_with_observers(request, observer, session_observer, None)
+            .await
+    }
+
+    /// Executes with provider-attempt usage reporting that survives returned streams.
+    pub async fn execute_with_usage_observer(
+        &self,
+        request: Request,
+        observer: Option<RunObserver>,
+        usage_context: RequestUsageContext,
+    ) -> Result<RunOutput, RunnerError> {
+        self.execute_with_observers(request, observer, None, Some(usage_context))
+            .await
+    }
+
+    /// Executes with independently optional routing, session, and provider-attempt observers.
+    /// Returned streams retain the observers until their terminal result or cancellation.
+    pub async fn execute_with_observers(
+        &self,
+        request: Request,
+        observer: Option<RunObserver>,
+        session_observer: Option<SessionCallObserver>,
+        usage_context: Option<RequestUsageContext>,
+    ) -> Result<RunOutput, RunnerError> {
         let lane = self.select_lane(&request)?;
         let models = self.routing_models(&lane, &request);
+        let clients = self.observed_clients(lane.clients.clone(), usage_context);
         let (selected_model, response) = switchyard_llm_client::run_with_session_observer(
             Arc::clone(&lane.algorithm),
-            lane.clients.clone(),
+            clients,
             request,
             models,
             observer,
@@ -334,11 +376,33 @@ impl Route {
         request: Request,
         observer: Option<RunObserver>,
     ) -> Result<RoutingOutcome, RunnerError> {
+        self.decide_with_usage_context(request, observer, None)
+            .await
+    }
+
+    /// Makes a routing-only decision while reporting model calls and provider attempts.
+    pub async fn decide_with_usage_observer(
+        &self,
+        request: Request,
+        observer: Option<RunObserver>,
+        usage_context: RequestUsageContext,
+    ) -> Result<RoutingOutcome, RunnerError> {
+        self.decide_with_usage_context(request, observer, Some(usage_context))
+            .await
+    }
+
+    async fn decide_with_usage_context(
+        &self,
+        request: Request,
+        observer: Option<RunObserver>,
+        usage_context: Option<RequestUsageContext>,
+    ) -> Result<RoutingOutcome, RunnerError> {
         let lane = self.select_lane(&request)?;
         let models = self.routing_models(&lane, &request);
+        let clients = self.observed_clients(lane.clients.clone(), usage_context);
         switchyard_llm_client::decide_with_observer(
             Arc::clone(&lane.algorithm),
-            lane.clients.clone(),
+            clients,
             request,
             models,
             observer,
@@ -397,7 +461,7 @@ impl Route {
         let lane = self.select_lane(&request)?;
         switchyard_llm_client::decide(
             Arc::clone(&lane.algorithm),
-            ClientRouter::single(client),
+            self.observed_clients(ClientRouter::single(client), None),
             request,
             Arc::clone(&lane.models),
         )
@@ -411,6 +475,27 @@ impl Route {
         request: Request,
         operation: AuxiliaryOperation,
     ) -> Result<Value, RunnerError> {
+        self.call_auxiliary_with_usage_context(request, operation, None)
+            .await
+    }
+
+    /// Executes an auxiliary call with request-scoped provider-attempt reporting.
+    pub async fn call_auxiliary_with_usage_observer(
+        &self,
+        request: Request,
+        operation: AuxiliaryOperation,
+        usage_context: RequestUsageContext,
+    ) -> Result<Value, RunnerError> {
+        self.call_auxiliary_with_usage_context(request, operation, Some(usage_context))
+            .await
+    }
+
+    async fn call_auxiliary_with_usage_context(
+        &self,
+        request: Request,
+        operation: AuxiliaryOperation,
+        usage_context: Option<RequestUsageContext>,
+    ) -> Result<Value, RunnerError> {
         let lane = self.select_lane(&request)?;
         let target = match operation {
             AuxiliaryOperation::AnthropicCountTokens => &lane.anthropic_auxiliary_target,
@@ -420,9 +505,22 @@ impl Route {
         }
         .as_ref()
         .ok_or(RunnerError::AuxiliaryUnsupported)?;
+        let usage_context = usage_context.or_else(|| match operation {
+            AuxiliaryOperation::ResponsesCompact => {
+                self.usage_stats().request(self.pricing.clone())
+            }
+            _ => None,
+        });
+        let context = usage_context.map(|context| {
+            context.call(
+                target.model.clone(),
+                target.client.provider_model(&target.model).clone(),
+                CallPurpose::Auxiliary,
+            )
+        });
         target
             .client
-            .call_auxiliary(&target.model, request, operation)
+            .call_auxiliary_with_usage_observer(&target.model, request, operation, context)
             .await
             .map_err(Into::into)
     }

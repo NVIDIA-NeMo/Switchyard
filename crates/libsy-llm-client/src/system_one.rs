@@ -11,16 +11,19 @@ use reqwest::{Url, header::HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
-    BooleanEstimate, DecisionAnswer, DecisionKind, DecisionRequest, DecisionResponse,
-    DecisionValue, ModelId, Probability, ProviderConfidence, RoutedDecisionClient, ScoreValue,
-    Usage,
+    AttemptOutcome, BooleanEstimate, CallUsageContext, DecisionAnswer, DecisionKind,
+    DecisionRequest, DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
+    RoutedDecisionClient, ScoreValue, Usage,
 };
 
+use crate::attempt_usage::AttemptUsageGuard;
 use crate::client::convert_reqwest_error;
-use crate::{LlmClientError, Result, metrics};
+use crate::decision_usage::{send_decision_request, system_one_usage};
+use crate::{LlmClientError, Result};
 
 /// Serves decision requests through a System One endpoint, such as TypeSafe's Jev API.
 pub struct SystemOneClient {
+    usage: crate::usage_stats::UsageStats,
     client: reqwest::Client,
     endpoint: Url,
     /// Sent as a bearer token. `None` sends no `Authorization` header.
@@ -44,39 +47,41 @@ impl SystemOneClient {
             .build()
             .map_err(convert_reqwest_error)?;
         Ok(Self {
+            usage: Default::default(),
             client,
             endpoint,
             api_key,
         })
     }
-}
 
-#[async_trait]
-impl RoutedDecisionClient for SystemOneClient {
-    async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+    /// Counts direct decisions that do not already have a host observer.
+    pub fn usage_stats(&self) -> &crate::usage_stats::UsageStats {
+        &self.usage
+    }
+
+    // Start observation only after encoding and building a dispatchable request.
+    async fn call_inner(
+        &self,
+        request: DecisionRequest,
+        context: Option<CallUsageContext>,
+        attempt: &mut AttemptUsageGuard,
+    ) -> Result<DecisionResponse> {
         let mut builder = self.client.post(self.endpoint.clone());
         if let Some(api_key) = &self.api_key {
             builder = builder.bearer_auth(api_key);
         }
-        let builder = builder.json(&encode(&request)?);
-        let mut response = async {
-            let request = builder.build()?;
-            if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
-                crate::payload_capture::record("request", || String::from_utf8_lossy(body));
-            }
-            self.client.execute(request).await
-        }
-        .await
-        .inspect_err(|_| metrics::record_upstream_attempt(None))
-        .map_err(convert_reqwest_error)?;
-        let status = response.status();
-        let headers = std::mem::take(response.headers_mut());
-        let body = response
-            .bytes()
-            .await
-            .inspect_err(|_| metrics::record_upstream_attempt(None))
+        let outgoing = builder
+            .json(&encode(&request)?)
+            .build()
             .map_err(convert_reqwest_error)?;
-        metrics::record_upstream_attempt(Some(status.as_u16()));
+        *attempt = AttemptUsageGuard::new(context.or_else(|| {
+            self.usage.call(
+                request.model.as_ref()?,
+                switchyard_protocol::CallPurpose::Decision,
+            )
+        }));
+        let (status, headers, body) =
+            send_decision_request(&self.client, outgoing, attempt, system_one_usage).await?;
         if !status.is_success() {
             let body = String::from_utf8_lossy(&body);
             return Err(LlmClientError::UpstreamHttp {
@@ -175,6 +180,28 @@ impl RoutedDecisionClient for SystemOneClient {
             answers,
             usage: response.usage,
         })
+    }
+}
+
+#[async_trait]
+impl RoutedDecisionClient for SystemOneClient {
+    async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        self.call_with_usage_observer(request, None).await
+    }
+
+    async fn call_with_usage_observer(
+        &self,
+        request: DecisionRequest,
+        context: Option<CallUsageContext>,
+    ) -> Result<DecisionResponse> {
+        let mut attempt = AttemptUsageGuard::new(None);
+        let result = self.call_inner(request, context, &mut attempt).await;
+        attempt.finish(if result.is_ok() {
+            AttemptOutcome::Success
+        } else {
+            AttemptOutcome::Error
+        });
+        result
     }
 }
 
