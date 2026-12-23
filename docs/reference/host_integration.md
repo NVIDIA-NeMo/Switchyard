@@ -40,6 +40,46 @@ or the [LiteLLM compatibility notes](../../examples/litellm/README.md#supported-
 The experimental LiteLLM plugin supports decision-only routing and cannot serve
 intermediate model calls.
 
+## Measure a local workload in Python
+
+`switchyard.resources` reads a Linux cgroup v2 directory you choose. Run it
+on the host with a dedicated leaf cgroup for the workload. The collector
+starts no background threads and writes no files. Your application calls
+`start()` and `stop()` around each period of work. Reuse the collector to
+add periods together without counting the gaps.
+
+```python
+from switchyard.resources import CgroupResources
+
+usage = CgroupResources("/sys/fs/cgroup/my-workload", interval_sec=1.0)
+usage.start()
+# Call this once per second while the workload runs.
+point = usage.sample(usage.read_gpu())
+report = usage.stop()
+```
+
+Call `usage.sample()` instead for CPU and memory only. `cpu.cpu_core_sec`
+counts CPU time across cores, including work between samples. A missing or
+decreasing counter at a boundary leaves the total unknown. `peak_memory_mb`
+includes the page cache. `peak_rss_mb` estimates resident memory from anonymous
+and mapped file pages. Both are sampled peaks in MiB, including the start and
+stop readings. Short spikes can fall between readings.
+
+`read_gpu()` runs `nvidia-smi pmon` once. Run it in the host PID namespace.
+It uses only processes listed in `cgroup.procs` before and after the probe.
+GPU sampling also works with a cgroup v1 process list. CPU and memory
+measurements require the v2 counters.
+`gpu.gpu_sec` estimates busy seconds from sampled SM utilization. Each
+reading covers the preceding interval, and the last reading covers the
+short final interval through `stop()`. Two busy devices can contribute
+two seconds per second. When two active processes share a device, their
+busy periods may overlap, so the collector leaves the total unknown.
+
+Missing tools, unsupported counters, unmatched PIDs and gaps longer than
+twice `interval_sec` also leave `gpu_sec` unknown. `observed_gpu_sec` and
+`covered_sec` describe the intervals the collector could measure. These
+estimates do not measure device reservations, energy or remote inference.
+
 ## Serve routing-time calls
 
 Use your existing client as shown in the [Step loop](../mechanics_of_libsy.md#read-the-next-step).
