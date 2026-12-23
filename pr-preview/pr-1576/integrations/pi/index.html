@@ -2749,9 +2749,9 @@ with route id <code>switchyard</code>.</p>
 lists each target model with its call count. For a step-by-step check with an
 escalating request, see
 <a href="../../operations/local_evaluation/#verify-routing-is-active">Verify routing is active</a>. Every response carries the header
-<code>x-model-router-selected-model</code>. With <code>--routing-log-file PATH</code>, the server writes one
-record per call. In the record below, <code>session_id</code> is the value of pi's <code>x-session-id</code>
-header:</p>
+<code>x-model-router-selected-model</code>. With <code>--routing-log-file PATH</code>, the server writes
+completed-call records alongside provider-attempt and outcome records. In the
+completed-call record below, <code>session_id</code> is the value of pi's <code>x-session-id</code> header:</p>
 <div class="language-json highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p">{</span><span class="nt">&quot;route_id&quot;</span><span class="p">:</span><span class="s2">&quot;switchyard&quot;</span><span class="p">,</span><span class="nt">&quot;algorithm&quot;</span><span class="p">:</span><span class="s2">&quot;stage_router&quot;</span><span class="p">,</span><span class="nt">&quot;model&quot;</span><span class="p">:</span><span class="s2">&quot;azure/anthropic/claude-haiku-4-5&quot;</span><span class="p">,</span><span class="nt">&quot;session_id&quot;</span><span class="p">:</span><span class="s2">&quot;01a0caac-e421-7328-adaf-79d3440c0406&quot;</span><span class="p">,</span><span class="nt">&quot;prompt_tokens&quot;</span><span class="p">:</span><span class="mi">2659</span><span class="p">,</span><span class="nt">&quot;completion_tokens&quot;</span><span class="p">:</span><span class="mi">97</span><span class="p">}</span>
 </span></code></pre></div>
 <h2 id="which-request-api">Which request API<a class="headerlink" href="#which-request-api" title="Permanent link">&para;</a></h2>
@@ -2790,7 +2790,7 @@ message. When routing picks another target on the next turn, pi treats the chang
 model switch: it drops thinking signatures and turns off overflow compaction. pi's OpenAI
 clients keep the local id <code>switchyard</code> instead.</p>
 <p>Set <code>cost</code> on the model entry if you want pi to show a non-zero cost.
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/benchmark/README.md"><code>benchmark/run-baseline.sh</code></a> runs Terminal-Bench tasks with
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/8f540d605c626cda1f01ff488f9792b84f93e158/benchmark/README.md"><code>benchmark/run-baseline.sh</code></a> runs Terminal-Bench tasks with
 pi through Switchyard when you pass <code>--agent pi</code>.</p>
 <h2 id="claude-through-an-llm-gateway">Claude through an LLM gateway<a class="headerlink" href="#claude-through-an-llm-gateway" title="Permanent link">&para;</a></h2>
 <p>An LLM gateway, such as a LiteLLM proxy, can serve Claude on three endpoints:
@@ -2851,7 +2851,8 @@ paid the full input price for the whole conversation.</p>
 <p>To check your gateway, start the server with <code>--routing-log-file PATH</code> and send the same
 prompt twice. Claude does not cache short prompts, so use a prompt of at least 5,000
 tokens. Then read the records:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>jq<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;{route_id, prompt_tokens, cached_tokens, cache_creation_tokens}&#39;</span><span class="w"> </span>PATH
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>jq<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;select((has(&quot;record_type&quot;) | not) and .model != null) |</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="s1">  {route_id, prompt_tokens, cached_tokens, cache_creation_tokens}&#39;</span><span class="w"> </span>PATH
 </span></code></pre></div>
 <p>When caching works, the first record shows the prompt in <code>cache_creation_tokens</code>, and the
 second shows <code>cached_tokens</code> close to <code>prompt_tokens</code>. If the second record shows
@@ -2923,8 +2924,8 @@ separate groups when provider prices differ. The loader rejects duplicate IDs wi
 or across groups, invalid IDs or rates, and unknown fields before using the table.</p>
 <p>For your own models, use each exact <code>model</code> value from the routing log as a table key
 or an ID in a group. Use the served model ID rather than the routing alias, and replace
-the example's numbers with your provider's rates. List recorded model IDs with:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">&#39;.model&#39;</span><span class="w"> </span>PATH<span class="w"> </span><span class="p">|</span><span class="w"> </span>sort<span class="w"> </span>-u
+the example's numbers with your provider's rates. List completed-call model IDs with:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">&#39;select((has(&quot;record_type&quot;) | not) and .model != null) | .model&#39;</span><span class="w"> </span>PATH<span class="w"> </span><span class="p">|</span><span class="w"> </span>sort<span class="w"> </span>-u
 </span></code></pre></div>
 <p>Every entry requires <code>input</code>, <code>output</code>, <code>cache_read</code>, and <code>cache_write</code>. Set a rate to zero
 only when that usage is free. Each rate must be a finite number from 0 to 10000 USD per
@@ -2938,9 +2939,13 @@ remains unknown.</p>
 <code>--routing-log-file PATH</code>.
 The server records the gateway's reported charge when available, even without rates.
 Otherwise it uses bundled rates or your override file to estimate the cost. If usage
-is missing or the model has no rates, the estimate is unknown. Read each request's cost with:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>jq<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;{route_id, model, cost}&#39;</span><span class="w"> </span>PATH
+is missing or the model has no rates, the estimate is unknown. Read each completed call's cost with:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>jq<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;select((has(&quot;record_type&quot;) | not) and .model != null) |</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="s1">  {route_id, model, cost}&#39;</span><span class="w"> </span>PATH
 </span></code></pre></div>
+<p>These log examples exclude provider-attempt and outcome records. For session cost
+including retries, failed or cancelled attempts, and auxiliary calls, use
+<code>GET /v1/routing/session-stats?session_id=...</code>.</p>
 <h3 id="thinking">Thinking<a class="headerlink" href="#thinking" title="Permanent link">&para;</a></h3>
 <p>With <code>reasoning: true</code> on the model entry, pi sends a thinking level on every request,
 even when you do not pass <code>--thinking</code>. Switchyard passes that level to an OpenAI-format

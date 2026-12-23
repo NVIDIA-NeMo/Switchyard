@@ -1402,7 +1402,7 @@
 <a href=#1402 id=1402 data-nosnippet>1402</a>}
 <a href=#1403 id=1403 data-nosnippet>1403</a>
 <a href=#1404 id=1404 data-nosnippet>1404</a><span class="comment">// Normalizes Anthropic usage fields.
-<a href=#1405 id=1405 data-nosnippet>1405</a></span><span class="kw">fn </span>decode_anthropic_usage(value: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Value&gt;) -&gt; Usage {
+<a href=#1405 id=1405 data-nosnippet>1405</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>decode_anthropic_usage(value: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Value&gt;) -&gt; Usage {
 <a href=#1406 id=1406 data-nosnippet>1406</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(value) = value.and_then(Value::as_object) <span class="kw">else </span>{
 <a href=#1407 id=1407 data-nosnippet>1407</a>        <span class="kw">return </span>Usage::default();
 <a href=#1408 id=1408 data-nosnippet>1408</a>    };
@@ -1422,11 +1422,11 @@
 <a href=#1422 id=1422 data-nosnippet>1422</a>            cache_creation_input_tokens,
 <a href=#1423 id=1423 data-nosnippet>1423</a>        ),
 <a href=#1424 id=1424 data-nosnippet>1424</a>        output_tokens,
-<a href=#1425 id=1425 data-nosnippet>1425</a>        total_tokens: input_tokens.zip(output_tokens).map(|(input, output)| {
+<a href=#1425 id=1425 data-nosnippet>1425</a>        total_tokens: input_tokens.zip(output_tokens).and_then(|(input, output)| {
 <a href=#1426 id=1426 data-nosnippet>1426</a>            input
-<a href=#1427 id=1427 data-nosnippet>1427</a>                + cached_input_tokens.unwrap_or(<span class="number">0</span>)
-<a href=#1428 id=1428 data-nosnippet>1428</a>                + cache_creation_input_tokens.unwrap_or(<span class="number">0</span>)
-<a href=#1429 id=1429 data-nosnippet>1429</a>                + output
+<a href=#1427 id=1427 data-nosnippet>1427</a>                .checked_add(cached_input_tokens.unwrap_or(<span class="number">0</span>))<span class="question-mark">?
+<a href=#1428 id=1428 data-nosnippet>1428</a>                </span>.checked_add(cache_creation_input_tokens.unwrap_or(<span class="number">0</span>))<span class="question-mark">?
+<a href=#1429 id=1429 data-nosnippet>1429</a>                </span>.checked_add(output)
 <a href=#1430 id=1430 data-nosnippet>1430</a>        }),
 <a href=#1431 id=1431 data-nosnippet>1431</a>        reasoning_tokens: value.get(<span class="string">"output_tokens_details"</span>).and_then(|details| {
 <a href=#1432 id=1432 data-nosnippet>1432</a>            details

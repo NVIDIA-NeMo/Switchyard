@@ -975,6 +975,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#retrying-a-discarded-answer-in-an-embedded-client" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Retrying a discarded answer in an embedded client
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#how-it-works" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2806,6 +2817,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#retrying-a-discarded-answer-in-an-embedded-client" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Retrying a discarded answer in an embedded client
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#how-it-works" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3199,6 +3221,28 @@ Choose a required <code>picker</code> for ambiguous turns, tune the split with
 <p>Model-call fallback happens after the routing decision. Eligible context-window
 or availability failures can try the route's other completion target. See
 <a href="../../operations/context_window/">Context-Window Handling</a>.</p>
+<h2 id="retrying-a-discarded-answer-in-an-embedded-client">Retrying a discarded answer in an embedded client<a class="headerlink" href="#retrying-a-discarded-answer-in-an-embedded-client" title="Permanent link">&para;</a></h2>
+<p>A discarded answer adds no tool results. Running Stage again on the same
+history can select the same model. Rust clients that run two-tier Stage or
+Composite can call <code>switchyard_libsy::retry_tier</code> instead. Pass the tier that
+served the answer, the reason you discarded it, and the number of consecutive
+rejections for this request, including this one.</p>
+<ul>
+<li><code>RejectedOutput::OutputLimit</code> switches from efficient to capable on the
+  first confirmed token limit. Keep the caller's limit. If the capable retry
+  also hits it, stop and report the limit.</li>
+<li><code>RejectedOutput::Unusable</code> allows one retry on the same tier for an empty
+  answer or malformed tool call. A second rejection switches from efficient
+  to capable. A third rejection stops retries, even if the reason changed.</li>
+</ul>
+<p>Retry only when the deadline and budget allow another paid call. Discard the
+whole rejected answer before running any tools. Keep the original task and
+accepted history. After a switch, keep the capable model until the next user
+turn, without another judge call. Count rejections separately for each agent
+and reset the count after an accepted answer.</p>
+<p>The server does not replay a response that it has already sent. Clients must
+not report a network interruption, missing usage, or a tool error as an output
+limit.</p>
 <h2 id="how-it-works">How it works<a class="headerlink" href="#how-it-works" title="Permanent link">&para;</a></h2>
 <p>A tool-using agent's run moves through stages that call for different amounts of
 model capability. The built-in vocabulary is calibrated for coding agents: it
@@ -3372,7 +3416,7 @@ These are the ones that matter when you choose a threshold:</p>
 the capable side stays below 0.46. An error in the window removes the
 clean-production bonus, so with a hard error the efficient side reaches at most
 0.24. The unit test <code>scorer_ceilings_match_the_documented_values</code> in
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/crates/libsy/src/algorithms/util/stage.rs"><code>crates/libsy/src/algorithms/util/stage.rs</code></a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/8f540d605c626cda1f01ff488f9792b84f93e158/crates/libsy/src/algorithms/util/stage.rs"><code>crates/libsy/src/algorithms/util/stage.rs</code></a>
 pins these values, so a change to the scorer fails CI until this table is
 updated.</p>
 <h3 id="reachable-scores-per-picker">Reachable scores per picker<a class="headerlink" href="#reachable-scores-per-picker" title="Permanent link">&para;</a></h3>

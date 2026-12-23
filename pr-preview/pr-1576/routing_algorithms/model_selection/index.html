@@ -2848,6 +2848,11 @@ efficient model to the file from
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">type</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;passthrough&quot;</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;efficient&quot;</span>
 </span></code></pre></div>
+<p>Routing logs also contain provider-attempt and outcome records. The routing-log
+examples below select completed call records, which have a <code>model</code> and no
+<code>record_type</code>. For session cost including retries, failed or cancelled attempts,
+and auxiliary calls, use
+<code>GET /v1/routing/session-stats?session_id=...</code>.</p>
 <h3 id="1-tool-calling">1. Tool calling<a class="headerlink" href="#1-tool-calling" title="Permanent link">&para;</a></h3>
 <p>Send a request with one tool and read the call back:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>curl<span class="w"> </span>-s<span class="w"> </span>http://localhost:4000/v1/chat/completions<span class="w"> </span><span class="se">\</span>
@@ -2884,7 +2889,8 @@ Schema mode for this model. For a judge, set
 <h3 id="3-context-window">3. Context window<a class="headerlink" href="#3-context-window" title="Permanent link">&para;</a></h3>
 <p>The efficient model must hold the agent's largest prompt. Find that size after
 a run through the passthrough route:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>jq<span class="w"> </span>-s<span class="w"> </span><span class="s1">&#39;map(.prompt_tokens) | max&#39;</span><span class="w"> </span>routing.jsonl
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>jq<span class="w"> </span>-s<span class="w"> </span><span class="s1">&#39;map(select((has(&quot;record_type&quot;) | not) and .model != null)) |</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="s1">  map(.prompt_tokens) | max&#39;</span><span class="w"> </span>routing.jsonl
 </span></code></pre></div>
 <p>Compare it with the context length your provider lists for the model.
 OpenRouter reports it as <code>context_length</code> in <code>GET https://openrouter.ai/api/v1/models</code>.
@@ -2894,7 +2900,8 @@ clients that read it compact in time. The server does not enforce it. See the
 <h3 id="4-reasoning">4. Reasoning<a class="headerlink" href="#4-reasoning" title="Permanent link">&para;</a></h3>
 <p>A model that reasons at length on every turn is slow and costly in the
 efficient role. Read the reasoning share from the log:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>jq<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;{model, completion_tokens, reasoning_tokens}&#39;</span><span class="w"> </span>routing.jsonl
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>jq<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;select((has(&quot;record_type&quot;) | not) and .model != null) |</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="s1">  {model, completion_tokens, reasoning_tokens}&#39;</span><span class="w"> </span>routing.jsonl
 </span></code></pre></div>
 <p>Providers that do not report reasoning tokens leave the field at <code>0</code>. When
 reasoning tokens dominate on simple turns, set <code>reasoning_effort</code> on the target
@@ -2929,7 +2936,7 @@ serving stack.</p>
 <tr>
 <td>Qwen3.6-35B-A3B, also the judge</td>
 <td>Claude Opus 4.7</td>
-<td><code>llm_classifier</code> custom, <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/benchmark/routing-profiles/tau2-telecom-custom-opus-qwen-balanced.toml">balanced</a> and <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/benchmark/routing-profiles/tau2-telecom-custom-opus-qwen-aggressive.toml">aggressive</a></td>
+<td><code>llm_classifier</code> custom, <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/8f540d605c626cda1f01ff488f9792b84f93e158/benchmark/routing-profiles/tau2-telecom-custom-opus-qwen-balanced.toml">balanced</a> and <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/8f540d605c626cda1f01ff488f9792b84f93e158/benchmark/routing-profiles/tau2-telecom-custom-opus-qwen-aggressive.toml">aggressive</a></td>
 <td>tau2-bench telecom, 114 tasks</td>
 <td>0.903 ± 0.071 solve rate with 45% of turns on the weak tier. 0.891 ± 0.029 with about 85%.</td>
 <td>Within noise of the strong tier, per the profile headers</td>
@@ -2957,7 +2964,7 @@ serving stack.</p>
 </ul>
 <p>Other checked-in configurations:</p>
 <ul>
-<li><a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/benchmark/server-configs/tb-lite-llm-classifier-opus-kimi-gemini.toml"><code>tb-lite-llm-classifier-opus-kimi-gemini.toml</code></a>
+<li><a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/8f540d605c626cda1f01ff488f9792b84f93e158/benchmark/server-configs/tb-lite-llm-classifier-opus-kimi-gemini.toml"><code>tb-lite-llm-classifier-opus-kimi-gemini.toml</code></a>
   (Claude Opus 4.7 strong, Kimi K2.7 code weak, Gemini 3.5 Flash judge) is a
   smoke test. It has no published result.</li>
 </ul>
@@ -3002,12 +3009,15 @@ one file do this:</p>
 </span></code></pre></div>
 <p>Run your agent against each route ID on the same set of tasks, at least 20.
 Count solved tasks per arm. Read token use per arm from the routing log:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>jq<span class="w"> </span>-s<span class="w"> </span><span class="s1">&#39;group_by(.route_id) | map({route: .[0].route_id, calls: length,</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="s1">  prompt_tokens: (map(.prompt_tokens) | add),</span>
-</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="s1">  completion_tokens: (map(.completion_tokens) | add)})&#39;</span><span class="w"> </span>routing.jsonl
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>jq<span class="w"> </span>-s<span class="w"> </span><span class="s1">&#39;map(select((has(&quot;record_type&quot;) | not) and .model != null)) |</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="s1">  group_by(.route_id) | map({route: .[0].route_id, calls: length,</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="s1">  prompt_tokens: (map(.prompt_tokens) | add),</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="s1">  completion_tokens: (map(.completion_tokens) | add)})&#39;</span><span class="w"> </span>routing.jsonl
 </span></code></pre></div>
-<p>Multiply the totals by each model's prices to get cost per arm. The pi
-integration page shows <a href="../../integrations/pi/#estimate-the-cost">one way to do that</a>.</p>
+<p>These totals compare completed-call token use. For cost per arm, aggregate the
+session costs above; prompt and completion totals alone miss cache pricing and
+extra attempts. The pi integration page explains
+<a href="../../integrations/pi/#estimate-the-cost">recorded costs and pricing</a>.</p>
 <p>Fix: if the efficient-only arm solves at least as many tasks as the capable-only
 arm, swap the two roles, or serve the efficient model alone with <code>passthrough</code>.
 If both arms solve the same tasks, routing has little to gain on this workload.
@@ -3069,7 +3079,7 @@ Record it with every result. Three rules apply:</p>
 <li><a href="../../operations/local_evaluation/#verify-routing-is-active">Verify routing is active</a>: see the served model and the decision counts.</li>
 <li><a href="../stage_router_routing/#tuning-confidence_threshold">Stage Router</a>: tune the threshold once the pair is right.</li>
 <li><a href="../escalation_router_routing/#judge-model-compatibility">Escalation-Router Routing</a>: judge requirements for escalation routes.</li>
-<li><a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/benchmark/README.md">Benchmarks</a>: how the measured runs were made.</li>
+<li><a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/8f540d605c626cda1f01ff488f9792b84f93e158/benchmark/README.md">Benchmarks</a>: how the measured runs were made.</li>
 </ul>
 
 
