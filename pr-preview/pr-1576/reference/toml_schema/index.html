@@ -3536,7 +3536,7 @@ The client does not sign requests with AWS Signature Version 4 (SigV4).</p>
 <td><code>media</code></td>
 <td style="text-align: center;">No</td>
 <td>unset</td>
-<td>Requires the <code>media</code> Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/7f77ecfed347ce08c67f311ff01e4ba8716accaf/crates/libsy-llm-client/MEDIA.md">media settings</a>.</td>
+<td>Requires the <code>media</code> Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/crates/libsy-llm-client/MEDIA.md">media settings</a>.</td>
 </tr>
 </tbody>
 </table>
@@ -3760,7 +3760,7 @@ counts. Plain <code>decide</code> and <code>execute</code> retain task routing. 
 </span></code></pre></div>
 <p>All keys are required. Limits must be positive. Missing or stale observations retain
 the task decision. See the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/7f77ecfed347ce08c67f311ff01e4ba8716accaf/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
 for collection and capacity safeguards.</p>
 <h3 id="noop"><code>noop</code><a class="headerlink" href="#noop" title="Permanent link">&para;</a></h3>
 <p>Returns a buffered assistant response containing <code>OK</code> without calling an
@@ -3876,7 +3876,7 @@ or blocker. This choice applies to one call and leaves <code>review</code> uncha
    matching handback acknowledgement identifying the target and delegation ID.
    Resume the lead with the combined history. The shared prefix appears once.</li>
 </ol>
-<p>The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/7f77ecfed347ce08c67f311ff01e4ba8716accaf/examples/delegation/harness.py">Python example</a> runs this loop for
+<p>The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/examples/delegation/harness.py">Python example</a> runs this loop for
 Chat Completions. Its <code>work_tools</code> argument accepts pairs of Chat function
 definitions and async handlers approved for both models. The specialist gets
 handback instead of delegation. The example displays completed text from inherited forks
@@ -3897,7 +3897,7 @@ reconstruct the lead's conversation on a different model.</p>
 <p>Switchyard skips injection on compaction, restricted tool choices, and requests
 already defining the reserved function.</p>
 <p>To run the example, install the Python bindings from this checkout and set the
-provider URL and model IDs in <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/7f77ecfed347ce08c67f311ff01e4ba8716accaf/examples/delegation/routes.toml"><code>routes.toml</code></a>.
+provider URL and model IDs in <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/examples/delegation/routes.toml"><code>routes.toml</code></a>.
 The example uses an OpenAI-compatible provider without authentication.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>python3<span class="w"> </span>examples/delegation/harness.py<span class="w"> </span><span class="s2">&quot;Translate Hello into Spanish using the specialist.&quot;</span><span class="w"> </span><span class="m">2</span>&gt;calls.jsonl
 </span></code></pre></div>
@@ -3927,7 +3927,7 @@ to the lead as usual.</p>
 <p>Here <code>switchyard_delegate</code> offers only <code>translator</code>. The harness sends
 <code>forward_image()</code> calls to <code>vision</code>. Use models that support images and tool
 calls for <code>lead</code> and <code>vision</code>. Authorize the vision model to see the conversation
-and selected images. The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/7f77ecfed347ce08c67f311ff01e4ba8716accaf/examples/delegation/routes.toml">example route</a>
+and selected images. The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/examples/delegation/routes.toml">example route</a>
 defines all three targets. Set their provider model IDs and run this from the
 repository root with two PNG files of English signs.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
@@ -3957,7 +3957,7 @@ repository root with two PNG files of English signs.</p>
 <p>Omitting <code>image_ids</code> selects all images in the latest user message. Use explicit
 IDs for earlier images. Multiple selections preserve their original order.
 IDs are local to one run.</p>
-<p>The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/7f77ecfed347ce08c67f311ff01e4ba8716accaf/switchyard/libsy/deferred_images.py">Python helper</a> handles user
+<p>The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/switchyard/libsy/deferred_images.py">Python helper</a> handles user
 <code>image_url</code> parts in Chat and <code>input_image</code> parts in Responses. Start with
 <code>DeferredImages(history)</code> before the first model call. Append turns to the
 masked history and use <code>lead_view</code> or <code>forward</code> to build each recipient's copy.
@@ -5231,7 +5231,7 @@ verification policy, tool turns, handoff behavior, and serving modes.</p>
 </tbody>
 </table>
 <p>Start with the <a href="../../routing_algorithms/vgr_routing/#configure-a-route">route configuration</a>
-or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/7f77ecfed347ce08c67f311ff01e4ba8716accaf/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
+or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/18167cd43c0b0b0024de8bcdb296210f20a1c51f/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
 <h2 id="validation-errors">Validation Errors<a class="headerlink" href="#validation-errors" title="Permanent link">&para;</a></h2>
 <p><code>--dry-run</code> prefixes configuration failures with
 <code>invalid server config &lt;path&gt;:</code>. Within that wrapper, TOML deserialization
