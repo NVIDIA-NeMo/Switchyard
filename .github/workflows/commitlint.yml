@@ -9,16 +9,40 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   commitlint:
     name: Commit messages
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
-      - uses: wagoid/commitlint-github-action@v6
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          configFile: .commitlintrc.json
+          node-version: "24.24.0"
+      - name: Lint commit messages
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          npm install --no-save --ignore-scripts --no-audit --no-fund --prefix /tmp/commitlint @commitlint/cli@20.5.3 @commitlint/config-conventional@20.4.1
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            FROM="$PR_BASE"; TO="$PR_HEAD"
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
+            FROM="$MG_BASE"; TO="$MG_HEAD"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            FROM="$PUSH_BEFORE"; TO="$PUSH_AFTER"
+          else
+            for sha in $(git rev-list "${PUSH_AFTER:-HEAD}"); do
+              git log -1 --format=%B "$sha" | NODE_PATH=/tmp/commitlint/node_modules /tmp/commitlint/node_modules/.bin/commitlint
+            done
+            exit 0
+          fi
+          NODE_PATH=/tmp/commitlint/node_modules /tmp/commitlint/node_modules/.bin/commitlint --from "$FROM" --to "$TO"
