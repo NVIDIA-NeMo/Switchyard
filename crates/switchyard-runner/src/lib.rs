@@ -37,7 +37,7 @@ pub use provider_key_redactor::ProviderKeyRedactor;
 #[cfg(not(target_os = "wasi"))]
 pub use route::{AuxiliaryTarget, ModelCapabilities, Route, RunOutput};
 #[cfg(not(target_os = "wasi"))]
-pub use runner::{DecisionDescription, DecisionTarget, ModelInfo, Runner};
+pub use runner::{CompletionTargetBinding, DecisionDescription, DecisionTarget, ModelInfo, Runner};
 pub use runner_error::{CallerAuthKind, RunnerError};
 #[cfg(not(target_os = "wasi"))]
 pub use switchyard_llm_client::SessionCallObserver;
