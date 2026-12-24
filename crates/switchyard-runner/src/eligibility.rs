@@ -30,6 +30,10 @@ impl EligibilityPolicy {
         }
     }
 
+    pub(crate) fn has_task_state(&self) -> bool {
+        self.tasks.is_some()
+    }
+
     // Retain valid requirements before checking provider-held context for this turn.
     pub(crate) fn admit(&self, request: &Request) -> Result<TargetRequirements, LlmClientError> {
         let supplied = target_requirements(request)?;

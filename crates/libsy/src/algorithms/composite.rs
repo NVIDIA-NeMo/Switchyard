@@ -16,15 +16,92 @@ use super::fall_through::FallThrough;
 use super::llm_class::{CustomClassifierConfig, LlmTaskClassifier, TaskClassifierConfig};
 use super::stage::{StageRouterConfig, build_stage_route};
 use super::util::affinity::{ClassifyTrigger, evict_if_full, has_new_user_turn, retention_key};
-use super::util::stage::{PickerMode, Tier, fall_open_tier, set_fall_open};
+use super::util::stage::{PickerMode, Tier, clear_fall_open, fall_open_tier, set_fall_open};
 use crate::core::algorithm::{Algorithm, Driver, RoutingIdentity};
 use crate::core::classifier::{Classification, Classifier};
 use crate::core::processor::{Event, Processor};
-use crate::core::state::State;
+use crate::core::state::{State, StateValue};
 use crate::{LibsyError, Result};
+use std::hash::{Hash, Hasher};
 use switchyard_protocol::{Category, Request, Response};
 
 const COMPOSITE: &str = "composite";
+
+struct Fnv1a64(u64);
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for Fnv1a64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+}
+
+fn profile_seed(profiles: [&StageRouterConfig; 2]) -> u64 {
+    let mut hasher = Fnv1a64::default();
+    for (idx, p) in profiles.into_iter().enumerate() {
+        idx.hash(&mut hasher);
+        (p.mode as u8).hash(&mut hasher);
+        p.confidence_threshold.to_bits().hash(&mut hasher);
+        p.capable_first_threshold.to_bits().hash(&mut hasher);
+        p.tier_targets.hash(&mut hasher);
+        if let Some(pool) = &p.pool {
+            pool.targets().hash(&mut hasher);
+        } else {
+            0usize.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn host_binding_id(seed: u64, driver: &Driver) -> u64 {
+    let mut hasher = Fnv1a64(seed);
+    for cat in [
+        Category::Judge,
+        Category::Efficient,
+        Category::Capable,
+        Category::Any,
+    ] {
+        cat.as_str().hash(&mut hasher);
+        driver.models_for(&cat).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn host_retained_tier(state: &State, binding: u64) -> Result<Option<Tier>> {
+    let key = format!("composite.{binding:016x}.tier");
+    match state.extra.get(&key) {
+        None => Ok(None),
+        Some(StateValue::String(s)) if s == "capable" => Ok(Some(Tier::Capable)),
+        Some(StateValue::String(s)) if s == "efficient" => Ok(Some(Tier::Efficient)),
+        Some(_) => Err(LibsyError::InvalidRequest {
+            message: format!("invalid caller-managed state value for {key}"),
+        }),
+    }
+}
+
+fn set_host_retained_tier(state: &mut State, binding: u64, tier: Tier) {
+    let label = match tier {
+        Tier::Capable => "capable",
+        Tier::Efficient => "efficient",
+    };
+    state.extra.insert(
+        format!("composite.{binding:016x}.tier"),
+        StateValue::String(label.to_string()),
+    );
+    set_fall_open(state, tier);
+}
 
 /// Sets the stage router's fall-open tier from a judge verdict.
 ///
@@ -36,6 +113,7 @@ struct TierSetter {
     trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     default_tier: Tier,
+    config_seed: u64,
     tiers: Mutex<HashMap<RoutingIdentity, Tier>>,
 }
 
@@ -85,32 +163,64 @@ impl Processor for TierSetter {
         let Event::Request { request, driver } = event else {
             return Ok(());
         };
-        let identity = retention_key(request, self.message_hash_fallback);
+        let host_managed = driver.is_host_managed();
+        let binding = host_managed.then(|| host_binding_id(self.config_seed, driver));
+        let prior_host_tier = match binding {
+            Some(b) => host_retained_tier(state, b)?,
+            None => None,
+        };
+        if host_managed {
+            clear_fall_open(state);
+            if let Some(tier) = prior_host_tier {
+                set_fall_open(state, tier);
+            }
+        }
+        let identity = (!host_managed)
+            .then(|| retention_key(request, self.message_hash_fallback))
+            .flatten();
         if self.is_due(identity.as_ref(), state, request) {
-            let (classification, _) = self.judge.score(state, request, driver).await?;
+            let (classification, _) = if host_managed {
+                let mut judge_state = State::default();
+                self.judge.score(&mut judge_state, request, driver).await?
+            } else {
+                self.judge.score(state, request, driver).await?
+            };
             if let Some(winner) = classification.argmax(false)?
                 && let Some(tier) = Self::tier_for(winner.category)
             {
-                set_fall_open(state, tier);
+                if let Some(b) = binding {
+                    set_host_retained_tier(state, b, tier);
+                } else {
+                    set_fall_open(state, tier);
+                }
                 if let Some(identity) = identity {
                     self.retain(identity, tier);
                 }
                 return Ok(());
             }
-            if self.trigger == ClassifyTrigger::NewSession
-                && let Some(identity) = identity.as_ref()
-            {
+            if self.trigger == ClassifyTrigger::NewSession {
                 // A failed opening judgment is still the session's one judgment.
-                self.retain(identity.clone(), self.default_tier);
+                if let Some(identity) = identity.as_ref() {
+                    self.retain(identity.clone(), self.default_tier);
+                } else if let Some(b) = binding
+                    && prior_host_tier.is_none()
+                {
+                    set_host_retained_tier(state, b, self.default_tier);
+                }
             }
         }
         // Either not this request's turn or the judge had no verdict, so the last
         // tier stands rather than dropping back to the picker default.
         if let Some(tier) = identity
             .and_then(|identity| self.tiers.lock().get(&identity).copied())
-            .or_else(|| fall_open_tier(state))
+            .or(prior_host_tier)
+            .or_else(|| (!host_managed).then(|| fall_open_tier(state)).flatten())
         {
-            set_fall_open(state, tier);
+            if let Some(b) = binding {
+                set_host_retained_tier(state, b, tier);
+            } else {
+                set_fall_open(state, tier);
+            }
             driver.set_evidence_if_empty(serde_json::json!({"source": "retained"}));
         }
         Ok(())
@@ -147,12 +257,17 @@ impl CompositeRouter {
                 profile.efficient_sticky.get_or_insert(true);
             }
         }
-        let setter = Self::tier_setter(judge)?;
+        let config_seed = profile_seed([&profile_0, &profile_1]);
+        let mut setter = Self::tier_setter(judge)?;
+        setter.config_seed = config_seed;
         let reset_on_user_turn = setter.trigger == ClassifyTrigger::UserTurn;
-        let profiles = StageProfiles([
-            build_stage_route(profile_0, reset_on_user_turn)?,
-            build_stage_route(profile_1, reset_on_user_turn)?,
-        ]);
+        let profiles = StageProfiles {
+            routes: [
+                build_stage_route(profile_0, reset_on_user_turn)?,
+                build_stage_route(profile_1, reset_on_user_turn)?,
+            ],
+            config_seed,
+        };
         let route = FallThrough::new_with_state()
             .with_name(COMPOSITE)
             .with_processor(Arc::new(setter))
@@ -195,12 +310,16 @@ impl CompositeRouter {
             trigger,
             message_hash_fallback,
             default_tier: Tier::Efficient,
+            config_seed: 0,
             tiers: Mutex::new(HashMap::new()),
         })
     }
 }
 
-struct StageProfiles([FallThrough; 2]);
+struct StageProfiles {
+    routes: [FallThrough; 2],
+    config_seed: u64,
+}
 
 #[async_trait]
 impl Classifier for StageProfiles {
@@ -210,10 +329,19 @@ impl Classifier for StageProfiles {
         request: &mut Request,
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
-        let (profile, prefix) = match fall_open_tier(state) {
-            Some(Tier::Capable) => (&self.0[1], "composite.profile_1."),
-            _ => (&self.0[0], "composite.profile_0."),
+        let (profile, idx) = match fall_open_tier(state) {
+            Some(Tier::Capable) => (&self.routes[1], 1),
+            _ => (&self.routes[0], 0),
         };
+        let prefix = if driver.is_host_managed() {
+            format!(
+                "composite.{:016x}.profile_{idx}.",
+                host_binding_id(self.config_seed, driver)
+            )
+        } else {
+            format!("composite.profile_{idx}.")
+        };
+        let prefix = prefix.as_str();
         // Each profile retains its own holds, including in caller-carried state.
         let mut profile_state = State {
             extra: state
@@ -245,6 +373,10 @@ impl Classifier for StageProfiles {
 impl Algorithm for CompositeRouter {
     fn name(&self) -> &str {
         COMPOSITE
+    }
+
+    fn supports_host_state(&self) -> bool {
+        self.route.supports_host_state()
     }
 
     async fn route(
@@ -1008,6 +1140,138 @@ mod tests {
             .await?;
             assert_eq!(tool_turn.as_str(), tool_expected);
         }
+        assert_eq!(recorder.judge_calls(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caller_state_shares_tier_across_instances_even_with_session_id() -> Result<()> {
+        for trigger in [ClassifyTrigger::UserTurn, ClassifyTrigger::NewSession] {
+            let recorder = Arc::new(Recorder::default());
+            *recorder.judge_p_solve.lock() = 0.1;
+            let pod_a = router_with_trigger(trigger)?;
+            let pod_b = router_with_trigger(trigger)?;
+
+            let first = crate::core::testing::test_drive_with_host_state(
+                pod_a,
+                user_turn_request(),
+                runtime_models(),
+                State::default(),
+                recorder.serve(),
+            )
+            .await?;
+            assert_eq!(first.selected_model_id()?, &ModelId::from("strong"));
+
+            let continued = crate::core::testing::test_drive_with_host_state(
+                pod_b,
+                turn_request(false),
+                runtime_models(),
+                first.state,
+                recorder.serve(),
+            )
+            .await?;
+            assert_eq!(continued.selected_model_id()?, &ModelId::from("strong"));
+            assert_eq!(recorder.judge_calls(), 1, "{trigger:?}");
+        }
+
+        let pod_a = router_with_trigger(ClassifyTrigger::NewSession)?;
+        let pod_b = router_with_trigger(ClassifyTrigger::NewSession)?;
+        let bad_judge_calls = Arc::new(Mutex::new(0));
+        let bad_serve = {
+            let calls = bad_judge_calls.clone();
+            move |target: ModelId, _request: Request| {
+                let completion = if target.as_str() == JUDGE {
+                    *calls.lock() += 1;
+                    "not JSON".to_string()
+                } else {
+                    target.to_string()
+                };
+                async move { Ok(crate::core::testing::reply(completion)) }
+            }
+        };
+        let first = crate::core::testing::test_drive_with_host_state(
+            pod_a,
+            user_turn_request(),
+            runtime_models(),
+            State::default(),
+            bad_serve,
+        )
+        .await?;
+        assert_eq!(first.selected_model_id()?, &ModelId::from("weak"));
+        let recorder = Arc::new(Recorder::default());
+        *recorder.judge_p_solve.lock() = 0.1;
+        let second = crate::core::testing::test_drive_with_host_state(
+            pod_b,
+            user_turn_request(),
+            runtime_models(),
+            first.state,
+            recorder.serve(),
+        )
+        .await?;
+        assert_eq!(second.selected_model_id()?, &ModelId::from("weak"));
+        assert_eq!(*bad_judge_calls.lock(), 1);
+        assert_eq!(recorder.judge_calls(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caller_state_isolates_tier_and_profile_holds_across_bindings() -> Result<()> {
+        let mut efficient = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        efficient.hold_turns = 2;
+        let mut capable = StageRouterConfig::new(PickerMode::CapableFirst, 0.0);
+        capable.hold_turns = 2;
+        let router = Arc::new(CompositeRouter::new(
+            CompositeJudgeConfig::Capability(TaskClassifierConfig {
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    base_threshold: 0.5,
+                    ..LlmCapabilityConfig::default()
+                }),
+                classify_trigger: ClassifyTrigger::NewSession,
+                ..Default::default()
+            }),
+            efficient,
+            capable,
+        )?);
+        let recorder = Arc::new(Recorder::default());
+        *recorder.judge_p_solve.lock() = 0.9;
+        let opening = crate::core::testing::test_drive_with_host_state(
+            router.clone(),
+            user_turn_request(),
+            runtime_models(),
+            State::default(),
+            recorder.serve(),
+        )
+        .await?;
+        assert_eq!(opening.selected_model_id()?, &ModelId::from("weak"));
+        let first = crate::core::testing::test_drive_with_host_state(
+            router.clone(),
+            turn_request(true),
+            runtime_models(),
+            opening.state,
+            recorder.serve(),
+        )
+        .await?;
+        assert_eq!(first.selected_model_id()?, &ModelId::from("strong"));
+
+        let alt_models: HashMap<Category, Vec<ModelId>> = [
+            (Category::Judge, vec![ModelId::from(JUDGE)]),
+            (Category::Efficient, vec![ModelId::from("alt-weak")]),
+            (Category::Capable, vec![ModelId::from("alt-strong")]),
+            (
+                Category::Any,
+                vec![ModelId::from("alt-strong"), ModelId::from("alt-weak")],
+            ),
+        ]
+        .into();
+        let switched = crate::core::testing::test_drive_with_host_state(
+            router,
+            user_turn_request(),
+            alt_models,
+            first.state,
+            recorder.serve(),
+        )
+        .await?;
+        assert_eq!(switched.selected_model_id()?, &ModelId::from("alt-weak"));
         assert_eq!(recorder.judge_calls(), 2);
         Ok(())
     }

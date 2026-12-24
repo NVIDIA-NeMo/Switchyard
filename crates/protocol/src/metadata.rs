@@ -265,6 +265,15 @@ impl Metadata {
             agent_id,
         })
     }
+
+    /// Returns the non-empty `session_id` when this metadata marks a session-wide final turn,
+    /// even when [`Self::session_key`] withholds the per-agent key for an unidentifiable child.
+    pub fn session_close_id(&self) -> Option<&str> {
+        (self.session_final == Some(true))
+            .then_some(self.session_id.as_deref())
+            .flatten()
+            .filter(|id| !id.is_empty())
+    }
 }
 
 /// Identifies a conversation stream for per-session routing state.
@@ -274,7 +283,7 @@ impl Metadata {
 ///
 /// Use [`Metadata::session_key`] to build a key from request metadata; it filters empty
 /// IDs and returns `None` for sub-agents that lack an `agent_id`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionKey {
     /// Stable identifier for the session or conversation.
     pub session_id: String,
@@ -292,6 +301,49 @@ impl SessionKey {
             session_id: session_id.into(),
             agent_id: agent_id.filter(|id| !id.is_empty()),
         }
+    }
+
+    fn from_metadata(metadata: &Metadata) -> Option<(Self, bool)> {
+        Some((
+            metadata.session_key()?,
+            metadata.session_final == Some(true),
+        ))
+    }
+
+    /// Extracts the storage key and whether `request` marks the final turn.
+    ///
+    /// Returns `None` when `request` carries no session ID or comes from an
+    /// unidentifiable sub-agent (`is_subagent` without `agent_id`).
+    pub fn from_request(request: &crate::Request) -> Option<(Self, bool)> {
+        Self::from_metadata(request.metadata.as_ref()?)
+    }
+
+    /// Normalizes `headers` with [`Metadata::from_headers`] and extracts the storage key
+    /// and final-turn flag.
+    pub fn from_headers(headers: &http::HeaderMap) -> Option<(Self, bool)> {
+        Self::from_metadata(&Metadata::from_headers(headers))
+    }
+
+    /// Returns the `session_id` whose stored family records must be deleted when `request`
+    /// marks a final turn, even if [`Self::from_request`] returns `None` for an
+    /// unidentifiable sub-agent.
+    ///
+    /// Shared stores that allow session ID reuse must scope deletion to the closed
+    /// session generation so a delayed close cannot remove a successor's records.
+    pub fn close_id_from_request(request: &crate::Request) -> Option<String> {
+        request
+            .metadata
+            .as_ref()?
+            .session_close_id()
+            .map(str::to_owned)
+    }
+
+    /// Normalizes `headers` with [`Metadata::from_headers`] and returns the `session_id`
+    /// whose closed generation's records must be deleted when the headers mark a final turn.
+    pub fn close_id_from_headers(headers: &http::HeaderMap) -> Option<String> {
+        Metadata::from_headers(headers)
+            .session_close_id()
+            .map(str::to_owned)
     }
 }
 

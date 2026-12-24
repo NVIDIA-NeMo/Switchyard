@@ -109,6 +109,10 @@ struct ConfiguredEligibility {
 }
 
 impl ConfiguredEligibility {
+    fn has_task_state(&self) -> bool {
+        self.policy.has_task_state()
+    }
+
     fn select(
         &self,
         request: &Request,
@@ -156,21 +160,58 @@ impl ConfiguredAlgorithm {
         &self.target_models
     }
 
+    /// Whether [`Self::run_stream_with_host_state`] accepts caller-managed state on this route.
+    pub fn supports_host_state(&self) -> bool {
+        self.eligibility
+            .as_ref()
+            .is_none_or(|eligibility| !eligibility.has_task_state())
+            && self.standard.algorithm.supports_host_state()
+            && !self.standard.algorithm.tracks_answers()
+    }
+
     /// Checks requirements before yielding model or Decision calls.
     /// Invalid requirements or unavailable approved targets fail before the algorithm starts.
     /// Requires Tokio. Reuse the handle to retain task requirements and algorithm-owned state;
     /// `state` is per-run routing state. Answer/fallback attempts must stay within returned candidates.
     pub fn run_stream(&self, request: Request, state: State) -> Result<StepStream, RunnerError> {
-        let setup = match &self.eligibility {
-            Some(eligibility) => eligibility.select(&request, &self.standard)?,
-            None if has_target_requirements(&request) => {
-                return Err(LlmClientError::InvalidRequest {
-                    message: "route does not accept target requirements".into(),
-                }
-                .into());
-            }
-            None => self.standard.clone(),
-        };
+        let setup = self.select_setup(&request)?;
         Ok(setup.algorithm.run_stream(request, setup.models, state))
+    }
+
+    /// Like [`Self::run_stream`], using caller-managed `state` instead of in-memory session storage.
+    ///
+    /// Routes with `scope = "task"` target eligibility reject caller-managed state because
+    /// accumulated task requirements are retained in process memory; use `scope = "request"`
+    /// and supply the accumulated labels on each turn.
+    pub fn run_stream_with_host_state(
+        &self,
+        request: Request,
+        state: State,
+    ) -> Result<StepStream, RunnerError> {
+        if self
+            .eligibility
+            .as_ref()
+            .is_some_and(ConfiguredEligibility::has_task_state)
+        {
+            return Err(LlmClientError::InvalidRequest {
+                message: "task-scoped target eligibility requires in-memory state; use request scope and send all required labels on each turn".into(),
+            }
+            .into());
+        }
+        let setup = self.select_setup(&request)?;
+        Ok(setup
+            .algorithm
+            .run_stream_with_host_state(request, setup.models, state))
+    }
+
+    fn select_setup(&self, request: &Request) -> Result<AlgorithmSetup, RunnerError> {
+        match &self.eligibility {
+            Some(eligibility) => eligibility.select(request, &self.standard),
+            None if has_target_requirements(request) => Err(LlmClientError::InvalidRequest {
+                message: "route does not accept target requirements".into(),
+            }
+            .into()),
+            None => Ok(self.standard.clone()),
+        }
     }
 }
