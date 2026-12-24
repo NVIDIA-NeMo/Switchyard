@@ -6,9 +6,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from switchyard_rust._native import load_native
+
+
+class SessionKey(TypedDict):
+    """Normalized session and sub-agent storage key for host-managed state."""
+
+    session_id: str
+    agent_id: str | None
+
 
 _EXPORTS = frozenset(
     {
@@ -33,6 +41,8 @@ _EXPORTS = frozenset(
         "llm_task_classifier",
         "noop",
         "random",
+        "session_close_id",
+        "session_key",
         "stage_router",
     }
 )
@@ -185,6 +195,9 @@ if TYPE_CHECKING:
         @property
         def response(self) -> LlmResponse.Agg | LlmResponse.Stream | None: ...
 
+        @property
+        def state(self) -> dict[str, object]: ...
+
     class Step:
         @final
         class CallModel:
@@ -294,7 +307,15 @@ if TYPE_CHECKING:
             models: Mapping[str, Sequence[str]],
             subagent_models: Mapping[str, Sequence[str]] | None = None,
             headers: Mapping[str, str] | None = None,
-        ) -> AsyncIterator[Step.CallModel | Step.CallDecision | Step.Done]: ...
+            *,
+            state: Mapping[str, object] | None = None,
+        ) -> AsyncIterator[Step.CallModel | Step.CallDecision | Step.Done]:
+            """Run routing calls and yield one terminal ``Step.Done``.
+
+            Pass ``state=None`` for in-memory session storage, or pass ``{}`` on
+            the first request and the previous ``outcome.state`` on later turns.
+            """
+            ...
 
     @final
     class AlgorithmFactory:
@@ -342,16 +363,29 @@ if TYPE_CHECKING:
             headers: Mapping[str, str] | None = None,
             required_labels: Sequence[str] | None = None,
             task_id: str | None = None,
+            state: Mapping[str, object] | None = None,
         ) -> AsyncIterator[Step.CallModel | Step.CallDecision | Step.Done]:
             """Yield host calls; target requirements need a ``build_configured()`` handle.
 
             Omitted labels mean no assessment; ``[]`` supplies no new requirements.
             Reuse the handle for retained task requirements. The host authorizes
-            ``task_id``, which overrides a task ID from headers. Libsy's per-run
-            State is not carried forward. Answers and fallbacks must use the
-            returned candidates.
+            ``task_id``, which overrides a task ID from headers. Pass ``state=None``
+            for in-memory session storage or a mapping for caller-managed state.
+            Answers and fallbacks must use the returned candidates.
             """
             ...
+
+    def session_key(
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[SessionKey, bool] | None:
+        """Return the session identity and final-turn flag, or ``None`` when unkeyed."""
+        ...
+
+    def session_close_id(
+        headers: Mapping[str, str] | None = None,
+    ) -> str | None:
+        """Return the session ID to close on a final turn, even for an unidentifiable child."""
+        ...
 
     def noop() -> Algorithm: ...
 
@@ -391,4 +425,4 @@ def __getattr__(name: str) -> object:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = sorted(_EXPORTS)
+__all__ = sorted(_EXPORTS | {"SessionKey"})

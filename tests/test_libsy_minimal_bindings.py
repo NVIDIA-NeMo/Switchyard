@@ -3,6 +3,7 @@
 
 """Tests for the dictionary-based libsy Python API."""
 
+import json
 from collections.abc import AsyncIterator
 from typing import Any
 from uuid import UUID
@@ -15,6 +16,7 @@ from switchyard.libsy import (
     CustomClassifierConfig,
     DeescalationConfig,
     EscalationClassifierConfig,
+    LibsyError,
     LlmClassifierConfig,
     LlmResponse,
     ModelCall,
@@ -23,6 +25,8 @@ from switchyard.libsy import (
     Step,
     TaskClassifierConfig,
     algorithms,
+    session_close_id,
+    session_key,
 )
 
 
@@ -225,7 +229,7 @@ async def test_classifier_config_accepts_a_prompt_override() -> None:
     )
 
     outcome: RoutingOutcome | None = None
-    models={
+    models = {
         "judge": ["judge"],
         "efficient": ["weak"],
         "capable": ["strong"],
@@ -305,7 +309,7 @@ async def test_custom_classifier_routes_across_named_targets() -> None:
             "model-a": EchoClient("model-a"),
             "model-b": EchoClient("model-b"),
             "model-c": EchoClient("model-c"),
-    },
+        },
         models={
             "judge": ["judge"],
             "capable": ["model-a", "model-c"],
@@ -525,9 +529,7 @@ async def test_escalation_falls_back_on_first_stream_context_overflow() -> None:
         "any": ["weak", "strong"],
     }
 
-    async for step in algorithm.run_stream(
-        {**request_body(), "stream": True}, models
-    ):
+    async for step in algorithm.run_stream({**request_body(), "stream": True}, models):
         match step:
             case Step.CallModel(call):
                 calls.append(call.models)
@@ -611,3 +613,333 @@ def test_stage_router_rejects_unknown_tool_semantics_category() -> None:
             confidence_threshold=0.5,
             tool_semantics={"complete": ["end_conversation"]},
         )
+
+
+async def test_caller_managed_state_and_session_key_across_independent_routers() -> None:
+    """Two independent Python routers share session state via state/outcome.state."""
+    assert session_key(None) is None
+    assert session_key({}) is None
+    assert session_key({"x-switchyard-session-id": "s-1"}) == (
+        {"session_id": "s-1", "agent_id": None},
+        False,
+    )
+    assert session_key(
+        {
+            "x-switchyard-session-id": "s-1",
+            "x-claude-code-agent-id": "worker-2",
+            "x-switchyard-session-final": "true",
+        }
+    ) == (
+        {"session_id": "s-1", "agent_id": "worker-2"},
+        True,
+    )
+    assert (
+        session_key(
+            {
+                "x-switchyard-session-id": "s-1",
+                "x-openai-subagent": "compact",
+            }
+        )
+        is None
+    )
+
+    cfg = TaskClassifierConfig(0.5, session_affinity=True)
+    pod_a = algorithms.llm_task_classifier(config=cfg)
+    pod_b = algorithms.llm_task_classifier(config=cfg)
+    models = {
+        "judge": ["judge"],
+        "efficient": ["fast"],
+        "capable": ["strong"],
+        "any": ["strong", "fast"],
+    }
+    headers = {"x-switchyard-session-id": "s-1"}
+    req = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "design consensus"}]}],
+    }
+
+    judge_calls = 0
+
+    async def drive_once(
+        algo: Algorithm,
+        state: dict[str, object],
+        hdrs: dict[str, str],
+    ) -> tuple[str, dict[str, object]]:
+        nonlocal judge_calls
+        stream = algo.run_stream(req, models, headers=hdrs, state=state)
+        async for step in stream:
+            match step:
+                case Step.CallModel(call):
+                    judge_calls += 1
+                    verdict = {
+                        "crux": "consensus",
+                        "primary_rule": "ESC-1",
+                        "capability_boundary": "exceeded",
+                        "p_solve": 0.1,
+                    }
+                    msg = {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": json.dumps(verdict)}],
+                        "stop_reason": "end_turn",
+                    }
+                    resp = LlmResponse.Agg({"model": "judge", "outputs": [msg]})
+
+                    async def _reply(r: LlmResponse.Agg = resp) -> LlmResponse.Agg:
+                        return r
+
+                    await call.respond(_reply())
+                case Step.Done(outcome):
+                    return outcome.selected_model_ids[0], outcome.state
+        raise AssertionError("missing Done step")
+
+    selected_1, saved_state = await drive_once(pod_a, {}, headers)
+    assert selected_1 == "strong"
+    assert judge_calls == 1
+    assert saved_state
+
+    selected_2, saved_state_2 = await drive_once(pod_b, saved_state, headers)
+    assert selected_2 == "strong"
+    assert judge_calls == 1
+    assert saved_state_2 == saved_state
+
+    selected_final, cleared_state = await drive_once(
+        pod_b,
+        saved_state_2,
+        {**headers, "x-switchyard-session-final": "true"},
+    )
+    assert selected_final == "strong"
+    assert judge_calls == 1
+    assert cleared_state == {}
+
+
+async def test_session_key_partitions_stateless_store_across_root_and_subagents() -> None:
+    pod_a = algorithms.stage_router(picker="efficient_first", confidence_threshold=0.5)
+    pod_b = algorithms.stage_router(picker="efficient_first", confidence_threshold=0.5)
+    models = {
+        "efficient": ["fast"],
+        "capable": ["strong"],
+        "any": ["strong", "fast"],
+    }
+    escalating_req = {
+        "model": "auto",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "fix the build"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_call",
+                        "id": "call_1",
+                        "name": "Bash",
+                        "arguments": {"command": "cargo test"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_call_id": "call_1",
+                        "content": [{"type": "text", "text": "fatal runtime error: out of memory"}],
+                        "is_error": True,
+                    }
+                ],
+            },
+        ],
+    }
+    store: dict[tuple[str, str, str | None], str] = {}
+
+    def clear_session(route_id: str, session_id: str) -> None:
+        for stored_key in [k for k in store if k[0] == route_id and k[1] == session_id]:
+            store.pop(stored_key, None)
+
+    async def route_with_store(
+        algo: Algorithm,
+        req: dict[str, object],
+        hdrs: dict[str, str],
+        run_models: dict[str, list[str]] = models,
+    ) -> str:
+        extracted = session_key(hdrs)
+        assert extracted is not None
+        ident, session_final = extracted
+        key = ("coding-route", ident["session_id"], ident["agent_id"])
+        loaded = json.loads(store[key]) if key in store else {}
+        try:
+            async for step in algo.run_stream(req, run_models, headers=hdrs, state=loaded):
+                if isinstance(step, Step.Done):
+                    if not session_final:
+                        if not step.outcome.state:
+                            store.pop(key, None)
+                        else:
+                            store[key] = json.dumps(step.outcome.state)
+                    return step.outcome.selected_model_ids[0]
+        finally:
+            if session_final:
+                clear_session("coding-route", ident["session_id"])
+        raise AssertionError("missing Done step")
+
+    root_headers = {"x-switchyard-session-id": "ent-sess-1"}
+    child_a_headers = {**root_headers, "x-claude-code-agent-id": "child-a"}
+    child_b_headers = {**root_headers, "x-claude-code-agent-id": "child-b"}
+
+    assert await route_with_store(pod_a, escalating_req, child_a_headers) == "strong"
+    assert await route_with_store(pod_b, request_body(), child_a_headers) == "strong"
+    assert await route_with_store(pod_b, request_body(), root_headers) == "fast"
+    assert await route_with_store(pod_a, request_body(), child_b_headers) == "fast"
+    assert set(store) == {
+        ("coding-route", "ent-sess-1", "child-a"),
+        ("coding-route", "ent-sess-1", None),
+        ("coding-route", "ent-sess-1", "child-b"),
+    }
+
+    with pytest.raises(LibsyError):
+        await route_with_store(
+            pod_b,
+            request_body(),
+            {**child_a_headers, "x-switchyard-session-final": "true"},
+            run_models={},
+        )
+    assert store == {}
+
+
+async def test_correlation_headers_reject_conflicting_case_variants() -> None:
+    router = algorithms.stage_router(picker="efficient_first", confidence_threshold=0.5)
+    models = {"efficient": ["fast"], "capable": ["strong"], "any": ["fast", "strong"]}
+
+    matching = {
+        "X-Switchyard-Session-Id": "same-session",
+        "x-switchyard-session-id": "same-session",
+        "X-Switchyard-Session-Final": "True",
+        "x-switchyard-session-final": "1",
+        "X-Task-Id": "client-task-a",
+        "x-task-id": "client-task-b",
+    }
+    assert session_key(matching) == (
+        {"session_id": "same-session", "agent_id": None},
+        True,
+    )
+    assert session_close_id(matching) == "same-session"
+
+    unidentifiable_child_final = {
+        "x-switchyard-session-id": "family-close-1",
+        "x-switchyard-is-subagent": "true",
+        "x-switchyard-session-final": "true",
+    }
+    assert session_key(unidentifiable_child_final) is None
+    assert session_close_id(unidentifiable_child_final) == "family-close-1"
+    assert session_close_id({"x-switchyard-session-id": "active-only"}) is None
+
+    escaped_codex = {
+        "x-codex-turn-metadata": '{"session_id":"caf\\u00e9","thread_id":"t1"}',
+        "x-switchyard-session-final": "true",
+    }
+    assert session_key(escaped_codex) == (
+        {"session_id": "café", "agent_id": "t1"},
+        True,
+    )
+    assert session_close_id(escaped_codex) == "café"
+    assert (
+        session_close_id(
+            {
+                "X-Codex-Turn-Metadata": '{"session_id":"caf\\u00e9","thread_id":"t1"}',
+                "x-codex-turn-metadata": '{"session_id":"caf\\u00e9","thread_id":"t2"}',
+                "x-switchyard-session-final": "true",
+            }
+        )
+        == "café"
+    )
+    with pytest.raises(ValueError, match="conflicting values for correlation header"):
+        session_close_id(
+            {
+                "X-Codex-Turn-Metadata": '{"session_id":"caf\\u00e9","thread_id":"t1"}',
+                "x-codex-turn-metadata": '{"session_id":"other","thread_id":"t2"}',
+                "x-switchyard-session-final": "true",
+            }
+        )
+    with pytest.raises(ValueError, match="conflicting values for correlation header"):
+        session_close_id(
+            {
+                "X-Codex-Turn-Metadata": '{"session_id":{"a":1,"b":2},"thread_id":"t1"}',
+                "x-codex-turn-metadata": '{"session_id":{"b":2,"a":1},"thread_id":"t2"}',
+                "x-switchyard-session-final": "true",
+            }
+        )
+
+    overridden_aliases = {
+        "x-switchyard-session-id": "canonical-sess",
+        "X-Session-Id": "client-a",
+        "x-session-id": "client-b",
+        "x-switchyard-agent-id": "canonical-agent",
+        "X-Claude-Code-Agent-Id": "child-1",
+        "x-claude-code-agent-id": "child-2",
+        "X-Codex-Turn-Metadata": '{"turn_id":"turn-1"}',
+        "x-codex-turn-metadata": '{"turn_id":"turn-2"}',
+        "x-switchyard-session-final": "true",
+        "X-Dynamo-Session-Final": "false",
+        "x-dynamo-session-final": "true",
+    }
+    assert session_key(overridden_aliases) == (
+        {"session_id": "canonical-sess", "agent_id": "canonical-agent"},
+        True,
+    )
+    assert session_close_id(overridden_aliases) == "canonical-sess"
+
+    equivalent_codex = {
+        "X-Codex-Turn-Metadata": '{"session_id":"s\\u0031","thread_id":"t1"}',
+        "x-codex-turn-metadata": '{"thread_id": "t1", "session_id": "s1"}',
+        "x-switchyard-session-final": "true",
+    }
+    assert session_key(equivalent_codex) == (
+        {"session_id": "s1", "agent_id": "t1"},
+        True,
+    )
+    assert session_close_id(equivalent_codex) == "s1"
+
+    for conflicting in (
+        {
+            "X-Switchyard-Session-Id": "spoofed-session",
+            "x-switchyard-session-id": "trusted-session",
+        },
+        {
+            "x-switchyard-session-id": "trusted-session",
+            "X-Switchyard-Session-Final": "false",
+            "x-switchyard-session-final": "true",
+        },
+    ):
+        with pytest.raises(ValueError, match="conflicting values for correlation header"):
+            session_key(conflicting)
+        with pytest.raises(ValueError, match="conflicting values for correlation header"):
+            session_close_id(conflicting)
+        with pytest.raises(ValueError, match="conflicting values for correlation header"):
+            router.run_stream(request_body(), models, headers=conflicting, state={})
+
+
+async def test_boolean_header_spellings_and_telemetry_request_id_do_not_block_routing() -> None:
+    headers = {
+        "x-switchyard-session-id": "s1",
+        "X-Switchyard-Session-Final": "yes",
+        "x-switchyard-session-final": "on",
+        "X-Request-Id": "req-upper",
+        "x-request-id": "req-lower",
+        "X-Switchyard-Turn-Id": "turn-upper",
+        "x-switchyard-turn-id": "turn-lower",
+    }
+    assert session_key(headers) == ({"session_id": "s1", "agent_id": None}, True)
+    assert session_close_id(headers) == "s1"
+    assert session_key(
+        {
+            "x-switchyard-session-id": "s1",
+            "X-Switchyard-Session-Final": "no",
+            "x-switchyard-session-final": "off",
+        }
+    ) == ({"session_id": "s1", "agent_id": None}, False)
+
+    router = algorithms.stage_router(picker="efficient_first", confidence_threshold=0.5)
+    models = {"efficient": ["fast"], "capable": ["strong"], "any": ["fast", "strong"]}
+    steps = [
+        step async for step in router.run_stream(request_body(), models, headers=headers, state={})
+    ]
+    done = next(step for step in steps if isinstance(step, Step.Done))
+    assert done.outcome.selected_model_ids[0] in ("fast", "strong")
+    assert done.outcome.state == {}

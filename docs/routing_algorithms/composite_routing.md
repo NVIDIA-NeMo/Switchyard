@@ -200,12 +200,16 @@ conversation keeps its own. A client that sends no session ID can set
 `classifier.message_hash_fallback = true`, which keys on the first user message
 instead. Conversations that open with the same text then share a tier.
 
-Rust code that calls `Algorithm::run_stream` directly can store the tier
-itself. Pass the stored `State` to `run_stream`, save `RoutingOutcome.state`
-after each turn, and send no session ID. With a session ID, the router uses its
-own session state and returns the passed `State` unchanged. `switchyard-server`
-starts each request with an empty `State`, so server clients still send
-`x-switchyard-session-id`.
+Rust hosts can pass saved state to `Algorithm::run_stream_with_host_state`.
+Python hosts can pass `state` to `run_stream`, saving `outcome.state` after
+non-final keyed turns. With caller-managed state, the router uses the supplied
+tier even when the request has a session ID. See
+[Store routing state in your application](../reference/host_integration.md#store-routing-state-in-your-application).
+
+Rust code that calls `Algorithm::run_stream` without a session ID can also pass
+`State` directly; with a session ID, `run_stream` uses in-memory storage.
+`switchyard-server` starts each request with an empty `State`, so server clients
+still send `x-switchyard-session-id`.
 
 ## Example use
 
