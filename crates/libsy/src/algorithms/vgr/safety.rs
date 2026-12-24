@@ -149,10 +149,8 @@ pub(super) fn fallback_eligible(error: &LibsyError, has_attachments: bool) -> bo
                 | LlmClientError::Transport { .. }
                 | LlmClientError::Timeout { .. }
                 | LlmClientError::TemporarilyUnavailable => true,
-            LlmClientError::UpstreamHttp { status, body, .. } => {
-                if serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
-                    value["error"]["code"].as_str() == Some("content_policy_violation")
-                }) {
+            LlmClientError::UpstreamHttp { status, .. } => {
+                if source.is_content_policy_violation() {
                     return false;
                 }
                 source.is_attachment_rejection()
@@ -177,14 +175,24 @@ pub(super) fn endpoint_failure(error: &LibsyError) -> bool {
             LlmClientError::Transport { .. }
             | LlmClientError::Timeout { .. }
             | LlmClientError::TemporarilyUnavailable => true,
-            LlmClientError::UpstreamHttp { status, .. } => matches!(
-                *status,
-                StatusCode::BAD_GATEWAY
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::GATEWAY_TIMEOUT
-            ),
+            LlmClientError::UpstreamHttp { status, .. } => {
+                !source.is_content_policy_violation()
+                    && matches!(
+                        *status,
+                        StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    )
+            }
             _ => false,
         }
+    )
+}
+
+pub(super) fn policy_denial(error: &LibsyError) -> bool {
+    matches!(
+        error,
+        LibsyError::ClientCall { source, .. } if source.is_content_policy_violation()
     )
 }
 
@@ -216,5 +224,25 @@ mod tests {
         });
         breaker.failure();
         assert!(breaker.attempt().is_none());
+    }
+
+    #[test]
+    fn policy_denial_stream_error_neither_falls_back_nor_trips_breaker() {
+        let denial = LibsyError::ClientCall {
+            target: "efficient".into(),
+            source: LlmClientError::UpstreamHttp {
+                status: StatusCode::BAD_GATEWAY,
+                body: serde_json::json!({
+                    "error": {
+                        "code": "content_policy_violation",
+                        "message": "maximum context length phrase under policy denial"
+                    }
+                })
+                .to_string(),
+                headers: Box::default(),
+            },
+        };
+        assert!(!fallback_eligible(&denial, true));
+        assert!(!endpoint_failure(&denial));
     }
 }

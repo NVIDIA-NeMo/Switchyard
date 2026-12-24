@@ -519,18 +519,19 @@ impl TranslatingLlmClient {
         let result = self
             .send_with_retries(&url, backend, &body, metadata, target_name, streaming)
             .await;
-        // Keep quota failures request-local when forwarding auth or returning 429 to callers.
         if let Some(until) = unavailable_until
             && let Err(error) = &result
-            && is_transient_failure(error)
+            && is_transient_failure(error, metadata, backend.is_forwarding_auth())
             && !((backend.is_forwarding_auth() || !self.is_rate_limit_cooldown_enabled)
                 && matches!(error, LlmClientError::UpstreamHttp { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS))
         {
             let deadline = duration_millis(self.cooldown_epoch.elapsed().saturating_add(cooldown));
             until.fetch_max(deadline, Ordering::Relaxed);
         }
-        // Let cooldown expire naturally; a successful in-flight call may overlap a newer failure.
-        result
+        result.map_err(|mut error| {
+            scrub_client_error(&mut error, metadata, backend.is_forwarding_auth());
+            error
+        })
     }
 
     // Sends the encoded body, retrying retryable failures within the backend's retry budget.
@@ -629,8 +630,9 @@ impl TranslatingLlmClient {
                         && body.get("chat_template_kwargs")
                             == Some(&json!({"enable_thinking": false}))
                         && rejects_template_options(&failure.error);
-                    let will_retry =
-                        retry_without_template || (attempt < max_retries && failure.is_retryable());
+                    let will_retry = retry_without_template
+                        || (attempt < max_retries
+                            && failure.is_retryable_with(metadata, backend.is_forwarding_auth()));
                     span.record("outcome", "error");
                     if let Some(status) = failure.status {
                         span.record("status_code", status.as_u16());
@@ -707,17 +709,18 @@ impl TranslatingLlmClient {
         if status.is_success() {
             if streaming {
                 let upstream_headers = response.headers().clone();
-                let chunks = match prepare_response_stream(response, backend, target_name).await {
-                    Ok(chunks) => chunks,
-                    Err(error) => {
-                        metrics::record_upstream_attempt(None);
-                        return Err(AttemptFailure {
-                            error,
-                            status: Some(status),
-                            retry_after: None,
-                        });
-                    }
-                };
+                let chunks =
+                    match prepare_response_stream(response, backend, target_name, metadata).await {
+                        Ok(chunks) => chunks,
+                        Err(error) => {
+                            metrics::record_upstream_attempt(None);
+                            return Err(AttemptFailure {
+                                error,
+                                status: Some(status),
+                                retry_after: None,
+                            });
+                        }
+                    };
                 metrics::record_upstream_attempt(Some(status.as_u16()));
                 return Ok(EncodedResponse::Streaming {
                     status: status.as_u16(),
@@ -759,21 +762,26 @@ impl TranslatingLlmClient {
                 });
             }
         };
-        let body = redact_forwarded_headers(body, metadata, backend.is_forwarding_auth());
         metrics::record_upstream_attempt(Some(status.as_u16()));
-        let error =
-            if status == reqwest::StatusCode::BAD_REQUEST && backend.is_context_overflow(&body) {
-                LlmClientError::ContextWindowExceeded {
-                    model: target_name.clone(),
-                    message: body,
-                }
-            } else {
-                LlmClientError::UpstreamHttp {
-                    status,
-                    body,
-                    headers,
-                }
-            };
+        let is_overflow = status == reqwest::StatusCode::BAD_REQUEST
+            && (backend.is_structured_overflow(&body)
+                || backend.is_context_overflow(&redact_forwarded_headers(
+                    body.clone(),
+                    metadata,
+                    backend.is_forwarding_auth(),
+                )));
+        let error = if is_overflow {
+            LlmClientError::ContextWindowExceeded {
+                model: target_name.clone(),
+                message: body,
+            }
+        } else {
+            LlmClientError::UpstreamHttp {
+                status,
+                body,
+                headers,
+            }
+        };
         Err(AttemptFailure {
             error,
             status: Some(status),
@@ -831,12 +839,27 @@ impl TranslatingLlmClient {
             )
             .await?;
 
+        let is_forwarding_auth = backend.is_forwarding_auth();
+        let stream_meta = metadata.clone();
         let (llm_response, upstream_headers) = match http_response {
             EncodedResponse::Streaming {
                 chunks,
                 upstream_headers,
                 ..
-            } => (LlmResponse::Stream(chunks), upstream_headers),
+            } => {
+                let chunks = if is_forwarding_auth && stream_meta.is_some() {
+                    Box::pin(chunks.map(move |item| match item {
+                        Ok(event) => Ok(scrub_stream_error_event(event, stream_meta.as_ref())),
+                        Err(mut error) => {
+                            scrub_client_error(&mut error, stream_meta.as_ref(), true);
+                            Err(error)
+                        }
+                    }))
+                } else {
+                    chunks
+                };
+                (LlmResponse::Stream(chunks), upstream_headers)
+            }
             EncodedResponse::Buffered {
                 body,
                 upstream_headers,
@@ -957,14 +980,33 @@ fn deadline_error(timeout: Duration) -> LlmClientError {
 }
 
 impl AttemptFailure {
+    #[cfg(test)]
     fn is_retryable(&self) -> bool {
-        is_transient_failure(&self.error)
+        is_transient_failure(&self.error, None, false)
+    }
+
+    fn is_retryable_with(&self, metadata: Option<&Metadata>, is_forwarding_auth: bool) -> bool {
+        is_transient_failure(&self.error, metadata, is_forwarding_auth)
     }
 }
 
-fn is_transient_failure(error: &LlmClientError) -> bool {
-    if error.is_attachment_rejection() {
+fn is_transient_failure(
+    error: &LlmClientError,
+    metadata: Option<&Metadata>,
+    is_forwarding_auth: bool,
+) -> bool {
+    if error.is_content_policy_violation() {
         return false;
+    }
+    if let LlmClientError::UpstreamHttp { status, body, .. } = error {
+        let scrubbed = LlmClientError::UpstreamHttp {
+            status: *status,
+            body: redact_forwarded_headers(body.clone(), metadata, is_forwarding_auth),
+            headers: Box::default(),
+        };
+        if scrubbed.is_attachment_rejection() {
+            return false;
+        }
     }
     match error {
         LlmClientError::Transport { .. } | LlmClientError::Timeout { .. } => true,
@@ -999,6 +1041,7 @@ async fn prepare_response_stream(
     response: reqwest::Response,
     backend: &Backend,
     target_name: &ModelId,
+    metadata: Option<&Metadata>,
 ) -> Result<LlmResponseStream> {
     let bytes = response.bytes_stream().map(|chunk| {
         chunk
@@ -1013,35 +1056,53 @@ async fn prepare_response_stream(
             Err(error)
         }
         Some(first) => {
-            // An in-band context overflow skips retries and advances to another candidate.
-            if let Some(message) = first_event_overflow(&first, backend) {
-                return Err(LlmClientError::ContextWindowExceeded {
-                    model: target_name.clone(),
-                    message,
-                });
+            if let Some(error) = first_event_rejection(&first, backend, target_name, metadata) {
+                return Err(error);
             }
             Ok(stream::once(ready(first)).chain(chunks).boxed())
         }
     }
 }
 
-// The overflow message when a stream's first event is an in-band provider rejection
-// of the whole request, rather than the start of a response.
-fn first_event_overflow(
+fn first_event_rejection(
     first: &Result<LlmResponseStreamEvent>,
     backend: &Backend,
-) -> Option<String> {
-    first
-        .as_ref()
-        .ok()?
-        .normalized()
-        .iter()
-        .find_map(|chunk| match chunk {
-            LlmResponseChunk::StreamError { message } if backend.is_context_overflow(message) => {
-                Some(message.clone())
-            }
-            _ => None,
-        })
+    target_name: &ModelId,
+    metadata: Option<&Metadata>,
+) -> Option<LlmClientError> {
+    let event = first.as_ref().ok()?;
+    let message = event.normalized().iter().find_map(|chunk| match chunk {
+        LlmResponseChunk::StreamError { message } => Some(message),
+        _ => None,
+    })?;
+    if event.is_content_policy_violation() {
+        return Some(LlmClientError::UpstreamHttp {
+            status: StatusCode::BAD_REQUEST,
+            body: serde_json::json!({
+                "error": {
+                    "code": "content_policy_violation",
+                    "message": message,
+                }
+            })
+            .to_string(),
+            headers: Box::default(),
+        });
+    }
+    let structured_sse_overflow = event
+        .preservation()
+        .is_some_and(|p| backend.is_structured_overflow_value(p.raw()));
+    let scrubbed =
+        redact_forwarded_headers(message.clone(), metadata, backend.is_forwarding_auth());
+    if structured_sse_overflow
+        || backend.is_structured_overflow(message)
+        || backend.is_context_overflow(&scrubbed)
+    {
+        return Some(LlmClientError::ContextWindowExceeded {
+            model: target_name.clone(),
+            message: message.clone(),
+        });
+    }
+    None
 }
 
 // Uses Retry-After when supplied, capped so an upstream cannot stall a request indefinitely.
@@ -1170,6 +1231,9 @@ fn normalize_codex_string_input(url: &str, body: &mut Value) {
 }
 
 fn rejects_template_options(error: &LlmClientError) -> bool {
+    if error.is_content_policy_violation() {
+        return false;
+    }
     let LlmClientError::UpstreamHttp { status, body, .. } = error else {
         return false;
     };
@@ -1180,19 +1244,28 @@ fn rejects_template_options(error: &LlmClientError) -> bool {
         return false;
     }
     let parsed = serde_json::from_str::<Value>(body).ok();
-    let error = parsed.as_ref().and_then(|value| value.get("error"));
-    let message = match &parsed {
-        Some(_) => error
-            .and_then(|error| error.get("message"))
+    let envelope = parsed
+        .as_ref()
+        .filter(|value| value.is_object())
+        .map(|value| {
+            value
+                .get("error")
+                .filter(|err| err.is_object())
+                .unwrap_or(value)
+        });
+    let message = match envelope {
+        Some(error) => error
+            .get("message")
             .and_then(Value::as_str)
+            .or_else(|| error.get("error").and_then(Value::as_str))
             .unwrap_or_default(),
         None => body,
     }
     .to_ascii_lowercase();
-    let field = error
+    let field = envelope
         .and_then(|error| error.get("param"))
         .and_then(Value::as_str);
-    let code = error
+    let code = envelope
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str);
     (field == Some("chat_template_kwargs") || message.contains("chat_template_kwargs"))
@@ -1556,7 +1629,280 @@ fn is_forwardable_header(name: &str, headers: &HeaderMap) -> bool {
         })
 }
 
-// Unknown application headers can carry credentials when auth forwarding is enabled.
+fn is_credential_header_name(lower: &str) -> bool {
+    lower.split(['-', '_']).any(|segment| {
+        matches!(
+            segment,
+            "authorization"
+                | "cookie"
+                | "key"
+                | "apikey"
+                | "token"
+                | "secret"
+                | "auth"
+                | "pin"
+                | "cred"
+                | "credential"
+                | "credentials"
+                | "password"
+                | "bearer"
+        )
+    })
+}
+
+fn push_auth_scheme_bare_token(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    for scheme in ["bearer ", "basic ", "token "] {
+        if trimmed.len() > scheme.len() && trimmed[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            let rest = trimmed[scheme.len()..].trim();
+            if !rest.is_empty() {
+                out.push(rest.to_owned());
+            }
+        }
+    }
+}
+
+fn collect_forwarded_secrets(headers: &HeaderMap) -> (Vec<String>, Vec<String>) {
+    let mut long_secrets = Vec::new();
+    let mut short_or_scalar = Vec::new();
+    for (name, value) in headers {
+        if !is_forwardable_header(name.as_str(), headers) {
+            continue;
+        }
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let lower = name.as_str().to_ascii_lowercase();
+        if [
+            "x-request-id",
+            "x-client-request-id",
+            "x-session-id",
+            "session-id",
+            "thread-id",
+            "x-task-id",
+            "x-initiator",
+            "user-agent",
+            "accept",
+            "anthropic-version",
+            "openai-beta",
+        ]
+        .contains(&lower.as_str())
+        {
+            continue;
+        }
+        if is_credential_header_name(&lower) {
+            let mut candidates = vec![raw.to_owned()];
+            push_auth_scheme_bare_token(raw, &mut candidates);
+            for tok in candidates {
+                if tok.len() < 4 || matches!(tok.as_str(), "true" | "false" | "null") {
+                    short_or_scalar.push(tok);
+                } else {
+                    if tok
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.'))
+                    {
+                        short_or_scalar.push(tok.clone());
+                    }
+                    long_secrets.push(tok);
+                }
+            }
+            continue;
+        }
+        if [
+            "x-stainless-",
+            "x-switchyard-",
+            "x-claude-code-",
+            "x-codex-",
+            "x-dynamo-",
+            "x-nemo-relay-",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        {
+            continue;
+        }
+        if raw.len() >= 16 {
+            long_secrets.push(raw.to_owned());
+        }
+    }
+    short_or_scalar.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    short_or_scalar.dedup();
+    (long_secrets, short_or_scalar)
+}
+
+fn replace_bounded_token(text: &str, token: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let tok = token.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    while let Some(rel) = text[cursor..].find(token) {
+        let start = cursor + rel;
+        let end = start + tok.len();
+        let left_ok = start == 0 || !is_word(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            out.push_str(&text[cursor..start]);
+            out.push_str("[REDACTED]");
+            cursor = end;
+            changed = true;
+        } else {
+            let step = text[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[cursor..start + step]);
+            cursor = start + step;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn scrub_lexical_tokens(
+    body: String,
+    redactor: &crate::redactor::ProviderKeyRedactor,
+    short_or_scalar: &[String],
+) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    let mut last_key_is_code = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i = (i + 2).min(bytes.len()),
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                let raw_tok = &body[start..i];
+                let mut ws = i;
+                while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t' | b'\r' | b'\n') {
+                    ws += 1;
+                }
+                let is_key = bytes.get(ws) == Some(&b':');
+                if is_key
+                    && matches!(
+                        raw_tok,
+                        "\"error\"" | "\"code\"" | "\"message\"" | "\"type\"" | "\"param\""
+                    )
+                {
+                    last_key_is_code = raw_tok == "\"code\"";
+                    out.push_str(raw_tok);
+                    continue;
+                }
+                if !is_key
+                    && last_key_is_code
+                    && matches!(
+                        raw_tok,
+                        "\"content_policy_violation\"" | "\"context_length_exceeded\""
+                    )
+                {
+                    last_key_is_code = false;
+                    out.push_str(raw_tok);
+                    continue;
+                }
+                last_key_is_code = false;
+                let mut scrubbed = redactor.json(raw_tok.to_owned());
+                for short in short_or_scalar {
+                    if let Some(replaced) = replace_bounded_token(&scrubbed, short) {
+                        scrubbed = replaced;
+                    }
+                }
+                out.push_str(&scrubbed);
+            }
+            b'-' | b'0'..=b'9' | b't' | b'f' | b'n' if !short_or_scalar.is_empty() => {
+                last_key_is_code = false;
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'+' | b'.'))
+                {
+                    i += 1;
+                }
+                let raw_scalar = &body[start..i];
+                if short_or_scalar.iter().any(|s| s == raw_scalar) {
+                    out.push_str("\"[REDACTED]\"");
+                } else {
+                    out.push_str(raw_scalar);
+                }
+            }
+            b':' | b' ' | b'\t' | b'\r' | b'\n' => {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            _ => {
+                last_key_is_code = false;
+                let step = body[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&body[i..i + step]);
+                i += step;
+            }
+        }
+    }
+    out
+}
+
+fn scrub_client_error(
+    error: &mut LlmClientError,
+    metadata: Option<&Metadata>,
+    is_forwarding_auth: bool,
+) {
+    match error {
+        LlmClientError::UpstreamHttp { body, .. } => {
+            *body = redact_forwarded_headers(std::mem::take(body), metadata, is_forwarding_auth);
+        }
+        LlmClientError::ContextWindowExceeded { message, .. } => {
+            *message =
+                redact_forwarded_headers(std::mem::take(message), metadata, is_forwarding_auth);
+        }
+        _ => {}
+    }
+}
+
+fn scrub_stream_error_event(
+    event: LlmResponseStreamEvent,
+    metadata: Option<&Metadata>,
+) -> LlmResponseStreamEvent {
+    let is_policy = event.is_content_policy_violation();
+    let has_err = event.normalized().iter().any(|c| {
+        matches!(
+            c,
+            LlmResponseChunk::StreamError { .. } | LlmResponseChunk::DecodeError { .. }
+        )
+    });
+    if !has_err {
+        return event;
+    }
+    let (preservation, mut normalized) = event.into_parts();
+    for chunk in &mut normalized {
+        if let LlmResponseChunk::StreamError { message }
+        | LlmResponseChunk::DecodeError { message } = chunk
+        {
+            *message = redact_forwarded_headers(std::mem::take(message), metadata, true);
+        }
+    }
+    if is_policy && let Some(pres) = preservation {
+        let (source, _) = pres.into_parts();
+        return LlmResponseStreamEvent::preserved(
+            source,
+            serde_json::json!({ "error": { "code": "content_policy_violation" } }),
+            normalized,
+        );
+    }
+    LlmResponseStreamEvent::new(normalized)
+}
+
 fn redact_forwarded_headers(
     mut body: String,
     metadata: Option<&Metadata>,
@@ -1568,15 +1914,18 @@ fn redact_forwarded_headers(
     let Some(headers) = metadata.and_then(|metadata| metadata.http_headers.as_ref()) else {
         return body;
     };
-    for (name, value) in headers {
-        if !is_forwardable_header(name.as_str(), headers) {
-            continue;
-        }
-        let Ok(value) = value.to_str() else {
-            continue;
-        };
-        if !value.is_empty() {
-            body = body.replace(value, "[REDACTED]");
+    let (long_secrets, short_or_scalar) = collect_forwarded_secrets(headers);
+    let redactor = crate::redactor::ProviderKeyRedactor::new(&long_secrets);
+    if redactor.is_empty() && short_or_scalar.is_empty() {
+        return body;
+    }
+    if body.contains('"') || !short_or_scalar.is_empty() {
+        return scrub_lexical_tokens(body, &redactor, &short_or_scalar);
+    }
+    body = redactor.text(body);
+    for short in &short_or_scalar {
+        if let Some(replaced) = replace_bounded_token(&body, short) {
+            body = replaced;
         }
     }
     body
@@ -4662,6 +5011,454 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forward_auth_short_headers_preserve_context_overflow_and_json_structure()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "code": "context_length_exceeded",
+                    "message": "Limit 30000 exceeded for Bearer synthetic-caller-4971",
+                },
+                "retryable": true,
+            })))
+            .mount(&server)
+            .await;
+
+        let mut backend = config_with_retries(&format!("{}/v1", server.uri()), 0);
+        backend.forward_auth = true;
+        let client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "gpt",
+            Backend::OpenAiChat(backend),
+            None,
+        )])?;
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            http::HeaderValue::from_static("Bearer synthetic-caller-4971"),
+        );
+        headers.insert(
+            "x-custom-hint",
+            http::HeaderValue::from_static("context_length_exceeded"),
+        );
+        headers.insert("x-flag", http::HeaderValue::from_static("true"));
+        headers.insert(
+            "x-stainless-retry-count",
+            http::HeaderValue::from_static("0"),
+        );
+
+        let raw = json!({
+            "model": "gpt",
+            "messages": [{"role": "user", "content": "hello"}],
+        });
+        let err = client
+            .call_rewrite_model(
+                wire_request(raw, Some(headers), WireFormat::OpenAiChat)?,
+                Some(&ModelId::from("gpt")),
+            )
+            .await
+            .err()
+            .expect("expected context window overflow");
+
+        let LlmClientError::ContextWindowExceeded { message, .. } = err else {
+            panic!("expected ContextWindowExceeded, got {err:?}");
+        };
+        assert!(!message.contains("synthetic-caller-4971"), "{message}");
+        let parsed: Value = serde_json::from_str(&message)?;
+        assert_eq!(parsed["retryable"], Value::Bool(true));
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("Limit 30000")),
+            "short retry-count header must not corrupt digits: {message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flat_backend_error_envelope_triggers_template_option_retry()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).expect("request JSON");
+                if body.get("chat_template_kwargs").is_some() {
+                    ResponseTemplate::new(400).set_body_json(json!({
+                        "object": "error",
+                        "code": 400,
+                        "param": "chat_template_kwargs",
+                        "message": "Unknown parameter: chat_template_kwargs",
+                        "type": "BadRequestError",
+                    }))
+                } else {
+                    chat_success_response()
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let mut backend = config_with_retries(&format!("{}/v1", server.uri()), 0);
+        backend.forward_auth = true;
+        let client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "gpt",
+            Backend::OpenAiChat(backend),
+            None,
+        )])?;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-client-hint",
+            http::HeaderValue::from_static("chat_template_kwargs"),
+        );
+        let raw = json!({
+            "model": "gpt",
+            "messages": [{"role": "user", "content": "Say Ready."}],
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        let response = client
+            .call_rewrite_model(
+                wire_request(raw, Some(headers), WireFormat::OpenAiChat)?,
+                Some(&ModelId::from("gpt")),
+            )
+            .await?;
+        assert_eq!(
+            completion_text(&response.llm_response.into_agg().await?),
+            "recovered"
+        );
+        let calls = server.received_requests().await.ok_or("missing requests")?;
+        assert_eq!(calls.len(), 2);
+        let second_body: Value = serde_json::from_slice(&calls[1].body)?;
+        assert!(second_body.get("chat_template_kwargs").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn redaction_preserves_distinct_error_fields_and_masks_matching_numbers()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-k1", http::HeaderValue::from_static("message"));
+        headers.insert("x-k2", http::HeaderValue::from_static("type"));
+        headers.insert("x-pin", http::HeaderValue::from_static("84920411"));
+        headers.insert(
+            "authorization",
+            http::HeaderValue::from_static("Bearer sk-live-SUPER-SECRET-999"),
+        );
+        let meta = Metadata {
+            http_headers: Some(headers),
+            ..Metadata::default()
+        };
+        let raw_json = json!({
+            "error": {
+                "[REDACTED]": "existing-marker",
+                "message": "Incorrect API key provided: sk-live-SUPER-SECRET-999.",
+                "type": "invalid_request_error",
+                "echoed_pin": 84920411,
+                "code": 400,
+            }
+        })
+        .to_string();
+        let scrubbed: Value =
+            serde_json::from_str(&redact_forwarded_headers(raw_json, Some(&meta), true))?;
+        let obj = scrubbed["error"]
+            .as_object()
+            .ok_or("missing error object")?;
+        assert_eq!(obj.get("[REDACTED]"), Some(&json!("existing-marker")));
+        assert_eq!(
+            obj.get("message"),
+            Some(&json!("Incorrect API key provided: [REDACTED]."))
+        );
+        assert_eq!(obj.get("type"), Some(&json!("invalid_request_error")));
+        assert_eq!(obj.get("echoed_pin"), Some(&json!("[REDACTED]")));
+        assert_eq!(obj.get("code"), Some(&json!(400)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_denial_survives_redaction_for_downstream_checks()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "code": "content_policy_violation",
+                    "message": "request blocked by content policy for context window input",
+                }
+            })))
+            .mount(&server)
+            .await;
+        let mut backend = config_with_retries(&format!("{}/v1", server.uri()), 0);
+        backend.forward_auth = true;
+        let client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "gpt",
+            Backend::OpenAiChat(backend),
+            None,
+        )])?;
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-note", http::HeaderValue::from_static("context window"));
+        headers.insert("x-tag", http::HeaderValue::from_static("policy"));
+        headers.insert("x-field", http::HeaderValue::from_static("error"));
+        let err = client
+            .call_rewrite_model(
+                wire_request(
+                    json!({"model": "gpt", "messages": [{"role": "user", "content": "hi"}]}),
+                    Some(headers),
+                    WireFormat::OpenAiChat,
+                )?,
+                Some(&ModelId::from("gpt")),
+            )
+            .await
+            .err()
+            .expect("policy denial must fail");
+        let LlmClientError::UpstreamHttp { status, body, .. } = err else {
+            panic!("expected UpstreamHttp, got {err:?}");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let parsed: Value = serde_json::from_str(&body)?;
+        assert_eq!(parsed["error"]["code"], json!("content_policy_violation"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn attachment_rejection_skips_retry_and_cooldown_when_redacted()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen);
+        Mock::given(method("POST"))
+            .respond_with(move |_req: &wiremock::Request| {
+                if seen_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(500).set_body_json(json!({
+                        "error": {
+                            "message": "invalid image payload",
+                            "type": "server_error",
+                        }
+                    }))
+                } else {
+                    chat_success_response()
+                }
+            })
+            .mount(&server)
+            .await;
+        let backend = HttpBackendConfig {
+            forward_auth: true,
+            failure_cooldown: Duration::from_secs(60),
+            ..config_with_retries(&format!("{}/v1", server.uri()), 2)
+        };
+        let client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "gpt",
+            Backend::OpenAiChat(backend),
+            None,
+        )])?;
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-echo", http::HeaderValue::from_static("image"));
+        let err = client
+            .call_rewrite_model(
+                wire_request(
+                    json!({"model": "gpt", "messages": [{"role": "user", "content": "check"}]}),
+                    Some(headers),
+                    WireFormat::OpenAiChat,
+                )?,
+                Some(&ModelId::from("gpt")),
+            )
+            .await
+            .err()
+            .expect("attachment rejection must fail without retry");
+        assert!(matches!(
+            err,
+            LlmClientError::UpstreamHttp {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                ..
+            }
+        ));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+        let healthy = client
+            .call_rewrite_model(request_for(Some("gpt"), false), None)
+            .await?;
+        assert_eq!(
+            completion_text(&healthy.llm_response.into_agg().await?),
+            "recovered"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn credential_named_headers_under_telemetry_prefixes_are_redacted() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-nemo-relay-token",
+            http::HeaderValue::from_static("relay-secret-42"),
+        );
+        headers.insert(
+            "x-switchyard-api-key",
+            http::HeaderValue::from_static("sy-key-99"),
+        );
+        headers.insert(
+            "x-nemo-relay-session-id",
+            http::HeaderValue::from_static("sess-12345"),
+        );
+        headers.insert(
+            "x-stainless-timeout",
+            http::HeaderValue::from_static("30000"),
+        );
+        headers.insert("x-pin", http::HeaderValue::from_static("123"));
+        let metadata = Metadata {
+            http_headers: Some(headers),
+            ..Default::default()
+        };
+        let body = json!({
+            "error": {
+                "message": "bad upstream auth relay-secret-42 / sy-key-99 / pin 123 on sess-12345 within 30000ms (limit 123000)",
+                "retryable": true
+            }
+        })
+        .to_string();
+        let scrubbed = redact_forwarded_headers(body, Some(&metadata), true);
+        assert!(!scrubbed.contains("relay-secret-42"));
+        assert!(!scrubbed.contains("sy-key-99"));
+        assert!(!scrubbed.contains("pin 123"));
+        assert!(scrubbed.contains("sess-12345"));
+        assert!(scrubbed.contains("30000ms"));
+        assert!(scrubbed.contains("123000"));
+        assert!(scrubbed.contains("\"retryable\":true"));
+
+        let mut edge_headers = http::HeaderMap::new();
+        edge_headers.insert(
+            "x-api-key",
+            http::HeaderValue::from_static("sk-live-SECRET123"),
+        );
+        edge_headers.insert(
+            "x-pin",
+            http::HeaderValue::from_static("123456789012345678901234"),
+        );
+        let edge_meta = Metadata {
+            http_headers: Some(edge_headers),
+            ..Default::default()
+        };
+        let surrogate_json =
+            r#"{"error":{"message":"bad key \u0073k-live-SECRET123","raw":"\uD800"}}"#.to_string();
+        let scrubbed_surrogate = redact_forwarded_headers(surrogate_json, Some(&edge_meta), true);
+        assert!(!scrubbed_surrogate.contains("k-live-SECRET123"));
+
+        let big_pin_json = r#"{"error":{"pin":123456789012345678901234}}"#.to_string();
+        let scrubbed_pin = redact_forwarded_headers(big_pin_json, Some(&edge_meta), true);
+        assert!(!scrubbed_pin.contains("1234567890123456"));
+
+        let lossless_count_json =
+            r#"{"message":"sk-live-SECRET123","count":18446744073709551617}"#.to_string();
+        let scrubbed_count = redact_forwarded_headers(lossless_count_json, Some(&edge_meta), true);
+        assert_eq!(
+            scrubbed_count,
+            r#"{"message":"[REDACTED]","count":18446744073709551617}"#
+        );
+
+        let flat_policy = LlmClientError::UpstreamHttp {
+            status: StatusCode::BAD_REQUEST,
+            body: r#"{"error":"Unknown parameter: chat_template_kwargs","code":"content_policy_violation","message":"Unknown parameter: chat_template_kwargs / invalid image"}"#.to_string(),
+            headers: Box::default(),
+        };
+        assert!(flat_policy.is_content_policy_violation());
+        assert!(!rejects_template_options(&flat_policy));
+        assert!(!flat_policy.is_attachment_rejection());
+
+        let policy_500 = LlmClientError::UpstreamHttp {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body:
+                r#"{"code":"content_policy_violation","message":"invalid image denied by policy"}"#
+                    .to_string(),
+            headers: Box::default(),
+        };
+        assert!(!is_transient_failure(&policy_500, None, false));
+
+        let mut lit_headers = http::HeaderMap::new();
+        lit_headers.insert("x-api-key", http::HeaderValue::from_static("true"));
+        lit_headers.insert("x-secret", http::HeaderValue::from_static("null"));
+        lit_headers.insert("x-flag", http::HeaderValue::from_static("false"));
+        let lit_meta = Metadata {
+            http_headers: Some(lit_headers),
+            ..Default::default()
+        };
+        let lit_json =
+            r#"{"error":{"echo_key":true,"echo_secret":null,"keep_flag":false,"code":"content_policy_violation"}}"#
+                .to_string();
+        let scrubbed_lit: Value =
+            serde_json::from_str(&redact_forwarded_headers(lit_json, Some(&lit_meta), true))
+                .expect("valid JSON");
+        assert_eq!(scrubbed_lit["error"]["echo_key"], "[REDACTED]");
+        assert_eq!(scrubbed_lit["error"]["echo_secret"], "[REDACTED]");
+        assert_eq!(scrubbed_lit["error"]["keep_flag"], false);
+        assert_eq!(scrubbed_lit["error"]["code"], "content_policy_violation");
+
+        let mut dup_err_headers = http::HeaderMap::new();
+        dup_err_headers.insert("x-hint", http::HeaderValue::from_static("error"));
+        let dup_err_meta = Metadata {
+            http_headers: Some(dup_err_headers),
+            ..Default::default()
+        };
+        let overwritten_err_json =
+            r#"{"error":{"code":"other"},"error":"denied","code":"content_policy_violation"}"#
+                .to_string();
+        let scrubbed_overwritten = LlmClientError::UpstreamHttp {
+            status: StatusCode::BAD_REQUEST,
+            body: redact_forwarded_headers(overwritten_err_json, Some(&dup_err_meta), true),
+            headers: Box::default(),
+        };
+        assert!(scrubbed_overwritten.is_content_policy_violation());
+    }
+
+    #[tokio::test]
+    async fn first_event_responses_policy_denial_returns_scrubbed_prestream_error()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"sk-live-SECRET123\",\"conversation\":\"sk-live-SECRET123\",\"error\":{\"code\":\"content_policy_violation\",\"message\":\"Request blocked by safety policy for sk-live-SECRET123\"}}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_raw(sse_body, "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+
+        let mut backend = config_with_retries(&format!("{}/v1", server.uri()), 1);
+        backend.forward_auth = true;
+        let client = TranslatingLlmClient::new(&[ModelConfig::new(
+            "gpt",
+            Backend::OpenAiResponses(backend),
+            None,
+        )])?;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            http::HeaderValue::from_static("sk-live-SECRET123"),
+        );
+        headers.insert("x-hint", http::HeaderValue::from_static("error"));
+        let err = client
+            .call_rewrite_model(
+                wire_request(
+                    json!({"model": "gpt", "input": "hi", "stream": true}),
+                    Some(headers),
+                    WireFormat::OpenAiResponses,
+                )?,
+                Some(&ModelId::from("gpt")),
+            )
+            .await
+            .err()
+            .expect("first-event policy denial must fail before returning stream");
+        assert!(err.is_content_policy_violation());
+        let LlmClientError::UpstreamHttp { status, body, .. } = &err else {
+            panic!("expected pre-stream UpstreamHttp, got {err:?}");
+        };
+        assert_eq!(*status, StatusCode::BAD_REQUEST);
+        assert!(!body.contains("sk-live-SECRET123"));
         Ok(())
     }
 }

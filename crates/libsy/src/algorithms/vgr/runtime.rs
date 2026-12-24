@@ -20,7 +20,7 @@ use switchyard_protocol::{
 use super::config::{ServingMode, VgrConfig};
 use super::decide::{self, AgenticRun, Route, Signals, Tri};
 use super::rungs::{self, Question};
-use super::safety::{CircuitBreaker, endpoint_failure, fallback_eligible};
+use super::safety::{CircuitBreaker, endpoint_failure, fallback_eligible, policy_denial};
 use super::{Branch, Capabilities, TaskType, derive_capabilities, readout, text};
 use crate::algorithms::util::affinity::{AffinityRouter, has_new_user_turn, initiated_by_user};
 use crate::algorithms::util::buffered_response::buffer_response;
@@ -432,12 +432,19 @@ impl VgrClassifier {
         let probability = match self.call(context, call, judge).await {
             None => return false,
             Some(Ok(agg)) => self.verifier_score(&agg),
-            // Verification fails open, unless the efficient endpoint itself is down.
+            // Verification fails open, unless the efficient endpoint itself is down
+            // or a streamed judge response reported an explicit policy denial.
             Some(Err(error)) => {
-                if *judge == self.config.targets.efficient && endpoint_failure(&error) {
-                    self.breaker.failure();
-                    set_flag(state, TURN_LATCHED_KEY, true);
-                    return true;
+                if *judge == self.config.targets.efficient {
+                    if endpoint_failure(&error) {
+                        self.breaker.failure();
+                        set_flag(state, TURN_LATCHED_KEY, true);
+                        return true;
+                    }
+                    if policy_denial(&error) {
+                        set_flag(state, TURN_LATCHED_KEY, true);
+                        return true;
+                    }
                 }
                 return false;
             }
