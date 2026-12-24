@@ -1484,3 +1484,382 @@ fn new_validation_errors() {
         "not a valid regex",
     );
 }
+
+#[tokio::test]
+async fn late_failure_preserves_the_reused_budget() -> Result<()> {
+    let algorithm = gate(AdvisorGateConfig {
+        max_reviews: 1,
+        fail_open: false,
+        gate_min_tool_results: 0,
+        ..AdvisorGateConfig::default()
+    });
+    let old_entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release_old = Arc::new(tokio::sync::Semaphore::new(0));
+    let advisor_calls = Arc::new(AtomicUsize::new(0));
+
+    let make_req = |tag: &str, final_turn: bool| {
+        let mut req = with_bench_header(request(vec![Message::text(Role::User, tag)]), "A");
+        if let Some(meta) = req.metadata.as_mut() {
+            meta.session_final = Some(final_turn);
+        }
+        req
+    };
+    let serve = || {
+        let old_entered = Arc::clone(&old_entered);
+        let release_old = Arc::clone(&release_old);
+        let advisor_calls = Arc::clone(&advisor_calls);
+        move |model: ModelId, req: Request| {
+            let old_entered = Arc::clone(&old_entered);
+            let release_old = Arc::clone(&release_old);
+            let advisor_calls = Arc::clone(&advisor_calls);
+            async move {
+                if model.as_str() != ADVISOR {
+                    return Ok(reply("EXECUTOR_ANSWER"));
+                }
+                advisor_calls.fetch_add(1, Ordering::SeqCst);
+                let is_old = req
+                    .llm_request
+                    .messages
+                    .iter()
+                    .any(|m| m.text_content("\n").unwrap_or_default().contains("OLD"));
+                if is_old {
+                    old_entered.add_permits(1);
+                    let _ = release_old.acquire().await;
+                    return Err(LlmClientError::General("old review failed".to_string()));
+                }
+                Ok(reply("APPROVE"))
+            }
+        }
+    };
+
+    let old_task = tokio::spawn(test_drive(
+        Arc::clone(&algorithm),
+        make_req("OLD", false),
+        serve(),
+    ));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), old_entered.acquire())
+        .await
+        .expect("old consult entered");
+
+    // Finalize the scope while the first review is in flight, then reuse it.
+    test_drive(Arc::clone(&algorithm), make_req("FINAL", true), serve()).await?;
+    test_drive(Arc::clone(&algorithm), make_req("NEW", false), serve()).await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 2);
+
+    // The old consult fails after the scope was reused; the new budget remains spent.
+    release_old.add_permits(1);
+    let old_err = old_task
+        .await
+        .expect("join")
+        .err()
+        .expect("old review fails");
+    assert!(
+        matches!(
+            &old_err,
+            LibsyError::AlgorithmError { message }
+                if message.contains("advisor consult failed (fail_open = false)")
+        ),
+        "unexpected error: {old_err:?}"
+    );
+
+    test_drive(algorithm, make_req("AFTER", false), serve()).await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_stall_review_releases_its_latch_after_scope_eviction() -> Result<()> {
+    let algorithm = gate(AdvisorGateConfig {
+        gate_stall_turns: 1,
+        max_reviews: 2,
+        fail_open: false,
+        ..AdvisorGateConfig::default()
+    });
+    let old_entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release_old = Arc::new(tokio::sync::Semaphore::new(0));
+    let fail_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let advisor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let stalled_req = |session_id: &str, session_final: bool| Request {
+        llm_request: LlmRequest {
+            model: Some("auto".to_string()),
+            messages: vec![
+                Message::text(Role::User, "same opening prompt"),
+                Message::text(Role::Assistant, "step 1"),
+            ],
+            ..LlmRequest::default()
+        },
+        raw_request: None,
+        metadata: Some(switchyard_protocol::Metadata {
+            session_id: Some(session_id.to_string()),
+            session_final: Some(session_final),
+            ..switchyard_protocol::Metadata::default()
+        }),
+    };
+    let serve = || {
+        let old_entered = Arc::clone(&old_entered);
+        let release_old = Arc::clone(&release_old);
+        let fail_first = Arc::clone(&fail_first);
+        let advisor_calls = Arc::clone(&advisor_calls);
+        move |model: ModelId, _req: Request| {
+            let old_entered = Arc::clone(&old_entered);
+            let release_old = Arc::clone(&release_old);
+            let fail_first = Arc::clone(&fail_first);
+            let advisor_calls = Arc::clone(&advisor_calls);
+            async move {
+                if model.as_str() != ADVISOR {
+                    return Ok(tool_call_turn());
+                }
+                advisor_calls.fetch_add(1, Ordering::SeqCst);
+                if fail_first.swap(false, Ordering::SeqCst) {
+                    old_entered.add_permits(1);
+                    let _ = release_old.acquire().await;
+                    return Err(LlmClientError::General("advisor down".to_string()));
+                }
+                Ok(reply("APPROVE"))
+            }
+        }
+    };
+
+    let first = tokio::spawn(test_drive(
+        Arc::clone(&algorithm),
+        stalled_req("s-evicted", false),
+        serve(),
+    ));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), old_entered.acquire())
+        .await
+        .expect("stall consult entered");
+
+    test_drive(
+        Arc::clone(&algorithm),
+        stalled_req("s-evicted", true),
+        serve(),
+    )
+    .await?;
+    release_old.add_permits(1);
+    assert!(first.await.expect("join").is_err());
+
+    test_drive(algorithm, stalled_req("s-fresh", false), serve()).await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_consult_releases_instance_budget_and_stall_latch() -> Result<()> {
+    let algorithm = gate(AdvisorGateConfig {
+        gate_stall_turns: 1,
+        max_reviews: 1,
+        ..AdvisorGateConfig::default()
+    });
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let hang_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let advisor_calls = Arc::new(AtomicUsize::new(0));
+
+    let unkeyed_stall = || {
+        request(vec![
+            Message::text(Role::User, "unkeyed task"),
+            Message::text(Role::Assistant, "step 1"),
+        ])
+    };
+    let serve = || {
+        let entered = Arc::clone(&entered);
+        let hang_first = Arc::clone(&hang_first);
+        let advisor_calls = Arc::clone(&advisor_calls);
+        move |model: ModelId, _req: Request| {
+            let entered = Arc::clone(&entered);
+            let hang_first = Arc::clone(&hang_first);
+            let advisor_calls = Arc::clone(&advisor_calls);
+            async move {
+                if model.as_str() != ADVISOR {
+                    return Ok(tool_call_turn());
+                }
+                advisor_calls.fetch_add(1, Ordering::SeqCst);
+                if hang_first.swap(false, Ordering::SeqCst) {
+                    entered.add_permits(1);
+                    std::future::pending::<()>().await;
+                }
+                Ok(reply("APPROVE"))
+            }
+        }
+    };
+
+    let aborted = tokio::spawn(test_drive(Arc::clone(&algorithm), unkeyed_stall(), serve()));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), entered.acquire())
+        .await
+        .expect("consult entered");
+    aborted.abort();
+    let _ = aborted.await;
+    tokio::task::yield_now().await;
+
+    test_drive(algorithm, unkeyed_stall(), serve()).await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_final_request_preserves_spent_session_budget_for_retry() -> Result<()> {
+    let algorithm = gate(AdvisorGateConfig {
+        max_reviews: 1,
+        ..AdvisorGateConfig::default()
+    });
+    let final_entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let advisor_calls = Arc::new(AtomicUsize::new(0));
+
+    let session_turn = |prompt: &str, session_final: bool| Request {
+        llm_request: LlmRequest {
+            model: Some("gated".to_string()),
+            messages: vec![Message::text(Role::User, prompt)],
+            ..LlmRequest::default()
+        },
+        raw_request: None,
+        metadata: Some(switchyard_protocol::Metadata {
+            session_id: Some("sess-cancel-final".to_string()),
+            session_final: Some(session_final),
+            ..switchyard_protocol::Metadata::default()
+        }),
+    };
+
+    let serve = || {
+        let final_entered = Arc::clone(&final_entered);
+        let advisor_calls = Arc::clone(&advisor_calls);
+        move |model: ModelId, req: Request| {
+            let final_entered = Arc::clone(&final_entered);
+            let advisor_calls = Arc::clone(&advisor_calls);
+            async move {
+                if model.as_str() == ADVISOR {
+                    advisor_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(reply("APPROVE"));
+                }
+                let text = req.llm_request.messages[0]
+                    .text_content("\n")
+                    .unwrap_or_default();
+                if text == "hang-final" {
+                    final_entered.add_permits(1);
+                    std::future::pending::<()>().await;
+                }
+                if text == "fail-final" {
+                    return Err(switchyard_protocol::LlmClientError::UpstreamHttp {
+                        status: http::StatusCode::SERVICE_UNAVAILABLE,
+                        body: "unavailable".into(),
+                        headers: Box::default(),
+                    });
+                }
+                Ok(reply("done"))
+            }
+        }
+    };
+
+    let aborted = tokio::spawn(test_drive(
+        Arc::clone(&algorithm),
+        session_turn("hang-final", true),
+        serve(),
+    ));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), final_entered.acquire())
+        .await
+        .expect("final executor entered")
+        .expect("semaphore open");
+
+    test_drive(
+        Arc::clone(&algorithm),
+        session_turn("ordinary-turn", false),
+        serve(),
+    )
+    .await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 1);
+
+    aborted.abort();
+    let _ = aborted.await;
+    tokio::task::yield_now().await;
+
+    test_drive(
+        Arc::clone(&algorithm),
+        session_turn("retry-final", true),
+        serve(),
+    )
+    .await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 1);
+
+    test_drive(algorithm, session_turn("next-task", false), serve()).await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_or_unidentifiable_final_preserves_spent_reviews() -> Result<()> {
+    let algorithm = gate(AdvisorGateConfig {
+        max_reviews: 2,
+        ..AdvisorGateConfig::default()
+    });
+    let advisor_calls = Arc::new(AtomicUsize::new(0));
+    let session_turn = |prompt: &str, session_final: bool| Request {
+        llm_request: LlmRequest {
+            model: Some("gated".to_string()),
+            messages: vec![Message::text(Role::User, prompt)],
+            ..LlmRequest::default()
+        },
+        raw_request: None,
+        metadata: Some(switchyard_protocol::Metadata {
+            session_id: Some("sess-err-final".to_string()),
+            session_final: Some(session_final),
+            ..switchyard_protocol::Metadata::default()
+        }),
+    };
+    let serve = || {
+        let advisor_calls = Arc::clone(&advisor_calls);
+        move |model: ModelId, req: Request| {
+            let advisor_calls = Arc::clone(&advisor_calls);
+            async move {
+                if model.as_str() == ADVISOR {
+                    advisor_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(reply("APPROVE"));
+                }
+                let text = req.llm_request.messages[0]
+                    .text_content("\n")
+                    .unwrap_or_default();
+                if text == "fail-final" {
+                    return Err(switchyard_protocol::LlmClientError::UpstreamHttp {
+                        status: http::StatusCode::SERVICE_UNAVAILABLE,
+                        body: "unavailable".into(),
+                        headers: Box::default(),
+                    });
+                }
+                Ok(reply("done"))
+            }
+        }
+    };
+
+    test_drive(
+        Arc::clone(&algorithm),
+        session_turn("first-turn", false),
+        serve(),
+    )
+    .await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 1);
+
+    assert!(
+        test_drive(
+            Arc::clone(&algorithm),
+            session_turn("fail-final", true),
+            serve()
+        )
+        .await
+        .is_err()
+    );
+
+    let mut unid_child = session_turn("child-final", true);
+    if let Some(meta) = &mut unid_child.metadata {
+        meta.is_subagent = true;
+        meta.agent_id = Some("   ".to_string());
+    }
+    test_drive(Arc::clone(&algorithm), unid_child, serve()).await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 2);
+
+    test_drive(
+        Arc::clone(&algorithm),
+        session_turn("still-exhausted", false),
+        serve(),
+    )
+    .await?;
+    assert_eq!(advisor_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
