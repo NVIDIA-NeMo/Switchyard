@@ -29,21 +29,25 @@ pub(crate) fn frame_stream(
         let mut failed = false;
         while let Some(item) = futures_util::StreamExt::next(&mut stream).await {
             let event = match item {
-                Ok(value) => match frame_event(target_format, value, &redactor) {
+                Ok(value) => match frame_event(target_format, &value, &redactor) {
                     Ok(event) => event,
                     Err(error) => {
                         failed = true;
-                        error_event(target_format, error.to_string(), &redactor)
+                        error_event(target_format, error, &redactor)
                     }
                 },
                 // Preserve the upstream error's fields, apart from credential redaction,
                 // rather than replacing it with a synthesized error.
                 Err(LlmStreamError::Upstream(value)) => {
                     // Log only the event type; the error message can quote request content.
-                    let event_type = value.get("type").and_then(Value::as_str).unwrap_or("error");
+                    let event_type = value
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|kind| is_valid_event_type(kind))
+                        .unwrap_or("error");
                     tracing::warn!(event_type, "stream ended with an in-band error event");
                     failed = true;
-                    frame_event(target_format, value.clone(), &redactor).unwrap_or_else(|error| {
+                    frame_event(target_format, &value, &redactor).unwrap_or_else(|error| {
                         tracing::warn!(error = %error, "in-band error event could not be framed");
                         error_event(target_format, value.to_string(), &redactor)
                     })
@@ -77,20 +81,26 @@ pub(crate) fn frame_stream(
     Sse::new(Box::pin(framed) as SseFrameStream)
 }
 
+fn is_valid_event_type(event_type: &str) -> bool {
+    !event_type.contains(['\r', '\n'])
+}
+
 fn frame_event(
     target_format: WireFormat,
-    value: Value,
+    value: &Value,
     redactor: &Redactor,
-) -> Result<Event, serde_json::Error> {
-    let data = redactor.json(serde_json::to_string(&value)?);
+) -> Result<Event, String> {
+    let data = redactor.json(serde_json::to_string(value).map_err(|error| error.to_string())?);
     match target_format {
         WireFormat::OpenAiChat => Ok(Event::default().data(data)),
         WireFormat::AnthropicMessages | WireFormat::OpenAiResponses => {
             let event_type = value
                 .get("type")
                 .and_then(Value::as_str)
-                .unwrap_or("message")
-                .to_string();
+                .unwrap_or("message");
+            if !is_valid_event_type(event_type) {
+                return Err("SSE event type contains a line break".to_string());
+            }
             Ok(Event::default().event(event_type).data(data))
         }
         WireFormat::AmazonConverse => unreachable!("Converse does not support SSE streaming"),
@@ -283,6 +293,31 @@ mod tests {
             serde_json::from_str::<Value>(data)?,
             json!({"type": "error", "error": {"type": "api_error", "message": "boom"}})
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_event_type_ends_the_stream() -> TestResult {
+        for format in [WireFormat::AnthropicMessages, WireFormat::OpenAiResponses] {
+            for bad_item in [
+                Ok(json!({"type": "custom\ninjection"})),
+                Ok(json!({"type": "custom\rinjection"})),
+                Err(LlmStreamError::Upstream(json!({"type": "bad\nerror"}))),
+            ] {
+                let stream: RawEventStream = Box::pin(stream::iter(vec![
+                    Ok(json!({"type": "message_start"})),
+                    bad_item,
+                    Ok(json!({"type": "message_stop"})),
+                ]));
+                let response =
+                    frame_stream(stream, format, Arc::new(Redactor::default())).into_response();
+                let body =
+                    String::from_utf8(to_bytes(response.into_body(), usize::MAX).await?.to_vec())?;
+                assert!(body.contains("event: message_start"), "{body}");
+                assert!(body.contains("event: error"), "{body}");
+                assert!(!body.contains("message_stop"), "{body}");
+            }
+        }
         Ok(())
     }
 }
