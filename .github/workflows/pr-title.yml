@@ -1,30 +1,39 @@
 name: PR Title
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, edited, synchronize]
 
 permissions:
-  pull-requests: read
+  contents: read
 
 jobs:
   pr-title:
     name: Validate PR title
     runs-on: ubuntu-latest
     steps:
-      - uses: amannn/action-semantic-pull-request@v6
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          types: |
-            build
-            chore
-            ci
-            docs
-            feat
-            fix
-            perf
-            refactor
-            revert
-            style
-            test
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.24.0"
+      - name: Lint pull request title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          npm install --no-save --ignore-scripts --no-audit --no-fund --prefix /tmp/commitlint @commitlint/cli@20.5.3 @commitlint/config-conventional@20.4.1
+          NODE_PATH=/tmp/commitlint/node_modules node -e '
+            const load = require("@commitlint/load").default;
+            const lint = require("@commitlint/lint").default;
+            (async () => {
+              const cfg = await load({}, { file: ".commitlintrc.json", cwd: process.cwd() });
+              const rules = { ...cfg.rules, "subject-case": [0], "header-max-length": [0] };
+              const parserOpts = cfg.parserPreset && cfg.parserPreset.parserOpts ? cfg.parserPreset.parserOpts : {};
+              const res = await lint(process.env.PR_TITLE || "", rules, { parserOpts, defaultIgnores: false });
+              if (!res.valid) {
+                for (const err of res.errors) console.error(`✖ ${err.message} [${err.name}]`);
+                process.exit(1);
+              }
+            })();
+          '
