@@ -127,6 +127,37 @@ fn rejects_invalid_stage_pools() {
             "expected error for pool:\n{pool}"
         );
     }
+
+    let duplicate = format!(
+        "{FOUR_TARGET_BASE}[routes.stage.pool]\ntargets = [\"small\", \"medium_a\", \"medium_a\", \"large\"]\n"
+    );
+    let duplicate_err = load_error(&duplicate);
+    assert!(duplicate_err.contains("medium_a"), "{duplicate_err}");
+
+    let shared_provider_id = r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+[targets.low_effort]
+id = "shared-model"
+llm_client = "local"
+reasoning_effort = "low"
+[targets.high_effort]
+id = "shared-model"
+llm_client = "local"
+reasoning_effort = "high"
+[routes.stage]
+id = "stage"
+type = "stage_router"
+capable_target = "high_effort"
+efficient_target = "low_effort"
+picker = "efficient_first"
+confidence_threshold = 0.5
+[routes.stage.pool]
+targets = ["low_effort", "high_effort"]
+"#;
+    assert!(Runner::from_toml(shared_provider_id).is_ok());
 }
 
 #[test]
@@ -196,4 +227,11 @@ targets = ["small", "medium", "large"]
             "{override_block}: {error}"
         );
     }
+
+    let duplicate = base.replace(
+        "targets = [\"small\", \"medium\", \"large\"]",
+        "targets = [\"small\", \"medium\", \"medium\", \"large\"]",
+    );
+    let duplicate_err = load_error(&duplicate);
+    assert!(duplicate_err.contains("medium"), "{duplicate_err}");
 }
