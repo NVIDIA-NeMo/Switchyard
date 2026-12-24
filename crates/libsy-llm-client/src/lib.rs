@@ -30,6 +30,7 @@ mod observability;
 pub mod observed_translation;
 mod openai_decisions;
 mod payload_capture;
+mod redactor;
 mod responses_reasoning;
 pub mod run;
 mod system_one;

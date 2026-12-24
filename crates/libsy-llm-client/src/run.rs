@@ -838,6 +838,7 @@ async fn buffer_routing_stream(
     let mut events = Vec::new();
     let mut usage = None;
     while let Some(event) = chunks.try_next().await? {
+        let policy_denial = event.is_content_policy_violation();
         for chunk in event.normalized() {
             match chunk {
                 LlmResponseChunk::Usage(latest) => usage = Some(latest.clone()),
@@ -845,9 +846,20 @@ async fn buffer_routing_stream(
                     return Err(LlmClientError::ResponseTranslation(message.clone()));
                 }
                 LlmResponseChunk::StreamError { message } => {
+                    let body = if policy_denial {
+                        serde_json::json!({
+                            "error": {
+                                "code": "content_policy_violation",
+                                "message": message,
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        message.clone()
+                    };
                     return Err(LlmClientError::UpstreamHttp {
                         status: StatusCode::BAD_GATEWAY,
-                        body: message.clone(),
+                        body,
                         headers: Box::new(upstream_headers.clone()),
                     });
                 }
@@ -872,10 +884,8 @@ fn fallback_reason(
         LlmClientError::Transport { .. } | LlmClientError::TemporarilyUnavailable => {
             Some(RoutingFallbackReason::Unavailable)
         }
-        LlmClientError::UpstreamHttp { status, body, .. } => {
-            let policy_denial = serde_json::from_str::<Value>(body).is_ok_and(|value| {
-                value["error"]["code"].as_str() == Some("content_policy_violation")
-            });
+        LlmClientError::UpstreamHttp { status, .. } => {
+            let policy_denial = source.is_content_policy_violation();
             if policy_denial && !allow_policy_fallback {
                 return None;
             }

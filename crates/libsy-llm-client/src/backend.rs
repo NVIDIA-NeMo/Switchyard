@@ -392,27 +392,44 @@ impl Backend {
             })
     }
 
+    pub(crate) fn is_structured_overflow_value(&self, value: &Value) -> bool {
+        if !matches!(self, Backend::OpenAiChat(_) | Backend::OpenAiResponses(_)) {
+            return false;
+        }
+        let err = value
+            .get("error")
+            .filter(|e| e.is_object())
+            .or_else(|| {
+                value
+                    .get("response")
+                    .and_then(|r| r.get("error"))
+                    .filter(|e| e.is_object())
+            })
+            .or_else(|| value.is_object().then_some(value));
+        let Some(err) = err else {
+            return false;
+        };
+        let code = err.get("code").and_then(Value::as_str);
+        if code == Some("content_policy_violation") {
+            return false;
+        }
+        code == Some("context_length_exceeded")
+            || err.get("type").and_then(Value::as_str) == Some("exceed_context_size_error")
+    }
+
+    pub(crate) fn is_structured_overflow(&self, body: &str) -> bool {
+        serde_json::from_str::<Value>(body)
+            .ok()
+            .is_some_and(|v| self.is_structured_overflow_value(&v))
+    }
+
     /// Whether an upstream 400 `body` looks like a context-window overflow for
     /// this backend's provider.
     pub(crate) fn is_context_overflow(&self, body: &str) -> bool {
         match self {
             Backend::OpenAiChat(_) | Backend::OpenAiResponses(_) => is_overflow_body(
                 body,
-                |value| {
-                    let error = value.get("error");
-                    let field = |name| {
-                        error
-                            .and_then(|err| err.get(name))
-                            .and_then(serde_json::Value::as_str)
-                    };
-                    // llama-server puts the HTTP status in `code` as a number and
-                    // names the reason in `type`, so the canonical code never
-                    // matches. Its two overflow messages are worded unlike any
-                    // other provider's, which leaves the type as the signal that
-                    // holds across releases.
-                    field("code") == Some("context_length_exceeded")
-                        || field("type") == Some("exceed_context_size_error")
-                },
+                |value| self.is_structured_overflow_value(value),
                 OPENAI_OVERFLOW_PHRASES,
             ),
             Backend::Anthropic(_) => is_overflow_body(body, |_| false, ANTHROPIC_OVERFLOW_PHRASES),
