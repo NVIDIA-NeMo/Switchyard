@@ -19,6 +19,10 @@ impl Algorithm for Passthrough {
         "passthrough"
     }
 
+    fn supports_host_state(&self) -> bool {
+        true
+    }
+
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         let models = driver.models_for(&Category::Any).to_vec();
         // Selected is the first one. The rest are fallbacks.

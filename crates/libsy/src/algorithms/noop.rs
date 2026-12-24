@@ -22,6 +22,10 @@ impl Algorithm for Noop {
         "noop"
     }
 
+    fn supports_host_state(&self) -> bool {
+        true
+    }
+
     async fn route(self: Arc<Self>, _driver: Driver, request: Request) -> Result<RoutingOutcome> {
         let streaming = request.llm_request.stream;
         let model_id = request

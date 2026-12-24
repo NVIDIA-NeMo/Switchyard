@@ -309,6 +309,10 @@ impl Algorithm for StageRouter {
         self.route.tracks_calls(request)
     }
 
+    fn supports_host_state(&self) -> bool {
+        self.route.supports_host_state()
+    }
+
     async fn observe_call(
         &self,
         session_key: &SessionKey,

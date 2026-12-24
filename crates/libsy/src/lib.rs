@@ -13,6 +13,7 @@ pub use core::classifier::{Classification, Classifier, Score};
 pub use core::processor::{Event, Processor};
 pub use core::state::{State, StateValue};
 pub use switchyard_observability::{JudgeDecision, OutcomeMetadata};
+pub use switchyard_protocol::SessionKey;
 
 mod error;
 pub use error::{DriverError, LibsyError, Result};

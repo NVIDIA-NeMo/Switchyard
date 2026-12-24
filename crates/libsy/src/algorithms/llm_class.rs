@@ -986,6 +986,10 @@ impl Algorithm for LlmTaskClassifier {
         "llm_task_classifier"
     }
 
+    fn supports_host_state(&self) -> bool {
+        self.route.supports_host_state()
+    }
+
     async fn route(
         self: Arc<Self>,
         driver: Driver,
