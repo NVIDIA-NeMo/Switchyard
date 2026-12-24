@@ -200,11 +200,6 @@ class SwitchyardRoutingPlugin(LiteLLMRequestRewriter):
         )
         async for step in self._algorithm.run_stream(request, models):
             match step:
-                case Step.CallModel(_):
-                    raise ValueError(
-                        "Switchyard algorithm requested an intermediate model call, "
-                        "which a LiteLLM routing plugin cannot serve"
-                    )
                 case Step.Done(outcome):
                     if outcome.response is not None:
                         raise ValueError(
@@ -232,6 +227,16 @@ class SwitchyardRoutingPlugin(LiteLLMRequestRewriter):
                     if request_patch["set"] or request_patch.get("remove"):
                         context.signals["switchyard"]["request_patch"] = request_patch
                     return context
+                case Step.CallDecision(_):
+                    raise ValueError(
+                        "Switchyard algorithm requested an intermediate decision call, "
+                        "which a LiteLLM routing plugin cannot serve"
+                    )
+                case _:
+                    raise ValueError(
+                        "Switchyard algorithm requested an intermediate model call, "
+                        "which a LiteLLM routing plugin cannot serve"
+                    )
 
         raise ValueError("Switchyard algorithm stream ended without a routing outcome")
 
