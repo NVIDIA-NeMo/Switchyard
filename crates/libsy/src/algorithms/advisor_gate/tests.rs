@@ -1263,6 +1263,36 @@ async fn empty_turn_redo_echo_uses_placeholder() {
     );
 }
 
+#[tokio::test]
+async fn advisor_gate_rejects_caller_managed_state_even_under_subagent_router() -> Result<()> {
+    use crate::{State, SubagentRouter, SubagentRouterConfig};
+    use futures::StreamExt;
+
+    let inner = gate(AdvisorGateConfig::default());
+    let models = Arc::new(crate::RuntimeModels::new(runtime_models()));
+    let mut stream = Arc::clone(&inner).run_stream_with_host_state(
+        Request::default(),
+        Arc::clone(&models),
+        State::default(),
+    );
+    assert!(matches!(
+        stream.next().await,
+        Some(Err(LibsyError::AlgorithmError { message })) if message.contains("cannot use caller-managed state")
+    ));
+
+    let wrapped: Arc<dyn Algorithm> = Arc::new(SubagentRouter::new(
+        inner,
+        SubagentRouterConfig::fixed_target(),
+    )?);
+    let mut wrapped_stream =
+        wrapped.run_stream_with_host_state(Request::default(), models, State::default());
+    assert!(matches!(
+        wrapped_stream.next().await,
+        Some(Err(LibsyError::AlgorithmError { message })) if message.contains("cannot use caller-managed state")
+    ));
+    Ok(())
+}
+
 // ── Consult request shape ───────────────────────────────────────────────
 
 #[tokio::test]
