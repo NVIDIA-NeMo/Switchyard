@@ -31,7 +31,7 @@ pub use algorithms::passthrough::Passthrough;
 pub use algorithms::rand::{Random, RandomClassifier};
 pub use algorithms::stage::{CategoricalFallback, LlmFallback, StageRouter, StageRouterConfig};
 pub use algorithms::subagent::{SubagentRouter, SubagentRouterConfig};
-pub use algorithms::util::affinity::{AffinityRouter, ClassifyTrigger};
+pub use algorithms::util::affinity::{AffinityRouter, AffinityTurn, ClassifyTrigger};
 pub use algorithms::util::classifier_contract::{
     ClassifierContractConfig, ClassifierResponseFormat,
 };

@@ -907,6 +907,8 @@ pub(crate) enum RoutingIdentity {
     Session(String),
     /// Child request, keyed by session and agent IDs.
     Subagent { session: String, agent: String },
+    /// Unkeyed root request, keyed by first-user-message hash.
+    MessageHash(String),
 }
 
 impl RoutingIdentity {
