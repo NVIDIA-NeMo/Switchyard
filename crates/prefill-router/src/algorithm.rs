@@ -7,10 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use libsy::{
-    AffinityRouter, Algorithm, Classifier, Driver, Event, LibsyError, Processor, RoutingOutcome,
-    State,
-};
+use libsy::{AffinityRouter, Algorithm, Classifier, Driver, LibsyError, RoutingOutcome, State};
 use switchyard_protocol::{ContentBlock, Message, ModelId, Request, Role};
 use tokio::sync::Mutex;
 
@@ -77,12 +74,15 @@ impl PrefillRouterConfig {
 ///
 /// The adapter scores only the latest text user turn. With the default user-turn
 /// affinity, tool continuations reuse the prior decision instead of re-running
-/// prefill inference.
+/// prefill inference. Requests carrying `session_final = true` retire the
+/// session's retained model assignment when routing succeeds or is cancelled, so
+/// callers that reuse a `session_id` must wait until any retries of the closed
+/// session's final request have completed.
 pub struct PrefillRouterAlgo {
     router: Arc<Mutex<PrefillRouter<AnyPrefillForward>>>,
     targets: Vec<ModelId>,
     default_target: ModelId,
-    affinity: AffinityRouter,
+    pub(crate) affinity: AffinityRouter,
 }
 
 impl PrefillRouterAlgo {
@@ -147,7 +147,38 @@ impl Algorithm for PrefillRouterAlgo {
     async fn route(
         self: Arc<Self>,
         driver: Driver,
+        request: Request,
+    ) -> libsy::Result<RoutingOutcome> {
+        let active_session = request
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.session_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let mut turn = self.affinity.begin_turn(active_session);
+        let should_retire = request.metadata.as_ref().is_some_and(|metadata| {
+            metadata.session_final == Some(true)
+                && (!metadata.is_subagent
+                    || metadata
+                        .agent_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty()))
+        });
+        turn.set_retire_on_drop(should_retire);
+        let outcome = self.route_inner(driver, request, &turn).await;
+        if outcome.is_err() {
+            turn.set_retire_on_drop(false);
+        }
+        outcome
+    }
+}
+
+impl PrefillRouterAlgo {
+    async fn route_inner(
+        &self,
+        driver: Driver,
         mut request: Request,
+        turn: &libsy::AffinityTurn<'_>,
     ) -> libsy::Result<RoutingOutcome> {
         let mut state = State::default();
         if let Some(target) = self
@@ -198,18 +229,8 @@ impl Algorithm for PrefillRouterAlgo {
                 self.default_target.clone()
             }
         };
-        let mut state = State::default();
         self.affinity
-            .process(
-                &mut state,
-                Event::Decision {
-                    request: &mut request,
-                    selected_model_id: &target,
-                    category: None,
-                    driver: &driver,
-                },
-            )
-            .await?;
+            .record_decision_for_turn(turn, &request, &target, None);
         tracing::info!(target = %target, "prefill router selected target");
         Ok(RoutingOutcome::route_to(
             target.clone(),
