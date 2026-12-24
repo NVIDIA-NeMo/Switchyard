@@ -1921,6 +1921,35 @@ async fn standalone_caller_check_requires_switchyard_api_key_and_keeps_health_op
 }
 
 #[tokio::test]
+async fn standalone_caller_check_rejects_duplicate_switchyard_api_key_when_the_first_value_is_wrong()
+-> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/a"])])?
+        .with_server_api_key("server-secret")?;
+    let app = build_switchyard_router(state);
+    let chat_body = json!({
+        "model": ROUTE_MODEL,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    assert_eq!(
+        send_with_headers(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            Some(chat_body),
+            &[
+                ("x-switchyard-api-key", "wrong-secret"),
+                ("x-switchyard-api-key", "server-secret"),
+            ]
+        )
+        .await?
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn standalone_caller_check_rejects_an_oversized_body_before_the_limit() -> TestResult {
     let state = random_state("http://127.0.0.1:1/v1", &[(ROUTE_MODEL, &["model/a"])])?
         .with_server_api_key("server-secret")?
@@ -5057,6 +5086,179 @@ target = "claude"
             .get("x-api-key")
             .and_then(|value| value.to_str().ok()),
         Some("anthropic-provider-key")
+    );
+    assert!(
+        !headers[0].contains_key("x-switchyard-api-key"),
+        "server secret header leaked upstream"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_caller_check_does_not_forward_server_key_to_openai() -> TestResult {
+    let captured = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+    let recorded = Arc::clone(&captured);
+    let upstream_app = Router::new().route(
+        "/v1/responses",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(headers);
+                Json(json!({
+                    "id": "resp_test",
+                    "object": "response",
+                    "model": body["model"],
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}]
+                    }],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let _upstream = tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+
+[llm_clients.openai]
+format = "openai_responses"
+base_url = "http://{addr}/v1"
+timeout_ms = 5000
+forward_auth = true
+max_retries = 0
+
+[targets.openai]
+id = "gpt-codex"
+llm_client = "openai"
+
+[routes.openai]
+id = "switchyard/codex"
+type = "passthrough"
+target = "openai"
+"#
+    ))?;
+    let open = build_switchyard_router(state.clone());
+    let app = build_switchyard_router(state.with_server_api_key("server-secret")?);
+    let body = json!({"model": "switchyard/codex", "input": "hello"});
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some(body.clone()),
+        &[
+            ("x-switchyard-api-key", "server-secret"),
+            ("authorization", "Bearer codex-login-token"),
+        ],
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let open_response = send_with_headers(
+        &open,
+        "POST",
+        "/v1/responses",
+        Some(body),
+        &[
+            ("x-switchyard-api-key", "unused-secret"),
+            ("authorization", "Bearer codex-login-token"),
+        ],
+    )
+    .await?;
+    assert_eq!(open_response.status, StatusCode::OK);
+
+    let headers = captured.lock().await;
+    assert_eq!(headers.len(), 2);
+    for upstream in headers.iter() {
+        assert_eq!(
+            upstream
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer codex-login-token")
+        );
+        assert!(
+            !upstream.contains_key("x-switchyard-api-key"),
+            "server secret header leaked upstream"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_caller_check_does_not_forward_server_key_to_unmatched_fallback() -> TestResult {
+    let captured = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+    let recorded = Arc::clone(&captured);
+    let upstream_app = Router::new().route(
+        "/unmatched",
+        post(move |headers: HeaderMap| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(headers);
+                Json(json!({"ok": true}))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let _upstream = tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+fallback_client = "fallback"
+
+[llm_clients.fallback]
+format = "openai_chat"
+base_url = "http://{addr}"
+timeout_ms = 5000
+
+[llm_clients.routed]
+format = "openai_chat"
+base_url = "http://{addr}"
+timeout_ms = 5000
+
+[targets.weak]
+id = "model/weak"
+llm_client = "routed"
+
+[routes.random]
+id = "switchyard/random"
+type = "passthrough"
+target = "weak"
+"#
+    ))?
+    .with_server_api_key("server-secret")?;
+    let app = build_switchyard_router(state);
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/unmatched",
+        Some(json!({"ping": true})),
+        &[
+            ("x-switchyard-api-key", "server-secret"),
+            ("authorization", "Bearer caller-key"),
+        ],
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let headers = captured.lock().await;
+    assert_eq!(headers.len(), 1);
+    assert_eq!(
+        headers[0]
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer caller-key")
     );
     assert!(
         !headers[0].contains_key("x-switchyard-api-key"),

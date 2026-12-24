@@ -35,8 +35,8 @@ table, so include every model you want to price.
 
 When `--server-api-key` or `SWITCHYARD_SERVER_API_KEY` is set, every standalone
 route except `GET /health` requires a matching `X-Switchyard-Api-Key` header.
-The server removes that header after the check so `forward_auth` cannot copy it
-upstream. `Authorization` stays the caller provider credential. `X-Api-Key`
+The server removes that header from every standalone request, including when
+the check is off, so `forward_auth` cannot copy it upstream. `Authorization` stays the caller provider credential. `X-Api-Key`
 stays the Anthropic provider credential on Anthropic `forward_auth` routes and
 is not accepted as the server key. Until a server key is configured, the
 check stays off. Loopback with provider keys and no server key is allowed.

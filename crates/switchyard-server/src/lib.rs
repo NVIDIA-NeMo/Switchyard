@@ -797,17 +797,19 @@ async fn require_server_api_key(
     mut request: HttpRequest,
     next: Next,
 ) -> Response {
+    let provided = request
+        .headers()
+        .get(&SERVER_API_KEY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    request.headers_mut().remove(&SERVER_API_KEY_HEADER);
     let Some(expected) = state.server_api_key.as_deref() else {
         return next.run(request).await;
     };
     if request.method() == Method::GET && request.uri().path() == "/health" {
         return next.run(request).await;
     }
-    let provided = request
-        .headers()
-        .get(&SERVER_API_KEY_HEADER)
-        .and_then(|value| value.to_str().ok());
-    if provided != Some(expected) {
+    if provided.as_deref() != Some(expected) {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "missing or invalid X-Switchyard-Api-Key",
@@ -815,7 +817,6 @@ async fn require_server_api_key(
             "unauthorized",
         );
     }
-    request.headers_mut().remove(&SERVER_API_KEY_HEADER);
     next.run(request).await
 }
 
