@@ -140,7 +140,10 @@ impl SystemOnePassthroughClient {
         Ok(SystemOnePassthroughResponse {
             status: status.as_u16(),
             content_type,
-            body: redact_credential(body, &secrets),
+            body: strip_extra_header_values(
+                redact_credential(body, &secrets),
+                &request.extra_headers,
+            ),
             body_complete,
         })
     }
@@ -230,6 +233,20 @@ fn redact_credential(mut body: Vec<u8>, secrets: &[String]) -> Vec<u8> {
             continue;
         }
         body = replace_bytes(&body, secret.as_bytes(), b"[REDACTED]");
+    }
+    body
+}
+
+/// Replaces every extra-header value in the reply body, including custom names.
+fn strip_extra_header_values(
+    mut body: Vec<u8>,
+    extra_headers: &BTreeMap<String, String>,
+) -> Vec<u8> {
+    for value in extra_headers.values() {
+        if value.is_empty() {
+            continue;
+        }
+        body = replace_bytes(&body, value.as_bytes(), b"[REDACTED]");
     }
     body
 }
@@ -464,7 +481,9 @@ enum WireValue {
 
 #[cfg(test)]
 mod tests {
-    use super::{extra_header_carries_credential, hop_secrets, redact_credential};
+    use super::{
+        extra_header_carries_credential, hop_secrets, redact_credential, strip_extra_header_values,
+    };
     use std::collections::BTreeMap;
 
     #[test]
@@ -477,6 +496,28 @@ mod tests {
         assert_eq!(secrets, vec!["extra-secret".to_string()]);
         let redacted = redact_credential(b"saw extra-secret and batch".to_vec(), &secrets);
         assert_eq!(redacted, b"saw [REDACTED] and batch");
+        let stripped = strip_extra_header_values(redacted, &extra_headers);
+        assert_eq!(stripped, b"saw [REDACTED] and [REDACTED]");
+    }
+
+    #[test]
+    fn extra_header_strip_covers_custom_api_key_names() {
+        let extra_headers =
+            BTreeMap::from([("x-goog-api-key".to_string(), "goog-secret".to_string())]);
+        let secrets = hop_secrets(None, None, &extra_headers);
+        assert!(secrets.is_empty());
+        let stripped = strip_extra_header_values(b"echo goog-secret".to_vec(), &extra_headers);
+        assert_eq!(stripped, b"echo [REDACTED]");
+    }
+
+    #[test]
+    fn extra_header_strip_skips_empty_values() {
+        let extra_headers = BTreeMap::from([("X-Empty".to_string(), String::new())]);
+        let body = b"unchanged".to_vec();
+        assert_eq!(
+            strip_extra_header_values(body.clone(), &extra_headers),
+            body
+        );
     }
 
     #[test]

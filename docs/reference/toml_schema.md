@@ -54,9 +54,9 @@ works for routes that reach no upstream. Define routes with `[routes]`,
 | `context_discovery` | No | unset | Set to `"llama_cpp"` to enable `/props` context discovery for VGR efficient targets. Disabled when unset. An explicit route `context_window` takes precedence. |
 | `api_key_env` | No | unset | Name of the environment variable holding the key. Omit to send no authentication. |
 | `forward_auth` | No | `false` | Forward the caller's provider credential and application headers. A route's forwarding clients must use one credential family unless they all use the same scheme, host, and port, such as one LLM gateway. |
-| `extra_headers` | No | `{}` | Custom HTTP headers sent to the model server. Set credentials with `api_key_env` or `forward_auth`; the server rejects headers owned by the selected auth mode. Header names are case-insensitive. Configured values replace caller values for the same name. |
+| `extra_headers` | No | `{}` | Custom HTTP headers sent to the model server. Set credentials with `api_key_env` or `forward_auth`; the server rejects headers owned by the selected auth mode. Header names are case-insensitive. Configured values replace caller values for the same name. System One still sends every extra header upstream, then strips every extra-header value from the reply body. |
 | `responses_reasoning` | No | `"auto"` | Responses reasoning replay: `"auto"`, `"preserve_encrypted"`, `"preserve_plaintext"`, or `"drop"`. Only valid for `openai_responses`. |
-| `fallback_on_rate_limit` | No | `true` | Try another completion candidate after an upstream HTTP 429 exhausts retries. Set to `false` to return the 429 instead. |
+| `fallback_on_rate_limit` | No | `true` | Try another completion candidate after an upstream HTTP 429 exhausts retries. Set to `false` to return the 429 instead. System One uses the same flag: same-hop 429 retries still run, then a false flag returns that 429 without the next target. |
 | `max_retries` | No | `2` | Retry budget, `0`–`10`. |
 | `failure_cooldown_ms` | No | `5000` (5 seconds) | Skip a backend for this many milliseconds after an exhausted transient completion failure. Zero disables it. |
 | `timeout_ms` | No | unset | Deadline in milliseconds for all attempts, retry delays, and the complete response, including stream reads. Must be at least `1`. Unset leaves the wait unbounded. |
@@ -108,7 +108,7 @@ When retries are exhausted, Switchyard returns the upstream error with its
 With `fallback_on_rate_limit = false`, HTTP 429 does not start cooldown, so later
 requests can receive the upstream response too. Retry budgets and deadlines still
 apply. Other errors keep their existing fallback and cooldown behavior. This option
-controls completion candidates; judge and advisor error recovery is unchanged.
+controls completion candidates and System One hops; judge and advisor error recovery is unchanged.
 
 `timeout_ms` applies separately to every call through the client, including judge
 verdicts and answers. A passthrough route requires `timeout_ms` on its llm client.

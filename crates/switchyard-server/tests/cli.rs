@@ -194,3 +194,118 @@ target = "answer"
     }
     Ok(())
 }
+
+fn write_cli_config(api_key_env: bool) -> TestResult<(tempfile::TempDir, std::path::PathBuf)> {
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("routes.toml");
+    let key_line = if api_key_env {
+        "api_key_env = \"PATH\"\n"
+    } else {
+        ""
+    };
+    fs::write(
+        &config,
+        format!(
+            r#"
+schema_version = 1
+[llm_clients.mock]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+{key_line}[targets.answer]
+id = "answer"
+llm_client = "mock"
+[routes.demo]
+id = "demo"
+type = "passthrough"
+target = "answer"
+"#
+        ),
+    )?;
+    Ok((directory, config))
+}
+
+fn dry_run_command(config: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_switchyard-server"));
+    command
+        .arg("--config")
+        .arg(config)
+        .arg("--dry-run")
+        .env_remove("SWITCHYARD_SERVER_API_KEY");
+    command
+}
+
+#[test]
+fn dry_run_refuses_non_loopback_listen_with_provider_keys_and_no_server_key() -> TestResult {
+    let (_directory, config) = write_cli_config(true)?;
+    let output = dry_run_command(&config)
+        .args(["--host", "0.0.0.0"])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("non-loopback listen"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn dry_run_allows_loopback_listen_with_provider_keys_and_no_server_key() -> TestResult {
+    let (_directory, config) = write_cli_config(true)?;
+    let output = dry_run_command(&config)
+        .args(["--host", "127.0.0.1"])
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("server OK:"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn dry_run_allows_non_loopback_listen_when_a_server_key_is_set() -> TestResult {
+    let (_directory, config) = write_cli_config(true)?;
+    let output = dry_run_command(&config)
+        .args(["--host", "0.0.0.0", "--server-api-key", "server-secret"])
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("server OK:"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn dry_run_allows_non_loopback_listen_without_provider_keys() -> TestResult {
+    let (_directory, config) = write_cli_config(false)?;
+    let output = dry_run_command(&config)
+        .args(["--host", "0.0.0.0"])
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stdout}{stderr}");
+    Ok(())
+}
+
+#[test]
+fn empty_server_api_key_is_a_start_error() -> TestResult {
+    let (_directory, config) = write_cli_config(false)?;
+    let flag = dry_run_command(&config)
+        .args(["--server-api-key", ""])
+        .output()?;
+    let flag_stderr = String::from_utf8(flag.stderr)?;
+    assert!(!flag.status.success(), "{flag_stderr}");
+    assert!(
+        flag_stderr.contains("must not be empty") || flag_stderr.contains("server API key"),
+        "{flag_stderr}"
+    );
+
+    let env = dry_run_command(&config)
+        .env("SWITCHYARD_SERVER_API_KEY", "")
+        .output()?;
+    let env_stderr = String::from_utf8(env.stderr)?;
+    assert!(!env.status.success(), "{env_stderr}");
+    assert!(
+        env_stderr.contains("must not be empty") || env_stderr.contains("server API key"),
+        "{env_stderr}"
+    );
+    Ok(())
+}

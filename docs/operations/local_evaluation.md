@@ -65,10 +65,15 @@ switchyard-server --config routes.toml --dry-run
 switchyard-server --config routes.toml --host 127.0.0.1 --port 4000
 ```
 
-The standalone binary binds to `127.0.0.1` by default. For remote clients,
-pass `--host 0.0.0.0` explicitly and secure access to the server. The provided
-Docker image and `dev-server/switchyard.service` set this option to preserve
-network access. A later `--host` argument overrides the image's default.
+The standalone binary binds to `127.0.0.1` by default. Loopback with provider
+keys and no server key is allowed, and the `X-Api-Key` check stays off.
+For remote clients, pass `--host 0.0.0.0` explicitly and set
+`--server-api-key` or `SWITCHYARD_SERVER_API_KEY`. Callers then send that
+value in `X-Api-Key`. `GET /health` stays open without the key. A
+non-loopback listen with `api_key_env` keys and no server key is refused.
+The provided Docker image and `dev-server/switchyard.service` set `--host
+0.0.0.0` to preserve network access. A later `--host` argument overrides
+the image's default.
 
 The dry run prints `server OK: switchyard`. It checks configuration and credential lookup, not whether the provider accepts the key.
 
@@ -185,7 +190,8 @@ upstream header with the same name.
 | --- | --- |
 | Missing credential | Set the environment variable named by `api_key_env` in the server's terminal. Run `--dry-run` again. |
 | Provider authentication or model error | Confirm the key grants access to the exact configured model IDs and endpoint. A successful dry run does not check this. |
-| Connection refused | Check the server terminal and `curl -fsS http://127.0.0.1:4000/health`. |
+| Connection refused | Check the server terminal and `curl -fsS http://127.0.0.1:4000/health`. `GET /health` stays open even when a server key is configured. |
+| `401` on chat or System One | Send `X-Api-Key` matching `--server-api-key` or `SWITCHYARD_SERVER_API_KEY`. `Authorization` is not the server key. |
 | Every fresh chat selects the efficient model | Expected for this preset without tool signals. Use the escalation request above. |
 
 Stop the server with Ctrl+C when finished.

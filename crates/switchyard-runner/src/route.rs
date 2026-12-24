@@ -112,6 +112,8 @@ pub struct SystemOneHop {
     pub max_retries: u32,
     /// Bound for this post, from the llm client's `timeout_ms`.
     pub timeout: Duration,
+    /// Whether a 429 after same-hop retries failovers to the next target.
+    pub fallback_on_rate_limit: bool,
 }
 
 /// A configured route with optional target eligibility checks.
@@ -130,6 +132,8 @@ pub struct Route {
     max_retries: Arc<HashMap<ModelId, u32>>,
     /// Per-target post bounds, loaded from each llm client's `timeout_ms`.
     timeouts: Arc<HashMap<ModelId, Duration>>,
+    /// Whether each target failovers on HTTP 429 after same-hop retries.
+    fallback_on_rate_limit: Arc<HashMap<ModelId, bool>>,
     /// Raw System One HTTP client. Redirects stay off.
     system_one_client: switchyard_llm_client::SystemOnePassthroughClient,
     caller_auth: Option<CallerAuthKind>,
@@ -200,6 +204,7 @@ impl Route {
             extra_headers: Arc::new(HashMap::new()),
             max_retries: Arc::new(HashMap::new()),
             timeouts: Arc::new(HashMap::new()),
+            fallback_on_rate_limit: Arc::new(HashMap::new()),
             system_one_client: switchyard_llm_client::SystemOnePassthroughClient::new(),
             caller_auth,
             capabilities,
@@ -245,6 +250,16 @@ impl Route {
     #[must_use]
     pub fn with_upstream_timeouts(mut self, timeouts: HashMap<ModelId, Duration>) -> Self {
         self.timeouts = Arc::new(timeouts);
+        self
+    }
+
+    /// Stores whether each target failovers on HTTP 429. A missing entry means true.
+    #[must_use]
+    pub fn with_upstream_fallback_on_rate_limit(
+        mut self,
+        fallback_on_rate_limit: HashMap<ModelId, bool>,
+    ) -> Self {
+        self.fallback_on_rate_limit = Arc::new(fallback_on_rate_limit);
         self
     }
 
@@ -329,6 +344,11 @@ impl Route {
                     .copied()
                     .unwrap_or(switchyard_llm_client::DEFAULT_MAX_RETRIES),
                 timeout,
+                fallback_on_rate_limit: self
+                    .fallback_on_rate_limit
+                    .get(name)
+                    .copied()
+                    .unwrap_or(true),
             });
         }
         if hops.is_empty() {

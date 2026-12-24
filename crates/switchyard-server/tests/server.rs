@@ -27,7 +27,8 @@ use switchyard_protocol::{Category, ModelId, WireFormat};
 use switchyard_runner::{DecisionTarget, ModelCapabilities, Route, Runner, RuntimeModels};
 use switchyard_server::config::load_server_state;
 use switchyard_server::{
-    DEFAULT_MAX_REQUEST_BODY_BYTES, ServerState, build_llm_router, build_switchyard_router,
+    BoundServer, DEFAULT_LISTEN_BACKLOG, DEFAULT_MAX_REQUEST_BODY_BYTES, ServerRunOptions,
+    ServerState, build_llm_router, build_switchyard_router,
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -1823,6 +1824,137 @@ async fn request_body_limit_is_configurable_and_local_to_each_server() -> TestRe
         .status,
         StatusCode::PAYLOAD_TOO_LARGE
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_caller_check_requires_x_api_key_and_keeps_health_open() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/a"])])?
+        .with_server_api_key("server-secret")?;
+    let chat_body = json!({
+        "model": ROUTE_MODEL,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let llm = build_llm_router(state.clone());
+    assert_eq!(
+        send(
+            &llm,
+            "POST",
+            "/v1/chat/completions",
+            Some(chat_body.clone())
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+
+    let app = build_switchyard_router(state);
+    assert_eq!(
+        send(&app, "GET", "/health", None).await?.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            Some(chat_body.clone())
+        )
+        .await?
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send_with_headers(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            Some(chat_body.clone()),
+            &[("authorization", "Bearer server-secret")]
+        )
+        .await?
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, "GET", "/metrics", None).await?.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send_with_headers(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            Some(chat_body),
+            &[("x-api-key", "server-secret")]
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_with_headers(
+            &app,
+            "GET",
+            "/metrics",
+            None,
+            &[("x-api-key", "server-secret")]
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_caller_check_rejects_an_oversized_body_before_the_limit() -> TestResult {
+    let state = random_state("http://127.0.0.1:1/v1", &[(ROUTE_MODEL, &["model/a"])])?
+        .with_server_api_key("server-secret")?
+        .with_max_request_body_bytes(64)?;
+    let app = build_switchyard_router(state);
+    let body = vec![b'x'; 65];
+    assert_eq!(
+        send_raw_json(
+            &app,
+            "/v1/chat/completions",
+            body.clone(),
+            Some("application/json")
+        )
+        .await?
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let builder = HttpRequest::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("x-api-key", "server-secret");
+    let response = app.clone().oneshot(builder.body(Body::from(body))?).await?;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bind_refuses_non_loopback_listen_with_provider_keys_and_no_server_key() -> TestResult {
+    let keyed = ServerState::from_runner(
+        Runner::new(Vec::new()).with_provider_api_keys(vec!["sk-test".to_string()]),
+    )?;
+    let open = ServerState::from_runner(Runner::new(Vec::new()))?;
+    let options = |addr: &str| ServerRunOptions {
+        addr: addr.parse().expect("socket address"),
+        backlog: DEFAULT_LISTEN_BACKLOG,
+        dry_run: false,
+        shutdown_timeout: std::time::Duration::from_secs(1),
+        tls: None,
+    };
+    assert!(
+        BoundServer::bind(keyed.clone(), options("0.0.0.0:0")).is_err(),
+        "non-loopback with keys"
+    );
+    BoundServer::bind(keyed, options("127.0.0.1:0")).expect("loopback with keys");
+    BoundServer::bind(open, options("0.0.0.0:0")).expect("non-loopback without keys");
     Ok(())
 }
 

@@ -118,7 +118,7 @@ pub(crate) async fn proxy_system_one(
                         last_failure = Some(proxy);
                         continue;
                     }
-                    if is_failover_status(response.status) {
+                    if is_failover_status(response.status, hop.fallback_on_rate_limit) {
                         last_failure = Some(proxy);
                         break;
                     }
@@ -186,8 +186,10 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
 }
 
-fn is_failover_status(status: u16) -> bool {
-    matches!(status, 403 | 408 | 429) || (500..=599).contains(&status)
+fn is_failover_status(status: u16, fallback_on_rate_limit: bool) -> bool {
+    matches!(status, 403 | 408)
+        || (status == 429 && fallback_on_rate_limit)
+        || (500..=599).contains(&status)
 }
 
 fn gateway_failure(message: String) -> SystemOneProxyResponse {

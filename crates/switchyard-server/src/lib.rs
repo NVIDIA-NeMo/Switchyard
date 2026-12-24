@@ -33,7 +33,7 @@ use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Query, Request as HttpRequest, State};
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get, post};
@@ -229,6 +229,7 @@ pub struct ServerState {
     routing_log: Option<SharedRoutingLog>,
     track_cache_eligibility: bool,
     max_request_body_bytes: usize,
+    server_api_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -305,6 +306,7 @@ impl ServerState {
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            server_api_key: None,
         })
     }
 
@@ -316,6 +318,16 @@ impl ServerState {
             ));
         }
         self.max_request_body_bytes = max_bytes;
+        Ok(self)
+    }
+
+    /// Sets the shared secret required in the `X-Api-Key` header on the standalone server.
+    pub fn with_server_api_key(mut self, key: impl Into<String>) -> ServerResult<Self> {
+        let key = key.into();
+        if key.is_empty() {
+            return Err(ServerError::new("server API key must not be empty"));
+        }
+        self.server_api_key = Some(key);
         Ok(self)
     }
 
@@ -351,6 +363,13 @@ impl ServerState {
     /// Requests already running keep the configuration they started with.
     /// A state built without a config file keeps its runner.
     pub fn reload(&self) -> ServerResult<()> {
+        let (runner, pricing) = self.load_reload_candidate()?;
+        self.apply_reload(runner, pricing)
+    }
+
+    fn load_reload_candidate(
+        &self,
+    ) -> ServerResult<(Option<Runner>, Option<switchyard_costs::Pricing>)> {
         let runner = self.config_path.as_deref().map(Runner::load).transpose()?;
         let pricing = self
             .pricing_path
@@ -358,6 +377,14 @@ impl ServerState {
             .map(switchyard_costs::Pricing::load)
             .transpose()
             .map_err(ServerError::new)?;
+        Ok((runner, pricing))
+    }
+
+    fn apply_reload(
+        &self,
+        runner: Option<Runner>,
+        pricing: Option<switchyard_costs::Pricing>,
+    ) -> ServerResult<()> {
         let mut deployment = self.deployment.write();
         if let Some(runner) = runner {
             self.stats
@@ -452,6 +479,7 @@ impl ServerRunOptions {
 
 /// Validates the runtime and starts the HTTP server unless `dry_run` is set.
 pub async fn run_server(state: ServerState, options: ServerRunOptions) -> ServerResult<()> {
+    refuse_unprotected_listen(&state, options.addr)?;
     if options.dry_run {
         println!("{}", dry_run_summary(&state));
         return Ok(());
@@ -475,6 +503,7 @@ impl BoundServer {
     pub fn bind(state: ServerState, options: ServerRunOptions) -> ServerResult<Self> {
         let listener = bind_tcp_listener(options.addr, options.backlog)?;
         let addr = listener.local_addr().map_err(server_io_error)?;
+        refuse_unprotected_listen(&state, addr)?;
         Ok(Self {
             listener,
             router: build_switchyard_router(state.clone()),
@@ -516,7 +545,7 @@ impl BoundServer {
                 () = reload_signal.recv() => {
                     tracing::info!("SIGHUP received; reloading configuration");
                     let tls = self.options.tls.as_ref().zip(tls_config.as_ref());
-                    if let Err(error) = reload(&self.state, tls).await {
+                    if let Err(error) = reload(&self.state, self.options.addr, tls).await {
                         tracing::error!(%error, "reload failed; keeping the current configuration");
                     }
                 }
@@ -532,17 +561,47 @@ impl BoundServer {
 // Validates every file before it replaces anything, so a bad file changes nothing.
 async fn reload(
     state: &ServerState,
+    bind_addr: SocketAddr,
     tls: Option<(&TlsOptions, &RustlsConfig)>,
 ) -> ServerResult<()> {
+    let (runner, pricing) = state.load_reload_candidate()?;
+    if let Some(runner) = &runner {
+        refuse_unprotected_listen_keys(
+            runner.provider_api_keys(),
+            state.server_api_key.as_deref(),
+            bind_addr,
+        )?;
+    }
     if let Some((tls, config)) = tls {
         let new_config = load_tls_config(tls).await?;
-        state.reload()?;
+        state.apply_reload(runner, pricing)?;
         config.reload_from_config(new_config.get_inner());
     } else {
-        state.reload()?;
+        state.apply_reload(runner, pricing)?;
     }
     tracing::info!("configuration reloaded");
     Ok(())
+}
+
+fn refuse_unprotected_listen(state: &ServerState, addr: SocketAddr) -> ServerResult<()> {
+    refuse_unprotected_listen_keys(
+        state.deployment().runner.provider_api_keys(),
+        state.server_api_key.as_deref(),
+        addr,
+    )
+}
+
+fn refuse_unprotected_listen_keys(
+    provider_api_keys: &[String],
+    server_api_key: Option<&str>,
+    addr: SocketAddr,
+) -> ServerResult<()> {
+    if server_api_key.is_some() || provider_api_keys.is_empty() || addr.ip().is_loopback() {
+        return Ok(());
+    }
+    Err(ServerError::new(
+        "non-loopback listen with provider API keys requires --server-api-key or SWITCHYARD_SERVER_API_KEY",
+    ))
 }
 
 async fn load_tls_config(tls: &TlsOptions) -> ServerResult<RustlsConfig> {
@@ -721,7 +780,38 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
     if state.routing_log.is_some() {
         router = router.route("/v1/routing/session-stats", get(get_session_stats));
     }
-    finish_router(router.fallback(proxy_unmatched), state)
+    apply_shared_layers(router.fallback(proxy_unmatched), &state)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_server_api_key,
+        ))
+        .with_state(state)
+}
+
+async fn require_server_api_key(
+    State(state): State<ServerState>,
+    request: HttpRequest,
+    next: Next,
+) -> Response {
+    let Some(expected) = state.server_api_key.as_deref() else {
+        return next.run(request).await;
+    };
+    if request.method() == Method::GET && request.uri().path() == "/health" {
+        return next.run(request).await;
+    }
+    let provided = request
+        .headers()
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok());
+    if provided != Some(expected) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid X-Api-Key",
+            "authentication_error",
+            "unauthorized",
+        );
+    }
+    next.run(request).await
 }
 
 // Keeps the embedded and standalone servers on the same primary route definitions.
@@ -744,15 +834,18 @@ fn primary_llm_routes(
 
 // Applies the serving limits and request timing shared by both public router constructors.
 fn finish_router(router: Router<ServerState>, state: ServerState) -> Router {
+    apply_shared_layers(router, &state).with_state(state)
+}
+
+fn apply_shared_layers(router: Router<ServerState>, state: &ServerState) -> Router<ServerState> {
     router
         .layer(DefaultBodyLimit::max(state.max_request_body_bytes))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             redaction::redact_response,
         ))
-        // `layer` only wraps routes registered before it, so this stays last.
+        // `layer` only wraps routes registered before it, so this stays last among shared layers.
         .layer(axum::middleware::from_fn(stamp_request_start))
-        .with_state(state)
 }
 
 fn bind_tcp_listener(addr: SocketAddr, backlog: u32) -> ServerResult<TcpListener> {
@@ -2948,5 +3041,53 @@ llm_client = "upstream"
         let _ = shutdown.send(());
         let _ = server_task.await;
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reload_refuses_provider_keys_on_a_non_loopback_bind_without_a_server_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let open_config = r#"schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.open]
+id = "open"
+type = "passthrough"
+target = "only"
+"#;
+        let keyed_config = r#"schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+api_key_env = "PATH"
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.keyed]
+id = "keyed"
+type = "passthrough"
+target = "only"
+"#;
+        std::fs::write(&config_path, open_config).expect("write open config");
+        let state = config::load_server_state(&config_path).expect("load state");
+        let bind_addr = "0.0.0.0:4000".parse().unwrap();
+        std::fs::write(&config_path, keyed_config).expect("write keyed config");
+        let error = reload(&state, bind_addr, None)
+            .await
+            .expect_err("reload should refuse provider keys on a non-loopback bind");
+        assert!(error.to_string().contains("non-loopback listen"), "{error}");
+        assert_eq!(state.models(), vec!["open".to_string()]);
+
+        std::fs::write(&config_path, keyed_config).expect("rewrite keyed config");
+        reload(&state, "127.0.0.1:4000".parse().unwrap(), None)
+            .await
+            .expect("loopback reload with provider keys is allowed");
+        assert_eq!(state.models(), vec!["keyed".to_string()]);
     }
 }

@@ -275,6 +275,76 @@ async fn system_one_route_tries_the_next_target_after_429() -> Result<(), TestEr
     Ok(())
 }
 
+fn no_rate_limit_fallback_source(first: &str, second: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[llm_clients.first]
+format = "openai_chat"
+base_url = "{first}"
+timeout_ms = 5000
+api_key_env = "PATH"
+max_retries = 0
+fallback_on_rate_limit = false
+
+[llm_clients.second]
+format = "openai_chat"
+base_url = "{second}"
+timeout_ms = 5000
+api_key_env = "PATH"
+max_retries = 0
+fallback_on_rate_limit = false
+
+[targets.perplexity]
+id = "perplexity/pplx-decider"
+llm_client = "first"
+
+[targets.jev]
+id = "typesafe/jev"
+llm_client = "second"
+
+[routes.deciders]
+id = "router/deciders"
+type = "passthrough"
+target = "perplexity"
+fallbacks = ["jev"]
+"#
+    )
+}
+
+#[tokio::test]
+async fn system_one_route_returns_429_when_fallback_on_rate_limit_is_false() -> Result<(), TestError>
+{
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::TOO_MANY_REQUESTS,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = no_rate_limit_fallback_source(&first, &second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner).map_err(|error| error.to_string())?,
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let calls = hits.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model, "perplexity/pplx-decider");
+    Ok(())
+}
+
 #[tokio::test]
 async fn system_one_route_sends_no_credential_when_the_client_has_no_key() -> Result<(), TestError>
 {
@@ -1217,5 +1287,76 @@ async fn system_one_route_returns_uncompressed_json() -> Result<(), TestError> {
     let bytes = response.into_body().collect().await?.to_bytes();
     let payload: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(payload["model"], "typesafe/jev");
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_route_requires_x_api_key_when_the_server_key_is_set() -> Result<(), TestError> {
+    let hits = Hits {
+        calls: Arc::default(),
+        first_status: StatusCode::OK,
+        first_delay: Duration::ZERO,
+    };
+    let first = listen(hits.clone()).await?;
+    let second = listen(hits.clone()).await?;
+    let source = keyless_route_source(&first, &second);
+    let runner = Runner::from_toml(&source).map_err(|error| error.to_string())?;
+    let app = build_switchyard_router(
+        ServerState::from_runner(runner)
+            .map_err(|error| error.to_string())?
+            .with_server_api_key("server-secret")
+            .map_err(|error| error.to_string())?,
+    );
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let authorization_is_not_the_server_key = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer server-secret")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(
+        authorization_is_not_the_server_key.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(health.status(), StatusCode::OK);
+    let authorized = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("x-api-key", "server-secret")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(authorized.status(), StatusCode::OK);
     Ok(())
 }

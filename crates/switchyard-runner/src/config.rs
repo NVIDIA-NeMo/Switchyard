@@ -817,6 +817,24 @@ impl DeploymentConfig {
     }
 
     #[cfg(not(target_os = "wasi"))]
+    fn upstream_fallback_on_rate_limit(&self, names: &BTreeSet<&str>) -> HashMap<ModelId, bool> {
+        let mut fallback = HashMap::new();
+        for name in names {
+            let Some(target) = self.targets.get(*name) else {
+                continue;
+            };
+            let Some(client) = self.llm_clients.get(&target.llm_client) else {
+                continue;
+            };
+            fallback.insert(
+                ModelId::from((*name).to_string()),
+                client.fallback_on_rate_limit,
+            );
+        }
+        fallback
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     fn upstream_timeouts(&self, names: &BTreeSet<&str>) -> HashMap<ModelId, Duration> {
         let mut timeouts = HashMap::new();
         for name in names {
@@ -1098,6 +1116,7 @@ impl DeploymentConfig {
             let extra_headers = self.upstream_extra_headers(&target_names);
             let max_retries = self.upstream_max_retries(&target_names);
             let timeouts = self.upstream_timeouts(&target_names);
+            let fallback_on_rate_limit = self.upstream_fallback_on_rate_limit(&target_names);
             let route_targets = target_names
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
@@ -1108,6 +1127,7 @@ impl DeploymentConfig {
                 .with_upstream_extra_headers(extra_headers)
                 .with_upstream_max_retries(max_retries)
                 .with_upstream_timeouts(timeouts)
+                .with_upstream_fallback_on_rate_limit(fallback_on_rate_limit)
                 .with_infra(config.infra.clone())
                 .with_config_toml(config_toml)
                 .with_classifier_mode(match &config.algorithm {

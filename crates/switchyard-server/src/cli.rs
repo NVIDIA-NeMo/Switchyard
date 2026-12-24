@@ -68,6 +68,10 @@ pub(crate) struct ServerArgs {
     /// TLS private-key path in PEM format.
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
+
+    /// Shared secret required in the X-Api-Key header. Empty is an error.
+    #[arg(long, env = "SWITCHYARD_SERVER_API_KEY", hide_env_values = true)]
+    server_api_key: Option<String>,
 }
 
 impl ServerArgs {
@@ -84,6 +88,9 @@ impl ServerArgs {
         }
         if let Some(path) = self.pricing_file {
             state = state.with_pricing_file(path)?;
+        }
+        if let Some(key) = self.server_api_key {
+            state = state.with_server_api_key(key)?;
         }
         let tls = match (self.tls_cert, self.tls_key) {
             (Some(cert), Some(key)) => {
@@ -141,5 +148,18 @@ mod tests {
             .expect("valid explicit host");
             assert_eq!(args.host, host.parse::<IpAddr>().expect("IP address"));
         }
+    }
+
+    #[test]
+    fn server_api_key_flag_wins_over_the_environment() {
+        let args = ServerArgs::try_parse_from([
+            "switchyard-server",
+            "--config",
+            "routes.toml",
+            "--server-api-key",
+            "from-flag",
+        ])
+        .expect("valid arguments");
+        assert_eq!(args.server_api_key.as_deref(), Some("from-flag"));
     }
 }
