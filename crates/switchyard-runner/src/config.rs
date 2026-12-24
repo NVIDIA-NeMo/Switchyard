@@ -290,7 +290,21 @@ fn build_resolved_algorithm<'a>(
         .values()
         .map(|target| (ModelId::from(target.name), target.config.id.clone()))
         .collect();
-    Ok((algorithm, models.with_provider_models(provider_models)))
+    let serving_pools = targets
+        .values()
+        .map(|target| {
+            (
+                ModelId::from(target.name),
+                RuntimeModels::serving_pool_id(&target.config.llm_client, &target.config.id),
+            )
+        })
+        .collect();
+    Ok((
+        algorithm,
+        models
+            .with_provider_models(provider_models)
+            .with_serving_pools(serving_pools),
+    ))
 }
 
 pub(crate) type TargetBindings = Vec<(String, String)>;
@@ -308,6 +322,28 @@ pub(crate) struct EligibleLanes {
 
 #[cfg(not(target_os = "wasi"))]
 impl EligibleLanes {
+    pub(crate) fn is_completion_alternative(
+        &self,
+        target_id: &ModelId,
+        is_standard_completion: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.deployment
+            .routes
+            .get(&self.route_name)
+            .and_then(|route| route.eligibility.as_ref())
+            .is_some_and(|eligibility| {
+                eligibility
+                    .target_alternatives
+                    .iter()
+                    .any(|(primary, alternatives)| {
+                        is_standard_completion(primary.as_str())
+                            && alternatives
+                                .iter()
+                                .any(|alt| alt.as_str() == target_id.as_str())
+                    })
+            })
+    }
+
     pub(crate) fn select(
         &self,
         requirements: &BTreeSet<String>,
@@ -854,17 +890,40 @@ impl DeploymentConfig {
                 .algorithm
                 .build_with_runtime_models(route_name, &targets)
                 .map_err(|error| RunnerError::configuration_source(error.to_string(), error))?;
-            let models = models.with_provider_models(
-                config
-                    .callable_target_names()
-                    .into_iter()
-                    .filter_map(|name| {
-                        self.targets
-                            .get(name)
-                            .map(|target| (ModelId::from(name), target.id.clone()))
-                    })
-                    .collect(),
-            );
+            let mut callable = config.callable_target_names();
+            if let Some(eligibility) = &config.eligibility {
+                callable.extend(
+                    eligibility
+                        .target_alternatives
+                        .values()
+                        .flatten()
+                        .map(String::as_str),
+                );
+            }
+            let models = models
+                .with_provider_models(
+                    callable
+                        .iter()
+                        .filter_map(|name| {
+                            self.targets
+                                .get(*name)
+                                .map(|target| (ModelId::from(*name), target.id.clone()))
+                        })
+                        .collect(),
+                )
+                .with_serving_pools(
+                    callable
+                        .into_iter()
+                        .filter_map(|name| {
+                            self.targets.get(name).map(|target| {
+                                (
+                                    ModelId::from(name),
+                                    RuntimeModels::serving_pool_id(&target.llm_client, &target.id),
+                                )
+                            })
+                        })
+                        .collect(),
+                );
             if let Some(infra) = &config.infra {
                 if !matches!(&config.algorithm, AlgorithmSpec::LlmClassifier { config }
                     if matches!(config.mode, None | Some(crate::ClassifierMode::Capability))

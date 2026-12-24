@@ -53,11 +53,21 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
+    serving_pools: HashMap<ModelId, ModelId>,
     /// The host's override for estimated model charges.
     pricing: Option<Arc<switchyard_costs::Pricing>>,
 }
 
 impl RuntimeModels {
+    /// Builds a canonical serving-pool identifier scoping `model` to `backend`.
+    pub fn serving_pool_id(backend: &str, model: &ModelId) -> ModelId {
+        ModelId::from(format!(
+            "{}\x1f{}{}",
+            backend.len(),
+            backend,
+            model.as_str()
+        ))
+    }
     /// The models available to the algorithm itself.
     pub fn new(by_category: HashMap<Category, Vec<ModelId>>) -> Self {
         Self {
@@ -65,6 +75,7 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
+            serving_pools: HashMap::new(),
             pricing: None,
         }
     }
@@ -73,6 +84,41 @@ impl RuntimeModels {
     pub fn with_provider_models(mut self, models: HashMap<ModelId, ModelId>) -> Self {
         self.provider_models = models;
         self
+    }
+
+    /// Supplies backend-scoped serving pool identities so independent backends sharing a
+    /// provider model ID remain eligible for spillover while aliases on one pool do not.
+    pub fn with_serving_pools(mut self, pools: HashMap<ModelId, ModelId>) -> Self {
+        self.serving_pools = pools;
+        self
+    }
+
+    /// Supplies fallback serving pool identities for targets without an explicit mapping.
+    pub fn with_default_serving_pools(mut self, pools: HashMap<ModelId, ModelId>) -> Self {
+        for (target, pool) in pools {
+            self.serving_pools.entry(target).or_insert(pool);
+        }
+        self
+    }
+
+    /// Returns the serving-pool identity configured for `target`, if any.
+    pub fn serving_pool<'a>(&'a self, target: &'a ModelId) -> Option<&'a ModelId> {
+        self.serving_pools.get(target)
+    }
+
+    /// Whether two routing targets resolve to the same physical serving pool.
+    pub fn same_serving_pool(&self, left: &ModelId, right: &ModelId) -> bool {
+        if left == right {
+            return true;
+        }
+        match (self.serving_pools.get(left), self.serving_pools.get(right)) {
+            (Some(left_pool), Some(right_pool)) => left_pool == right_pool,
+            (Some(_), None) | (None, Some(_)) => false,
+            (None, None) => {
+                self.provider_models.contains_key(left)
+                    && self.provider_models.get(left) == self.provider_models.get(right)
+            }
+        }
     }
 
     /// Uses the host's rate table when the algorithm estimates call costs.
