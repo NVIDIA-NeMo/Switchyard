@@ -1291,7 +1291,8 @@ async fn system_one_route_returns_uncompressed_json() -> Result<(), TestError> {
 }
 
 #[tokio::test]
-async fn system_one_route_requires_x_api_key_when_the_server_key_is_set() -> Result<(), TestError> {
+async fn system_one_route_requires_switchyard_api_key_when_the_server_key_is_set()
+-> Result<(), TestError> {
     let hits = Hits {
         calls: Arc::default(),
         first_status: StatusCode::OK,
@@ -1335,6 +1336,22 @@ async fn system_one_route_requires_x_api_key_when_the_server_key_is_set() -> Res
         authorization_is_not_the_server_key.status(),
         StatusCode::UNAUTHORIZED
     );
+    let x_api_key_is_not_the_server_key = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("x-api-key", "server-secret")
+                .body(Body::from(system_one_body()))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(
+        x_api_key_is_not_the_server_key.status(),
+        StatusCode::UNAUTHORIZED
+    );
     let health = app
         .clone()
         .oneshot(
@@ -1352,7 +1369,7 @@ async fn system_one_route_requires_x_api_key_when_the_server_key_is_set() -> Res
                 .method("POST")
                 .uri("/v1/systemone")
                 .header("content-type", "application/json")
-                .header("x-api-key", "server-secret")
+                .header("x-switchyard-api-key", "server-secret")
                 .body(Body::from(system_one_body()))
                 .unwrap(),
         )

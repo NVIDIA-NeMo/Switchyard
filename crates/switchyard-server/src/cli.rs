@@ -69,7 +69,7 @@ pub(crate) struct ServerArgs {
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
-    /// Shared secret required in the X-Api-Key header. Empty is an error.
+    /// Shared secret required in the X-Switchyard-Api-Key header. Empty is an error.
     #[arg(long, env = "SWITCHYARD_SERVER_API_KEY", hide_env_values = true)]
     server_api_key: Option<String>,
 }

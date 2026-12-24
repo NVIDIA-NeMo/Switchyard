@@ -321,7 +321,7 @@ impl ServerState {
         Ok(self)
     }
 
-    /// Sets the shared secret required in the `X-Api-Key` header on the standalone server.
+    /// Sets the shared secret required in the `X-Switchyard-Api-Key` header on the standalone server.
     pub fn with_server_api_key(mut self, key: impl Into<String>) -> ServerResult<Self> {
         let key = key.into();
         if key.is_empty() {
@@ -788,9 +788,13 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
         .with_state(state)
 }
 
+/// Request header that carries the standalone server secret. Not `X-Api-Key`, so
+/// Anthropic `forward_auth` can still copy the caller's provider key.
+const SERVER_API_KEY_HEADER: HeaderName = HeaderName::from_static("x-switchyard-api-key");
+
 async fn require_server_api_key(
     State(state): State<ServerState>,
-    request: HttpRequest,
+    mut request: HttpRequest,
     next: Next,
 ) -> Response {
     let Some(expected) = state.server_api_key.as_deref() else {
@@ -801,16 +805,17 @@ async fn require_server_api_key(
     }
     let provided = request
         .headers()
-        .get("x-api-key")
+        .get(&SERVER_API_KEY_HEADER)
         .and_then(|value| value.to_str().ok());
     if provided != Some(expected) {
         return error_response(
             StatusCode::UNAUTHORIZED,
-            "missing or invalid X-Api-Key",
+            "missing or invalid X-Switchyard-Api-Key",
             "authentication_error",
             "unauthorized",
         );
     }
+    request.headers_mut().remove(&SERVER_API_KEY_HEADER);
     next.run(request).await
 }
 

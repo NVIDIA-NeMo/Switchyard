@@ -1828,7 +1828,7 @@ async fn request_body_limit_is_configurable_and_local_to_each_server() -> TestRe
 }
 
 #[tokio::test]
-async fn standalone_caller_check_requires_x_api_key_and_keeps_health_open() -> TestResult {
+async fn standalone_caller_check_requires_switchyard_api_key_and_keeps_health_open() -> TestResult {
     let upstream = MockUpstream::start().await?;
     let state = random_state(&upstream.base_url, &[(ROUTE_MODEL, &["model/a"])])?
         .with_server_api_key("server-secret")?;
@@ -1878,6 +1878,18 @@ async fn standalone_caller_check_requires_x_api_key_and_keeps_health_open() -> T
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
+        send_with_headers(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            Some(chat_body.clone()),
+            &[("x-api-key", "server-secret")]
+        )
+        .await?
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
         send(&app, "GET", "/metrics", None).await?.status,
         StatusCode::UNAUTHORIZED
     );
@@ -1887,7 +1899,7 @@ async fn standalone_caller_check_requires_x_api_key_and_keeps_health_open() -> T
             "POST",
             "/v1/chat/completions",
             Some(chat_body),
-            &[("x-api-key", "server-secret")]
+            &[("x-switchyard-api-key", "server-secret")]
         )
         .await?
         .status,
@@ -1899,7 +1911,7 @@ async fn standalone_caller_check_requires_x_api_key_and_keeps_health_open() -> T
             "GET",
             "/metrics",
             None,
-            &[("x-api-key", "server-secret")]
+            &[("x-switchyard-api-key", "server-secret")]
         )
         .await?
         .status,
@@ -1930,7 +1942,7 @@ async fn standalone_caller_check_rejects_an_oversized_body_before_the_limit() ->
         .method("POST")
         .uri("/v1/chat/completions")
         .header("content-type", "application/json")
-        .header("x-api-key", "server-secret");
+        .header("x-switchyard-api-key", "server-secret");
     let response = app.clone().oneshot(builder.body(Body::from(body))?).await?;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     Ok(())
@@ -4952,6 +4964,104 @@ target = "claude"
     assert_eq!(wrong_api.status, StatusCode::BAD_REQUEST);
     assert_eq!(upstream.calls.lock().await.len(), 1);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_caller_check_does_not_forward_server_key_to_anthropic() -> TestResult {
+    let captured = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+    let recorded = Arc::clone(&captured);
+    let upstream_app = Router::new().route(
+        "/v1/messages",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().await.push(headers);
+                Json(json!({
+                    "id": "msg_test",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": body["model"],
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let _upstream = tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+
+[llm_clients.claude]
+format = "anthropic_messages"
+base_url = "http://{addr}"
+timeout_ms = 5000
+forward_auth = true
+max_retries = 0
+
+[targets.claude]
+id = "claude-opus"
+llm_client = "claude"
+
+[routes.claude]
+id = "switchyard/claude"
+type = "passthrough"
+target = "claude"
+"#
+    ))?
+    .with_server_api_key("server-secret")?;
+    let app = build_switchyard_router(state);
+    let body = json!({
+        "model": "switchyard/claude",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+
+    assert_eq!(
+        send_with_headers(
+            &app,
+            "POST",
+            "/v1/messages",
+            Some(body.clone()),
+            &[("x-api-key", "anthropic-provider-key")]
+        )
+        .await?
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some(body),
+        &[
+            ("x-switchyard-api-key", "server-secret"),
+            ("x-api-key", "anthropic-provider-key"),
+        ],
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let headers = captured.lock().await;
+    assert_eq!(headers.len(), 1);
+    assert_eq!(
+        headers[0]
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok()),
+        Some("anthropic-provider-key")
+    );
+    assert!(
+        !headers[0].contains_key("x-switchyard-api-key"),
+        "server secret header leaked upstream"
+    );
     Ok(())
 }
 

@@ -24,7 +24,7 @@ switchyard-server --config <deployment.toml> [options]
 | `--pricing-file PATH` | None | Read model prices from a TOML or JSON file of USD rates per million tokens. |
 | `--tls-cert PATH` | None | PEM certificate path; requires `--tls-key`. |
 | `--tls-key PATH` | None | PEM private-key path; requires `--tls-cert`. |
-| `--server-api-key KEY` | unset | Shared secret required in the `X-Api-Key` header. The flag wins over `SWITCHYARD_SERVER_API_KEY`. An empty value is a start error. Prefer the environment variable so the secret is not in process arguments. |
+| `--server-api-key KEY` | unset | Shared secret required in the `X-Switchyard-Api-Key` header. The flag wins over `SWITCHYARD_SERVER_API_KEY`. An empty value is a start error. Prefer the environment variable so the secret is not in process arguments. |
 | `-h, --help` | - | Print command help. |
 | `-V, --version` | - | Print the server version and build Git SHA. |
 
@@ -34,9 +34,11 @@ use bundled model prices by default. `--pricing-file` replaces the entire bundle
 table, so include every model you want to price.
 
 When `--server-api-key` or `SWITCHYARD_SERVER_API_KEY` is set, every standalone
-route except `GET /health` requires a matching `X-Api-Key` header.
-`Authorization` stays the caller provider credential on `forward_auth` routes
-and is not accepted as the server key. Until a server key is configured, the
+route except `GET /health` requires a matching `X-Switchyard-Api-Key` header.
+The server removes that header after the check so `forward_auth` cannot copy it
+upstream. `Authorization` stays the caller provider credential. `X-Api-Key`
+stays the Anthropic provider credential on Anthropic `forward_auth` routes and
+is not accepted as the server key. Until a server key is configured, the
 check stays off. Loopback with provider keys and no server key is allowed.
 A non-loopback listen (`0.0.0.0`, `::`, or any non-loopback address) with
 `api_key_env` keys and no server key is refused at start, dry-run, bind, and

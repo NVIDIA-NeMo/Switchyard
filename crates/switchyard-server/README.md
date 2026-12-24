@@ -10,11 +10,12 @@ The standalone binary listens on `127.0.0.1` unless `--host` is set. Pass
 `--host` argument overrides the container's default.
 
 Set `--server-api-key` or `SWITCHYARD_SERVER_API_KEY` so remote callers must
-send that value in `X-Api-Key`. Prefer the environment variable.
-`GET /health` stays open. `Authorization` is not the server key. Until a
-server key is configured, the check stays off. Loopback with provider keys
-and no server key is allowed. A non-loopback listen with `api_key_env` keys
-and no server key is refused at start, dry-run, bind, and reload.
+send that value in `X-Switchyard-Api-Key`. Prefer the environment variable.
+`GET /health` stays open. `Authorization` and `X-Api-Key` are not the server
+key. Anthropic `forward_auth` callers keep their provider key in `X-Api-Key`.
+Until a server key is configured, the check stays off. Loopback with provider
+keys and no server key is allowed. A non-loopback listen with `api_key_env`
+keys and no server key is refused at start, dry-run, bind, and reload.
 
 ```toml
 # routes.toml
