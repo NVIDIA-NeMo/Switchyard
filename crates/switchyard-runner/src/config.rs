@@ -2015,23 +2015,12 @@ fn read_api_key(client: &str, variable: &str) -> RunnerResult<String> {
 }
 
 #[cfg(not(target_os = "wasi"))]
-fn extra_header_name_looks_like_credential(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    extra_header_carries_credential(name)
-        || lower.contains("api-key")
-        || lower.contains("api_key")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("authorization")
-}
-
-#[cfg(not(target_os = "wasi"))]
 fn push_extra_header_credentials(
     provider_api_keys: &mut Vec<String>,
     extra_headers: &BTreeMap<String, String>,
 ) {
     for (name, value) in extra_headers {
-        if value.is_empty() || !extra_header_name_looks_like_credential(name) {
+        if value.is_empty() || !extra_header_carries_credential(name) {
             continue;
         }
         if !provider_api_keys.iter().any(|existing| existing == value) {

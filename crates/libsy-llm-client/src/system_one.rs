@@ -151,11 +151,17 @@ impl SystemOnePassthroughClient {
 
 /// Whether this extra header name carries a credential the hop will send.
 pub fn extra_header_carries_credential(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("x-api-key")
-        || name.eq_ignore_ascii_case("api-key")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("x-auth-token")
+    let lower = name.to_ascii_lowercase();
+    lower == "authorization"
+        || lower == "x-api-key"
+        || lower == "api-key"
+        || lower == "proxy-authorization"
+        || lower == "x-auth-token"
+        || lower.contains("api-key")
+        || lower.contains("api_key")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("authorization")
 }
 
 fn apply_extra_headers(
@@ -237,7 +243,7 @@ fn redact_credential(mut body: Vec<u8>, secrets: &[String]) -> Vec<u8> {
     body
 }
 
-/// Replaces extra-header values whose names are known credential headers.
+/// Replaces extra-header values whose names carry a credential.
 fn strip_extra_header_values(
     mut body: Vec<u8>,
     extra_headers: &BTreeMap<String, String>,
@@ -501,13 +507,24 @@ mod tests {
     }
 
     #[test]
-    fn extra_header_strip_skips_custom_non_secret_names() {
+    fn extra_header_strip_covers_custom_credential_names() {
         let extra_headers =
             BTreeMap::from([("x-goog-api-key".to_string(), "goog-secret".to_string())]);
         let secrets = hop_secrets(None, None, &extra_headers);
-        assert!(secrets.is_empty());
+        assert_eq!(secrets, vec!["goog-secret".to_string()]);
         let stripped = strip_extra_header_values(b"echo goog-secret".to_vec(), &extra_headers);
-        assert_eq!(stripped, b"echo goog-secret");
+        assert_eq!(stripped, b"echo [REDACTED]");
+    }
+
+    #[test]
+    fn extra_header_strip_leaves_non_secret_success_body_bytes() {
+        let extra_headers =
+            BTreeMap::from([("X-Inference-Priority".to_string(), "batch".to_string())]);
+        let body = br#"{"choice":"batch","model":"keep"}"#.to_vec();
+        assert_eq!(
+            strip_extra_header_values(body.clone(), &extra_headers),
+            body
+        );
     }
 
     #[test]
@@ -535,6 +552,7 @@ mod tests {
     fn credential_header_names_are_case_insensitive() {
         assert!(extra_header_carries_credential("AUTHORIZATION"));
         assert!(extra_header_carries_credential("x-api-key"));
+        assert!(extra_header_carries_credential("x-goog-api-key"));
         assert!(!extra_header_carries_credential("X-Inference-Priority"));
     }
 }

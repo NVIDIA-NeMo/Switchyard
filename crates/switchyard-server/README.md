@@ -379,10 +379,10 @@ A configured API key is sent. A target whose llm client sets `forward_auth = tru
 caller's `Authorization` header. A target with neither setting sends no credential.
 Each hop also sends that llm client's `extra_headers` and retries the same target on a retryable
 failure up to `max_retries`. A passthrough route whose target sets `Accept-Encoding` in
-`extra_headers` fails while the config loads. Values of the known credential extra headers
-`Authorization`, `X-Api-Key`, `Api-Key`, `Proxy-Authorization`, and `X-Auth-Token` are replaced
-with `[REDACTED]` in the returned body. Other extra-header values, such as `batch`, pass through
-unchanged. Named credentials sent as `Authorization` are redacted the same way.
+`extra_headers` fails while the config loads. Values of credential extra headers, including
+custom names such as `x-goog-api-key`, are replaced with `[REDACTED]` in the returned body.
+Other extra-header values, such as `batch`, pass through unchanged. Named credentials sent as
+`Authorization` are redacted the same way.
 Each target's llm client must set `timeout_ms`. A passthrough route whose target omits it fails
 while the config loads. Before it posts, the route runs the same target selection as an ordinary request.
 `x-switchyard-task-id` is the task id. The public request does not supply host labels.
