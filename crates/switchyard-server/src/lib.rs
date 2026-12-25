@@ -230,6 +230,13 @@ pub struct ServerState {
     track_cache_eligibility: bool,
     max_request_body_bytes: usize,
     server_api_key: Option<String>,
+    listen: Arc<parking_lot::RwLock<Option<ListenBind>>>,
+}
+
+#[derive(Clone, Copy)]
+struct ListenBind {
+    addr: SocketAddr,
+    tls: bool,
 }
 
 #[derive(Clone)]
@@ -307,6 +314,7 @@ impl ServerState {
             track_cache_eligibility: tracking_enabled_from_env(),
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             server_api_key: None,
+            listen: Arc::new(parking_lot::RwLock::new(None)),
         })
     }
 
@@ -364,7 +372,21 @@ impl ServerState {
     /// A state built without a config file keeps its runner.
     pub fn reload(&self) -> ServerResult<()> {
         let (runner, pricing) = self.load_reload_candidate()?;
+        if let Some(bind) = *self.listen.read()
+            && let Some(runner) = &runner
+        {
+            refuse_unprotected_listen_keys(
+                runner.provider_api_keys(),
+                self.server_api_key.as_deref(),
+                bind.addr,
+                bind.tls,
+            )?;
+        }
         self.apply_reload(runner, pricing)
+    }
+
+    fn record_listen(&self, addr: SocketAddr, tls: bool) {
+        *self.listen.write() = Some(ListenBind { addr, tls });
     }
 
     fn load_reload_candidate(
@@ -479,7 +501,7 @@ impl ServerRunOptions {
 
 /// Validates the runtime and starts the HTTP server unless `dry_run` is set.
 pub async fn run_server(state: ServerState, options: ServerRunOptions) -> ServerResult<()> {
-    refuse_unprotected_listen(&state, options.addr)?;
+    refuse_unprotected_listen(&state, options.addr, options.is_tls())?;
     if options.dry_run {
         println!("{}", dry_run_summary(&state));
         return Ok(());
@@ -503,7 +525,8 @@ impl BoundServer {
     pub fn bind(state: ServerState, options: ServerRunOptions) -> ServerResult<Self> {
         let listener = bind_tcp_listener(options.addr, options.backlog)?;
         let addr = listener.local_addr().map_err(server_io_error)?;
-        refuse_unprotected_listen(&state, addr)?;
+        refuse_unprotected_listen(&state, addr, options.is_tls())?;
+        state.record_listen(addr, options.is_tls());
         Ok(Self {
             listener,
             router: build_switchyard_router(state.clone()),
@@ -570,6 +593,7 @@ async fn reload(
             runner.provider_api_keys(),
             state.server_api_key.as_deref(),
             bind_addr,
+            tls.is_some(),
         )?;
     }
     if let Some((tls, config)) = tls {
@@ -583,11 +607,12 @@ async fn reload(
     Ok(())
 }
 
-fn refuse_unprotected_listen(state: &ServerState, addr: SocketAddr) -> ServerResult<()> {
+fn refuse_unprotected_listen(state: &ServerState, addr: SocketAddr, tls: bool) -> ServerResult<()> {
     refuse_unprotected_listen_keys(
         state.deployment().runner.provider_api_keys(),
         state.server_api_key.as_deref(),
         addr,
+        tls,
     )
 }
 
@@ -595,8 +620,17 @@ fn refuse_unprotected_listen_keys(
     provider_api_keys: &[String],
     server_api_key: Option<&str>,
     addr: SocketAddr,
+    tls: bool,
 ) -> ServerResult<()> {
-    if server_api_key.is_some() || provider_api_keys.is_empty() || addr.ip().is_loopback() {
+    if addr.ip().is_loopback() {
+        return Ok(());
+    }
+    if !tls {
+        return Err(ServerError::new(
+            "non-loopback listen requires TLS; pass --tls-cert and --tls-key, or terminate TLS in front of a loopback bind",
+        ));
+    }
+    if server_api_key.is_some() || provider_api_keys.is_empty() {
         return Ok(());
     }
     Err(ServerError::new(

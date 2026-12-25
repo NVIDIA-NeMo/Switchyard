@@ -28,7 +28,7 @@ use switchyard_runner::{DecisionTarget, ModelCapabilities, Route, Runner, Runtim
 use switchyard_server::config::load_server_state;
 use switchyard_server::{
     BoundServer, DEFAULT_LISTEN_BACKLOG, DEFAULT_MAX_REQUEST_BODY_BYTES, ServerRunOptions,
-    ServerState, build_llm_router, build_switchyard_router,
+    ServerState, TlsOptions, build_llm_router, build_switchyard_router,
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -1995,7 +1995,11 @@ async fn bind_refuses_non_loopback_listen_with_provider_keys_and_no_server_key()
         "non-loopback with keys"
     );
     BoundServer::bind(keyed, options("127.0.0.1:0")).expect("loopback with keys");
-    BoundServer::bind(open, options("0.0.0.0:0")).expect("non-loopback without keys");
+    assert!(
+        BoundServer::bind(open.clone(), options("0.0.0.0:0")).is_err(),
+        "non-loopback without TLS"
+    );
+    BoundServer::bind(open, options("127.0.0.1:0")).expect("loopback without keys");
     Ok(())
 }
 
@@ -2049,8 +2053,87 @@ target = "only"
     );
     BoundServer::bind(keyed, options("127.0.0.1:0"))
         .expect("loopback with extra-header credentials");
-    BoundServer::bind(batch_only, options("0.0.0.0:0"))
-        .expect("non-loopback with a non-secret extra header");
+    assert!(
+        BoundServer::bind(batch_only.clone(), options("0.0.0.0:0")).is_err(),
+        "non-loopback without TLS"
+    );
+    BoundServer::bind(batch_only, options("127.0.0.1:0"))
+        .expect("loopback with a non-secret extra header");
+    Ok(())
+}
+
+#[tokio::test]
+async fn bind_allows_non_loopback_listen_with_tls() -> TestResult {
+    let open = ServerState::from_runner(Runner::new(Vec::new()))?;
+    BoundServer::bind(
+        open,
+        ServerRunOptions {
+            addr: "0.0.0.0:0".parse().expect("socket address"),
+            backlog: DEFAULT_LISTEN_BACKLOG,
+            dry_run: false,
+            shutdown_timeout: std::time::Duration::from_secs(1),
+            tls: Some(TlsOptions {
+                cert: "cert.pem".into(),
+                key: "key.pem".into(),
+            }),
+        },
+    )
+    .expect("non-loopback with TLS");
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_reload_refuses_provider_keys_after_a_non_loopback_tls_bind() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let config_path = dir.path().join("config.toml");
+    let open_config = r#"schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.open]
+id = "open"
+type = "passthrough"
+target = "only"
+"#;
+    let keyed_config = r#"schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+api_key_env = "PATH"
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.keyed]
+id = "keyed"
+type = "passthrough"
+target = "only"
+"#;
+    std::fs::write(&config_path, open_config)?;
+    let state = load_server_state(&config_path)?;
+    let _bound = BoundServer::bind(
+        state.clone(),
+        ServerRunOptions {
+            addr: "0.0.0.0:0".parse().expect("socket address"),
+            backlog: DEFAULT_LISTEN_BACKLOG,
+            dry_run: false,
+            shutdown_timeout: std::time::Duration::from_secs(1),
+            tls: Some(TlsOptions {
+                cert: "cert.pem".into(),
+                key: "key.pem".into(),
+            }),
+        },
+    )?;
+    std::fs::write(&config_path, keyed_config)?;
+    let error = state
+        .reload()
+        .expect_err("reload should refuse provider keys on a bound non-loopback listener");
+    assert!(error.to_string().contains("non-loopback listen"), "{error}");
+    assert_eq!(state.models(), vec!["open".to_string()]);
     Ok(())
 }
 

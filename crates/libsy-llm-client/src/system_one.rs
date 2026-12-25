@@ -235,10 +235,7 @@ fn push_authorization_secret(secrets: &mut Vec<String>, authorization: &str) {
 
 fn redact_credential(mut body: Vec<u8>, secrets: &[String]) -> Vec<u8> {
     for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        body = replace_bytes(&body, secret.as_bytes(), b"[REDACTED]");
+        body = redact_secret_forms(body, secret);
     }
     body
 }
@@ -252,9 +249,36 @@ fn strip_extra_header_values(
         if !extra_header_carries_credential(name) || value.is_empty() {
             continue;
         }
-        body = replace_bytes(&body, value.as_bytes(), b"[REDACTED]");
+        body = redact_secret_forms(body, value);
     }
     body
+}
+
+fn redact_secret_forms(mut body: Vec<u8>, secret: &str) -> Vec<u8> {
+    if secret.is_empty() {
+        return body;
+    }
+    body = replace_bytes(&body, secret.as_bytes(), b"[REDACTED]");
+    for escaped in json_escaped_forms(secret) {
+        body = replace_bytes(&body, escaped.as_bytes(), b"[REDACTED]");
+    }
+    body
+}
+
+fn json_escaped_forms(secret: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    let encoded = Value::String(secret.to_string()).to_string();
+    let inner = encoded[1..encoded.len() - 1].to_string();
+    if inner != secret {
+        forms.push(inner);
+    }
+    if secret.contains('/') {
+        let slash_escaped = secret.replace('/', "\\/");
+        if slash_escaped != secret && !forms.iter().any(|form| form == &slash_escaped) {
+            forms.push(slash_escaped);
+        }
+    }
+    forms
 }
 
 fn replace_bytes(body: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
@@ -554,5 +578,17 @@ mod tests {
         assert!(extra_header_carries_credential("x-api-key"));
         assert!(extra_header_carries_credential("x-goog-api-key"));
         assert!(!extra_header_carries_credential("X-Inference-Priority"));
+    }
+
+    #[test]
+    fn extra_header_strip_covers_json_escaped_credentials() {
+        let extra_headers =
+            BTreeMap::from([("x-api-key".to_string(), r#"quote-"secret""#.to_string())]);
+        let body = br#"{"detail":"quote-\"secret\""}"#.to_vec();
+        let stripped = strip_extra_header_values(body, &extra_headers);
+        let text = String::from_utf8(stripped).expect("utf8");
+        assert!(!text.contains(r#"quote-"secret""#), "{text}");
+        assert!(!text.contains(r#"quote-\"secret\""#), "{text}");
+        assert!(text.contains("[REDACTED]"), "{text}");
     }
 }

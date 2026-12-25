@@ -9,17 +9,6 @@ The standalone binary listens on `127.0.0.1` unless `--host` is set. Pass
 `dev-server/switchyard.service` opt into that address explicitly. A later
 `--host` argument overrides the container's default.
 
-Set `--server-api-key` or `SWITCHYARD_SERVER_API_KEY` so remote callers must
-send that value in `X-Switchyard-Api-Key`. Prefer the environment variable.
-The server strips that header from every standalone request, including when
-the check is off. `GET /health` stays open. `Authorization` and `X-Api-Key`
-are not the server key. Anthropic `forward_auth` callers keep their provider
-key in `X-Api-Key`.
-Until a server key is configured, the check stays off. Loopback with provider
-keys and no server key is allowed. A non-loopback listen with `api_key_env`
-keys or credential extra headers and no server key is refused at start,
-dry-run, bind, and reload.
-
 ```toml
 # routes.toml
 schema_version = 1
@@ -343,7 +332,6 @@ hand, then restart the server.
 | `POST` | `/model/{modelId}/converse` | Amazon Bedrock Converse |
 | `POST` | `/model/{modelId}/converse-stream` | ConverseStream with binary AWS EventStream framing |
 | `POST` | `/v1/decision` | Resolve selected and fallback targets without a post-routing answer call |
-| `POST` | `/v1/systemone` | Forward a System One body through a passthrough route, trying each target in order |
 | `POST` | `/v1/messages/count_tokens` | Token count from a route's Anthropic target |
 | `POST` | `/v1/responses/input_tokens` | Token count from a route's OpenAI Responses target |
 | `POST` | `/v1/responses/compact` | Compaction through a route's OpenAI Responses target |
@@ -371,35 +359,6 @@ are not applied. Without `fallback_client`, unmatched paths return `404`.
 
 The three model-bearing auxiliary endpoints above remain routed operations: they resolve the route
 name to a compatible target, rewrite the upstream model ID, and use that target's configured client.
-
-`POST /v1/systemone` accepts a System One body (`model`, `state`, `questions`). `model` names a
-passthrough route. The server posts that body to each target's base URL at `/v1/systemone`,
-replacing `model` with the target's provider model id, primary target first and then `fallbacks`.
-A configured API key is sent. A target whose llm client sets `forward_auth = true` forwards the
-caller's `Authorization` header. A target with neither setting sends no credential.
-Each hop also sends that llm client's `extra_headers` and retries the same target on a retryable
-failure up to `max_retries`. A passthrough route whose target sets `Accept-Encoding` in
-`extra_headers` fails while the config loads. Values of credential extra headers, including
-custom names such as `x-goog-api-key`, are replaced with `[REDACTED]` in the returned body.
-Other extra-header values, such as `batch`, pass through unchanged. Named credentials sent as
-`Authorization` are redacted the same way.
-Each target's llm client must set `timeout_ms`. A passthrough route whose target omits it fails
-while the config loads. Before it posts, the route runs the same target selection as an ordinary request.
-`x-switchyard-task-id` is the task id. The public request does not supply host labels.
-A trusted host attaches those labels in process with `require_target_labels`, then selects
-System One hops from that request. Labels inside the JSON body or in a request header are ignored.
-The posts then use the selected lane, primary target first. A route that requires an assessment
-and receives none is refused, and so is a task-scoped route with no task id. The posts share the primary target's
-timeout: each later target gets only
-the time still left, and a deadline that has already passed skips that post. A base URL that is
-not HTTP tries the next target, as a connection failure does. HTTP 403, 408, and 5xx, and a
-connection failure, try the next target. HTTP 429 retries the same hop, then failovers to the
-next target when that llm client's `fallback_on_rate_limit` is true (the default). Set
-`fallback_on_rate_limit = false` to return that 429 without the next target. A credential is not sent to a non-loopback host over
-plain HTTP, including a credential configured in `extra_headers`. That hop is skipped. Any other status is
-returned as-is. The first success body is returned unchanged. If a success status arrives and the
-body cannot be read, the caller receives HTTP 502 and the next target is not tried. The upstream is
-expected to speak System One, including when it hides a provider-specific HTTP shape behind that path.
 
 `POST /v1/decision` accepts `{"input_format": "openai_chat", "request": {...}}`, where the
 nested request names the route in `model`. It executes required classifier or judge calls, then

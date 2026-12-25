@@ -273,27 +273,32 @@ fn dry_run_allows_loopback_listen_with_provider_keys_and_no_server_key() -> Test
 }
 
 #[test]
-fn dry_run_allows_non_loopback_listen_when_a_server_key_is_set() -> TestResult {
+fn dry_run_refuses_non_loopback_listen_when_a_server_key_is_set_without_tls() -> TestResult {
     let (_directory, config) = write_cli_config(true)?;
     let output = dry_run_command(&config)
         .args(["--host", "0.0.0.0", "--server-api-key", "server-secret"])
         .output()?;
-    let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(output.status.success(), "{stdout}{stderr}");
-    assert!(stdout.contains("server OK:"), "{stdout}");
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("non-loopback listen requires TLS"),
+        "{stderr}"
+    );
     Ok(())
 }
 
 #[test]
-fn dry_run_allows_non_loopback_listen_without_provider_keys() -> TestResult {
+fn dry_run_refuses_non_loopback_listen_without_tls() -> TestResult {
     let (_directory, config) = write_cli_config(false)?;
     let output = dry_run_command(&config)
         .args(["--host", "0.0.0.0"])
         .output()?;
-    let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("non-loopback listen requires TLS"),
+        "{stderr}"
+    );
     Ok(())
 }
 
