@@ -3096,4 +3096,46 @@ target = "only"
             .expect("loopback reload with provider keys is allowed");
         assert_eq!(state.models(), vec!["keyed".to_string()]);
     }
+
+    #[tokio::test]
+    async fn reload_refuses_extra_header_credentials_on_a_non_loopback_bind_without_a_server_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let open_config = r#"schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.open]
+id = "open"
+type = "passthrough"
+target = "only"
+"#;
+        let extra_header_config = r#"schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+extra_headers = { X-Api-Key = "extra-secret-key" }
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.keyed]
+id = "keyed"
+type = "passthrough"
+target = "only"
+"#;
+        std::fs::write(&config_path, open_config).expect("write open config");
+        let state = config::load_server_state(&config_path).expect("load state");
+        let bind_addr = "0.0.0.0:4000".parse().unwrap();
+        std::fs::write(&config_path, extra_header_config).expect("write extra-header config");
+        let error = reload(&state, bind_addr, None)
+            .await
+            .expect_err("reload should refuse extra-header credentials on a non-loopback bind");
+        assert!(error.to_string().contains("non-loopback listen"), "{error}");
+        assert_eq!(state.models(), vec!["open".to_string()]);
+    }
 }

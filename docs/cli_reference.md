@@ -41,8 +41,8 @@ stays the Anthropic provider credential on Anthropic `forward_auth` routes and
 is not accepted as the server key. Until a server key is configured, the
 check stays off. Loopback with provider keys and no server key is allowed.
 A non-loopback listen (`0.0.0.0`, `::`, or any non-loopback address) with
-`api_key_env` keys and no server key is refused at start, dry-run, bind, and
-reload. `SIGHUP` reloads TOML and pricing; it does not re-read the server key
+`api_key_env` keys or credential extra headers and no server key is refused at
+start, dry-run, bind, and reload. `SIGHUP` reloads TOML and pricing; it does not re-read the server key
 or `--host`.
 
 Validate a deployment, then start the proxy:

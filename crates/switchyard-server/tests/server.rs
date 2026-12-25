@@ -1999,6 +1999,61 @@ async fn bind_refuses_non_loopback_listen_with_provider_keys_and_no_server_key()
     Ok(())
 }
 
+#[tokio::test]
+async fn bind_refuses_non_loopback_listen_with_extra_header_credentials_and_no_server_key()
+-> TestResult {
+    let keyed = load_test_config(
+        r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+extra_headers = { x-goog-api-key = "goog-secret" }
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.open]
+id = "open"
+type = "passthrough"
+target = "only"
+"#,
+    )?;
+    let batch_only = load_test_config(
+        r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+extra_headers = { X-Inference-Priority = "batch" }
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.open]
+id = "open"
+type = "passthrough"
+target = "only"
+"#,
+    )?;
+    let options = |addr: &str| ServerRunOptions {
+        addr: addr.parse().expect("socket address"),
+        backlog: DEFAULT_LISTEN_BACKLOG,
+        dry_run: false,
+        shutdown_timeout: std::time::Duration::from_secs(1),
+        tls: None,
+    };
+    assert!(
+        BoundServer::bind(keyed.clone(), options("0.0.0.0:0")).is_err(),
+        "non-loopback with extra-header credentials"
+    );
+    BoundServer::bind(keyed, options("127.0.0.1:0"))
+        .expect("loopback with extra-header credentials");
+    BoundServer::bind(batch_only, options("0.0.0.0:0"))
+        .expect("non-loopback with a non-secret extra header");
+    Ok(())
+}
+
 fn load_test_config(toml: &str) -> TestResult<ServerState> {
     let mut config = tempfile::Builder::new()
         .prefix("switchyard-server-config-")

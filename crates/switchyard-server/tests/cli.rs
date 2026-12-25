@@ -196,12 +196,24 @@ target = "answer"
 }
 
 fn write_cli_config(api_key_env: bool) -> TestResult<(tempfile::TempDir, std::path::PathBuf)> {
+    write_cli_config_with_headers(api_key_env, "")
+}
+
+fn write_cli_config_with_headers(
+    api_key_env: bool,
+    extra_headers: &str,
+) -> TestResult<(tempfile::TempDir, std::path::PathBuf)> {
     let directory = tempfile::tempdir()?;
     let config = directory.path().join("routes.toml");
     let key_line = if api_key_env {
         "api_key_env = \"PATH\"\n"
     } else {
         ""
+    };
+    let extra_line = if extra_headers.is_empty() {
+        String::new()
+    } else {
+        format!("extra_headers = {{ {extra_headers} }}\n")
     };
     fs::write(
         &config,
@@ -212,7 +224,7 @@ schema_version = 1
 format = "openai_chat"
 base_url = "http://127.0.0.1:1/v1"
 timeout_ms = 5000
-{key_line}[targets.answer]
+{key_line}{extra_line}[targets.answer]
 id = "answer"
 llm_client = "mock"
 [routes.demo]
@@ -282,6 +294,20 @@ fn dry_run_allows_non_loopback_listen_without_provider_keys() -> TestResult {
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
     assert!(output.status.success(), "{stdout}{stderr}");
+    Ok(())
+}
+
+#[test]
+fn dry_run_refuses_non_loopback_listen_with_extra_header_credentials_and_no_server_key()
+-> TestResult {
+    let (_directory, config) =
+        write_cli_config_with_headers(false, "x-goog-api-key = \"goog-secret\"")?;
+    let output = dry_run_command(&config)
+        .args(["--host", "0.0.0.0"])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("non-loopback listen"), "{stderr}");
     Ok(())
 }
 

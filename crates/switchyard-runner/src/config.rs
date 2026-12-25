@@ -17,7 +17,7 @@ use serde_json::Value;
 #[cfg(not(target_os = "wasi"))]
 use switchyard_llm_client::{
     AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
-    OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient,
+    OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient, extra_header_carries_credential,
 };
 use switchyard_protocol::{LlmClientError, MediaConfig, ModelId, ResponsesReasoningPolicy};
 #[cfg(not(target_os = "wasi"))]
@@ -1385,6 +1385,7 @@ impl DeploymentConfig {
             if let Some(key) = config.api_key {
                 provider_api_keys.push(key);
             }
+            push_extra_header_credentials(provider_api_keys, &client_config.extra_headers);
         }
         for (target_name, target) in &self.targets {
             let client_config = self.llm_clients.get(&target.llm_client).ok_or_else(|| {
@@ -2011,6 +2012,32 @@ fn read_api_key(client: &str, variable: &str) -> RunnerResult<String> {
         )));
     }
     Ok(api_key)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn extra_header_name_looks_like_credential(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    extra_header_carries_credential(name)
+        || lower.contains("api-key")
+        || lower.contains("api_key")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("authorization")
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn push_extra_header_credentials(
+    provider_api_keys: &mut Vec<String>,
+    extra_headers: &BTreeMap<String, String>,
+) {
+    for (name, value) in extra_headers {
+        if value.is_empty() || !extra_header_name_looks_like_credential(name) {
+            continue;
+        }
+        if !provider_api_keys.iter().any(|existing| existing == value) {
+            provider_api_keys.push(value.clone());
+        }
+    }
 }
 
 const fn default_fallback_on_rate_limit() -> bool {
@@ -4554,5 +4581,29 @@ advisor_target = "advisor"
             "advisor_target = \"advisor\"\nmax_reviews = 0",
         );
         assert!(error_message(&invalid).contains("max_reviews must be at least 1"));
+    }
+
+    #[test]
+    fn extra_header_credentials_are_tracked_as_provider_keys() {
+        let source = r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "http://127.0.0.1:1/v1"
+timeout_ms = 5000
+extra_headers = { X-Api-Key = "extra-secret-key", X-Inference-Priority = "batch", x-goog-api-key = "goog-secret" }
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+[routes.open]
+id = "open"
+type = "passthrough"
+target = "only"
+"#;
+        let runner = runner_from_toml(source).expect("load extra-header credentials");
+        let keys = runner.provider_api_keys();
+        assert!(keys.iter().any(|key| key == "extra-secret-key"), "{keys:?}");
+        assert!(keys.iter().any(|key| key == "goog-secret"), "{keys:?}");
+        assert!(!keys.iter().any(|key| key == "batch"), "{keys:?}");
     }
 }

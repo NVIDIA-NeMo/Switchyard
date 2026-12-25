@@ -69,9 +69,11 @@ The standalone binary binds to `127.0.0.1` by default. Loopback with provider
 keys and no server key is allowed, and the `X-Switchyard-Api-Key` check stays off.
 For remote clients, pass `--host 0.0.0.0` explicitly and set
 `--server-api-key` or `SWITCHYARD_SERVER_API_KEY`. Callers then send that
-value in `X-Switchyard-Api-Key`. Anthropic `forward_auth` callers keep their
-provider key in `X-Api-Key`. `GET /health` stays open without the key. A
-non-loopback listen with `api_key_env` keys and no server key is refused.
+value in `X-Switchyard-Api-Key`. Remote clients must use TLS or a TLS proxy
+so the server key is not sent in plaintext. Anthropic `forward_auth` callers
+keep their provider key in `X-Api-Key`. `GET /health` stays open without the
+key. A non-loopback listen with `api_key_env` keys or credential extra headers
+and no server key is refused.
 The provided Docker image and `dev-server/switchyard.service` set `--host
 0.0.0.0` to preserve network access. A later `--host` argument overrides
 the image's default.
