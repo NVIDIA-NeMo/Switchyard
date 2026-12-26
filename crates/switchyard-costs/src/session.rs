@@ -7,7 +7,12 @@ mod cache;
 mod prediction;
 mod trajectory;
 
-use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    ops::RangeInclusive,
+    sync::{Arc, LazyLock},
+};
 
 use serde::Serialize;
 
@@ -37,6 +42,8 @@ pub struct SessionCall {
     pub response_metadata: Option<Metadata>,
     /// Finalized outcome and the request and response IR supplied by the host.
     pub observed: ObservedCall,
+    // A stripped call can still need a different usage record for catalog pricing.
+    fallback_usage: Option<Box<Usage>>,
     annotations: CallAnnotations,
 }
 
@@ -48,6 +55,7 @@ impl SessionCall {
             request_metadata: None,
             response_metadata: None,
             observed,
+            fallback_usage: None,
             annotations: CallAnnotations::default(),
         }
     }
@@ -124,7 +132,15 @@ impl SessionCall {
                 .usage
                 .as_ref()
                 .and_then(|usage| pricing.estimate(model, usage))
-                .or_else(|| pricing.estimate(model, &self.observed.response.as_ref()?.usage))
+                .or_else(|| {
+                    let usage = self
+                        .observed
+                        .response
+                        .as_ref()
+                        .map(|response| &response.usage)
+                        .or(self.fallback_usage.as_deref())?;
+                    pricing.estimate(model, usage)
+                })
         })
     }
 
@@ -142,6 +158,96 @@ impl SessionCall {
         served
             .and_then(|metadata| metadata.served_model.as_ref())
             .unwrap_or(&self.observed.outcome.selected_model)
+    }
+
+    /// Returns a shared empty request for payload-free call records.
+    pub fn empty_request() -> Arc<LlmRequest> {
+        static EMPTY: LazyLock<Arc<LlmRequest>> = LazyLock::new(|| Arc::new(LlmRequest::default()));
+        Arc::clone(&EMPTY)
+    }
+
+    /// Drops request and response payloads and HTTP headers, keeping the IDs,
+    /// served model, outcome, and recorded prompt size needed for routing.
+    pub fn strip_payload(&mut self) {
+        let prompt_bytes = self.sent_prompt_bytes();
+        if let Some(response) = self.observed.response.take() {
+            self.preserve_usage(&response.usage);
+        }
+        self.observed.request = Self::empty_request();
+        self.annotations = CallAnnotations::default();
+        if let Some(metadata) = &mut self.request_metadata {
+            *metadata = Metadata {
+                session_id: metadata.session_id.take(),
+                agent_id: metadata.agent_id.take(),
+                turn_id: metadata.turn_id.take(),
+                ..Default::default()
+            };
+        }
+        if let Some(bytes) = prompt_bytes {
+            self.record_sent_request(bytes);
+        }
+        if let Some(metadata) = &mut self.response_metadata {
+            *metadata = Metadata {
+                session_id: metadata.session_id.take(),
+                agent_id: metadata.agent_id.take(),
+                turn_id: metadata.turn_id.take(),
+                served_model: metadata.served_model.take(),
+                ..Default::default()
+            };
+        }
+    }
+
+    /// Returns a copy without request or response payloads or HTTP headers.
+    pub fn without_payload(&self) -> Self {
+        let mut stripped = Self {
+            call_index: self.call_index,
+            request_metadata: self.request_metadata.as_ref().map(|metadata| Metadata {
+                session_id: metadata.session_id.clone(),
+                agent_id: metadata.agent_id.clone(),
+                turn_id: metadata.turn_id.clone(),
+                ..Default::default()
+            }),
+            response_metadata: self.response_metadata.as_ref().map(|metadata| Metadata {
+                session_id: metadata.session_id.clone(),
+                agent_id: metadata.agent_id.clone(),
+                turn_id: metadata.turn_id.clone(),
+                served_model: metadata.served_model.clone(),
+                ..Default::default()
+            }),
+            observed: ObservedCall {
+                outcome: self.observed.outcome.clone(),
+                request: Self::empty_request(),
+                response: None,
+            },
+            fallback_usage: self.fallback_usage.clone(),
+            annotations: CallAnnotations::default(),
+        };
+        if let Some(response) = &self.observed.response {
+            stripped.preserve_usage(&response.usage);
+        }
+        if let Some(bytes) = self.sent_prompt_bytes() {
+            stripped.record_sent_request(bytes);
+        }
+        stripped
+    }
+
+    fn preserve_usage(&mut self, response: &Usage) {
+        if *response == Usage::default() {
+            return;
+        }
+        let Some(outcome) = &mut self.observed.outcome.usage else {
+            self.observed.outcome.usage = Some(response.clone());
+            return;
+        };
+        outcome.cost_details = outcome.cost_details.or(response.cost_details);
+        if RecordedCost::from_provider(outcome).is_none() {
+            if RecordedCost::from_provider(response).is_some() {
+                outcome.provider_cost = response.provider_cost;
+            } else if outcome != response {
+                // Only the caller's rate table can tell which usage it can price.
+                self.fallback_usage = Some(Box::new(response.clone()));
+            }
+        }
     }
 }
 
@@ -170,7 +276,7 @@ pub struct SessionState {
     /// Models offered to the router.
     pub model_pool: Vec<ModelId>,
     calls: Vec<SessionCall>,
-    trajectory: TrajectoryHistory,
+    trajectory: Option<TrajectoryHistory>,
 }
 
 impl SessionState {
@@ -180,7 +286,18 @@ impl SessionState {
             session_id: session_id.into(),
             model_pool,
             calls: Vec::new(),
-            trajectory: TrajectoryHistory::default(),
+            trajectory: Some(TrajectoryHistory::default()),
+        }
+    }
+
+    /// Start a history that records call metadata and usage without building
+    /// trajectory annotations.
+    pub fn new_without_trajectory(session_id: impl Into<String>, model_pool: Vec<ModelId>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            model_pool,
+            calls: Vec::new(),
+            trajectory: None,
         }
     }
 
@@ -207,7 +324,12 @@ impl SessionState {
         }
         let call_index = self.calls.len();
         call.call_index = Some(call_index);
-        call.annotations = self.trajectory.annotate(&call, call_index);
+        call.annotations = self
+            .trajectory
+            .as_mut()
+            .map_or_else(CallAnnotations::default, |trajectory| {
+                trajectory.annotate(&call, call_index)
+            });
         self.calls.push(call);
         Ok(&self.calls[call_index])
     }

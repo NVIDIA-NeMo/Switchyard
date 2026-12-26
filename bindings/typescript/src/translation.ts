@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { createRequire } from "node:module";
+import { loadNative } from "./native.js";
 
 /** Built-in provider JSON formats. */
 export enum WireFormat {
@@ -28,8 +28,7 @@ interface NativeTranslationEngine {
   translateResponse(source: string, target: string, body: string, requestExtensions: string | null): string;
 }
 
-const native: { NativeTranslationEngine: new () => NativeTranslationEngine } =
-  createRequire(import.meta.url)("./switchyard.node");
+const native = loadNative() as { NativeTranslationEngine: new () => NativeTranslationEngine };
 
 function json(value: Record<string, unknown>): string {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {

@@ -125,17 +125,21 @@ fi
 export NVIDIA_BASE_URL="${NVIDIA_BASE_URL:-https://integrate.api.nvidia.com/v1}"
 export SWITCHYARD_LITELLM_CONFIG="$ROUTING"
 export NEMO_GYM_LITELLM_RESULTS="$RESULTS_DIR"
+# Give this run its own proxy key. Gym resolves it from the environment.
+LITELLM_MASTER_KEY="$("$PYTHON" -c 'import secrets; print("sk-" + secrets.token_hex(32))')"
+export LITELLM_MASTER_KEY
 echo "Starting LiteLLM at $ROOT_URL; see $RESULTS_DIR/litellm.log"
 PYTHONPATH="$SCRIPT_DIR:$SWITCHYARD_ROOT/examples/litellm/src${PYTHONPATH:+:$PYTHONPATH}" \
     uv run --project "$SWITCHYARD_ROOT/examples/litellm" --locked \
-    --with 'litellm[proxy]==1.102.0' --with 'fastapi==0.136.3' --with 'starlette==1.3.1' \
+    --with 'litellm[proxy]==1.108.33' --with 'fastapi==0.136.3' --with 'starlette==1.3.1' \
     litellm --config "$PROFILE" --host 127.0.0.1 --port "$PORT" --num_workers 1 \
     >"$RESULTS_DIR/litellm.log" 2>&1 &
 PROXY_PID=$!
 ready=false
 for _ in {1..240}; do
     kill -0 "$PROXY_PID" 2>/dev/null || die "LiteLLM exited; see $RESULTS_DIR/litellm.log"
-    if curl -fsS --max-time 2 "$ROOT_URL/health/readiness/details" >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 -H @- "$ROOT_URL/health/readiness/details" \
+        <<<"Authorization: Bearer $LITELLM_MASTER_KEY" >/dev/null 2>&1; then
         ready=true
         break
     fi
@@ -161,7 +165,7 @@ for route in fixed routed; do
         --output "$run_dir/rollouts.jsonl" --split benchmark \
         --limit "$LIMIT" --num-repeats "$REPEATS" --concurrency "$CONCURRENCY" \
         --temperature 0 --max-output-tokens 8192 \
-        "++policy_base_url=$ROOT_URL/v1" ++policy_api_key=unused \
+        "++policy_base_url=$ROOT_URL/v1" '++policy_api_key=${oc.env:LITELLM_MASTER_KEY}' \
         ++route_failures_to_sidecar=true ++observability_enabled=true \
         "++model_call_capture_dir=$run_dir/model-calls" \
         "++nemo_gym_log_dir=$run_dir/server-logs" \

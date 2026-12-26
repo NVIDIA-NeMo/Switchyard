@@ -50,7 +50,7 @@ The shared client traits below are optional.
 
 ### Rust API
 
-These adapters use the asynchronous reply API in Switchyard v0.4.0.
+These adapters use the asynchronous reply API in Switchyard v0.5.0.
 Follow the [Rust quickstart](../getting_started.md#install) for dependencies.
 
 When using
@@ -83,7 +83,7 @@ async fn serve_decision(call: CallDecision, client: &dyn RoutedDecisionClient) -
 
 ## Python bindings
 
-The bindings run the same Rust algorithms. Install `nemo-switchyard==0.4.0`
+The bindings run the same Rust algorithms. Install `nemo-switchyard==0.5.0`
 for the asynchronous callbacks, target requirements, and cleanup described below.
 See the complete [Python host example](../../examples/libsy.py).
 
@@ -96,7 +96,7 @@ create a project and install the released package:
 ```bash
 uv init --bare switchyard-python-demo
 cd switchyard-python-demo
-uv add "nemo-switchyard==0.4.0"
+uv add "nemo-switchyard==0.5.0"
 ```
 
 Save as `route.py`:
@@ -130,7 +130,7 @@ asyncio.run(main())
 
 ### Target requirements
 
-With the v0.4.0 bindings, load deployment TOML that declares target
+With the v0.5.0 bindings, load deployment TOML that declares target
 labels and route eligibility. Build once and reuse the returned handles:
 
 ```python

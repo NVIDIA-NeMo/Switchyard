@@ -305,6 +305,13 @@ if TYPE_CHECKING:
             """Parse a full deployment, raising ValueError for invalid configuration."""
             ...
 
+        def team(self, name: str) -> dict[str, dict[str, str]]:
+            """Return each role's model alias and each worker's description and when.
+
+            The lead has only a model alias. An unknown team raises KeyError.
+            """
+            ...
+
         def build(self) -> dict[str, ConfiguredAlgorithm]:
             """Build independent handles keyed by the public route IDs."""
             ...

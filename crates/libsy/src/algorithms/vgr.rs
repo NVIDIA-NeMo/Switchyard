@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use switchyard_protocol::Request;
+use switchyard_protocol::{Request, SessionKey};
 
 use self::text::ToolRecord;
 use crate::Result;
@@ -124,8 +124,8 @@ impl Algorithm for Vgr {
         self.route.tracks_answers()
     }
 
-    async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
-        self.route.observe_answer(session_id, answer).await;
+    async fn observe_answer(&self, session_key: &SessionKey, answer: AnswerSummary) {
+        self.route.observe_answer(session_key, answer).await;
     }
 }
 

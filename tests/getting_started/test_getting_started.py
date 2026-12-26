@@ -25,15 +25,23 @@ def test_getting_started_documents_current_paths() -> None:
     assert not any(line.startswith("use ") for line in readme_example.splitlines())
     for placeholder in ("call_model(", "call_decision(", "handle_outcome("):
         assert placeholder not in readme_example
-    assert "cargo add switchyard-libsy@0.4.0 switchyard-protocol@0.4.0" in guide
-    assert "cargo add switchyard-translation@0.4.0" in guide
+    assert "cargo add switchyard-libsy@0.5.0 switchyard-protocol@0.5.0" in guide
+    assert "cargo add switchyard-translation@0.5.0" in guide
     assert "call.respond(client.call(request)).await?" in guide
     assert "struct OpenRouterClient" in guide
     assert '.post("https://openrouter.ai/api/v1/chat/completions")' in guide
     assert "You do not have to use Switchyard's HTTP client." in guide
     assert "cargo add switchyard-llm-client" not in guide
     assert "client.call(outcome.request).await?" in guide
-    assert "```python" not in guide + readme
+    assert "```python" not in guide
+    assert (
+        readme.index("[Python example](#route-requests-in-python)")
+        < readme.index("## How it works")
+        < readme.index("### Through an existing gateway")
+        < readme.index("```rust")
+        < readme.index("```python")
+        < readme.index("### Evaluate Switchyard locally")
+    )
     assert "Selected: Efficient" in guide
     assert "Selected: Capable" in guide
     assert "## See routing change" not in guide
@@ -41,7 +49,7 @@ def test_getting_started_documents_current_paths() -> None:
     assert "switchyard launch" not in guide
     assert "nemo-switchyard[cli]" not in guide
     assert "cargo install --locked switchyard-server" not in guide
-    assert "cargo install --locked switchyard-server --version 0.4.0" in server
+    assert "cargo install --locked switchyard-server --version 0.5.0" in server
     assert "switchyard-server --config routes.toml --dry-run" in server
     assert "not a supported production deployment path" in server
     assert (

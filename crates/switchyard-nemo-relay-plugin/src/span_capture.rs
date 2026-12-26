@@ -761,13 +761,21 @@ mod tests {
             let endpoint = server.uri().parse().unwrap();
             let client: Arc<dyn RoutedDecisionClient> = if system_one {
                 Arc::new(
-                    SystemOneClient::new(endpoint, "qa-secret".into(), Duration::from_secs(5))
-                        .unwrap(),
+                    SystemOneClient::new(
+                        endpoint,
+                        Some("qa-secret".into()),
+                        Duration::from_secs(5),
+                    )
+                    .unwrap(),
                 )
             } else {
                 Arc::new(
-                    OpenAiDecisionClient::new(endpoint, "qa-secret".into(), Duration::from_secs(5))
-                        .unwrap(),
+                    OpenAiDecisionClient::new(
+                        endpoint,
+                        Some("qa-secret".into()),
+                        Duration::from_secs(5),
+                    )
+                    .unwrap(),
                 )
             };
             let clients = ClientRouter::new_with_decision_clients(

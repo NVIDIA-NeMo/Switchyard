@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from scripts.fern_markdown import convert_page
+from scripts.prepare_fern_pages import write_redirects
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -103,6 +104,41 @@ def test_standalone_configuration_and_navigation(fern: Path) -> None:
     assert "routing_algorithms/prefill_routing.md" in generated
     assert len(paths) == len(set(paths))
     assert all((fern / path).is_file() for path in paths)
+
+
+def test_github_pages_redirects(tmp_path: Path) -> None:
+    # Check the historical destinations against the routes in the next release.
+    fern = build(ROOT, ROOT, tmp_path / "project")
+    config = yaml.safe_load((fern / "docs.yml").read_text())
+    stable = {
+        item["source"]: "https://docs.nvidia.com" + item["destination"]
+        for item in config["redirects"]
+        if not item["source"].startswith("/dev/")
+    }
+
+    site = tmp_path / "site"
+    write_redirects(site)
+    pages = list(site.rglob("index.html"))
+    assert len(pages) == 48
+    for page in pages:
+        source = "/" + page.relative_to(site).as_posix()
+        html = page.read_text()
+        refresh = re.search(r'<meta http-equiv="refresh" content="0; url=([^"]+)">', html)
+        assert refresh, source
+        target = refresh[1]
+        canonical = target.split("#")[0]
+        assert canonical in stable.values()
+        if source in stable:
+            assert target == stable[source]
+        assert f'<link rel="canonical" href="{canonical}">' in html
+        assert f'<a href="{target}">' in html
+
+    assert (
+        "#plan-and-execute"
+        in (site / "routing_algorithms/plan_execute_routing/index.html").read_text()
+    )
+    for path in ("rust", "pr-preview", "skill_distillation", "recipes/oci_generative_ai"):
+        assert not (site / path).exists()
 
 
 def test_internal_notes_are_excluded(fern: Path) -> None:

@@ -455,6 +455,7 @@ pub(crate) fn desanitize_anthropic_tool_use_id(encoded: &str) -> String {
         .decode(payload)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|decoded| sanitize_anthropic_tool_use_id(decoded) == encoded)
         .unwrap_or_else(|| encoded.to_string())
 }
 
@@ -609,13 +610,18 @@ mod tests {
         }
     }
 
-    // Escapes the reserved prefix and leaves malformed encoded values untouched.
+    // Escapes the reserved prefix and leaves non-canonical or malformed values untouched.
     #[test]
     fn anthropic_tool_id_encoding_disambiguates_its_prefix() {
         let raw = "sy64_Zm9v";
         let encoded = sanitize_anthropic_tool_use_id(raw);
         assert_ne!(encoded, raw);
         assert_eq!(desanitize_anthropic_tool_use_id(&encoded), raw);
+        assert_eq!(desanitize_anthropic_tool_use_id(raw), raw);
+        assert_eq!(
+            desanitize_anthropic_tool_use_id("sy64_Y2FsbF8x"),
+            "sy64_Y2FsbF8x"
+        );
         assert_eq!(desanitize_anthropic_tool_use_id("sy64_%%%"), "sy64_%%%");
     }
 }

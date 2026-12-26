@@ -4,8 +4,8 @@
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use switchyard_costs::session::{
-    CostSource, Metadata, ModelCallObservation, ObservedCall, RecordedCost, SessionCall,
-    SessionState, ToolCall, Usage,
+    CostSource, InputCacheUsage, Metadata, ModelCallObservation, ObservedCall, RecordedCost,
+    SessionCall, SessionState, ToolCall, Usage,
 };
 use switchyard_protocol::{
     LlmResponse, Request, Response, slice_to_header_map, text_request, text_response,
@@ -189,5 +189,223 @@ fn prediction_schema_reserves_binary_labels_for_both_horizons() {
             json!({"horizon": "next_call", "health": health, "derived_complexity": complexity});
         let parsed: CostPrediction = serde_json::from_value(labels.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), labels);
+    }
+}
+
+#[test]
+fn strip_payload_and_without_payload_drop_traffic_and_headers() {
+    let headers = slice_to_header_map(&[("authorization", "Bearer secret")]);
+    let mut call = SessionCall::new(ObservedCall {
+        outcome: ModelCallObservation {
+            selected_model: "provider-strong".into(),
+            is_success: true,
+            duration: Duration::from_millis(20),
+            usage: Some(Usage {
+                input_tokens: Some(100),
+                output_tokens: Some(25),
+                ..Usage::default()
+            }),
+        },
+        request: Arc::new(text_request(Some("strong".into()), "private prompt")),
+        response: Some(Arc::new(text_response(None, "private answer"))),
+    });
+    call.request_metadata = Some(Metadata {
+        session_id: Some("s".into()),
+        agent_id: Some("a".into()),
+        turn_id: Some("t".into()),
+        http_headers: Some(headers),
+        extra_metadata: Some(BTreeMap::from([("other".into(), "secret".into())])),
+        ..Metadata::default()
+    });
+    call.response_metadata = Some(Metadata {
+        session_id: Some("s".into()),
+        served_model: Some("strong".into()),
+        http_headers: Some(slice_to_header_map(&[("set-cookie", "sid=1")])),
+        ..Metadata::default()
+    });
+    call.record_sent_request(321);
+
+    let copy = call.without_payload();
+    // Original call stays intact.
+    assert_eq!(call.observed.request.messages.len(), 1);
+    assert!(call.observed.response.is_some());
+    assert!(
+        call.request_metadata
+            .as_ref()
+            .unwrap()
+            .http_headers
+            .is_some()
+    );
+
+    call.strip_payload();
+
+    for stripped in [&copy, &call] {
+        assert_eq!(
+            *stripped.observed.request,
+            switchyard_protocol::LlmRequest::default()
+        );
+        assert!(stripped.observed.response.is_none());
+        assert_eq!(stripped.served_model().as_str(), "strong");
+        assert_eq!(stripped.sent_prompt_bytes(), Some(321));
+        assert_eq!(stripped.turn_id(), Some("t"));
+        assert_eq!(
+            stripped
+                .observed
+                .outcome
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens),
+            Some(100)
+        );
+        let req = stripped.request_metadata.as_ref().unwrap();
+        assert_eq!(req.session_id.as_deref(), Some("s"));
+        assert_eq!(req.agent_id.as_deref(), Some("a"));
+        assert!(req.http_headers.is_none());
+        assert_eq!(
+            req.extra_metadata.as_ref().unwrap(),
+            &BTreeMap::from([("kv_prompt_bytes".into(), "321".into())])
+        );
+        let resp = stripped.response_metadata.as_ref().unwrap();
+        assert_eq!(resp.session_id.as_deref(), Some("s"));
+        assert_eq!(resp.served_model, Some("strong".into()));
+        assert!(resp.http_headers.is_none());
+    }
+}
+
+#[test]
+fn session_without_trajectory_skips_annotations_and_keeps_routing_history() {
+    let mut state = SessionState::new_without_trajectory("s", vec!["strong".into()]);
+    let mut call = SessionCall::new(observed("provider-strong"));
+    call.request_metadata = Some(Metadata {
+        session_id: Some("s".into()),
+        agent_id: Some("agent".into()),
+        turn_id: Some("turn-1".into()),
+        ..Metadata::default()
+    });
+    call.response_metadata = Some(Metadata {
+        served_model: Some("strong".into()),
+        ..Metadata::default()
+    });
+    call.record_sent_request(256);
+
+    let appended = state.append_call(call).unwrap();
+    assert_eq!(appended.call_index(), Some(0));
+    assert!(appended.annotations().events.is_empty());
+    assert!(appended.annotations().states.is_empty());
+    assert_eq!(state.last_model(Some("agent")), Some(&"strong".into()));
+
+    let mut wrong = SessionCall::new(observed("provider-strong"));
+    wrong.request_metadata = Some(Metadata {
+        session_id: Some("other".into()),
+        ..Metadata::default()
+    });
+    assert!(state.append_call(wrong).is_err());
+    assert_eq!(state.calls().len(), 1);
+}
+
+#[test]
+fn strip_payload_preserves_usage_and_cost_from_response_fallback() {
+    let mut response = text_response(None, "private answer");
+    response.usage = Usage {
+        provider_cost: Some(1.25),
+        input_tokens: Some(80),
+        output_tokens: Some(20),
+        ..Usage::default()
+    };
+
+    // Usage present only on response.
+    let mut response_only = SessionCall::new(ObservedCall {
+        outcome: ModelCallObservation {
+            selected_model: "a".into(),
+            is_success: true,
+            duration: Duration::from_millis(5),
+            usage: None,
+        },
+        request: Arc::new(text_request(None, "prompt")),
+        response: Some(Arc::new(response.clone())),
+    });
+    let copy = response_only.without_payload();
+    response_only.strip_payload();
+    for stripped in [&copy, &response_only] {
+        assert!(stripped.observed.response.is_none());
+        assert_eq!(stripped.spend().cost.unwrap().usd, 1.25);
+        assert_eq!(stripped.prompt_tokens(), Some(80));
+    }
+
+    // Complete outcome token counts stay intact while provider_cost falls back to response.
+    let mut split_cost = SessionCall::new(ObservedCall {
+        outcome: ModelCallObservation {
+            selected_model: "a".into(),
+            is_success: true,
+            duration: Duration::from_millis(5),
+            usage: Some(Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                ..Usage::default()
+            }),
+        },
+        request: Arc::new(text_request(None, "prompt")),
+        response: Some(Arc::new(response)),
+    });
+    let copy = split_cost.without_payload();
+    split_cost.strip_payload();
+    for stripped in [&copy, &split_cost] {
+        assert!(stripped.observed.response.is_none());
+        assert_eq!(stripped.spend().cost.unwrap().usd, 1.25);
+        assert_eq!(stripped.prompt_tokens(), Some(10));
+    }
+}
+
+#[test]
+fn stripping_keeps_routing_usage_separate_from_pricing_fallback() {
+    let pricing = switchyard_costs::Pricing::parse(
+        br#"{"prices":[{"models":["a"],"input":1.0,"output":2.0,"cache_read":0.0,"cache_write":1.0}]}"#,
+    )
+    .unwrap();
+    let mut complete_response = text_response(None, "private answer");
+    complete_response.usage = Usage {
+        input_tokens: Some(100),
+        output_tokens: Some(20),
+        ..Usage::default()
+    };
+    let mut partial = Usage {
+        input_tokens: Some(50),
+        ..Usage::default()
+    };
+    partial.set_cached_input_tokens(25);
+    // Both counts are present, but this catalog lacks a one-hour cache write rate.
+    let hourly = Usage {
+        input_tokens: Some(90),
+        output_tokens: Some(20),
+        cache: Some(Box::new(InputCacheUsage {
+            cache_creation_input_tokens: Some(10),
+            cache_creation_1h_input_tokens: Some(10),
+            ..Default::default()
+        })),
+        ..Usage::default()
+    };
+    let estimated = |call: SessionCall| {
+        let mut session = SessionState::new_without_trajectory("s", vec!["a".into()]);
+        session.append_call(call).unwrap();
+        session.spend_by_phase(Some(&pricing))
+    };
+    let response = Arc::new(complete_response);
+    for usage in [hourly, partial] {
+        let mut call = SessionCall::new(observed("a"));
+        call.observed.outcome.usage = Some(usage.clone());
+        call.observed.response = Some(Arc::clone(&response));
+        let before = estimated(call.clone());
+        assert_eq!(before[0].estimated_calls, 1);
+        assert!((before[0].estimated_usd - 0.00014).abs() < 1e-12);
+
+        let copy = call.without_payload();
+        call.strip_payload();
+        for mut stripped in [copy, call] {
+            assert_eq!(stripped.observed.outcome.usage.as_ref(), Some(&usage));
+            assert!(stripped.observed.response.is_none());
+            assert_eq!(estimated(stripped.clone()), before);
+            stripped.strip_payload();
+            assert_eq!(estimated(stripped), before);
+        }
     }
 }

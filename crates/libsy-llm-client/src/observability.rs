@@ -185,6 +185,7 @@ fn record_finish_reasons(span: &Span, reasons: impl IntoIterator<Item = impl Int
 fn stop_reason_name(reason: StopReason) -> &'static str {
     match reason {
         StopReason::EndTurn => "end_turn",
+        StopReason::StopSequence => "stop_sequence",
         StopReason::MaxTokens => "max_tokens",
         StopReason::ToolUse => "tool_use",
         StopReason::ContentFilter => "content_filter",

@@ -177,3 +177,59 @@ fn invalid_routing_configuration_is_rejected() {
         assert!(error.to_string().contains(expected), "{error}");
     }
 }
+
+const TEAM: &str = r#"
+[teams.coding]
+lead = "capable"
+[teams.coding.roles.review]
+target = "fast"
+description = "Check regressions."
+when = "After implementation."
+"#;
+
+#[test]
+fn team_aliases_share_the_route_catalog_without_reading_credentials() {
+    let source = format!("{DEPLOYMENT}{TEAM}{}", TEAM.replace("coding", "testing"));
+    let factory = AlgorithmFactory::from_toml(&source).unwrap();
+    let algorithms = factory.build().unwrap();
+    let routes = switchyard_runner::route_targets(&source).unwrap();
+    assert_eq!(algorithms.len(), 6);
+    assert_eq!(routes.len(), algorithms.len());
+    assert!(algorithms.contains_key("public/main"));
+    assert!(factory.team("unknown").is_none());
+    for name in ["coding", "testing"] {
+        let team = factory.team(name).unwrap();
+        for (role, target) in [("lead", "capable"), ("review", "fast")] {
+            let alias = &team[role].model;
+            assert_eq!(alias, &format!("{name}.{role}"));
+            assert!(algorithms.contains_key(alias));
+            let route = routes.iter().find(|r| r.id.as_str() == alias).unwrap();
+            assert_eq!(route.kind, "passthrough");
+            assert_eq!(route.answer_targets[0].name, target);
+        }
+    }
+    assert!(
+        switchyard_runner::api_key_variables(&source)
+            .unwrap()
+            .contains(MISSING_KEY)
+    );
+}
+
+#[test]
+fn malformed_teams_and_alias_collisions_fail_at_load_time() {
+    for invalid in [
+        TEAM.replace("coding", "bad-name"),
+        TEAM.replace("roles.review", "roles.lead"),
+        TEAM.replace("roles.review", "roles.\"two.parts\""),
+        TEAM.replace("capable", "missing"),
+        TEAM.replace("fast", "missing"),
+        TEAM.replace("After implementation.", " "),
+        TEAM.replace("description", "instructions"),
+        TEAM.replace("target", "route"),
+        format!("{TEAM}\n[routes.\"coding.review\"]\nid = 'other'\ntype = 'noop'"),
+        format!("{TEAM}\n[routes.other]\nid = 'coding.lead'\ntype = 'noop'"),
+    ] {
+        let source = format!("{DEPLOYMENT}{invalid}");
+        assert!(AlgorithmFactory::from_toml(&source).is_err(), "{invalid}");
+    }
+}

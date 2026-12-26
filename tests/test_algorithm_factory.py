@@ -201,3 +201,33 @@ async def test_approved_judge_calls_are_executed_by_the_python_host(
     outcome = await finish(stream)
     assert outcome.selected_model_ids == ["both_fast", "both_capable"]
     assert all(targets[key]["client"] == "approved" for key in outcome.selected_model_ids)
+
+
+@pytest.mark.parametrize("target", ["fast", "capable"])
+async def test_team_aliases_keep_guidance_independent_of_targets(target: str) -> None:
+    source = deployment().split("[routes.coding]")[0]
+    source += f"""
+[teams.coding]
+lead = "capable"
+[teams.coding.roles.review]
+target = "{target}"
+description = "Check regressions."
+when = "After implementation."
+"""
+    factory = AlgorithmFactory.from_toml(source)
+    team = factory.team("coding")
+    assert team == {
+        "lead": {"model": "coding.lead"},
+        "review": {
+            "model": "coding.review",
+            "description": "Check regressions.",
+            "when": "After implementation.",
+        },
+    }
+    with pytest.raises(KeyError):
+        factory.team("unknown")
+    algorithms = factory.build_configured()
+    for role, expected in [("lead", "capable"), ("review", target)]:
+        route = algorithms[team[role]["model"]]
+        outcome = await finish(route.run_stream(request_body()))
+        assert outcome.selected_model_ids == [expected]
