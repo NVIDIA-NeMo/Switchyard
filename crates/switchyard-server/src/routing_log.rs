@@ -4,7 +4,7 @@
 //! Durable per-request routing records and session snapshots.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -75,6 +75,11 @@ impl RoutingLog {
             has_record_type: false,
             outcome: None,
             request_id: context.request_id.map(Cow::Owned),
+            logical_call_id: context
+                .logical_call_id
+                .as_deref()
+                .or_else(|| context.answer.get()?.logical_call_id.as_deref())
+                .map(Cow::Borrowed),
             cost,
             success: Some(context.success),
             usage_complete: Some(usage_complete),
@@ -119,17 +124,8 @@ impl RoutingLog {
         &mut self,
         context: RoutingLogContext,
         attempt: AttemptUsage,
-        pricing: &Pricing,
+        cost: Option<RecordedCost>,
     ) -> std::io::Result<()> {
-        // Partial usage can still include a final provider charge. Token estimates require
-        // final usage so interrupted streams never turn partial counters into full prices.
-        let cost = attempt.usage.as_ref().and_then(|usage| {
-            if attempt.usage_final {
-                pricing.cost(&attempt.provider_model, usage)
-            } else {
-                RecordedCost::from_provider(usage)
-            }
-        });
         self.append_record(&ProviderAttemptRecord {
             record_type: ProviderAttemptRecordType::ProviderAttempt,
             ts: format_rfc3339_millis(SystemTime::now()).to_string(),
@@ -171,56 +167,35 @@ pub(crate) fn snapshot(
     path: &Path,
     session_id: &str,
 ) -> std::io::Result<Option<SessionStatsSnapshot>> {
-    // Both passes stop at the same byte boundary. Appends between passes must not
-    // introduce an attempt after its logical row has already used legacy fallback.
-    let length = fs::metadata(path)?.len();
-    let mut covered_targets: HashMap<String, HashSet<ModelId>> = HashMap::new();
-    read_records(path, length, |line| {
-        if let Ok(record) = serde_json::from_slice::<ProviderAttemptRecord>(line)
-            && record.context.session_id.as_deref() == Some(session_id)
-        {
-            // Coverage belongs to one configured target. Other targets in the same
-            // request can use a host client that does not report provider attempts.
-            // Typed decision dispatch keys use the provider ID when no alias is known.
-            let target = record
-                .attempt
-                .target
-                .unwrap_or(record.attempt.provider_model);
-            covered_targets
-                .entry(record.attempt.request_id)
-                .or_default()
-                .insert(target);
-        }
-    })?;
     let mut snapshot = SessionStatsSnapshot {
         session_id: session_id.to_string(),
         ..Default::default()
     };
+    // An attempt can arrive after its logical row. Read the same bytes twice so we
+    // only need to retain IDs, not the costs and dimensions of every pending call.
+    let length = fs::metadata(path)?.len();
+    let mut covered_calls = HashSet::new();
     let mut seen_attempts = HashSet::new();
     read_records(path, length, |line| {
-        if let Ok(record) = serde_json::from_slice::<ProviderAttemptRecord>(line) {
-            if record.context.session_id.as_deref() == Some(session_id)
-                && seen_attempts.insert(record.attempt.attempt_id.clone())
-            {
-                snapshot.add_attempt(record);
-            }
-        } else if let Ok(record) = serde_json::from_slice::<RoutingRecord>(line) {
-            // An unknown or malformed typed row must never become a zero-token
-            // legacy logical call through the legacy schema's default fields.
-            if record.has_record_type {
-                return;
-            }
-            let target = if record.target.is_empty() {
-                record.model.as_ref()
-            } else {
-                record.target.as_ref()
-            };
+        if let Ok(mut record) = serde_json::from_slice::<ProviderAttemptRecord>(line)
+            && record.context.session_id.as_deref() == Some(session_id)
+            && seen_attempts.insert(std::mem::take(&mut record.attempt.attempt_id))
+        {
+            covered_calls.insert(std::mem::take(&mut record.attempt.logical_call_id));
+            snapshot.add_attempt(record);
+        }
+    })?;
+    drop(seen_attempts);
+    read_records(path, length, |line| {
+        if let Ok(record) = serde_json::from_slice::<RoutingRecord>(line)
+            && !record.has_record_type
+            && record.session_id.as_deref() == Some(session_id)
+        {
             let count_cost = record
-                .request_id
+                .logical_call_id
                 .as_deref()
-                .and_then(|id| covered_targets.get(id))
-                .is_none_or(|targets| !targets.contains(target));
-            snapshot.add_record(record, session_id, count_cost);
+                .is_none_or(|id| !covered_calls.contains(id));
+            snapshot.add_record(record, count_cost);
         }
     })?;
     snapshot.sum_totals();
@@ -281,6 +256,8 @@ impl AgentIdentity {
 pub(crate) struct RoutingLogContext {
     #[serde(skip)]
     request_id: Option<String>,
+    #[serde(skip)]
+    logical_call_id: Option<String>,
     route_id: String,
     algorithm: String,
     origin: Option<String>,
@@ -295,7 +272,13 @@ pub(crate) struct RoutingLogContext {
     success: bool,
     // The dispatch observer and the terminal stream handler share one answer per request.
     #[serde(skip)]
-    answer: Arc<OnceLock<(Instant, Duration)>>,
+    answer: Arc<OnceLock<AnswerDispatch>>,
+}
+
+struct AnswerDispatch {
+    observed: Instant,
+    duration: Duration,
+    logical_call_id: Option<String>,
 }
 
 impl RoutingLogContext {
@@ -304,6 +287,7 @@ impl RoutingLogContext {
         let headers = metadata.http_headers.as_ref();
         Self {
             request_id: None,
+            logical_call_id: None,
             route_id: String::new(),
             algorithm: String::new(),
             origin: headers
@@ -340,20 +324,28 @@ impl RoutingLogContext {
         self
     }
 
-    pub(crate) fn dispatched(&self, duration: Duration) {
-        let _ = self.answer.set((Instant::now(), duration));
+    pub(crate) fn with_logical_call_id(mut self, id: Option<String>) -> Self {
+        self.logical_call_id = id;
+        self
+    }
+
+    pub(crate) fn dispatched(&self, duration: Duration, logical_call_id: Option<String>) {
+        let _ = self.answer.set(AnswerDispatch {
+            observed: Instant::now(),
+            duration,
+            logical_call_id,
+        });
     }
 
     pub(crate) fn answer_duration(&self, streaming: bool) -> Option<Duration> {
-        let &(observed, duration) = self.answer.get()?;
+        let answer = self.answer.get()?;
         Some(if streaming {
-            duration + observed.elapsed()
+            answer.duration + answer.observed.elapsed()
         } else {
-            duration
+            answer.duration
         })
     }
 
-    /// Links legacy logical-call rows to the request's canonical provider attempts.
     pub(crate) fn with_request_id(mut self, request_id: String) -> Self {
         self.request_id = Some(request_id);
         self
@@ -408,6 +400,8 @@ struct RoutingRecord<'a> {
     outcome: Option<LoggedOutcome>,
     #[serde(borrow, skip_serializing_if = "Option::is_none")]
     request_id: Option<Cow<'a, str>>,
+    #[serde(borrow, skip_serializing_if = "Option::is_none")]
+    logical_call_id: Option<Cow<'a, str>>,
     #[serde(default)]
     cost: Option<RecordedCost>,
     success: Option<bool>,
@@ -606,10 +600,7 @@ impl SessionModelStats {
 }
 
 impl SessionStatsSnapshot {
-    fn add_record(&mut self, mut record: RoutingRecord<'_>, session_id: &str, count_cost: bool) {
-        if record.session_id.as_deref() != Some(session_id) {
-            return;
-        }
+    fn add_record(&mut self, mut record: RoutingRecord<'_>, count_cost: bool) {
         if let Some(outcome) = record.outcome.take() {
             self.outcomes.push(outcome);
             return;
@@ -778,6 +769,7 @@ fn routing_log_error(path: &Path, error: std::io::Error) -> ServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use switchyard_observability::UsageStats;
 
     /// Missing, empty, and non-text origin headers remain absent even with a User-Agent.
     #[test]
@@ -929,9 +921,9 @@ mod tests {
         }
     }
 
-    /// Retry spend replaces only its own request's legacy rows, regardless of row order.
+    /// Each retry counts once, even when the log contains a duplicate after a restart.
     #[test]
-    fn attempts_are_canonical_per_request_and_deduplicated_after_restart() {
+    fn attempts_are_canonical_per_call_and_deduplicated_after_restart() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("routing.jsonl");
         let mut log = RoutingLog::new(&path).expect("routing log");
@@ -947,7 +939,9 @@ mod tests {
             ..Usage::default()
         };
         log.append(
-            observed.clone(),
+            observed
+                .clone()
+                .with_logical_call_id(Some("answer-call".to_string())),
             "answer",
             "answer",
             None,
@@ -966,18 +960,19 @@ mod tests {
         let mut answer = attempt("answer", "answer", Some(0.3));
         answer.logical_call_id = "answer-call".to_string();
         for record in [failed, retry, answer.clone()] {
-            log.append_attempt(context.clone(), record, &Pricing::default())
+            let cost = UsageStats::default().record(&record, None);
+            log.append_attempt(context.clone(), record, cost)
                 .expect("provider attempt");
         }
         log.append(
-            observed,
+            observed.with_logical_call_id(Some("logical-call".to_string())),
             "router",
             "router",
             Some("classifier"),
             &usage(8.0),
             None,
         )
-        .expect("legacy routing summary");
+        .expect("logical routing summary");
         log.append(
             context
                 .clone()
@@ -993,8 +988,9 @@ mod tests {
 
         // Reopening the log must preserve recorded costs and deduplicate persisted IDs.
         let mut reopened = RoutingLog::new(&path).expect("reopened routing log");
+        let cost = UsageStats::default().record(&answer, None);
         reopened
-            .append_attempt(context, answer, &Pricing::default())
+            .append_attempt(context, answer, cost)
             .expect("duplicate delivered after restart");
         let stats = snapshot(&path, "session")
             .expect("snapshot")
@@ -1019,9 +1015,9 @@ mod tests {
         assert_eq!(stats.models["answer"].calls, 1);
     }
 
-    /// Canonical costs replace only their own target, with aliases or provider dispatch keys.
+    /// A provider may omit the alias even though the logical row names it.
     #[test]
-    fn native_attempts_replace_only_their_target_even_without_an_alias() {
+    fn attempts_replace_only_the_matching_call_even_without_a_target() {
         for target in [Some("native-alias"), None] {
             let dir = tempfile::tempdir().expect("temp dir");
             let path = dir.path().join("routing.jsonl");
@@ -1039,15 +1035,15 @@ mod tests {
                 CallPurpose::Decision
             };
             let purpose = native.purpose;
-            log.append_attempt(context.clone(), native, &Pricing::default())
+            let cost = UsageStats::default().record(&native, None);
+            log.append_attempt(context.clone(), native, cost)
                 .expect("native attempt");
-            // A conflicting legacy charge proves that the canonical attempt replaces it.
-            for (target, cost) in [
-                (target.unwrap_or("shared-provider"), 9.0),
-                ("custom-alias", 0.05),
+            for (id, target, cost) in [
+                ("logical-call", "native-alias", 9.0),
+                ("custom-call", "custom-alias", 0.05),
             ] {
                 log.append(
-                    context.clone(),
+                    context.clone().with_logical_call_id(Some(id.to_string())),
                     target,
                     "shared-provider",
                     None,
@@ -1098,8 +1094,10 @@ mod tests {
         absent.usage = None;
         absent.purpose = CallPurpose::Auxiliary;
         absent.usage_final = false;
+        let usage = UsageStats::default();
         for record in [complete, partial, zero, absent] {
-            log.append_attempt(context.clone(), record, &pricing)
+            let cost = usage.record(&record, Some(&pricing));
+            log.append_attempt(context.clone(), record, cost)
                 .expect("provider attempt");
         }
         let stats = snapshot(&path, "session")

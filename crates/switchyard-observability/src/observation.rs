@@ -6,37 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use switchyard_protocol::{AggLlmResponse, LlmRequest, ModelId, Usage};
+use switchyard_protocol::{ModelCallObservation, RequestUsageContext};
 
 use crate::OutcomeMetadata;
-
-/// A model call outcome observed by the client or finalized by the host.
-/// For a live stream, the client can report a successful dispatch before the stream ends.
-#[derive(Clone, Debug)]
-pub struct ModelCallObservation {
-    /// Model selected for the completed call.
-    pub selected_model: ModelId,
-    /// Whether the call succeeded at the observation point.
-    pub is_success: bool,
-    /// Elapsed time through the observation point.
-    pub duration: Duration,
-    /// Normalized usage available at the observation point.
-    pub usage: Option<Usage>,
-}
-
-/// A finalized model call with the normalized traffic retained by the host.
-/// Construct this after retries and any response stream have settled. Clones share
-/// the request and response rather than copying conversation history.
-#[derive(Clone, Debug)]
-pub struct ObservedCall {
-    /// Final success, elapsed time, selected model, and usage.
-    pub outcome: ModelCallObservation,
-    /// The normalized request sent for this call.
-    pub request: Arc<LlmRequest>,
-    /// The aggregate response, when one was received. A failed call may retain a
-    /// partial response; `outcome.is_success` remains authoritative.
-    pub response: Option<Arc<AggLlmResponse>>,
-}
 
 /// Events emitted inline while the client serves a routing request.
 #[derive(Clone, Debug)]
@@ -60,3 +32,21 @@ pub enum RunObservation {
 /// runs may invoke the same observer concurrently, so implementations must be
 /// thread-safe, fast, and non-blocking.
 pub type RunObserver = Arc<dyn Fn(RunObservation) + Send + Sync>;
+
+/// A host can track routing events and provider attempts for the same request.
+#[derive(Default)]
+pub struct RequestAccounting {
+    /// The runner sends routing events and model call outcomes to this observer.
+    pub run: Option<RunObserver>,
+    /// The client reports each provider attempt, including retries, through this context.
+    pub attempts: Option<RequestUsageContext>,
+}
+
+impl From<Option<RunObserver>> for RequestAccounting {
+    fn from(run: Option<RunObserver>) -> Self {
+        Self {
+            run,
+            attempts: None,
+        }
+    }
+}

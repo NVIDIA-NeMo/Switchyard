@@ -3490,7 +3490,6 @@ dependencies = [
  "ruff_python_parser",
  "serde",
  "serde_json",
- "switchyard-observability",
  "switchyard-protocol",
  "tempfile",
  "toml",
@@ -3620,8 +3619,10 @@ dependencies = [
 name = "switchyard-observability"
 version = "0.5.0"
 dependencies = [
+ "parking_lot",
  "serde",
  "serde_json",
+ "switchyard-costs",
  "switchyard-protocol",
  "uuid",
 ]
@@ -3699,6 +3700,7 @@ dependencies = [
  "switchyard-costs",
  "switchyard-libsy",
  "switchyard-llm-client",
+ "switchyard-observability",
  "switchyard-protocol",
  "thiserror 2.0.18",
  "tokio",
@@ -3734,6 +3736,7 @@ dependencies = [
  "switchyard-costs",
  "switchyard-libsy",
  "switchyard-llm-client",
+ "switchyard-observability",
  "switchyard-protocol",
  "switchyard-runner",
  "switchyard-translation",

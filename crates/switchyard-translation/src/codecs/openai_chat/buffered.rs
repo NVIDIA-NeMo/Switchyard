@@ -1354,9 +1354,11 @@ pub(crate) fn decode_openai_usage(value: Option<&Value>) -> Usage {
             .get("prompt_tokens")
             .and_then(Value::as_u64)
             .map(|tokens| {
-                tokens
-                    .saturating_sub(cached_input_tokens.unwrap_or(0))
-                    .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
+                crate::uncached_input_tokens(
+                    tokens,
+                    cached_input_tokens,
+                    cache_creation_input_tokens,
+                )
             }),
         cache: crate::codecs::common::cache_usage_details(
             value,

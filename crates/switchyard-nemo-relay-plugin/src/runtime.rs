@@ -11,10 +11,10 @@ use nemo_relay_plugin::{
     MetricValueType, PluginRuntime,
 };
 use serde_json::{Map, json};
-use switchyard_llm_client::{ModelCallObservation, RunObservation, RunObserver};
+use switchyard_llm_client::{RunObservation, RunObserver};
 use switchyard_protocol::{
-    LlmClientError, LlmResponse, LlmResponseChunk, LlmStreamError, Metadata, ProviderExtensions,
-    Request, Response, Usage, WireFormat,
+    LlmClientError, LlmResponse, LlmResponseChunk, LlmStreamError, Metadata, ModelCallObservation,
+    ProviderExtensions, Request, Response, Usage, WireFormat,
 };
 use switchyard_runner::{
     ProviderKeyRedactor, Route, RouteErrorSummary, Runner, stream_error_summary,
@@ -1462,6 +1462,7 @@ seed = 17
             &mut events,
             vec![
                 RunObservation::LlmCall(ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: ModelId::from("routing-model"),
                     is_success: false,
                     duration: std::time::Duration::from_millis(12),
@@ -1554,6 +1555,7 @@ seed = 17
     #[test]
     fn token_usage_metrics_distinguish_routing_and_answer_targets() {
         let call = ModelCallObservation {
+            logical_call_id: None,
             selected_model: ModelId::from("judge-model"),
             is_success: true,
             duration: std::time::Duration::from_millis(1),
@@ -1618,12 +1620,14 @@ seed = 17
             &mut events,
             vec![
                 RunObservation::AnswerCall(ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: ModelId::from("weak-target"),
                     is_success: false,
                     duration: std::time::Duration::from_millis(2),
                     usage: None,
                 }),
                 RunObservation::AnswerCall(ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: ModelId::from("strong-target"),
                     is_success: true,
                     duration: std::time::Duration::from_millis(3),

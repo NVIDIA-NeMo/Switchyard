@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::json;
-use switchyard_llm_client::RunObservation;
+use switchyard_observability::{RequestAccounting, RunObservation};
 use switchyard_protocol::{AttemptOutcome, CallPurpose, Request, RequestUsageContext};
 use switchyard_runner::Runner;
 use wiremock::{
@@ -62,15 +62,23 @@ target = "fast"
     let observations = Arc::new(Mutex::new(Vec::new()));
     let captured_observations = Arc::clone(&observations);
     let (left_result, right_result) = tokio::join!(
-        route.execute_with_observers(
+        route.execute_with_session_observer(
             Request::default(),
-            Some(Arc::new(move |event| captured_observations
-                .lock()
-                .push(event))),
+            RequestAccounting {
+                run: Some(Arc::new(move |event| captured_observations
+                    .lock()
+                    .push(event))),
+                attempts: Some(left_context),
+            },
             Some(Arc::new(move |call| captured_calls.lock().push(call))),
-            Some(left_context),
         ),
-        route.execute_with_usage_observer(Request::default(), None, right_context),
+        route.execute(
+            Request::default(),
+            RequestAccounting {
+                run: None,
+                attempts: Some(right_context),
+            }
+        ),
     );
     left_result?;
     right_result?;
@@ -82,11 +90,21 @@ target = "fast"
     assert_eq!(usage.total.reported.total_usd, None);
     assert_ne!(left_id, right_id);
     assert_eq!(session_calls.lock().len(), 1);
-    assert!(
-        observations
-            .lock()
-            .iter()
-            .any(|event| matches!(event, RunObservation::AnswerCall(_)))
+    let calls = observations.lock();
+    let answer = calls
+        .iter()
+        .find_map(|event| match event {
+            RunObservation::AnswerCall(call) => Some(call),
+            _ => None,
+        })
+        .ok_or("no answer observation")?;
+    assert_eq!(
+        answer.logical_call_id.as_deref(),
+        Some(left.lock()[0].logical_call_id.as_str())
+    );
+    assert_eq!(
+        session_calls.lock()[0].observed.outcome.logical_call_id,
+        answer.logical_call_id
     );
     for (records, expected_id) in [(&left, &left_id), (&right, &right_id)] {
         let records = records.lock();

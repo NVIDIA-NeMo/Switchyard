@@ -3,20 +3,16 @@
 
 //! Response usage and full-turn latency metrics for routed requests.
 
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use opentelemetry::{KeyValue, global};
 use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
-use switchyard_translation::StreamCodecRegistry;
+use switchyard_translation::is_terminal_stream_event;
 
 use crate::SharedRoutingLog;
 use crate::routing_log::RoutingLogContext;
 use crate::stats::{StatsAccumulator, TokenUsage};
-
-static STREAM_CODECS: LazyLock<StreamCodecRegistry> =
-    LazyLock::new(StreamCodecRegistry::with_builtins);
 
 /// A dropped response is a request failure even if its backend dispatched successfully.
 struct RequestCompletion {
@@ -122,15 +118,9 @@ pub(crate) fn observe(
                     }
                     // A consumer can stop at the terminal event without polling EOF.
                     if !failed && let Ok(event) = &item
+                        && event.preservation().map_or(terminal_seen, is_terminal_stream_event)
                     {
-                        let terminal = event.preservation().map_or(terminal_seen, |frame| {
-                            STREAM_CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
-                                codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
-                            })
-                        });
-                        if terminal {
-                            completion.finish();
-                        }
+                        completion.finish();
                     }
                     yield item;
                     if failed {
@@ -249,7 +239,7 @@ mod tests {
             session_id: Some("streaming-session".to_string()),
             ..Metadata::default()
         });
-        context.dispatched(Duration::from_millis(50));
+        context.dispatched(Duration::from_millis(50), None);
         let usage = Usage {
             input_tokens: Some(10),
             output_tokens: Some(3),

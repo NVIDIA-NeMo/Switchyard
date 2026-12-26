@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::json;
+use switchyard_observability::RequestAccounting;
 use switchyard_protocol::{
     AttemptOutcome, CallPurpose, Request, RequestUsageContext, text_request,
 };
@@ -77,13 +78,15 @@ efficient = {{ classifier = {{ target = "secondary", decision = {{ cutoff = 0.4 
         runner
             .route(route_id)
             .ok_or("missing route")?
-            .decide_with_usage_observer(
+            .decide_with_observer(
                 Request {
                     llm_request: text_request(None, "Route this request"),
                     ..Request::default()
                 },
-                None,
-                context,
+                RequestAccounting {
+                    run: None,
+                    attempts: Some(context),
+                },
             )
             .await?;
         let dispatched = server.received_requests().await.unwrap().len() - calls_before;

@@ -17,10 +17,9 @@ use crate::codecs::stream::{
     target_message_id_or_source_message_id, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
-use crate::llm::Usage;
 use crate::{ContentBlockKind, LlmResponseChunk};
 
-use super::buffered::encode_responses_usage;
+use super::buffered::{decode_responses_usage, encode_responses_usage};
 
 /// Stream codec for OpenAI Responses API events.
 pub struct OpenAiResponsesStreamCodec;
@@ -31,13 +30,7 @@ impl StreamCodec for OpenAiResponsesStreamCodec {
     }
 
     fn is_terminal_event(&self, event: &Value) -> bool {
-        matches!(
-            event
-                .get("type")
-                .or_else(|| event.get("event"))
-                .and_then(Value::as_str),
-            Some("response.completed" | "response.incomplete" | "response.failed")
-        )
+        crate::is_final_usage_event(event, WireFormat::OpenAiResponses)
     }
 
     fn stops_at_terminal_event(&self) -> bool {
@@ -1483,63 +1476,11 @@ fn decode_terminal_usage(
     event: &Value,
     out: &mut Vec<LlmResponseChunk>,
 ) {
-    if let Some(usage) = event
-        .get("response")
-        .and_then(Value::as_object)
-        .and_then(|response| response.get("usage"))
-        .and_then(Value::as_object)
-    {
-        let usage = responses_usage(usage);
+    if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object()) {
+        let usage = decode_responses_usage(Some(usage));
         state.usage = usage.clone();
         state.saw_backend_usage = true;
         out.push(LlmResponseChunk::Usage(usage));
-    }
-}
-
-// Normalizes OpenAI Responses token usage fields.
-fn responses_usage(usage: &serde_json::Map<String, Value>) -> Usage {
-    let aggregate_input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
-    let cached_input_tokens = usage
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_creation_input_tokens = usage
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64);
-    let input_tokens = aggregate_input_tokens.map(|tokens| {
-        tokens
-            .saturating_sub(cached_input_tokens.unwrap_or(0))
-            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
-    });
-    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(usage),
-        cost_details: crate::codecs::common::cost_details(usage),
-        input_tokens,
-        cache: crate::codecs::common::cache_usage_details(
-            usage,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens,
-        total_tokens: usage
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                aggregate_input_tokens
-                    .unwrap_or(0)
-                    .checked_add(output_tokens.unwrap_or(0))
-            }),
-        reasoning_tokens: usage
-            .get("output_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| {
-                usage
-                    .get("completion_tokens_details")
-                    .and_then(|details| details.get("reasoning_tokens"))
-            })
-            .and_then(Value::as_u64),
     }
 }
 

@@ -8263,9 +8263,9 @@ base_threshold = 0.5
     Ok(())
 }
 
-/// Native observation coverage preserves a legacy custom client's charge in the same request.
+/// The same target reports an attempt for routing but only logical usage for the answer.
 #[tokio::test]
-async fn mixed_native_and_custom_request_keeps_both_provider_charges() -> TestResult {
+async fn same_target_keeps_the_charge_for_a_call_without_an_attempt() -> TestResult {
     struct NativeThenCustom;
     #[async_trait::async_trait]
     impl Algorithm for NativeThenCustom {
@@ -8281,26 +8281,38 @@ async fn mixed_native_and_custom_request_keeps_both_provider_charges() -> TestRe
                 .call_model(request.clone(), vec!["native-alias".into()])
                 .await?;
             Ok(libsy::RoutingOutcome::route_to(
-                "custom-alias".into(),
+                "native-alias".into(),
                 vec![],
                 request,
             ))
         }
     }
-    struct LegacyCustomClient {
-        provider: ModelId,
-    }
+    struct RoutingOnlyClient(TranslatingLlmClient);
     #[async_trait::async_trait]
-    impl RoutedLlmClient for LegacyCustomClient {
-        fn provider_model<'a>(&'a self, _target: &'a ModelId) -> &'a ModelId {
-            &self.provider
+    impl RoutedLlmClient for RoutingOnlyClient {
+        fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
+            self.0.provider_model(target)
+        }
+        async fn call_with_usage_observer(
+            &self,
+            request: switchyard_protocol::Request,
+            context: Option<switchyard_protocol::CallUsageContext>,
+        ) -> Result<switchyard_protocol::Response, switchyard_protocol::LlmClientError> {
+            if context
+                .as_ref()
+                .is_some_and(|call| call.purpose == switchyard_protocol::CallPurpose::Routing)
+            {
+                self.0.call_with_usage_observer(request, context).await
+            } else {
+                self.call(request).await
+            }
         }
         async fn call(
             &self,
             _request: switchyard_protocol::Request,
         ) -> Result<switchyard_protocol::Response, switchyard_protocol::LlmClientError> {
             let mut response = switchyard_protocol::text_response(
-                Some(self.provider.to_string()),
+                Some("model/mixed-native".to_string()),
                 "custom answer",
             );
             response.usage = switchyard_protocol::Usage {
@@ -8319,50 +8331,27 @@ async fn mixed_native_and_custom_request_keeps_both_provider_charges() -> TestRe
     let upstream = MockUpstream::start().await?;
     let log_dir = tempfile::tempdir()?;
     let backend = Backend::OpenAiChat(backend_config(&upstream.base_url));
-    let native: Arc<dyn RoutedLlmClient> =
-        Arc::new(TranslatingLlmClient::new(&[ModelConfig::new(
-            "native-alias",
-            backend,
-            None,
-        )
-        .with_provider_model("model/mixed-native")])?);
-    let custom: Arc<dyn RoutedLlmClient> = Arc::new(LegacyCustomClient {
-        provider: "model/mixed-native".into(),
-    });
-    let clients = ClientRouter::new(
-        [
-            ("native-alias".into(), native),
-            ("custom-alias".into(), custom),
-        ]
-        .into(),
-    );
-    let targets = ["native-alias", "custom-alias"]
-        .into_iter()
-        .map(|name| DecisionTarget {
-            target: name.to_string(),
-            model: "model/mixed-native".into(),
-            format: WireFormat::OpenAiChat,
-            base_url: upstream.base_url.clone(),
-            extra_body: BTreeMap::new(),
-            reasoning_effort: None,
-            reasoning_effort_map: BTreeMap::new(),
-        })
-        .collect();
+    let config =
+        ModelConfig::new("native-alias", backend, None).with_provider_model("model/mixed-native");
+    let client = RoutingOnlyClient(TranslatingLlmClient::new(&[config])?);
+    let targets = vec![DecisionTarget {
+        target: "native-alias".to_string(),
+        model: "model/mixed-native".into(),
+        format: WireFormat::OpenAiChat,
+        base_url: upstream.base_url.clone(),
+        extra_body: BTreeMap::new(),
+        reasoning_effort: None,
+        reasoning_effort_map: BTreeMap::new(),
+    }];
     let route = Route::new(
         Arc::new(NativeThenCustom),
-        clients,
+        ClientRouter::single(Arc::new(client)),
         None,
         ModelCapabilities::default(),
         None,
         None,
         targets,
-        RuntimeModels::new(
-            [(
-                Category::Any,
-                vec!["native-alias".into(), "custom-alias".into()],
-            )]
-            .into(),
-        ),
+        RuntimeModels::new([(Category::Any, vec!["native-alias".into()])].into()),
     );
     let state = ServerState::from_runner(Runner::new(vec![("mixed".into(), route)]))?
         .with_routing_log(log_dir.path().join("routing.jsonl"))?;
@@ -8388,9 +8377,11 @@ async fn mixed_native_and_custom_request_keeps_both_provider_charges() -> TestRe
     assert_eq!(session["cost"]["unknown_calls"], 0);
     assert_eq!(session["total_calls"], 2);
     assert_eq!(session["attempts"]["total_attempts"], 1);
+    assert_usd(&session["routing_cost"]["known_usd"], 0.02);
+    assert_usd(&session["answer_cost"]["known_usd"], 0.05);
     assert_usd(
-        &session["targets"]["custom-alias"]["cost"]["known_usd"],
-        0.05,
+        &session["targets"]["native-alias"]["cost"]["known_usd"],
+        0.07,
     );
     Ok(())
 }

@@ -19,42 +19,37 @@
 //! targets it retains the canonical history needed to materialize the continuation.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use switchyard_costs::Pricing;
 use switchyard_costs::session::{SessionCall, prompt_bytes};
 use switchyard_libsy::{
     Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
     RoutingOutcome, RuntimeModels, SessionGuard, drive, prepend_system_prompt,
 };
-use switchyard_observability::{ModelCallObservation, ObservedCall, RunObservation, RunObserver};
+use switchyard_observability::{
+    ModelCallObservation, ObservedCall, RequestAccounting, RunObservation, RunObserver, UsageStats,
+};
 use switchyard_protocol::{
     AggLlmResponse, CallPurpose, CallUsageContext, LlmClientError, LlmRequest, LlmResponse,
     LlmResponseChunk, LlmResponseStream, Message, Metadata, ModelId, Request, RequestUsageContext,
     Response, ResponseAccumulator, RoutedDecisionClient, RoutedLlmClient, RoutingFallbackReason,
     SessionKey, Usage, WireFormat,
 };
-use switchyard_translation::{StreamCodecRegistry, prepare_request_for_target};
+use switchyard_translation::{is_terminal_stream_event, prepare_request_for_target};
 
 use crate::{metrics, observability};
 
 #[derive(Clone)]
-enum SentRequest {
-    Full(Arc<LlmRequest>),
-    Bytes(u64),
-}
-
-impl SentRequest {
-    fn prompt_bytes(&self) -> u64 {
-        match self {
-            Self::Full(request) => prompt_bytes(request),
-            Self::Bytes(bytes) => *bytes,
-        }
-    }
+struct SentRequest {
+    request: Option<Arc<LlmRequest>>,
+    bytes: u64,
+    logical_call_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,12 +60,15 @@ enum RequestCapture {
 }
 
 impl RequestCapture {
-    fn capture(self, request: &LlmRequest) -> Option<SentRequest> {
-        match self {
-            Self::None => None,
-            Self::BytesOnly => Some(SentRequest::Bytes(prompt_bytes(request))),
-            Self::Full => Some(SentRequest::Full(Arc::new(request.clone()))),
+    fn capture(self, request: &LlmRequest, call: Option<&CallUsageContext>) -> Option<SentRequest> {
+        if matches!(self, Self::None) {
+            return None;
         }
+        Some(SentRequest {
+            request: matches!(self, Self::Full).then(|| Arc::new(request.clone())),
+            bytes: prompt_bytes(request),
+            logical_call_id: call.map(|call| call.logical_call_id.clone()),
+        })
     }
 }
 
@@ -119,15 +117,13 @@ pub async fn run_with_session_observer(
     clients: ClientRouter,
     request: Request,
     models: Arc<RuntimeModels>,
-    observer: Option<RunObserver>,
+    accounting: impl Into<RequestAccounting>,
     session_observer: Option<SessionCallObserver>,
 ) -> Result<(ModelId, Response)> {
     let algorithm_name = algorithm.name().to_string();
     let run_started = Instant::now();
-    let clients = clients.with_default_usage();
+    let (clients, observer) = clients.start_request(accounting.into());
     let routing_clients = clients.clone();
-    // This says if we have an observer, put Some(..) in routing_observations.
-    // No observer means we don't want any routing_observations.
     let routing_observations = observer.as_ref().map(|_| Arc::new(Mutex::new(Vec::new())));
     let needs_full_call = session_observer.is_some();
     let routing_requests = (needs_full_call || algorithm.tracks_calls(&request)).then(|| {
@@ -235,17 +231,18 @@ pub async fn run_with_session_observer(
     let mut response = result?;
     if collect_call {
         let target = response.served_model().unwrap_or(&selected_model_id);
-        let sent_bytes = sent_request.as_ref().map(SentRequest::prompt_bytes);
+        let sent_bytes = sent_request.as_ref().map(|sent| sent.bytes);
         let request = if needs_full_call {
-            match sent_request {
-                Some(SentRequest::Full(request)) => request,
-                _ => Arc::new(outcome.request.llm_request.clone()),
-            }
+            sent_request
+                .as_mut()
+                .and_then(|sent| sent.request.take())
+                .unwrap_or_else(|| Arc::new(outcome.request.llm_request.clone()))
         } else {
             SessionCall::empty_request()
         };
         let mut call = SessionCall::new(ObservedCall {
             outcome: ModelCallObservation {
+                logical_call_id: sent_request.and_then(|sent| sent.logical_call_id),
                 selected_model: clients.provider_model(target).clone(),
                 is_success: true,
                 duration: std::time::Duration::ZERO,
@@ -328,7 +325,6 @@ async fn report_call(
         }
         LlmResponse::Stream(mut upstream) => {
             response.llm_response = LlmResponse::Stream(Box::pin(async_stream::stream! {
-                static CODECS: LazyLock<StreamCodecRegistry> = LazyLock::new(StreamCodecRegistry::with_builtins);
                 let mut usage = None;
                 let mut stopped = false;
                 let mut failed = false;
@@ -356,9 +352,7 @@ async fn report_call(
                     // finish reason can precede usage or an error, so wait for its EOF.
                     if stopped && !failed && let Ok(event) = &item
                         && let Some(frame) = event.preservation()
-                        && CODECS.codec(frame.source().clone()).is_ok_and(|codec| {
-                            codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
-                        })
+                        && is_terminal_stream_event(frame)
                         && let Some((call, answer, guard)) = report_state.take()
                     {
                         report(call, usage.clone(), answer.map(ResponseAccumulator::finish), guard).await;
@@ -460,9 +454,9 @@ pub async fn decide_with_observer(
     clients: ClientRouter,
     request: Request,
     models: Arc<RuntimeModels>,
-    observer: Option<RunObserver>,
+    accounting: impl Into<RequestAccounting>,
 ) -> Result<RoutingOutcome> {
-    let clients = clients.with_default_usage();
+    let (clients, observer) = clients.start_request(accounting.into());
     let routing_clients = clients.clone();
     let routing_observations = observer.as_ref().map(|_| Arc::new(Mutex::new(Vec::new())));
     let mut outcome = match clients.stored_state_owner(&request) {
@@ -511,13 +505,11 @@ async fn serve_decision(
     let client = clients.route_decision(&call.model);
     let model = call.model.clone();
     let request = call.request.clone();
-    let usage_context = clients.usage_context.as_ref().map(|context| {
-        let mut context = context.call(model.clone(), model.clone(), CallPurpose::Decision);
-        if let Some(target) = clients.decision_usage_targets.get(&model) {
-            context.target = target.clone();
-        }
-        context
-    });
+    let usage_context = clients.call_usage_context(&model, CallPurpose::Decision);
+    let logical_call_id = observations
+        .as_ref()
+        .and(usage_context.as_ref())
+        .map(|call| call.logical_call_id.clone());
     call.respond(async {
         let started = Instant::now();
         let result = async {
@@ -531,6 +523,7 @@ async fn serve_decision(
             observations
                 .lock()
                 .push(RunObservation::DecisionCall(ModelCallObservation {
+                    logical_call_id,
                     selected_model: model.clone(),
                     is_success: result.is_ok(),
                     duration: started.elapsed(),
@@ -589,10 +582,10 @@ async fn serve(
     let candidates = call.models.len();
     let purpose = call.purpose();
     call.respond(async {
-        let sent_request = routing_requests
+        let capture = routing_requests
             .as_ref()
-            .and_then(|recorded| recorded.capture.capture(&request.llm_request));
-        let mut response = call_one(
+            .map_or(RequestCapture::None, |requests| requests.capture);
+        let (mut response, sent_request) = call_one(
             &clients,
             &target,
             request,
@@ -601,6 +594,7 @@ async fn serve(
             0,
             candidates,
             CallPhase::Routing(purpose),
+            capture,
         )
         .await?;
         if let Some((requests, sent_request)) = routing_requests.zip(sent_request) {
@@ -656,7 +650,6 @@ async fn call_first_available<'a>(
                 _ => request,
             });
         let prepared = clients.prepare_completion_request(request.clone(), target);
-        let sent_request = capture_request.capture(&prepared.llm_request);
         match call_one(
             clients,
             target,
@@ -666,10 +659,11 @@ async fn call_first_available<'a>(
             index,
             models.len(),
             CallPhase::Completion,
+            capture_request,
         )
         .await
         {
-            Ok(response) => return Ok((request, response, sent_request)),
+            Ok((response, sent_request)) => return Ok((request, response, sent_request)),
             Err(error) if index + 1 == models.len() => return Err(error),
             Err(error)
                 if clients.rate_limit_fallback_disabled.contains(target)
@@ -781,7 +775,8 @@ async fn call_one(
     // count is for span log
     count: usize,
     phase: CallPhase,
-) -> Result<Response> {
+    capture: RequestCapture,
+) -> Result<(Response, Option<SentRequest>)> {
     let is_routing = matches!(phase, CallPhase::Routing(_));
     let span = tracing::Span::current();
     observability::record_gen_ai_request(&span, &request.llm_request);
@@ -796,6 +791,10 @@ async fn call_one(
     // the provider's, so it belongs in the routing overhead.
     let client = clients.route(model_id);
     let usage_context = clients.call_usage_context(model_id, phase.purpose());
+    let sent_request = capture.capture(&request.llm_request, usage_context.as_ref());
+    let logical_call_id = usage_context
+        .as_ref()
+        .map(|call| call.logical_call_id.clone());
     let started = Instant::now();
     let mut routing_usage = None;
     let result = async {
@@ -835,6 +834,7 @@ async fn call_one(
         )
     };
     let observation_index = observe(ModelCallObservation {
+        logical_call_id,
         selected_model: model_id.clone(),
         is_success: result.is_ok(),
         duration,
@@ -855,7 +855,7 @@ async fn call_one(
             .get_or_insert_default()
             .insert(ROUTING_OBSERVATION_INDEX_KEY.to_owned(), index.to_string());
     }
-    result
+    result.map(|response| (response, sent_request))
 }
 
 // Routing logs need the final usage, but replay must keep signed provider events intact.
@@ -1075,10 +1075,11 @@ pub struct ClientRouter {
     rate_limit_fallback_disabled: Arc<HashSet<ModelId>>,
     decision_usage_targets: Arc<HashMap<ModelId, Option<ModelId>>>,
     usage_context: Option<Arc<RequestUsageContext>>,
+    usage: UsageStats,
+    pricing: Option<Arc<Pricing>>,
 }
 
 struct ClientRouting {
-    usage: crate::usage_stats::UsageStats,
     routing: Routing,
     decision_clients: HashMap<ModelId, Arc<dyn RoutedDecisionClient>>,
     target_prompts: HashMap<ModelId, String>,
@@ -1165,8 +1166,9 @@ impl ClientRouter {
             rate_limit_fallback_disabled: Arc::default(),
             decision_usage_targets: Arc::default(),
             usage_context: None,
+            usage: UsageStats::default(),
+            pricing: None,
             inner: Arc::new(ClientRouting {
-                usage: Default::default(),
                 routing: Routing::ByModel(by_model),
                 decision_clients,
                 target_prompts,
@@ -1195,8 +1197,9 @@ impl ClientRouter {
             rate_limit_fallback_disabled: Arc::default(),
             decision_usage_targets: Arc::default(),
             usage_context: None,
+            usage: UsageStats::default(),
+            pricing: None,
             inner: Arc::new(ClientRouting {
-                usage: Default::default(),
                 routing: Routing::Single(client),
                 decision_clients,
                 target_prompts: HashMap::new(),
@@ -1218,15 +1221,24 @@ impl ClientRouter {
     }
 
     /// Clones of this router share the counters, not the request identity.
-    pub fn usage_stats(&self) -> &crate::usage_stats::UsageStats {
-        &self.inner.usage
+    pub fn usage_stats(&self) -> &UsageStats {
+        &self.usage
     }
 
-    fn with_default_usage(mut self) -> Self {
-        if self.usage_context.is_none() {
-            self.usage_context = self.usage_stats().request(None).map(Arc::new);
-        }
+    /// All eligible lanes report to the route's counters and use its pricing.
+    pub fn with_usage_stats(mut self, usage: UsageStats, pricing: Option<Arc<Pricing>>) -> Self {
+        self.usage = usage;
+        self.pricing = pricing;
         self
+    }
+
+    fn start_request(mut self, accounting: RequestAccounting) -> (Self, Option<RunObserver>) {
+        self.usage_context = accounting
+            .attempts
+            .map(Arc::new)
+            .or(self.usage_context)
+            .or_else(|| self.usage.request(self.pricing.take()).map(Arc::new));
+        (self, accounting.run)
     }
 
     /// Attaches reporting to this execution's clone, without changing shared clients.
@@ -1250,9 +1262,17 @@ impl ClientRouter {
         target: &ModelId,
         purpose: CallPurpose,
     ) -> Option<CallUsageContext> {
-        self.usage_context.as_ref().map(|context| {
-            context.call(target.clone(), self.provider_model(target).clone(), purpose)
-        })
+        let request = self.usage_context.as_ref()?;
+        if purpose == CallPurpose::Decision {
+            // Decision clients dispatch by provider ID. Multiple aliases can share that ID.
+            let mut call = request.call(target.clone(), target.clone(), purpose);
+            if let Some(alias) = self.decision_usage_targets.get(target) {
+                call.target = alias.clone();
+            }
+            Some(call)
+        } else {
+            Some(request.call(target.clone(), self.provider_model(target).clone(), purpose))
+        }
     }
 
     /// Resolves a target for model telemetry, including calls that fail before a response.
@@ -2134,7 +2154,10 @@ mod tests {
             Some(prompt_bytes(&requests[0].llm_request))
         );
         let observations = observations.lock();
-        assert!(matches!(observations[0], RunObservation::AnswerCall(_)));
+        assert!(
+            matches!(&observations[0], RunObservation::AnswerCall(answer)
+            if answer.logical_call_id == recorded[0].observed.outcome.logical_call_id)
+        );
         assert!(matches!(
             observations[1],
             RunObservation::Outcome(ref metadata) if metadata.algorithm == "answered_test"
@@ -2264,6 +2287,7 @@ mod tests {
     fn feedback_call(model: &str) -> SessionCall {
         let mut call = SessionCall::new(ObservedCall {
             outcome: ModelCallObservation {
+                logical_call_id: None,
                 selected_model: model.into(),
                 is_success: true,
                 duration: std::time::Duration::ZERO,
@@ -3064,6 +3088,7 @@ mod tests {
         let pending = Some(Arc::new(Mutex::new(
             ["answer", "judge"]
                 .map(|model| ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: model.into(),
                     is_success: true,
                     duration: std::time::Duration::ZERO,
@@ -3843,7 +3868,7 @@ mod tests {
             clients,
             request(),
             Arc::new(RuntimeModels::default()),
-            Some(Arc::new(move |event| captured.lock().push(event))),
+            Some(Arc::new(move |event| captured.lock().push(event)) as RunObserver),
         )
         .await?;
 

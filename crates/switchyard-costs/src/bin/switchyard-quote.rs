@@ -267,6 +267,7 @@ impl<'a> History<'a> {
             request: Arc::clone(&self.request),
             response: None,
             outcome: ModelCallObservation {
+                logical_call_id: None,
                 selected_model: model,
                 duration: Duration::ZERO,
                 is_success: true,

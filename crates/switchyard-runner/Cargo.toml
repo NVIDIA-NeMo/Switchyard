@@ -33,6 +33,7 @@ url = "2.5"
 reqwest.workspace = true
 switchyard-costs.workspace = true
 switchyard-llm-client.workspace = true
+switchyard-observability.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

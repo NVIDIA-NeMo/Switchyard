@@ -11,8 +11,9 @@ mod shell;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
-use switchyard_observability::ObservedCall;
-use switchyard_protocol::{ContentBlock, LlmRequest, StopReason, ToolCall, ToolResult};
+use switchyard_protocol::{
+    ContentBlock, LlmRequest, ObservedCall, StopReason, ToolCall, ToolResult,
+};
 
 pub use result::{
     ArtifactChange, ArtifactContent, ArtifactState, ChangeKind, ExecutionState, GitDiffObservation,

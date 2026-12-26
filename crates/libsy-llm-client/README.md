@@ -36,10 +36,12 @@ Additional IDs increase `ungrouped_attempts` and still contribute to totals.
 clients to disable automatic counters. This does not change explicit observers.
 No local counters write files or send telemetry.
 
-For request-scoped usage reporting, create a protocol `RequestUsageContext` with a `UsageObserver`
-and attach it to a `ClientRouter` clone with `with_usage_observer`. The configured runner exposes
-`Route::execute_with_usage_observer` and `Route::decide_with_usage_observer` for the same purpose.
-Direct clients accept an optional `CallUsageContext` through `call_with_usage_observer`.
+Pass `switchyard_observability::RequestAccounting` to `Route::execute` or
+`Route::decide_with_observer` to receive logical calls and provider attempts together.
+The `run` callback receives logical calls. The `attempts` context reports dispatches and overrides
+any observer attached to `ClientRouter` with `with_usage_observer`. Both report the same
+`logical_call_id` for a call and its retries. Direct clients accept an optional `CallUsageContext`
+through `call_with_usage_observer`.
 
 Each actual provider dispatch reports once when it succeeds, fails, or is cancelled. Retries share
 a logical-call ID and receive distinct attempt IDs. A returned stream retains its observer until

@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::algorithms::{AlgorithmStats, AlgorithmStatsSnapshot};
 use super::cache_eligibility::PrefixProbe;
+use switchyard_observability::{UsageSnapshot, UsageStats};
 use switchyard_protocol::ModelId;
 use switchyard_runner::{DecisionTarget, Route};
 
@@ -32,7 +33,7 @@ pub(crate) struct TokenUsage {
 /// Thread-safe process-local stats store.
 #[derive(Clone)]
 pub(crate) struct StatsAccumulator {
-    pub(crate) usage: switchyard_llm_client::usage_stats::UsageStats,
+    pub(crate) usage: UsageStats,
     inner: Arc<Mutex<StatsAccumulatorInner>>,
     route: Option<Route>,
     request_failed: Option<Arc<AtomicBool>>,
@@ -473,7 +474,7 @@ impl LatencyHistogram {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct StatsSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_usage: Option<switchyard_llm_client::usage_stats::UsageSnapshot>,
+    pub provider_usage: Option<UsageSnapshot>,
     pub total_requests: u64,
     pub total_errors: u64,
     pub total_tokens: TokenTotals,

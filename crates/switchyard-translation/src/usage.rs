@@ -26,7 +26,7 @@ impl UsageAccumulator {
         let Some(raw) = raw_usage(body, format) else {
             return false;
         };
-        let snapshot = extract_usage(body, format);
+        let snapshot = decode_usage(raw, format);
         if snapshot == Usage::default() {
             return false;
         }
@@ -54,11 +54,11 @@ impl UsageAccumulator {
             || snapshot.cache.is_some();
         self.observe_usage(snapshot);
         if let Some(aggregate) = self.aggregate_input_tokens {
-            self.usage.input_tokens = Some(
-                aggregate
-                    .saturating_sub(self.usage.cached_input_tokens().unwrap_or(0))
-                    .saturating_sub(self.usage.cache_creation_input_tokens().unwrap_or(0)),
-            );
+            self.usage.input_tokens = Some(uncached_input_tokens(
+                aggregate,
+                self.usage.cached_input_tokens(),
+                self.usage.cache_creation_input_tokens(),
+            ));
             if has_counts && self.explicit_total_tokens.is_none() {
                 self.usage.total_tokens = self
                     .usage
@@ -69,16 +69,7 @@ impl UsageAccumulator {
             && format == WireFormat::AnthropicMessages
             && self.explicit_total_tokens.is_none()
         {
-            self.usage.total_tokens = self
-                .usage
-                .input_tokens
-                .zip(self.usage.output_tokens)
-                .and_then(|(input, output)| {
-                    input
-                        .checked_add(self.usage.cached_input_tokens().unwrap_or(0))?
-                        .checked_add(self.usage.cache_creation_input_tokens().unwrap_or(0))?
-                        .checked_add(output)
-                });
+            self.usage.total_tokens = anthropic_total(&self.usage);
         }
         if let Some(total) = self.explicit_total_tokens {
             self.usage.total_tokens = Some(total);
@@ -156,11 +147,64 @@ fn raw_usage(body: &Value, format: WireFormat) -> Option<&Value> {
 /// Content and error fields are not validated. Absent or invalid usage fields remain unknown;
 /// OpenAI input counts exclude the separately reported cache reads and writes.
 pub fn extract_usage(body: &Value, format: WireFormat) -> Usage {
-    let raw = raw_usage(body, format);
+    raw_usage(body, format)
+        .map(|raw| decode_usage(raw, format))
+        .unwrap_or_default()
+}
+
+fn decode_usage(raw: &Value, format: WireFormat) -> Usage {
     match format {
-        WireFormat::OpenAiChat => codecs::openai_chat::decode_openai_usage(raw),
-        WireFormat::OpenAiResponses => codecs::responses::decode_responses_usage(raw),
-        WireFormat::AnthropicMessages => codecs::anthropic::decode_anthropic_usage(raw),
-        WireFormat::AmazonConverse => raw.map(codecs::converse::decode_usage).unwrap_or_default(),
+        WireFormat::OpenAiChat => codecs::openai_chat::decode_openai_usage(Some(raw)),
+        WireFormat::OpenAiResponses => codecs::responses::decode_responses_usage(Some(raw)),
+        WireFormat::AnthropicMessages => codecs::anthropic::decode_anthropic_usage(Some(raw)),
+        WireFormat::AmazonConverse => codecs::converse::decode_usage(raw),
+    }
+}
+
+/// OpenAI includes cache reads and writes in its input count.
+pub fn uncached_input_tokens(input: u64, cached: Option<u64>, created: Option<u64>) -> u64 {
+    input
+        .saturating_sub(cached.unwrap_or(0))
+        .saturating_sub(created.unwrap_or(0))
+}
+
+pub(crate) fn anthropic_total(usage: &Usage) -> Option<u64> {
+    usage
+        .input_tokens?
+        .checked_add(usage.cached_input_tokens().unwrap_or(0))?
+        .checked_add(usage.cache_creation_input_tokens().unwrap_or(0))?
+        .checked_add(usage.output_tokens?)
+}
+
+/// System One reports uncached input and cache counts separately.
+pub fn extract_system_one_usage(body: &Value) -> Usage {
+    let Some(value) = body.get("usage").and_then(Value::as_object) else {
+        return Usage::default();
+    };
+    let mut cache = Usage::cache_details(
+        value.get("cached_input_tokens").and_then(Value::as_u64),
+        value
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64),
+    );
+    if let Some(tokens) = value
+        .get("cache_creation_1h_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        cache
+            .get_or_insert_with(Default::default)
+            .cache_creation_1h_input_tokens = Some(tokens);
+    }
+    Usage {
+        provider_cost: value
+            .get("provider_cost")
+            .and_then(codecs::common::valid_cost)
+            .or_else(|| codecs::common::provider_cost(value)),
+        cost_details: codecs::common::cost_details(value),
+        input_tokens: value.get("input_tokens").and_then(Value::as_u64),
+        cache,
+        output_tokens: value.get("output_tokens").and_then(Value::as_u64),
+        total_tokens: value.get("total_tokens").and_then(Value::as_u64),
+        reasoning_tokens: value.get("reasoning_tokens").and_then(Value::as_u64),
     }
 }

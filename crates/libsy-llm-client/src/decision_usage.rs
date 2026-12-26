@@ -1,112 +1,131 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared response collection for observed buffered decision attempts.
+//! Both decision APIs send one buffered request and validate the answer before reporting success.
 
-use reqwest::{Request, StatusCode, header::HeaderMap};
+use std::time::Duration;
+
+use reqwest::{Url, header::HeaderValue};
 use serde_json::Value;
-use switchyard_protocol::Usage;
+use switchyard_observability::UsageStats;
+use switchyard_protocol::{
+    AttemptOutcome, CallPurpose, CallUsageContext, DecisionRequest, DecisionResponse,
+};
 
-use crate::{Result, attempt_usage::AttemptUsageGuard, client::convert_reqwest_error, metrics};
+use crate::attempt_usage::{AttemptUsageGuard, UsageFormat, read_response_body};
+use crate::{LlmClientError, Result, client::convert_reqwest_error, metrics};
 
-/// Retains header and complete JSON usage even if a later body read fails.
-pub(crate) async fn send_decision_request(
-    client: &reqwest::Client,
-    request: Request,
-    attempt: &mut AttemptUsageGuard,
-    extract_usage: fn(&Value) -> Usage,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
-    if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
-        crate::payload_capture::record("request", || String::from_utf8_lossy(body));
-    }
-    let mut response = client
-        .execute(request)
-        .await
-        .inspect_err(|_| metrics::record_upstream_attempt(None))
-        .map_err(convert_reqwest_error)?;
-    let status = response.status();
-    let headers = std::mem::take(response.headers_mut());
-    attempt.set_status(status.as_u16());
-    attempt.capture_headers(&headers);
-    let enabled = attempt.is_enabled();
-    let body = collect_response_body(response, enabled, |value, is_final| {
-        attempt.observe_usage(extract_usage(value), is_final);
-    })
-    .await
-    .inspect_err(|_| metrics::record_upstream_attempt(None))
-    .map_err(convert_reqwest_error)?;
-    metrics::record_upstream_attempt(Some(status.as_u16()));
-    Ok((status, headers, body))
+pub(crate) struct DecisionEndpoint {
+    pub(crate) usage: UsageStats,
+    client: reqwest::Client,
+    url: Url,
+    api_key: Option<String>,
+    format: UsageFormat,
+    name: &'static str,
 }
 
-/// Retains complete JSON billing before a truncated body or response deadline discards it.
-pub(crate) async fn collect_response_body(
-    mut response: reqwest::Response,
-    enabled: bool,
-    mut observe: impl FnMut(&Value, bool),
-) -> std::result::Result<Vec<u8>, reqwest::Error> {
-    if !enabled {
-        return response.bytes().await.map(|body| body.to_vec());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        body.extend_from_slice(&chunk);
-        if chunk.iter().rev().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'}')
-            && let Ok(value) = serde_json::from_slice::<Value>(&body)
+impl DecisionEndpoint {
+    pub(crate) fn new(
+        url: Url,
+        api_key: Option<String>,
+        timeout: Duration,
+        format: UsageFormat,
+        name: &'static str,
+    ) -> Result<Self> {
+        if let Some(api_key) = &api_key
+            && HeaderValue::try_from(format!("Bearer {api_key}")).is_err()
         {
-            observe(&value, false);
+            return Err(LlmClientError::Configuration {
+                message: format!("{name} API key cannot be encoded as an HTTP header"),
+            });
         }
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(convert_reqwest_error)?;
+        Ok(Self {
+            usage: Default::default(),
+            client,
+            url,
+            api_key,
+            format,
+            name,
+        })
     }
-    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-        observe(&value, true);
-    }
-    Ok(body)
-}
 
-/// System One already uses the normalized usage shape rather than aggregate OpenAI counts.
-pub(crate) fn system_one_usage(body: &Value) -> Usage {
-    let Some(value) = body.get("usage") else {
-        return Usage::default();
-    };
-    let provider_cost = ["provider_cost", "cost"].into_iter().find_map(|field| {
-        value
-            .get(field)
-            .and_then(Value::as_f64)
-            .filter(|cost| cost.is_finite() && *cost >= 0.0)
-    });
-    let cost_details = value
-        .pointer("/cost_details/upstream_inference_cost")
-        .and_then(Value::as_f64)
-        .filter(|cost| cost.is_finite() && *cost >= 0.0)
-        .map(|cost| switchyard_protocol::CostDetails {
-            upstream_inference_cost: Some(cost),
-        });
-    let mut cache = Usage::cache_details(
-        value.get("cached_input_tokens").and_then(Value::as_u64),
-        value
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64),
-    );
-    if let Some(tokens) = value
-        .get("cache_creation_1h_input_tokens")
-        .and_then(Value::as_u64)
-    {
-        cache
-            .get_or_insert_with(Default::default)
-            .cache_creation_1h_input_tokens = Some(tokens);
+    pub(crate) async fn call(
+        &self,
+        request: DecisionRequest,
+        context: Option<CallUsageContext>,
+        encoded: Value,
+        decode: fn(DecisionRequest, &[u8]) -> Result<DecisionResponse>,
+    ) -> Result<DecisionResponse> {
+        let mut builder = self.client.post(self.url.clone());
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        let outgoing = builder
+            .json(&encoded)
+            .build()
+            .map_err(convert_reqwest_error)?;
+        drop(encoded);
+        if let Some(body) = outgoing.body().and_then(reqwest::Body::as_bytes) {
+            crate::payload_capture::record("request", || String::from_utf8_lossy(body));
+        }
+        let mut attempt = context
+            .or_else(|| {
+                self.usage
+                    .call(request.model.as_ref()?, CallPurpose::Decision)
+            })
+            .map(|context| AttemptUsageGuard::dispatched(context, false, self.format));
+        let result = self
+            .send(outgoing, attempt.as_mut(), |body| decode(request, body))
+            .await;
+        if let Some(mut attempt) = attempt {
+            attempt.finish(if result.is_ok() {
+                AttemptOutcome::Success
+            } else {
+                AttemptOutcome::Error
+            });
+        }
+        result
     }
-    Usage {
-        provider_cost,
-        cost_details,
-        input_tokens: value.get("input_tokens").and_then(Value::as_u64),
-        cache,
-        output_tokens: value.get("output_tokens").and_then(Value::as_u64),
-        total_tokens: value.get("total_tokens").and_then(Value::as_u64),
-        reasoning_tokens: value.get("reasoning_tokens").and_then(Value::as_u64),
-    }
-}
 
-/// OpenAI Decisions uses the same aggregate input and cache detail shape as Responses.
-pub(crate) fn openai_decision_usage(body: &Value) -> Usage {
-    switchyard_translation::extract_usage(body, switchyard_translation::WireFormat::OpenAiResponses)
+    async fn send(
+        &self,
+        request: reqwest::Request,
+        mut attempt: Option<&mut AttemptUsageGuard>,
+        decode: impl FnOnce(&[u8]) -> Result<DecisionResponse>,
+    ) -> Result<DecisionResponse> {
+        let failure = |error| {
+            metrics::record_upstream_attempt(None);
+            convert_reqwest_error(error)
+        };
+        let mut response = self.client.execute(request).await.map_err(failure)?;
+        let status = response.status();
+        if let Some(guard) = &mut attempt {
+            guard.capture_response(&response);
+        }
+        let headers = std::mem::take(response.headers_mut());
+        read_response_body(response, attempt, |body, _| {
+            metrics::record_upstream_attempt(Some(status.as_u16()));
+            if !status.is_success() {
+                let body = String::from_utf8_lossy(body);
+                return Err(LlmClientError::UpstreamHttp {
+                    status,
+                    body: match &self.api_key {
+                        Some(api_key) => body.replace(api_key, "[REDACTED]"),
+                        None => body.into_owned(),
+                    },
+                    headers: Box::new(headers),
+                });
+            }
+            crate::payload_capture::record("response", || String::from_utf8_lossy(body));
+            tracing::trace!(body = %String::from_utf8_lossy(body), "{} decision response", self.name);
+            decode(body)
+        })
+        .await
+        .map_err(failure)?
+    }
 }

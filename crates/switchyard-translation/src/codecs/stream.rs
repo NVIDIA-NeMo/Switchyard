@@ -311,6 +311,12 @@ impl StreamCodecRegistry {
         self.codecs.insert(codec.format(), Arc::new(codec));
     }
 
+    pub(crate) fn stops_at(&self, frame: &crate::ProviderStreamEvent) -> bool {
+        self.codecs.get(frame.source()).is_some_and(|codec| {
+            codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
+        })
+    }
+
     /// Looks up a stream codec by format identifier.
     pub fn codec(&self, format: impl Into<FormatId>) -> Result<Arc<dyn StreamCodec>> {
         let format = format.into();

@@ -7,10 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use switchyard_llm_client::{ClientRouter, RunObservation};
+use switchyard_llm_client::{
+    Backend, ClientRouter, HttpBackendConfig, ModelConfig, RunObservation, TranslatingLlmClient,
+};
+use switchyard_observability::RequestAccounting;
 use switchyard_protocol::{
-    LlmClientError, LlmResponse, ModelId, Request, Response, RoutedLlmClient, text_request,
-    text_response,
+    LlmClientError, LlmResponse, ModelId, Request, RequestUsageContext, Response, RoutedLlmClient,
+    text_request, text_response,
 };
 use switchyard_runner::{AlgorithmSpec, ModelCapabilities, Route};
 
@@ -30,7 +33,7 @@ impl RoutedLlmClient for StubClient {
     }
 }
 
-fn plugin_route(client: Arc<dyn RoutedLlmClient>) -> Route {
+fn plugin_route(clients: ClientRouter) -> Route {
     let spec = AlgorithmSpec::Passthrough {
         target: "semantic-target".to_string(),
         subagents: None,
@@ -42,11 +45,6 @@ fn plugin_route(client: Arc<dyn RoutedLlmClient>) -> Route {
     let (algorithm, models) = spec
         .build_with_runtime_models("switchyard", &targets)
         .expect("identity target map should build");
-    let clients = ClientRouter::new(
-        BTreeMap::from([(ModelId::from("semantic-target"), client)])
-            .into_iter()
-            .collect(),
-    );
     Route::new(
         algorithm,
         clients,
@@ -79,9 +77,9 @@ fn runtime_model_builder_rejects_an_unknown_target() {
 
 #[tokio::test]
 async fn plugin_shaped_route_executes_without_runner_model_or_toml() {
-    let route = plugin_route(Arc::new(StubClient));
+    let route = plugin_route(ClientRouter::single(Arc::new(StubClient)));
     let observations = Arc::new(Mutex::new(Vec::new()));
-    let observer = {
+    let observer: switchyard_llm_client::RunObserver = {
         let observations = Arc::clone(&observations);
         Arc::new(move |observation| observations.lock().unwrap().push(observation))
     };
@@ -121,6 +119,58 @@ async fn plugin_shaped_route_executes_without_runner_model_or_toml() {
     );
 }
 
+#[tokio::test]
+async fn explicit_attempt_observer_overrides_the_router_for_one_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model":"semantic-target",
+            "choices":[{"index":0, "message":{"role":"assistant","content":"ok"}, "finish_reason":"stop"}],
+            "usage":{"prompt_tokens":7,"completion_tokens":1}
+        })))
+        .expect(2)
+        .mount(&server).await;
+    let backend = Backend::OpenAiChat(HttpBackendConfig {
+        base_url: server.uri(),
+        api_key: None,
+        forward_auth: false,
+        extra_headers: Default::default(),
+        extra_body: Default::default(),
+        omit_body_fields: Default::default(),
+        reasoning_effort: None,
+        max_retries: 0,
+        failure_cooldown: std::time::Duration::ZERO,
+        timeout: None,
+    });
+    let client = TranslatingLlmClient::new(&[ModelConfig::new("semantic-target", backend, None)])?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let context = || {
+        let tx = tx.clone();
+        RequestUsageContext::new(Arc::new(move |attempt| {
+            tx.send(attempt.request_id).unwrap()
+        }))
+    };
+    let host = context();
+    let explicit = context();
+    let expected = [explicit.request_id.clone(), host.request_id.clone()];
+    let route = plugin_route(ClientRouter::single(Arc::new(client)).with_usage_observer(host));
+    route
+        .execute(
+            Request::default(),
+            RequestAccounting {
+                run: None,
+                attempts: Some(explicit),
+            },
+        )
+        .await?;
+    route.execute(Request::default(), None).await?;
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), expected);
+    Ok(())
+}
+
 struct LazyStreamClient {
     polls: Arc<AtomicUsize>,
 }
@@ -145,9 +195,9 @@ impl RoutedLlmClient for LazyStreamClient {
 #[tokio::test]
 async fn route_returns_stream_without_polling_it() {
     let polls = Arc::new(AtomicUsize::new(0));
-    let route = plugin_route(Arc::new(LazyStreamClient {
+    let route = plugin_route(ClientRouter::single(Arc::new(LazyStreamClient {
         polls: Arc::clone(&polls),
-    }));
+    })));
     let request = Request {
         llm_request: text_request(None, "hello"),
         ..Request::default()

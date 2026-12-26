@@ -93,7 +93,7 @@ impl FormatRegistry {
 /// Stateless request/response translator that routes through the neutral IR.
 pub struct TranslationEngine {
     registry: FormatRegistry,
-    stream_registry: StreamCodecRegistry,
+    pub(crate) stream_registry: StreamCodecRegistry,
 }
 
 impl Default for TranslationEngine {

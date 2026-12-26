@@ -1,13 +1,43 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Request-scoped reporting of usage from individual provider attempts.
+//! Clients report model calls and the individual provider attempts behind them.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelId, Usage};
+use crate::{AggLlmResponse, LlmRequest, ModelId, Usage};
+
+/// The client or host reports the outcome of one model call.
+/// For a live stream, the client can report a successful dispatch before the stream ends.
+#[derive(Clone, Debug)]
+pub struct ModelCallObservation {
+    /// This ID links the call to its provider attempts when usage tracking is active.
+    pub logical_call_id: Option<String>,
+    /// The client selected this model for the call.
+    pub selected_model: ModelId,
+    /// The call had succeeded when the client or host reported it.
+    pub is_success: bool,
+    /// This duration covers the call up to the time of the report.
+    pub duration: Duration,
+    /// The provider had supplied these usage counts by the time of the report.
+    pub usage: Option<Usage>,
+}
+
+/// The host records a call after retries and streaming finish.
+/// Clones share the request and response rather than copying conversation history.
+#[derive(Clone, Debug)]
+pub struct ObservedCall {
+    /// The outcome includes the final status, elapsed time, model, and usage.
+    pub outcome: ModelCallObservation,
+    /// The client sent this normalized request.
+    pub request: Arc<LlmRequest>,
+    /// A failed call may retain a partial response. Use `outcome.is_success`
+    /// to check whether the call succeeded.
+    pub response: Option<Arc<AggLlmResponse>>,
+}
 
 /// Why the caller issued a model call, independent of the task's activity phase.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]

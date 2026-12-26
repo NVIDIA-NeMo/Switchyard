@@ -22,6 +22,12 @@ static DEFAULT_TRANSLATION_POLICY: LazyLock<TranslationPolicy> =
 static DEFAULT_TRANSLATION_ENGINE: LazyLock<TranslationEngine> =
     LazyLock::new(TranslationEngine::default);
 
+/// Returns true when the decoder stops at this frame without waiting for more data.
+/// Chat and Converse may still send usage after the model stops generating text.
+pub fn is_terminal_stream_event(frame: &crate::ProviderStreamEvent) -> bool {
+    DEFAULT_TRANSLATION_ENGINE.stream_registry.stops_at(frame)
+}
+
 /// Decodes a `wire_format` request body into the neutral IR.
 pub fn decode_request(wire_format: WireFormat, body: &Value) -> Result<LlmRequest> {
     Ok(DEFAULT_TRANSLATION_ENGINE

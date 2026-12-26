@@ -35,7 +35,6 @@ mod payload_capture;
 mod responses_reasoning;
 pub mod run;
 mod system_one;
-pub mod usage_stats;
 
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
@@ -45,8 +44,10 @@ pub use payload_capture::with_payload_capture;
 pub use run::{
     ClientRouter, SessionCallObserver, decide, decide_with_observer, run, run_with_session_observer,
 };
-pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
-pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};
+pub use switchyard_observability::{RunObservation, RunObserver};
+pub use switchyard_protocol::{
+    MediaConfig, ModelCallObservation, ResponsesReasoningPolicy, VideoMode,
+};
 pub use switchyard_translation::RawEventStream;
 pub use system_one::SystemOneClient;
 

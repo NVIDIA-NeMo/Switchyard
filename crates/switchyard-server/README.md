@@ -138,8 +138,9 @@ Decision-only requests and provider-side Responses compaction also report attemp
 endpoints do not contribute generation spend. When several configured decision target names
 share one provider key, the attempt's target is null rather than inferred.
 
-Spend totals count each attempt ID once for observed request and target pairs. Other targets retain
-their legacy charges, including mixed native/custom requests. Older logs remain readable. Partial
+Each logical call and its retries share a `logical_call_id`. Spend totals count each attempt ID
+once instead of charging the logical call too. A call without attempts keeps its own charge, even
+when another call uses the same target. Older logical-only logs remain readable. Partial
 usage contributes a provider-reported charge, including zero; otherwise its spend stays unknown.
 The `attempts` section groups counts and spend by model, purpose, and outcome. Logical call and
 token totals stay separate. Top-level `answer_cost`, `routing_cost`, and `auxiliary_cost` partition

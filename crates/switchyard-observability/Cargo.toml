@@ -13,7 +13,9 @@ rust-version.workspace = true
 publish = ["crates-io"]
 
 [dependencies]
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+switchyard-costs.workspace = true
 switchyard-protocol.workspace = true
 uuid.workspace = true

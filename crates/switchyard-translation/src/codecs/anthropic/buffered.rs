@@ -1403,37 +1403,55 @@ fn encode_anthropic_tool_choice(choice: &ToolChoice) -> Value {
 
 // Normalizes Anthropic usage fields.
 pub(crate) fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
-    let Some(value) = value.and_then(Value::as_object) else {
-        return Usage::default();
+    let mut usage = Usage::default();
+    if let Some(value) = value {
+        update_anthropic_usage(&mut usage, value);
+        usage.total_tokens = crate::usage::anthropic_total(&usage);
+    }
+    usage
+}
+
+// Anthropic splits input and output counts across message_start and message_delta.
+pub(super) fn update_anthropic_usage(usage: &mut Usage, value: &Value) {
+    let Some(value) = value.as_object() else {
+        return;
     };
-    let input_tokens = value.get("input_tokens").and_then(Value::as_u64);
-    let cached_input_tokens = value.get("cache_read_input_tokens").and_then(Value::as_u64);
-    let cache_creation_input_tokens = value
+    usage.provider_cost = crate::codecs::common::provider_cost(value).or(usage.provider_cost);
+    usage.cost_details = crate::codecs::common::cost_details(value).or(usage.cost_details);
+    usage.input_tokens = value
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .or(usage.input_tokens);
+    usage.output_tokens = value
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .or(usage.output_tokens);
+    if let Some(tokens) = value.get("cache_read_input_tokens").and_then(Value::as_u64) {
+        usage.set_cached_input_tokens(tokens);
+    }
+    if let Some(tokens) = value
         .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64);
-    let output_tokens = value.get("output_tokens").and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(value),
-        cost_details: crate::codecs::common::cost_details(value),
-        input_tokens,
-        cache: crate::codecs::common::cache_usage_details(
-            value,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens,
-        total_tokens: input_tokens.zip(output_tokens).and_then(|(input, output)| {
-            input
-                .checked_add(cached_input_tokens.unwrap_or(0))?
-                .checked_add(cache_creation_input_tokens.unwrap_or(0))?
-                .checked_add(output)
-        }),
-        reasoning_tokens: value.get("output_tokens_details").and_then(|details| {
-            details
-                .get("thinking_tokens")
-                .and_then(Value::as_u64)
-                .or_else(|| details.get("reasoning_tokens").and_then(Value::as_u64))
-        }),
+        .and_then(Value::as_u64)
+    {
+        usage.set_cache_creation_input_tokens(tokens);
+    }
+    if let Some(tokens) = value
+        .get("cache_creation")
+        .and_then(|details| details.get("ephemeral_1h_input_tokens"))
+        .and_then(Value::as_u64)
+    {
+        usage
+            .cache
+            .get_or_insert_with(Default::default)
+            .cache_creation_1h_input_tokens = Some(tokens);
+    }
+    if let Some(tokens) = value.get("output_tokens_details").and_then(|details| {
+        details
+            .get("thinking_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| details.get("reasoning_tokens").and_then(Value::as_u64))
+    }) {
+        usage.reasoning_tokens = Some(tokens);
     }
 }
 

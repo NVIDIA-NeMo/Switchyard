@@ -2151,9 +2151,7 @@ pub(crate) fn decode_responses_usage(value: Option<&Value>) -> Usage {
             })
         });
     let input_tokens = aggregate_input_tokens.map(|tokens| {
-        tokens
-            .saturating_sub(cached_input_tokens.unwrap_or(0))
-            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
+        crate::uncached_input_tokens(tokens, cached_input_tokens, cache_creation_input_tokens)
     });
     let output_tokens = value
         .get("output_tokens")

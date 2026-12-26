@@ -651,8 +651,9 @@ mod tests {
     fn cache_call(target: &str, read: u64) -> switchyard_costs::session::SessionCall {
         let model = if target == "weak" { "cold" } else { "warm" };
         let mut call =
-            switchyard_costs::session::SessionCall::new(switchyard_observability::ObservedCall {
-                outcome: switchyard_observability::ModelCallObservation {
+            switchyard_costs::session::SessionCall::new(switchyard_protocol::ObservedCall {
+                outcome: switchyard_protocol::ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: model.into(),
                     is_success: true,
                     duration: std::time::Duration::ZERO,
