@@ -1354,75 +1354,77 @@
 <a href=#1354 id=1354 data-nosnippet>1354</a>            .get(<span class="string">"prompt_tokens"</span>)
 <a href=#1355 id=1355 data-nosnippet>1355</a>            .and_then(Value::as_u64)
 <a href=#1356 id=1356 data-nosnippet>1356</a>            .map(|tokens| {
-<a href=#1357 id=1357 data-nosnippet>1357</a>                tokens
-<a href=#1358 id=1358 data-nosnippet>1358</a>                    .saturating_sub(cached_input_tokens.unwrap_or(<span class="number">0</span>))
-<a href=#1359 id=1359 data-nosnippet>1359</a>                    .saturating_sub(cache_creation_input_tokens.unwrap_or(<span class="number">0</span>))
-<a href=#1360 id=1360 data-nosnippet>1360</a>            }),
-<a href=#1361 id=1361 data-nosnippet>1361</a>        cache: <span class="kw">crate</span>::codecs::common::cache_usage_details(
-<a href=#1362 id=1362 data-nosnippet>1362</a>            value,
-<a href=#1363 id=1363 data-nosnippet>1363</a>            cached_input_tokens,
-<a href=#1364 id=1364 data-nosnippet>1364</a>            cache_creation_input_tokens,
-<a href=#1365 id=1365 data-nosnippet>1365</a>        ),
-<a href=#1366 id=1366 data-nosnippet>1366</a>        output_tokens: value.get(<span class="string">"completion_tokens"</span>).and_then(Value::as_u64),
-<a href=#1367 id=1367 data-nosnippet>1367</a>        total_tokens: value.get(<span class="string">"total_tokens"</span>).and_then(Value::as_u64),
-<a href=#1368 id=1368 data-nosnippet>1368</a>        reasoning_tokens: value
-<a href=#1369 id=1369 data-nosnippet>1369</a>            .get(<span class="string">"completion_tokens_details"</span>)
-<a href=#1370 id=1370 data-nosnippet>1370</a>            .and_then(|details| details.get(<span class="string">"reasoning_tokens"</span>))
-<a href=#1371 id=1371 data-nosnippet>1371</a>            .or_else(|| {
-<a href=#1372 id=1372 data-nosnippet>1372</a>                value
-<a href=#1373 id=1373 data-nosnippet>1373</a>                    .get(<span class="string">"output_tokens_details"</span>)
-<a href=#1374 id=1374 data-nosnippet>1374</a>                    .and_then(|details| details.get(<span class="string">"reasoning_tokens"</span>))
-<a href=#1375 id=1375 data-nosnippet>1375</a>            })
-<a href=#1376 id=1376 data-nosnippet>1376</a>            .and_then(Value::as_u64),
-<a href=#1377 id=1377 data-nosnippet>1377</a>    }
-<a href=#1378 id=1378 data-nosnippet>1378</a>}
-<a href=#1379 id=1379 data-nosnippet>1379</a>
-<a href=#1380 id=1380 data-nosnippet>1380</a><span class="doccomment">/// Encodes normalized usage into OpenAI Chat usage JSON.
-<a href=#1381 id=1381 data-nosnippet>1381</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>encode_openai_usage(usage: <span class="kw-2">&amp;</span>Usage) -&gt; Value {
-<a href=#1382 id=1382 data-nosnippet>1382</a>    <span class="kw">let </span>prompt_tokens = usage.input_tokens.unwrap_or(<span class="number">0</span>)
-<a href=#1383 id=1383 data-nosnippet>1383</a>        + usage.cached_input_tokens().unwrap_or(<span class="number">0</span>)
-<a href=#1384 id=1384 data-nosnippet>1384</a>        + usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>);
-<a href=#1385 id=1385 data-nosnippet>1385</a>    <span class="kw">let </span><span class="kw-2">mut </span>value = <span class="macro">json!</span>({
-<a href=#1386 id=1386 data-nosnippet>1386</a>        <span class="string">"prompt_tokens"</span>: prompt_tokens,
-<a href=#1387 id=1387 data-nosnippet>1387</a>        <span class="string">"completion_tokens"</span>: usage.output_tokens.unwrap_or(<span class="number">0</span>),
-<a href=#1388 id=1388 data-nosnippet>1388</a>        <span class="string">"total_tokens"</span>: <span class="kw">crate</span>::codecs::common::total_tokens(usage).unwrap_or(<span class="number">0</span>),
-<a href=#1389 id=1389 data-nosnippet>1389</a>    });
-<a href=#1390 id=1390 data-nosnippet>1390</a>    <span class="kw">if </span>usage.cached_input_tokens().is_some() || usage.cache_creation_input_tokens().is_some() {
-<a href=#1391 id=1391 data-nosnippet>1391</a>        value[<span class="string">"prompt_tokens_details"</span>] = <span class="macro">json!</span>({
-<a href=#1392 id=1392 data-nosnippet>1392</a>            <span class="string">"cached_tokens"</span>: usage.cached_input_tokens().unwrap_or(<span class="number">0</span>),
-<a href=#1393 id=1393 data-nosnippet>1393</a>            <span class="string">"cache_write_tokens"</span>: usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>),
-<a href=#1394 id=1394 data-nosnippet>1394</a>        });
-<a href=#1395 id=1395 data-nosnippet>1395</a>    }
-<a href=#1396 id=1396 data-nosnippet>1396</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(reasoning_tokens) = usage.reasoning_tokens {
-<a href=#1397 id=1397 data-nosnippet>1397</a>        value[<span class="string">"completion_tokens_details"</span>] = <span class="macro">json!</span>({
-<a href=#1398 id=1398 data-nosnippet>1398</a>            <span class="string">"reasoning_tokens"</span>: reasoning_tokens,
-<a href=#1399 id=1399 data-nosnippet>1399</a>        });
-<a href=#1400 id=1400 data-nosnippet>1400</a>    }
-<a href=#1401 id=1401 data-nosnippet>1401</a>    <span class="kw">crate</span>::codecs::common::encode_usage_metadata(value, usage)
-<a href=#1402 id=1402 data-nosnippet>1402</a>}
-<a href=#1403 id=1403 data-nosnippet>1403</a>
-<a href=#1404 id=1404 data-nosnippet>1404</a><span class="doccomment">/// Maps OpenAI finish reasons to normalized stop reasons.
-<a href=#1405 id=1405 data-nosnippet>1405</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>map_openai_finish_reason(reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; StopReason {
-<a href=#1406 id=1406 data-nosnippet>1406</a>    <span class="kw">match </span>reason {
-<a href=#1407 id=1407 data-nosnippet>1407</a>        <span class="prelude-val">Some</span>(<span class="string">"length"</span>) =&gt; StopReason::MaxTokens,
-<a href=#1408 id=1408 data-nosnippet>1408</a>        <span class="prelude-val">Some</span>(<span class="string">"tool_calls"</span>) | <span class="prelude-val">Some</span>(<span class="string">"function_call"</span>) =&gt; StopReason::ToolUse,
-<a href=#1409 id=1409 data-nosnippet>1409</a>        <span class="prelude-val">Some</span>(<span class="string">"content_filter"</span>) =&gt; StopReason::ContentFilter,
-<a href=#1410 id=1410 data-nosnippet>1410</a>        <span class="prelude-val">Some</span>(<span class="string">"stop"</span>) | <span class="prelude-val">None </span>=&gt; StopReason::EndTurn,
-<a href=#1411 id=1411 data-nosnippet>1411</a>        <span class="kw">_ </span>=&gt; StopReason::Unknown,
-<a href=#1412 id=1412 data-nosnippet>1412</a>    }
-<a href=#1413 id=1413 data-nosnippet>1413</a>}
-<a href=#1414 id=1414 data-nosnippet>1414</a>
-<a href=#1415 id=1415 data-nosnippet>1415</a><span class="doccomment">/// Maps normalized stop reasons back to OpenAI's vocabulary.
-<a href=#1416 id=1416 data-nosnippet>1416</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>openai_finish_reason(reason: StopReason) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
-<a href=#1417 id=1417 data-nosnippet>1417</a>    <span class="kw">match </span>reason {
-<a href=#1418 id=1418 data-nosnippet>1418</a>        StopReason::MaxTokens =&gt; <span class="string">"length"</span>,
-<a href=#1419 id=1419 data-nosnippet>1419</a>        StopReason::ToolUse =&gt; <span class="string">"tool_calls"</span>,
-<a href=#1420 id=1420 data-nosnippet>1420</a>        StopReason::ContentFilter =&gt; <span class="string">"content_filter"</span>,
-<a href=#1421 id=1421 data-nosnippet>1421</a>        <span class="comment">// Chat defines `stop` for both natural completion and a matched stop sequence.
-<a href=#1422 id=1422 data-nosnippet>1422</a>        </span>StopReason::EndTurn
-<a href=#1423 id=1423 data-nosnippet>1423</a>        | StopReason::StopSequence
-<a href=#1424 id=1424 data-nosnippet>1424</a>        | StopReason::Unknown
-<a href=#1425 id=1425 data-nosnippet>1425</a>        | StopReason::Error =&gt; <span class="string">"stop"</span>,
-<a href=#1426 id=1426 data-nosnippet>1426</a>    }
-<a href=#1427 id=1427 data-nosnippet>1427</a>}
+<a href=#1357 id=1357 data-nosnippet>1357</a>                <span class="kw">crate</span>::uncached_input_tokens(
+<a href=#1358 id=1358 data-nosnippet>1358</a>                    tokens,
+<a href=#1359 id=1359 data-nosnippet>1359</a>                    cached_input_tokens,
+<a href=#1360 id=1360 data-nosnippet>1360</a>                    cache_creation_input_tokens,
+<a href=#1361 id=1361 data-nosnippet>1361</a>                )
+<a href=#1362 id=1362 data-nosnippet>1362</a>            }),
+<a href=#1363 id=1363 data-nosnippet>1363</a>        cache: <span class="kw">crate</span>::codecs::common::cache_usage_details(
+<a href=#1364 id=1364 data-nosnippet>1364</a>            value,
+<a href=#1365 id=1365 data-nosnippet>1365</a>            cached_input_tokens,
+<a href=#1366 id=1366 data-nosnippet>1366</a>            cache_creation_input_tokens,
+<a href=#1367 id=1367 data-nosnippet>1367</a>        ),
+<a href=#1368 id=1368 data-nosnippet>1368</a>        output_tokens: value.get(<span class="string">"completion_tokens"</span>).and_then(Value::as_u64),
+<a href=#1369 id=1369 data-nosnippet>1369</a>        total_tokens: value.get(<span class="string">"total_tokens"</span>).and_then(Value::as_u64),
+<a href=#1370 id=1370 data-nosnippet>1370</a>        reasoning_tokens: value
+<a href=#1371 id=1371 data-nosnippet>1371</a>            .get(<span class="string">"completion_tokens_details"</span>)
+<a href=#1372 id=1372 data-nosnippet>1372</a>            .and_then(|details| details.get(<span class="string">"reasoning_tokens"</span>))
+<a href=#1373 id=1373 data-nosnippet>1373</a>            .or_else(|| {
+<a href=#1374 id=1374 data-nosnippet>1374</a>                value
+<a href=#1375 id=1375 data-nosnippet>1375</a>                    .get(<span class="string">"output_tokens_details"</span>)
+<a href=#1376 id=1376 data-nosnippet>1376</a>                    .and_then(|details| details.get(<span class="string">"reasoning_tokens"</span>))
+<a href=#1377 id=1377 data-nosnippet>1377</a>            })
+<a href=#1378 id=1378 data-nosnippet>1378</a>            .and_then(Value::as_u64),
+<a href=#1379 id=1379 data-nosnippet>1379</a>    }
+<a href=#1380 id=1380 data-nosnippet>1380</a>}
+<a href=#1381 id=1381 data-nosnippet>1381</a>
+<a href=#1382 id=1382 data-nosnippet>1382</a><span class="doccomment">/// Encodes normalized usage into OpenAI Chat usage JSON.
+<a href=#1383 id=1383 data-nosnippet>1383</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>encode_openai_usage(usage: <span class="kw-2">&amp;</span>Usage) -&gt; Value {
+<a href=#1384 id=1384 data-nosnippet>1384</a>    <span class="kw">let </span>prompt_tokens = usage.input_tokens.unwrap_or(<span class="number">0</span>)
+<a href=#1385 id=1385 data-nosnippet>1385</a>        + usage.cached_input_tokens().unwrap_or(<span class="number">0</span>)
+<a href=#1386 id=1386 data-nosnippet>1386</a>        + usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>);
+<a href=#1387 id=1387 data-nosnippet>1387</a>    <span class="kw">let </span><span class="kw-2">mut </span>value = <span class="macro">json!</span>({
+<a href=#1388 id=1388 data-nosnippet>1388</a>        <span class="string">"prompt_tokens"</span>: prompt_tokens,
+<a href=#1389 id=1389 data-nosnippet>1389</a>        <span class="string">"completion_tokens"</span>: usage.output_tokens.unwrap_or(<span class="number">0</span>),
+<a href=#1390 id=1390 data-nosnippet>1390</a>        <span class="string">"total_tokens"</span>: <span class="kw">crate</span>::codecs::common::total_tokens(usage).unwrap_or(<span class="number">0</span>),
+<a href=#1391 id=1391 data-nosnippet>1391</a>    });
+<a href=#1392 id=1392 data-nosnippet>1392</a>    <span class="kw">if </span>usage.cached_input_tokens().is_some() || usage.cache_creation_input_tokens().is_some() {
+<a href=#1393 id=1393 data-nosnippet>1393</a>        value[<span class="string">"prompt_tokens_details"</span>] = <span class="macro">json!</span>({
+<a href=#1394 id=1394 data-nosnippet>1394</a>            <span class="string">"cached_tokens"</span>: usage.cached_input_tokens().unwrap_or(<span class="number">0</span>),
+<a href=#1395 id=1395 data-nosnippet>1395</a>            <span class="string">"cache_write_tokens"</span>: usage.cache_creation_input_tokens().unwrap_or(<span class="number">0</span>),
+<a href=#1396 id=1396 data-nosnippet>1396</a>        });
+<a href=#1397 id=1397 data-nosnippet>1397</a>    }
+<a href=#1398 id=1398 data-nosnippet>1398</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(reasoning_tokens) = usage.reasoning_tokens {
+<a href=#1399 id=1399 data-nosnippet>1399</a>        value[<span class="string">"completion_tokens_details"</span>] = <span class="macro">json!</span>({
+<a href=#1400 id=1400 data-nosnippet>1400</a>            <span class="string">"reasoning_tokens"</span>: reasoning_tokens,
+<a href=#1401 id=1401 data-nosnippet>1401</a>        });
+<a href=#1402 id=1402 data-nosnippet>1402</a>    }
+<a href=#1403 id=1403 data-nosnippet>1403</a>    <span class="kw">crate</span>::codecs::common::encode_usage_metadata(value, usage)
+<a href=#1404 id=1404 data-nosnippet>1404</a>}
+<a href=#1405 id=1405 data-nosnippet>1405</a>
+<a href=#1406 id=1406 data-nosnippet>1406</a><span class="doccomment">/// Maps OpenAI finish reasons to normalized stop reasons.
+<a href=#1407 id=1407 data-nosnippet>1407</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>map_openai_finish_reason(reason: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; StopReason {
+<a href=#1408 id=1408 data-nosnippet>1408</a>    <span class="kw">match </span>reason {
+<a href=#1409 id=1409 data-nosnippet>1409</a>        <span class="prelude-val">Some</span>(<span class="string">"length"</span>) =&gt; StopReason::MaxTokens,
+<a href=#1410 id=1410 data-nosnippet>1410</a>        <span class="prelude-val">Some</span>(<span class="string">"tool_calls"</span>) | <span class="prelude-val">Some</span>(<span class="string">"function_call"</span>) =&gt; StopReason::ToolUse,
+<a href=#1411 id=1411 data-nosnippet>1411</a>        <span class="prelude-val">Some</span>(<span class="string">"content_filter"</span>) =&gt; StopReason::ContentFilter,
+<a href=#1412 id=1412 data-nosnippet>1412</a>        <span class="prelude-val">Some</span>(<span class="string">"stop"</span>) | <span class="prelude-val">None </span>=&gt; StopReason::EndTurn,
+<a href=#1413 id=1413 data-nosnippet>1413</a>        <span class="kw">_ </span>=&gt; StopReason::Unknown,
+<a href=#1414 id=1414 data-nosnippet>1414</a>    }
+<a href=#1415 id=1415 data-nosnippet>1415</a>}
+<a href=#1416 id=1416 data-nosnippet>1416</a>
+<a href=#1417 id=1417 data-nosnippet>1417</a><span class="doccomment">/// Maps normalized stop reasons back to OpenAI's vocabulary.
+<a href=#1418 id=1418 data-nosnippet>1418</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>openai_finish_reason(reason: StopReason) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#1419 id=1419 data-nosnippet>1419</a>    <span class="kw">match </span>reason {
+<a href=#1420 id=1420 data-nosnippet>1420</a>        StopReason::MaxTokens =&gt; <span class="string">"length"</span>,
+<a href=#1421 id=1421 data-nosnippet>1421</a>        StopReason::ToolUse =&gt; <span class="string">"tool_calls"</span>,
+<a href=#1422 id=1422 data-nosnippet>1422</a>        StopReason::ContentFilter =&gt; <span class="string">"content_filter"</span>,
+<a href=#1423 id=1423 data-nosnippet>1423</a>        <span class="comment">// Chat defines `stop` for both natural completion and a matched stop sequence.
+<a href=#1424 id=1424 data-nosnippet>1424</a>        </span>StopReason::EndTurn
+<a href=#1425 id=1425 data-nosnippet>1425</a>        | StopReason::StopSequence
+<a href=#1426 id=1426 data-nosnippet>1426</a>        | StopReason::Unknown
+<a href=#1427 id=1427 data-nosnippet>1427</a>        | StopReason::Error =&gt; <span class="string">"stop"</span>,
+<a href=#1428 id=1428 data-nosnippet>1428</a>    }
+<a href=#1429 id=1429 data-nosnippet>1429</a>}
 </code></pre></div></section></main></body></html>
