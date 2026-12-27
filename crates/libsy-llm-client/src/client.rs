@@ -1194,12 +1194,11 @@ fn rejects_developer_role(error: &LlmClientError) -> bool {
     let LlmClientError::UpstreamHttp { status, body, .. } = error else {
         return false;
     };
-    let body = body.to_ascii_lowercase();
+    // Pydantic's `union_tag_invalid` names `developer` as the rejected role.
     matches!(
         *status,
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-    ) && body.contains("developer")
-        && body.contains("role")
+    ) && body.contains("tag 'developer' found using 'role'")
 }
 
 fn send_developer_messages_as_system(body: &mut Value) {
@@ -2998,6 +2997,16 @@ mod tests {
         assert_eq!(retried["messages"][0]["role"], "system");
         assert_eq!(retried["messages"][1]["role"], "user");
         Ok(())
+    }
+
+    #[test]
+    fn other_role_rejection_does_not_retry_as_system() {
+        assert!(!rejects_developer_role(&LlmClientError::UpstreamHttp {
+            status: StatusCode::BAD_REQUEST,
+            body: "Unsupported role 'tool'. Supported roles: system, developer, user, assistant."
+                .to_string(),
+            headers: Box::default(),
+        }));
     }
 
     #[tokio::test]
