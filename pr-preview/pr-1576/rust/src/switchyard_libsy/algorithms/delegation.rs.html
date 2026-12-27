@@ -14,20 +14,20 @@
 <a href=#14 id=14 data-nosnippet>14</a>
 <a href=#15 id=15 data-nosnippet>15</a><span class="kw">const </span>TOOL: <span class="kw-2">&amp;</span>str = <span class="string">"switchyard_delegate"</span>;
 <a href=#16 id=16 data-nosnippet>16</a>
-<a href=#17 id=17 data-nosnippet>17</a><span class="doccomment">/// Specialist target that the host can invoke by name.
+<a href=#17 id=17 data-nosnippet>17</a><span class="doccomment">/// Configures a specialist target that the host can call by name.
 <a href=#18 id=18 data-nosnippet>18</a></span><span class="attr">#[derive(Clone, Debug, Deserialize)]
 <a href=#19 id=19 data-nosnippet>19</a>#[serde(deny_unknown_fields)]
 <a href=#20 id=20 data-nosnippet>20</a></span><span class="kw">pub struct </span>Delegate {
-<a href=#21 id=21 data-nosnippet>21</a>    <span class="doccomment">/// Target name passed to the delegation tool.
+<a href=#21 id=21 data-nosnippet>21</a>    <span class="doccomment">/// Names the target passed to the delegation tool.
 <a href=#22 id=22 data-nosnippet>22</a>    </span><span class="kw">pub </span>target: String,
-<a href=#23 id=23 data-nosnippet>23</a>    <span class="doccomment">/// Short summary of what this specialist handles.
+<a href=#23 id=23 data-nosnippet>23</a>    <span class="doccomment">/// Summarizes what this specialist handles.
 <a href=#24 id=24 data-nosnippet>24</a>    </span><span class="kw">pub </span>description: String,
-<a href=#25 id=25 data-nosnippet>25</a>    <span class="doccomment">/// Guidance on when the orchestrator should pick this target.
+<a href=#25 id=25 data-nosnippet>25</a>    <span class="doccomment">/// Explains when the orchestrator should pick this target.
 <a href=#26 id=26 data-nosnippet>26</a>    </span><span class="kw">pub </span>when: String,
-<a href=#27 id=27 data-nosnippet>27</a>    <span class="doccomment">/// Reason the orchestrator should delegate to this target.
+<a href=#27 id=27 data-nosnippet>27</a>    <span class="doccomment">/// Explains why the orchestrator should delegate to this target.
 <a href=#28 id=28 data-nosnippet>28</a>    </span><span class="attr">#[serde(default = <span class="string">"cost_reason"</span>)]
 <a href=#29 id=29 data-nosnippet>29</a>    </span><span class="kw">pub </span>reason: String,
-<a href=#30 id=30 data-nosnippet>30</a>    <span class="doccomment">/// Review rule for checking this specialist's reply.
+<a href=#30 id=30 data-nosnippet>30</a>    <span class="doccomment">/// Selects the review rule for checking this specialist's reply.
 <a href=#31 id=31 data-nosnippet>31</a>    </span><span class="attr">#[serde(default)]
 <a href=#32 id=32 data-nosnippet>32</a>    </span><span class="kw">pub </span>review: Review,
 <a href=#33 id=33 data-nosnippet>33</a>}
@@ -36,7 +36,7 @@
 <a href=#36 id=36 data-nosnippet>36</a>    <span class="string">"Reduce inference cost"</span>.into()
 <a href=#37 id=37 data-nosnippet>37</a>}
 <a href=#38 id=38 data-nosnippet>38</a>
-<a href=#39 id=39 data-nosnippet>39</a><span class="doccomment">/// Review rule shown to the orchestrator for a delegate's reply.
+<a href=#39 id=39 data-nosnippet>39</a><span class="doccomment">/// Selects the review rule shown to the orchestrator for a delegate's reply.
 <a href=#40 id=40 data-nosnippet>40</a></span><span class="attr">#[derive(Clone, Copy, Debug, Default, Deserialize)]
 <a href=#41 id=41 data-nosnippet>41</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
 <a href=#42 id=42 data-nosnippet>42</a></span><span class="kw">pub enum </span>Review {
@@ -156,25 +156,27 @@
 <a href=#156 id=156 data-nosnippet>156</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;RoutingOutcome&gt; {
 <a href=#157 id=157 data-nosnippet>157</a>        <span class="kw">let </span>target = driver.first_model_for(<span class="kw-2">&amp;</span>Category::Any)<span class="question-mark">?</span>.clone();
 <a href=#158 id=158 data-nosnippet>158</a>        <span class="kw">let </span>llm = <span class="kw-2">&amp;mut </span>request.llm_request;
-<a href=#159 id=159 data-nosnippet>159</a>        <span class="kw">if </span>llm.is_compaction {
-<a href=#160 id=160 data-nosnippet>160</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(RoutingOutcome::route_to(target, <span class="macro">vec!</span>[], request));
-<a href=#161 id=161 data-nosnippet>161</a>        }
-<a href=#162 id=162 data-nosnippet>162</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(image_target) = <span class="kw-2">&amp;</span><span class="self">self</span>.image_target {
-<a href=#163 id=163 data-nosnippet>163</a>            <span class="comment">// Only the host reads image_target; the orchestrator picks the action.
-<a href=#164 id=164 data-nosnippet>164</a>            </span>driver.set_evidence(<span class="macro">json!</span>({<span class="string">"image_target"</span>: image_target}));
-<a href=#165 id=165 data-nosnippet>165</a>        }
-<a href=#166 id=166 data-nosnippet>166</a>        <span class="kw">let </span>has_tool = llm.tools.iter().any(|tool| <span class="kw">match </span>tool {
-<a href=#167 id=167 data-nosnippet>167</a>            Tool::Function(def) =&gt; def.name == TOOL,
-<a href=#168 id=168 data-nosnippet>168</a>            Tool::Provider { raw, .. } =&gt; raw[<span class="string">"name"</span>] == TOOL || raw[<span class="string">"function"</span>][<span class="string">"name"</span>] == TOOL,
-<a href=#169 id=169 data-nosnippet>169</a>            Tool::Mcp(<span class="kw">_</span>) =&gt; <span class="bool-val">false</span>,
-<a href=#170 id=170 data-nosnippet>170</a>        });
-<a href=#171 id=171 data-nosnippet>171</a>        <span class="kw">if </span>!has_tool &amp;&amp; <span class="macro">matches!</span>(llm.tool_choice, <span class="prelude-val">None </span>| <span class="prelude-val">Some</span>(ToolChoice::Auto)) {
-<a href=#172 id=172 data-nosnippet>172</a>            <span class="comment">// Replaying the original request body would omit the new tool.
-<a href=#173 id=173 data-nosnippet>173</a>            </span>drop_exact_replay(llm);
-<a href=#174 id=174 data-nosnippet>174</a>            prepend_system_prompt(llm, <span class="kw-2">&amp;</span><span class="self">self</span>.prompt);
-<a href=#175 id=175 data-nosnippet>175</a>            llm.tools.push(Tool::Function(<span class="self">self</span>.tool.clone()));
-<a href=#176 id=176 data-nosnippet>176</a>        }
-<a href=#177 id=177 data-nosnippet>177</a>        <span class="prelude-val">Ok</span>(RoutingOutcome::route_to(target, <span class="macro">vec!</span>[], request))
-<a href=#178 id=178 data-nosnippet>178</a>    }
-<a href=#179 id=179 data-nosnippet>179</a>}
+<a href=#159 id=159 data-nosnippet>159</a>        <span class="comment">// Skip adding the delegation tool and prompt on compaction turns because compaction
+<a href=#160 id=160 data-nosnippet>160</a>        // summarizes history without calling tools.
+<a href=#161 id=161 data-nosnippet>161</a>        </span><span class="kw">if </span>llm.is_compaction {
+<a href=#162 id=162 data-nosnippet>162</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(RoutingOutcome::route_to(target, <span class="macro">vec!</span>[], request));
+<a href=#163 id=163 data-nosnippet>163</a>        }
+<a href=#164 id=164 data-nosnippet>164</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(image_target) = <span class="kw-2">&amp;</span><span class="self">self</span>.image_target {
+<a href=#165 id=165 data-nosnippet>165</a>            <span class="comment">// Only the host reads image_target; the orchestrator picks the action.
+<a href=#166 id=166 data-nosnippet>166</a>            </span>driver.set_evidence(<span class="macro">json!</span>({<span class="string">"image_target"</span>: image_target}));
+<a href=#167 id=167 data-nosnippet>167</a>        }
+<a href=#168 id=168 data-nosnippet>168</a>        <span class="kw">let </span>has_tool = llm.tools.iter().any(|tool| <span class="kw">match </span>tool {
+<a href=#169 id=169 data-nosnippet>169</a>            Tool::Function(def) =&gt; def.name == TOOL,
+<a href=#170 id=170 data-nosnippet>170</a>            Tool::Provider { raw, .. } =&gt; raw[<span class="string">"name"</span>] == TOOL || raw[<span class="string">"function"</span>][<span class="string">"name"</span>] == TOOL,
+<a href=#171 id=171 data-nosnippet>171</a>            Tool::Mcp(<span class="kw">_</span>) =&gt; <span class="bool-val">false</span>,
+<a href=#172 id=172 data-nosnippet>172</a>        });
+<a href=#173 id=173 data-nosnippet>173</a>        <span class="kw">if </span>!has_tool &amp;&amp; <span class="macro">matches!</span>(llm.tool_choice, <span class="prelude-val">None </span>| <span class="prelude-val">Some</span>(ToolChoice::Auto)) {
+<a href=#174 id=174 data-nosnippet>174</a>            <span class="comment">// Replaying the original request body would omit the new tool.
+<a href=#175 id=175 data-nosnippet>175</a>            </span>drop_exact_replay(llm);
+<a href=#176 id=176 data-nosnippet>176</a>            prepend_system_prompt(llm, <span class="kw-2">&amp;</span><span class="self">self</span>.prompt);
+<a href=#177 id=177 data-nosnippet>177</a>            llm.tools.push(Tool::Function(<span class="self">self</span>.tool.clone()));
+<a href=#178 id=178 data-nosnippet>178</a>        }
+<a href=#179 id=179 data-nosnippet>179</a>        <span class="prelude-val">Ok</span>(RoutingOutcome::route_to(target, <span class="macro">vec!</span>[], request))
+<a href=#180 id=180 data-nosnippet>180</a>    }
+<a href=#181 id=181 data-nosnippet>181</a>}
 </code></pre></div></section></main></body></html>

@@ -77,27 +77,27 @@
 <a href=#77 id=77 data-nosnippet>77</a><span class="doccomment">/// Lists the targets one route calls, as parsed from the server config.
 <a href=#78 id=78 data-nosnippet>78</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
 <a href=#79 id=79 data-nosnippet>79</a></span><span class="kw">pub struct </span>RouteTargets {
-<a href=#80 id=80 data-nosnippet>80</a>    <span class="doccomment">/// Table name under `[routes]`.
+<a href=#80 id=80 data-nosnippet>80</a>    <span class="doccomment">/// Holds the table name under `[routes]`.
 <a href=#81 id=81 data-nosnippet>81</a>    </span><span class="kw">pub </span>name: String,
-<a href=#82 id=82 data-nosnippet>82</a>    <span class="doccomment">/// Public model ID that callers send.
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="doccomment">/// Holds the public model ID that callers send.
 <a href=#83 id=83 data-nosnippet>83</a>    </span><span class="kw">pub </span>id: ModelId,
-<a href=#84 id=84 data-nosnippet>84</a>    <span class="doccomment">/// Route `type`, such as `stage_router`.
+<a href=#84 id=84 data-nosnippet>84</a>    <span class="doccomment">/// Holds the route `type`, such as `stage_router`.
 <a href=#85 id=85 data-nosnippet>85</a>    </span><span class="kw">pub </span>kind: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
-<a href=#86 id=86 data-nosnippet>86</a>    <span class="doccomment">/// Targets that answer requests, in algorithm order, including sub-agent targets.
+<a href=#86 id=86 data-nosnippet>86</a>    <span class="doccomment">/// Lists the targets that answer requests, in algorithm order, including sub-agent targets.
 <a href=#87 id=87 data-nosnippet>87</a>    </span><span class="kw">pub </span>answer_targets: Vec&lt;ConfiguredTarget&gt;,
-<a href=#88 id=88 data-nosnippet>88</a>    <span class="doccomment">/// Targets called only to decide, such as a judge or an advisor.
+<a href=#88 id=88 data-nosnippet>88</a>    <span class="doccomment">/// Lists the targets called only to decide, such as a judge or an advisor.
 <a href=#89 id=89 data-nosnippet>89</a>    </span><span class="kw">pub </span>judge_targets: Vec&lt;ConfiguredTarget&gt;,
 <a href=#90 id=90 data-nosnippet>90</a>}
 <a href=#91 id=91 data-nosnippet>91</a>
-<a href=#92 id=92 data-nosnippet>92</a><span class="doccomment">/// One target referenced by a route.
+<a href=#92 id=92 data-nosnippet>92</a><span class="doccomment">/// Represents one target referenced by a route.
 <a href=#93 id=93 data-nosnippet>93</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
 <a href=#94 id=94 data-nosnippet>94</a></span><span class="kw">pub struct </span>ConfiguredTarget {
 <a href=#95 id=95 data-nosnippet>95</a>    <span class="kw">pub </span>name: String,
-<a href=#96 id=96 data-nosnippet>96</a>    <span class="doccomment">/// Client and model from `[targets]` or `[decision_targets]`, or `None` if missing.
+<a href=#96 id=96 data-nosnippet>96</a>    <span class="doccomment">/// Holds the client and model from `[targets]` or `[decision_targets]`, or `None` if missing.
 <a href=#97 id=97 data-nosnippet>97</a>    </span><span class="kw">pub </span>model: <span class="prelude-ty">Option</span>&lt;TargetModel&gt;,
 <a href=#98 id=98 data-nosnippet>98</a>}
 <a href=#99 id=99 data-nosnippet>99</a>
-<a href=#100 id=100 data-nosnippet>100</a><span class="doccomment">/// Upstream client and model ID for a configured target.
+<a href=#100 id=100 data-nosnippet>100</a><span class="doccomment">/// Holds the upstream client and model ID for a configured target.
 <a href=#101 id=101 data-nosnippet>101</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
 <a href=#102 id=102 data-nosnippet>102</a></span><span class="kw">pub struct </span>TargetModel {
 <a href=#103 id=103 data-nosnippet>103</a>    <span class="kw">pub </span>client: String,
