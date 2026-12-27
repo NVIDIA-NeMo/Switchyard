@@ -3624,6 +3624,7 @@ dependencies = [
  "serde_json",
  "switchyard-costs",
  "switchyard-protocol",
+ "tracing",
  "uuid",
 ]
 

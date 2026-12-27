@@ -41,9 +41,11 @@ use switchyard_protocol::{
     Response, ResponseAccumulator, RoutedDecisionClient, RoutedLlmClient, RoutingFallbackReason,
     SessionKey, Usage, WireFormat,
 };
-use switchyard_translation::{is_terminal_stream_event, prepare_request_for_target};
+use switchyard_translation::{prepare_request_for_target, stops_stream_at_event};
 
 use crate::{metrics, observability};
+
+type CallObserver<'a> = &'a (dyn Fn(ModelCallObservation) -> Option<usize> + Send + Sync);
 
 #[derive(Clone)]
 struct SentRequest {
@@ -203,12 +205,12 @@ pub async fn run_with_session_observer(
         let served_model = clients.provider_model(served_model).clone();
         metrics::observe_routed_request(&algorithm_name, &served_model, None, result)
     } else {
-        let observe = |observation| {
-            if let Some(observer) = &observer {
+        let observe = observer.as_ref().map(|observer| {
+            move |observation| {
                 observer(RunObservation::AnswerCall(observation));
+                None
             }
-            None
-        };
+        });
         call_first_available(
             &clients,
             &algorithm_name,
@@ -216,7 +218,7 @@ pub async fn run_with_session_observer(
             outcome.fallback_request.as_ref(),
             &outcome.candidate_requests,
             &outcome.selected_model_ids,
-            &observe,
+            observe.as_ref().map(|f| f as CallObserver<'_>),
             capture_request,
         )
         .await
@@ -352,7 +354,7 @@ async fn report_call(
                     // finish reason can precede usage or an error, so wait for its EOF.
                     if stopped && !failed && let Ok(event) = &item
                         && let Some(frame) = event.preservation()
-                        && is_terminal_stream_event(frame)
+                        && stops_stream_at_event(frame)
                         && let Some((call, answer, guard)) = report_state.take()
                     {
                         report(call, usage.clone(), answer.map(ResponseAccumulator::finish), guard).await;
@@ -568,14 +570,14 @@ async fn serve(
         Call::Model(call) => *call,
         Call::Decision(call) => return serve_decision(&clients, *call, &observations).await,
     };
-    let observe = |observation| {
-        observations.as_ref().map(|observations| {
+    let observe = observations.as_ref().map(|observations| {
+        move |observation| {
             let mut observations = observations.lock();
             let index = observations.len();
             observations.push(RunObservation::LlmCall(observation));
-            index
-        })
-    };
+            Some(index)
+        }
+    });
     let target = call.models.first().cloned().ok_or(LibsyError::NoTargets)?;
     let request = clients.prepare_routing_request(call.request.clone(), &target);
     let algorithm = call.algorithm.clone();
@@ -590,7 +592,7 @@ async fn serve(
             &target,
             request,
             &algorithm,
-            &observe,
+            observe.as_ref().map(|f| f as CallObserver<'_>),
             0,
             candidates,
             CallPhase::Routing(purpose),
@@ -639,7 +641,7 @@ async fn call_first_available<'a>(
     fallback_request: Option<&'a Request>,
     candidate_requests: &'a HashMap<ModelId, Request>,
     models: &[ModelId],
-    observe: &(dyn Fn(ModelCallObservation) -> Option<usize> + Send + Sync),
+    observe: Option<CallObserver<'_>>,
     capture_request: RequestCapture,
 ) -> Result<(&'a Request, Response, Option<SentRequest>)> {
     for (index, target) in models.iter().enumerate() {
@@ -769,7 +771,7 @@ async fn call_one(
     model_id: &ModelId,
     request: Request,
     algorithm: &str,
-    observe: &(dyn Fn(ModelCallObservation) -> Option<usize> + Send + Sync),
+    observe: Option<CallObserver<'_>>,
     // index is for span log
     index: usize,
     // count is for span log
@@ -792,8 +794,8 @@ async fn call_one(
     let client = clients.route(model_id);
     let usage_context = clients.call_usage_context(model_id, phase.purpose());
     let sent_request = capture.capture(&request.llm_request, usage_context.as_ref());
-    let logical_call_id = usage_context
-        .as_ref()
+    let logical_call_id = observe
+        .and(usage_context.as_ref())
         .map(|call| call.logical_call_id.clone());
     let started = Instant::now();
     let mut routing_usage = None;
@@ -833,27 +835,28 @@ async fn call_one(
             result,
         )
     };
-    let observation_index = observe(ModelCallObservation {
-        logical_call_id,
-        selected_model: model_id.clone(),
-        is_success: result.is_ok(),
-        duration,
-        usage: result
+    if let Some(observe) = observe {
+        let usage = result
             .as_ref()
             .ok()
             .and_then(|response| response.llm_response.as_agg())
             .map(|response| response.usage.clone())
-            .or(routing_usage),
-    });
-    if let Some(index) = observation_index
-        && let Ok(response) = &mut result
-    {
-        response
-            .metadata
-            .get_or_insert_default()
-            .extra_metadata
-            .get_or_insert_default()
-            .insert(ROUTING_OBSERVATION_INDEX_KEY.to_owned(), index.to_string());
+            .or(routing_usage);
+        if let Some(index) = observe(ModelCallObservation {
+            logical_call_id,
+            selected_model: model_id.clone(),
+            is_success: result.is_ok(),
+            duration,
+            usage,
+        }) && let Ok(response) = &mut result
+        {
+            response
+                .metadata
+                .get_or_insert_default()
+                .extra_metadata
+                .get_or_insert_default()
+                .insert(ROUTING_OBSERVATION_INDEX_KEY.to_owned(), index.to_string());
+        }
     }
     result.map(|response| (response, sent_request))
 }
@@ -1220,12 +1223,12 @@ impl ClientRouter {
         self
     }
 
-    /// Clones of this router share the counters, not the request identity.
+    /// Returns shared usage counters for this router.
     pub fn usage_stats(&self) -> &UsageStats {
         &self.usage
     }
 
-    /// All eligible lanes report to the route's counters and use its pricing.
+    /// Attaches shared usage counters and pricing to this router.
     pub fn with_usage_stats(mut self, usage: UsageStats, pricing: Option<Arc<Pricing>>) -> Self {
         self.usage = usage;
         self.pricing = pricing;
@@ -1236,19 +1239,11 @@ impl ClientRouter {
         self.usage_context = accounting
             .attempts
             .map(Arc::new)
-            .or(self.usage_context)
             .or_else(|| self.usage.request(self.pricing.take()).map(Arc::new));
         (self, accounting.run)
     }
 
-    /// Attaches reporting to this execution's clone, without changing shared clients.
-    pub fn with_usage_observer(mut self, context: RequestUsageContext) -> Self {
-        self.usage_context = Some(Arc::new(context));
-        self
-    }
-
-    /// Supplies configured decision targets separately from their provider dispatch keys.
-    /// `None` marks keys shared by several aliases, whose originating target is unknown.
+    /// Maps decision model keys to configured target aliases, or `None` when aliases share a key.
     pub fn with_decision_usage_targets(
         mut self,
         targets: HashMap<ModelId, Option<ModelId>>,
@@ -1263,16 +1258,18 @@ impl ClientRouter {
         purpose: CallPurpose,
     ) -> Option<CallUsageContext> {
         let request = self.usage_context.as_ref()?;
-        if purpose == CallPurpose::Decision {
-            // Decision clients dispatch by provider ID. Multiple aliases can share that ID.
-            let mut call = request.call(target.clone(), target.clone(), purpose);
-            if let Some(alias) = self.decision_usage_targets.get(target) {
-                call.target = alias.clone();
-            }
-            Some(call)
-        } else {
-            Some(request.call(target.clone(), self.provider_model(target).clone(), purpose))
+        if purpose != CallPurpose::Decision {
+            return Some(request.call(
+                target.clone(),
+                self.provider_model(target).clone(),
+                purpose,
+            ));
         }
+        let mut call = request.call(target.clone(), target.clone(), purpose);
+        if let Some(alias) = self.decision_usage_targets.get(target) {
+            call.target = alias.clone();
+        }
+        Some(call)
     }
 
     /// Resolves a target for model telemetry, including calls that fail before a response.

@@ -42,43 +42,36 @@ intermediate model calls.
 
 ## Measure a local workload in Python
 
-`switchyard.resources` reads a Linux cgroup v2 directory you choose. Run it
-on the host with a dedicated leaf cgroup for the workload. The collector
-starts no background threads and writes no files. Your application calls
-`start()` and `stop()` around each period of work. Reuse the collector to
-add periods together without counting the gaps.
+`switchyard.resources` reads a dedicated Linux cgroup v2 leaf directory on the
+host. `CgroupResources` starts no threads and writes no files: call `start()`
+and `stop()` around each work period, reusing the collector to sum periods
+without counting gaps.
 
 ```python
 from switchyard.resources import CgroupResources
 
 usage = CgroupResources("/sys/fs/cgroup/my-workload", interval_sec=1.0)
 usage.start()
-# Call this once per second while the workload runs.
+# Call once per second while the workload runs.
 point = usage.sample(usage.read_gpu())
 report = usage.stop()
 ```
 
-Call `usage.sample()` instead for CPU and memory only. `cpu.cpu_core_sec`
-counts CPU time across cores, including work between samples. A missing or
-decreasing counter at a boundary leaves the total unknown. `peak_memory_mb`
-includes the page cache. `peak_rss_mb` estimates resident memory from anonymous
-and mapped file pages. Both are sampled peaks in MiB, including the start and
-stop readings. Short spikes can fall between readings.
+Call `usage.sample()` for CPU and memory only. `cpu.cpu_core_sec` sums CPU time
+across cores, including work between samples; missing or decreasing counters
+leave it unknown. `peak_memory_mb` (including page cache) and `peak_rss_mb`
+(anonymous plus mapped file pages) are sampled MiB peaks across start, sample,
+and stop, so short spikes can fall between readings.
 
-`read_gpu()` runs `nvidia-smi pmon` once. Run it in the host PID namespace.
-It uses only processes listed in `cgroup.procs` before and after the probe.
-GPU sampling also works with a cgroup v1 process list. CPU and memory
-measurements require the v2 counters.
-`gpu.gpu_sec` estimates busy seconds from sampled SM utilization. Each
-reading covers the preceding interval, and the last reading covers the
-short final interval through `stop()`. Two busy devices can contribute
-two seconds per second. When two active processes share a device, their
-busy periods may overlap, so the collector leaves the total unknown.
-
-Missing tools, unsupported counters, unmatched PIDs and gaps longer than
-twice `interval_sec` also leave `gpu_sec` unknown. `observed_gpu_sec` and
-`covered_sec` describe the intervals the collector could measure. These
-estimates do not measure device reservations, energy or remote inference.
+`read_gpu()` runs `nvidia-smi pmon` once in the host PID namespace and keeps
+only PIDs present in `cgroup.procs` before and after the probe (works on cgroup
+v1 process lists too; CPU and memory require cgroup v2). `gpu.gpu_sec`
+integrates SM utilization across intervals through `stop()`, so two busy GPUs
+add two seconds per second. Shared GPUs with multiple active processes, missing
+tools, unsupported counters, unmatched PIDs, or gaps over `2 * interval_sec`
+leave `gpu_sec` unknown; `observed_gpu_sec` and `covered_sec` report the
+succeeded intervals. Reservations, energy, and remote inference are not
+measured.
 
 ## Serve routing-time calls
 

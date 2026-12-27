@@ -146,6 +146,20 @@ impl FormatCodec for OpenAiResponsesCodec {
                 }
             }
         }
+        // Top-level custom tools keep their flat wire name even if a namespace child flattens to it.
+        for tool in body
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(additional_tools.iter())
+        {
+            if tool.get("type").and_then(Value::as_str) == Some("custom")
+                && let Some(name) = tool.get("name").and_then(Value::as_str)
+            {
+                tool_namespaces.remove(name);
+            }
+        }
         request.tool_choice = body
             .get("tool_choice")
             .and_then(decode_responses_tool_choice);
@@ -2124,67 +2138,64 @@ fn json_string_python_style(value: &Value) -> String {
     }
 }
 
-// Normalizes Responses usage fields.
-pub(crate) fn decode_responses_usage(value: Option<&Value>) -> Usage {
-    let Some(value) = value.and_then(Value::as_object) else {
-        return Usage::default();
-    };
-    let aggregate_input_tokens = value
-        .get("input_tokens")
-        .or_else(|| value.get("prompt_tokens"))
-        .and_then(Value::as_u64);
-    let cached_input_tokens = value
-        .get("input_tokens_details")
-        .or_else(|| value.get("prompt_tokens_details"))
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_creation_input_tokens = value
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            value.get("prompt_tokens_details").and_then(|details| {
-                details
-                    .get("cache_write_tokens")
-                    .and_then(Value::as_u64)
-                    .or_else(|| details.get("cache_creation_tokens").and_then(Value::as_u64))
+impl OpenAiResponsesCodec {
+    pub(crate) fn decode_usage_snapshot(raw: &Value) -> crate::usage::DecodedUsage {
+        let Some(value) = raw.as_object() else {
+            return crate::usage::DecodedUsage::default();
+        };
+        let u64_at = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| value.get(*k).and_then(Value::as_u64))
+        };
+        let nested_u64 = |parents: &[&str], keys: &[&str]| {
+            parents.iter().find_map(|p| {
+                let d = value.get(*p)?;
+                keys.iter().find_map(|k| d.get(*k).and_then(Value::as_u64))
             })
-        });
-    let input_tokens = aggregate_input_tokens.map(|tokens| {
-        crate::uncached_input_tokens(tokens, cached_input_tokens, cache_creation_input_tokens)
-    });
-    let output_tokens = value
-        .get("output_tokens")
-        .or_else(|| value.get("completion_tokens"))
-        .and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(value),
-        cost_details: crate::codecs::common::cost_details(value),
-        input_tokens,
-        cache: crate::codecs::common::cache_usage_details(
-            value,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens,
-        total_tokens: value
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .or_else(|| {
+        };
+        let aggregate_input_tokens = u64_at(&["input_tokens", "prompt_tokens"]);
+        let explicit_total_tokens = u64_at(&["total_tokens"]);
+        let cached = nested_u64(
+            &["input_tokens_details", "prompt_tokens_details"],
+            &["cached_tokens"],
+        );
+        let created =
+            nested_u64(&["input_tokens_details"], &["cache_write_tokens"]).or_else(|| {
+                nested_u64(
+                    &["prompt_tokens_details"],
+                    &["cache_write_tokens", "cache_creation_tokens"],
+                )
+            });
+        let output_tokens = u64_at(&["output_tokens", "completion_tokens"]);
+        let usage = Usage {
+            provider_cost: crate::codecs::common::provider_cost(value),
+            cost_details: crate::codecs::common::cost_details(value),
+            input_tokens: aggregate_input_tokens
+                .map(|t| crate::uncached_input_tokens(t, cached, created)),
+            cache: crate::codecs::common::cache_usage_details(value, cached, created),
+            output_tokens,
+            total_tokens: explicit_total_tokens.or_else(|| {
                 aggregate_input_tokens
                     .zip(output_tokens)
-                    .and_then(|(input, output)| input.checked_add(output))
+                    .and_then(|(i, o)| i.checked_add(o))
             }),
-        reasoning_tokens: value
-            .get("output_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| {
-                value
-                    .get("completion_tokens_details")
-                    .and_then(|details| details.get("reasoning_tokens"))
-            })
-            .and_then(Value::as_u64),
+            reasoning_tokens: nested_u64(
+                &["output_tokens_details", "completion_tokens_details"],
+                &["reasoning_tokens"],
+            ),
+        };
+        crate::usage::DecodedUsage {
+            usage,
+            aggregate_input_tokens,
+            explicit_total_tokens,
+        }
     }
+}
+
+pub(crate) fn decode_responses_usage(value: Option<&Value>) -> Usage {
+    value.map_or_else(Usage::default, |v| {
+        OpenAiResponsesCodec::decode_usage_snapshot(v).usage
+    })
 }
 
 // Encodes normalized usage into Responses usage JSON.

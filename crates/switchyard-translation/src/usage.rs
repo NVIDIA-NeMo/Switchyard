@@ -1,13 +1,50 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Usage extraction independent of response content validation.
+//! Extracts and merges usage counts without validating response content.
 
 use serde_json::Value;
 
+use crate::codecs::stream::StreamCodec;
 use crate::{Usage, WireFormat, codecs};
 
-/// Merges cumulative snapshots from one provider response without adding token counts twice.
+#[derive(Default)]
+pub(crate) struct DecodedUsage {
+    pub(crate) usage: Usage,
+    pub(crate) aggregate_input_tokens: Option<u64>,
+    pub(crate) explicit_total_tokens: Option<u64>,
+}
+
+/// Merges `snapshot` into `target`, keeping prior values when fields are missing.
+pub(crate) fn merge_usage(target: &mut Usage, snapshot: Usage) {
+    let valid = |cost: &f64| codecs::common::is_valid_cost(*cost);
+    target.provider_cost = snapshot
+        .provider_cost
+        .filter(valid)
+        .or(target.provider_cost);
+    if let Some(cost) = snapshot.upstream_inference_cost().filter(valid) {
+        target.set_upstream_inference_cost(cost);
+    }
+    target.input_tokens = snapshot.input_tokens.or(target.input_tokens);
+    target.output_tokens = snapshot.output_tokens.or(target.output_tokens);
+    target.total_tokens = snapshot.total_tokens.or(target.total_tokens);
+    target.reasoning_tokens = snapshot.reasoning_tokens.or(target.reasoning_tokens);
+    match (&mut target.cache, snapshot.cache) {
+        (Some(cur), Some(new)) => {
+            cur.cached_input_tokens = new.cached_input_tokens.or(cur.cached_input_tokens);
+            cur.cache_creation_input_tokens = new
+                .cache_creation_input_tokens
+                .or(cur.cache_creation_input_tokens);
+            cur.cache_creation_1h_input_tokens = new
+                .cache_creation_1h_input_tokens
+                .or(cur.cache_creation_1h_input_tokens);
+        }
+        (cur @ None, new) => *cur = new,
+        _ => {}
+    }
+}
+
+/// Merges cumulative usage snapshots from one response without double counting.
 #[derive(Default)]
 pub struct UsageAccumulator {
     usage: Usage,
@@ -16,115 +53,61 @@ pub struct UsageAccumulator {
 }
 
 impl UsageAccumulator {
-    /// Returns all known normalized usage, retaining explicit zeroes and sparse fields.
     pub fn usage(&self) -> &Usage {
         &self.usage
     }
+    pub fn observe_usage(&mut self, snapshot: Usage) {
+        merge_usage(&mut self.usage, snapshot);
+    }
+    pub fn into_usage(self) -> Usage {
+        self.usage
+    }
 
-    /// Observes raw billing independently of semantic content and reports whether any is known.
+    /// Reads raw usage from `body` and returns whether any usage field was found.
     pub fn observe(&mut self, body: &Value, format: WireFormat) -> bool {
         let Some(raw) = raw_usage(body, format) else {
             return false;
         };
-        let snapshot = decode_usage(raw, format);
-        if snapshot == Usage::default() {
+        let decoded = decode_usage(raw, format);
+        if decoded.usage == Usage::default() {
             return false;
         }
-        let aggregate = match format {
-            WireFormat::OpenAiChat => raw.get("prompt_tokens"),
-            WireFormat::OpenAiResponses => {
-                raw.get("input_tokens").or_else(|| raw.get("prompt_tokens"))
-            }
-            _ => None,
-        }
-        .and_then(Value::as_u64);
-        if aggregate.is_some() {
-            self.aggregate_input_tokens = aggregate;
-        }
-        let total_field = if format == WireFormat::AmazonConverse {
-            "totalTokens"
-        } else {
-            "total_tokens"
-        };
-        if let Some(total) = raw.get(total_field).and_then(Value::as_u64) {
-            self.explicit_total_tokens = Some(total);
-        }
-        let has_counts = snapshot.input_tokens.is_some()
-            || snapshot.output_tokens.is_some()
-            || snapshot.cache.is_some();
-        self.observe_usage(snapshot);
-        if let Some(aggregate) = self.aggregate_input_tokens {
+        self.aggregate_input_tokens = decoded
+            .aggregate_input_tokens
+            .or(self.aggregate_input_tokens);
+        self.explicit_total_tokens = decoded.explicit_total_tokens.or(self.explicit_total_tokens);
+        self.observe_usage(decoded.usage);
+        if let Some(agg) = self.aggregate_input_tokens {
             self.usage.input_tokens = Some(uncached_input_tokens(
-                aggregate,
+                agg,
                 self.usage.cached_input_tokens(),
                 self.usage.cache_creation_input_tokens(),
             ));
-            if has_counts && self.explicit_total_tokens.is_none() {
-                self.usage.total_tokens = self
-                    .usage
-                    .output_tokens
-                    .and_then(|output| aggregate.checked_add(output));
-            }
-        } else if has_counts
-            && format == WireFormat::AnthropicMessages
-            && self.explicit_total_tokens.is_none()
-        {
-            self.usage.total_tokens = anthropic_total(&self.usage);
         }
-        if let Some(total) = self.explicit_total_tokens {
-            self.usage.total_tokens = Some(total);
-        }
+        self.usage.total_tokens =
+            self.explicit_total_tokens
+                .or_else(|| match (self.aggregate_input_tokens, format) {
+                    (Some(agg), _) => self
+                        .usage
+                        .output_tokens
+                        .and_then(|out| agg.checked_add(out)),
+                    (None, WireFormat::AnthropicMessages) => anthropic_total(&self.usage),
+                    (None, _) => self.usage.total_tokens,
+                });
         true
-    }
-
-    /// Merges normalized snapshots, preserving missing fields and explicit zeroes.
-    pub fn observe_usage(&mut self, snapshot: Usage) {
-        self.usage.provider_cost = snapshot
-            .provider_cost
-            .filter(|cost| cost.is_finite() && *cost >= 0.0)
-            .or(self.usage.provider_cost);
-        if let Some(cost) = snapshot.upstream_inference_cost() {
-            self.usage.set_upstream_inference_cost(cost);
-        }
-        self.usage.input_tokens = snapshot.input_tokens.or(self.usage.input_tokens);
-        self.usage.output_tokens = snapshot.output_tokens.or(self.usage.output_tokens);
-        self.usage.total_tokens = snapshot.total_tokens.or(self.usage.total_tokens);
-        self.usage.reasoning_tokens = snapshot.reasoning_tokens.or(self.usage.reasoning_tokens);
-        match (&mut self.usage.cache, snapshot.cache) {
-            (Some(current), Some(cache)) => {
-                current.cached_input_tokens =
-                    cache.cached_input_tokens.or(current.cached_input_tokens);
-                current.cache_creation_input_tokens = cache
-                    .cache_creation_input_tokens
-                    .or(current.cache_creation_input_tokens);
-                current.cache_creation_1h_input_tokens = cache
-                    .cache_creation_1h_input_tokens
-                    .or(current.cache_creation_1h_input_tokens);
-            }
-            (current @ None, cache) => *current = cache,
-            _ => {}
-        }
-    }
-
-    /// Returns the merged usage, consuming this accumulator.
-    pub fn into_usage(self) -> Usage {
-        self.usage
     }
 }
 
-/// Returns whether a provider event identifies its usage snapshot as final.
+/// Returns whether `body` is a terminal event carrying final usage for `format`.
 pub fn is_final_usage_event(body: &Value, format: WireFormat) -> bool {
     match format {
         WireFormat::OpenAiChat => body
             .get("choices")
             .and_then(Value::as_array)
             .is_some_and(Vec::is_empty),
-        WireFormat::OpenAiResponses => matches!(
-            body.get("type")
-                .or_else(|| body.get("event"))
-                .and_then(Value::as_str),
-            Some("response.completed" | "response.failed" | "response.incomplete")
-        ),
+        WireFormat::OpenAiResponses => {
+            codecs::responses::OpenAiResponsesStreamCodec.is_terminal_event(body)
+        }
         WireFormat::AnthropicMessages => {
             body.get("type").and_then(Value::as_str) == Some("message_delta")
         }
@@ -132,7 +115,6 @@ pub fn is_final_usage_event(body: &Value, format: WireFormat) -> bool {
     }
 }
 
-// Provider envelopes differ between buffered responses and their streaming events.
 fn raw_usage(body: &Value, format: WireFormat) -> Option<&Value> {
     body.get("usage").or_else(|| match format {
         WireFormat::OpenAiResponses => body.pointer("/response/usage"),
@@ -142,26 +124,32 @@ fn raw_usage(body: &Value, format: WireFormat) -> Option<&Value> {
     })
 }
 
-/// Extracts normalized billing evidence from a response body or preserved stream event.
-///
-/// Content and error fields are not validated. Absent or invalid usage fields remain unknown;
-/// OpenAI input counts exclude the separately reported cache reads and writes.
+/// Extracts usage from a response body or stream event without validating content.
 pub fn extract_usage(body: &Value, format: WireFormat) -> Usage {
-    raw_usage(body, format)
-        .map(|raw| decode_usage(raw, format))
-        .unwrap_or_default()
+    raw_usage(body, format).map_or_else(Usage::default, |raw| decode_usage(raw, format).usage)
 }
 
-fn decode_usage(raw: &Value, format: WireFormat) -> Usage {
+fn decode_usage(raw: &Value, format: WireFormat) -> DecodedUsage {
     match format {
-        WireFormat::OpenAiChat => codecs::openai_chat::decode_openai_usage(Some(raw)),
-        WireFormat::OpenAiResponses => codecs::responses::decode_responses_usage(Some(raw)),
-        WireFormat::AnthropicMessages => codecs::anthropic::decode_anthropic_usage(Some(raw)),
-        WireFormat::AmazonConverse => codecs::converse::decode_usage(raw),
+        WireFormat::OpenAiChat => codecs::openai_chat::OpenAiChatCodec::decode_usage_snapshot(raw),
+        WireFormat::OpenAiResponses => {
+            codecs::responses::OpenAiResponsesCodec::decode_usage_snapshot(raw)
+        }
+        WireFormat::AnthropicMessages => {
+            codecs::anthropic::AnthropicMessagesCodec::decode_usage_snapshot(raw)
+        }
+        WireFormat::AmazonConverse => {
+            let usage = codecs::converse::decode_usage(raw);
+            DecodedUsage {
+                explicit_total_tokens: usage.total_tokens,
+                usage,
+                aggregate_input_tokens: None,
+            }
+        }
     }
 }
 
-/// OpenAI includes cache reads and writes in its input count.
+/// Subtracts cached and cache-write tokens from an OpenAI aggregate input count.
 pub fn uncached_input_tokens(input: u64, cached: Option<u64>, created: Option<u64>) -> u64 {
     input
         .saturating_sub(cached.unwrap_or(0))
@@ -176,35 +164,31 @@ pub(crate) fn anthropic_total(usage: &Usage) -> Option<u64> {
         .checked_add(usage.output_tokens?)
 }
 
-/// System One reports uncached input and cache counts separately.
+/// Extracts usage from a System One payload where uncached and cache counts are separate.
 pub fn extract_system_one_usage(body: &Value) -> Usage {
-    let Some(value) = body.get("usage").and_then(Value::as_object) else {
+    let Some(obj) = body.get("usage").and_then(Value::as_object) else {
         return Usage::default();
     };
+    let u64_field = |k| obj.get(k).and_then(Value::as_u64);
     let mut cache = Usage::cache_details(
-        value.get("cached_input_tokens").and_then(Value::as_u64),
-        value
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64),
+        u64_field("cached_input_tokens"),
+        u64_field("cache_creation_input_tokens"),
     );
-    if let Some(tokens) = value
-        .get("cache_creation_1h_input_tokens")
-        .and_then(Value::as_u64)
-    {
+    if let Some(tokens) = u64_field("cache_creation_1h_input_tokens") {
         cache
             .get_or_insert_with(Default::default)
             .cache_creation_1h_input_tokens = Some(tokens);
     }
     Usage {
-        provider_cost: value
+        provider_cost: obj
             .get("provider_cost")
             .and_then(codecs::common::valid_cost)
-            .or_else(|| codecs::common::provider_cost(value)),
-        cost_details: codecs::common::cost_details(value),
-        input_tokens: value.get("input_tokens").and_then(Value::as_u64),
+            .or_else(|| codecs::common::provider_cost(obj)),
+        cost_details: codecs::common::cost_details(obj),
+        input_tokens: u64_field("input_tokens"),
         cache,
-        output_tokens: value.get("output_tokens").and_then(Value::as_u64),
-        total_tokens: value.get("total_tokens").and_then(Value::as_u64),
-        reasoning_tokens: value.get("reasoning_tokens").and_then(Value::as_u64),
+        output_tokens: u64_field("output_tokens"),
+        total_tokens: u64_field("total_tokens"),
+        reasoning_tokens: u64_field("reasoning_tokens"),
     }
 }

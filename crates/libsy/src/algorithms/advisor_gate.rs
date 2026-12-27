@@ -413,7 +413,12 @@ impl AdvisorGate {
                 let advisor_models = driver.models_for(&Category::Judge).to_vec();
                 // Fail-closed errors must reach the gate to refund the review budget.
                 match driver
-                    .call_model_with_error_recovery(consult_request, advisor_models, true)
+                    .call_model_with_purpose(
+                        consult_request,
+                        advisor_models,
+                        true,
+                        CallPurpose::Routing,
+                    )
                     .await
                 {
                     Ok(response) => {

@@ -323,11 +323,8 @@ mod tests {
             r#"{"record_type":"provider_attempt","request_id":"r","logical_call_id":"c","attempt_id":"a","purpose":"answer","provider_model":"luna","outcome":"error","#,
             r#""usage_final":false,"duration_ms":1,"cost":{"usd":0.1,"source":"provider_reported"}}"#,
         );
-        let mut first: serde_json::Value =
-            serde_json::from_str(&line("2026-09-28T10:00:00.000", "luna", "", 100, 10))
-                .expect("call");
-        first["cost"] = serde_json::json!({"usd": 0.25, "source": "provider_reported"});
-        let first = first.to_string();
+        let first = line("2026-09-28T10:00:00.000", "luna", "", 100, 10)
+            .replacen('}', r#","cost":{"usd":0.25,"source":"provider_reported"}}"#, 1);
         let second = line("2026-09-28T10:00:01.000", "terra", "classifier", 30, 1);
         let (_dir, path) = log(&format!("{attempt}\n{outcome}\n{first}\n{outcome}\n"));
         let today = date("2026-09-28");

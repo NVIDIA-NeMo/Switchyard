@@ -17,28 +17,25 @@ or availability failures can try the route's other completion target. See
 
 ## Retrying a discarded answer in an embedded client
 
-A discarded answer adds no tool results. Running Stage again on the same
-history can select the same model. Rust clients that run two-tier Stage or
-Composite can call `switchyard_libsy::retry_tier` instead. Pass the tier that
-served the answer, the reason you discarded it, and the number of consecutive
-rejections for this request, including this one.
+A discarded answer adds no tool results, so re-running Stage on the same history
+can pick the same model. Rust clients using two-tier Stage or Composite can call
+`switchyard_libsy::retry_tier` with the serving tier, rejection reason, and
+consecutive rejection count (including this one):
 
-- `RejectedOutput::OutputLimit` switches from efficient to capable on the
-  first confirmed token limit. Keep the caller's limit. If the capable retry
-  also hits it, stop and report the limit.
-- `RejectedOutput::Unusable` allows one retry on the same tier for an empty
-  answer or malformed tool call. A second rejection switches from efficient
-  to capable. A third rejection stops retries, even if the reason changed.
+- `RejectedOutput::OutputLimit`: escalates efficient to capable on the first
+  confirmed token limit and allows one same-tier retry on capable (keep the
+  caller's token limit).
+- `RejectedOutput::Unusable`: allows one same-tier retry for an empty answer or
+  malformed tool call, then escalates efficient to capable on the second
+  rejection.
+- Capable stops on the second rejection and efficient stops on the third, even
+  if the reason changes.
 
-Retry only when the deadline and budget allow another paid call. Discard the
-whole rejected answer before running any tools. Keep the original task and
-accepted history. After a switch, keep the capable model until the next user
-turn, without another judge call. Count rejections separately for each agent
-and reset the count after an accepted answer.
-
-The server does not replay a response that it has already sent. Clients must
-not report a network interruption, missing usage, or a tool error as an output
-limit.
+Retry only within deadline and budget. Drop the rejected answer before running
+tools, keep the original task and accepted history, stay on capable until the
+next user turn without re-judging, and track rejection counts per agent
+(resetting on acceptance). The server never replays sent responses; do not
+report network errors, missing usage, or tool errors as `OutputLimit`.
 
 ## How it works
 
@@ -645,7 +642,7 @@ required columns.
 | `hold_turns` | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after switching to it; signal-driven capable decisions also start finite holds. `0` disables. |
 | `capable_sticky` | `false` | When `true`, pins to capable after switching to it until the session resets. |
 | `efficient_sticky` | `true` with `handoff_on`, otherwise `false` | When `true`, pins to efficient after switching to it until the session resets. |
-| `handoff_on` | unset | Switch to efficient when `tool` returns exactly `output`. Requires standalone `capable_first` without a pool or judge. Disables cross-tier retries. |
+| `handoff_on` | unset | Switch to efficient when `tool` returns exactly `output`. Requires standalone `capable_first` without a pool, judge, or `cache_aware`. Disables cross-tier retries. |
 | `tool_semantics.observe` | `[]` | Domain tool names that count as investigation. |
 | `tool_semantics.mutate` | `[]` | Domain tool names that count as production. |
 | `tool_semantics.plan` | `[]` | Domain tool names that count as planning. |
@@ -752,25 +749,24 @@ ordinary conversation text so the executor receives it.
 
 #### Hand off on a tool result
 
-Add this line to the Plan and execute route to choose the exact handoff point.
+Add `handoff_on` to the Plan and execute route for an exact handoff point:
 
 ```toml
 handoff_on = { tool = "validate_plan", output = "READY" }
 ```
 
-The capable model stays in charge until `validate_plan` returns `READY`.
-This condition replaces scoring and overrides. Call the tool alone and
-send the assistant call and its result as the last two messages. Stage
-checks the full tool name, matching call IDs and exact result text.
-An error flag or extra output blocks the switch. Use trusted tool results.
+Stage stays on capable until `validate_plan` returns `READY`, replacing scoring
+and overrides. The tool call and result must be the last two messages with no
+sibling calls; Stage requires exact tool name, matching call ID, exact output
+text, and no error flag. Trust only verified tool results.
 
-Stage accepts a separate Codex timing header. For Codex `exec_command`,
-Stage requires exit code zero and matches the output after the header.
-A checkpoint prompt may follow the result on a Codex compaction request.
+For Codex, Stage accepts a timing header, requires exit code `0` on
+`exec_command` (matching output after the header), and allows a trailing
+checkpoint prompt on compaction.
 
-Use a standalone `capable_first` route without a pool or judge. The efficient
-model stays selected for the session by default. Set `efficient_sticky = false`
-to use `hold_turns` instead. Provider failures cannot retry on the other tier.
+`handoff_on` requires standalone `capable_first` without a pool, judge, or
+`cache_aware`, and disables cross-tier retries. Efficient stays pinned by
+default; set `efficient_sticky = false` to use `hold_turns`.
 
 ### Optional: more than two targets
 

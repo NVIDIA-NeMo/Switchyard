@@ -24,37 +24,34 @@ resize images, and decode video frames. The client formats the result for each p
 
 ## Provider-attempt usage
 
-`TranslatingLlmClient`, `SystemOneClient`, `OpenAiDecisionClient`, `ClientRouter` and
-`Route` keep local totals by default. Read `usage_stats().snapshot()` after consuming
-or dropping the response. In Python, `switchyard.runner.Runner.usage_stats()` returns
-the same totals for the calls the runner makes. An external answer client owns its
-own usage. A custom observer takes precedence over the default collector.
+`TranslatingLlmClient`, `SystemOneClient`, `OpenAiDecisionClient`, `ClientRouter`, and
+`Route` count provider calls locally by default. Read `usage_stats().snapshot()` after
+consuming or dropping the response. In Python, `switchyard.runner.Runner.usage_stats()`
+returns the same totals for calls the runner makes. External answer clients track their
+own usage. A custom observer replaces the default counter.
 
-Each owner keeps totals and up to 128 provider model IDs of at most 256 bytes each.
-Additional IDs increase `ungrouped_attempts` and still contribute to totals.
-`reset()` clears the counters. Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before creating
-clients to disable automatic counters. This does not change explicit observers.
-No local counters write files or send telemetry.
+Each owner tracks totals and up to 128 provider model IDs (256 bytes max each); extra
+IDs increment `ungrouped_attempts` and still add to totals. Call `reset()` to clear
+counters. Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before creating clients to turn off
+automatic counters; explicit observers still run. Local counters write no files and send
+no telemetry.
 
 Pass `switchyard_observability::RequestAccounting` to `Route::execute` or
-`Route::decide_with_observer` to receive logical calls and provider attempts together.
-The `run` callback receives logical calls. The `attempts` context reports dispatches and overrides
-any observer attached to `ClientRouter` with `with_usage_observer`. Both report the same
-`logical_call_id` for a call and its retries. Direct clients accept an optional `CallUsageContext`
-through `call_with_usage_observer`.
+`Route::decide_with_observer` to receive logical calls (`run`) and provider calls
+(`attempts`) together with the same `logical_call_id`. Direct clients accept an optional
+`CallUsageContext` through `call_with_usage_observer`.
 
-Each actual provider dispatch reports once when it succeeds, fails, or is cancelled. Retries share
-a logical-call ID and receive distinct attempt IDs. A returned stream retains its observer until
-completion or drop. Usage received before a failure or cancellation is retained; missing values
-remain unknown and reported zeroes remain zero. Token snapshots replace prior values rather than
-being added together. The report contains no conversation content or credentials.
+Each provider call reports once on success, failure, or cancellation. Retries share a
+`logical_call_id` and get separate attempt IDs. A stream holds its observer until it
+finishes or drops. Partial usage before a failure or cancellation is kept; missing values
+stay unknown, and reported zeros stay zero. Later token snapshots replace earlier ones
+instead of adding to them. Reports hold no prompt content or credentials.
 
-The observer runs inline, including during stream drop, so it should return quickly. Native clients
-report their own transport attempts. Custom `RoutedLlmClient` and `RoutedDecisionClient`
-implementations keep their existing behavior and can override the provided observer method when
-they own the transport. A host must observe every client in a request to use attempts as that
-request's complete spend source. Reported purpose describes why the call was issued; it is separate
-from the task's activity phase.
+Observers run inline, including on stream drop, so keep them fast. Built-in clients report
+their own HTTP calls. Custom `RoutedLlmClient` and `RoutedDecisionClient` types keep their
+existing behavior and can override the observer method when they send requests directly.
+Observe every client in a request if you use attempt records for total spend. `purpose`
+states why Switchyard made the call, not the task stage.
 
 ## Concepts
 

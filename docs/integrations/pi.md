@@ -72,8 +72,8 @@ lists each target model with its call count. For a step-by-step check with an
 escalating request, see
 [Verify routing is active](../operations/local_evaluation.md#verify-routing-is-active). Every response carries the header
 `x-model-router-selected-model`. With `--routing-log-file PATH`, the server writes
-completed-call records alongside provider-attempt and outcome records. In the
-completed-call record below, `session_id` is the value of pi's `x-session-id` header:
+completed-call, provider-attempt, and outcome records. In the completed-call record
+below, `session_id` is the value of pi's `x-session-id` header:
 
 ```json
 {"route_id":"switchyard","algorithm":"stage_router","model":"azure/anthropic/claude-haiku-4-5","session_id":"01a0caac-e421-7328-adaf-79d3440c0406","prompt_tokens":2659,"completion_tokens":97}

@@ -30,7 +30,13 @@ impl StreamCodec for OpenAiResponsesStreamCodec {
     }
 
     fn is_terminal_event(&self, event: &Value) -> bool {
-        crate::is_final_usage_event(event, WireFormat::OpenAiResponses)
+        matches!(
+            event
+                .get("type")
+                .or_else(|| event.get("event"))
+                .and_then(Value::as_str),
+            Some("response.completed" | "response.failed" | "response.incomplete")
+        )
     }
 
     fn stops_at_terminal_event(&self) -> bool {
@@ -342,25 +348,27 @@ fn decode_responses_stream(
         }
         Some("response.completed" | "response.incomplete") => {
             let mut out = Vec::new();
-            // An incomplete snapshot can contain a tool call. Check the reason before
-            // forwarding that call or assuming that the provider hit a token limit.
-            let incomplete = if event_type == Some("response.incomplete") {
-                match event
+            // Reject unrecognized incomplete reasons before forwarding tool calls.
+            let incomplete = match (
+                event_type,
+                event
                     .pointer("/response/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                {
-                    Some("max_output_tokens") => Some("max_tokens".to_string()),
-                    Some("content_filter") => Some("content_filter".to_string()),
-                    _ => {
-                        decode_terminal_usage(state, event, &mut out);
-                        out.push(LlmResponseChunk::StreamError {
-                            message: "incomplete response without a recognized reason".to_string(),
-                        });
-                        return out;
-                    }
+                    .and_then(Value::as_str),
+            ) {
+                (Some("response.incomplete"), Some("max_output_tokens")) => {
+                    Some("max_tokens".to_string())
                 }
-            } else {
-                None
+                (Some("response.incomplete"), Some("content_filter")) => {
+                    Some("content_filter".to_string())
+                }
+                (Some("response.incomplete"), _) => {
+                    decode_terminal_usage(state, event, &mut out);
+                    out.push(LlmResponseChunk::StreamError {
+                        message: "incomplete response without a recognized reason".to_string(),
+                    });
+                    return out;
+                }
+                _ => None,
             };
             // Some providers send output only in the final snapshot. Reconcile it with
             // decoded deltas before emitting the stop, without repeating streamed content.

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! This command prices recorded usage and predicts the next call without reading prompt text.
+//! Prices recorded calls and predicts next-call usage without reading prompt text.
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::{self, BufRead, Write};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -17,25 +17,15 @@ use switchyard_costs::session::{
 };
 use switchyard_costs::{CostTotals, EstimatedCostComparison, Pricing, RecordedCost};
 
-const HELP: &str = r#"Usage: switchyard-quote [--pricing-file FILE]
-
+const HELP: &str = "\
+Usage: switchyard-quote [--pricing-file FILE]
 Read one JSON object from stdin and write one JSON report to stdout.
-Use the bundled rates or supply a TOML or JSON pricing file. Model IDs match exactly.
-
-Example:
-{"calls":[{"model":"a","prompt_tokens":100,"cached_tokens":60,"completion_tokens":5}],"alternatives":["b"]}
-
-prompt_tokens includes cached_tokens and cache_creation_tokens. cache_creation_1h_tokens
-is part of cache_creation_tokens. Omit a cache count for zero, or use null for unknown.
-provider_reported_usd records a charge independently of the token estimate. Each total
-shows the known subtotal, the number of unknown calls and the full total when available.
-
-For a prediction, supply calls in completion order with session_id, target (defaults to
-model), agent_id (defaults to the root agent), success and prompt_bytes. Only calls with
-success=true contribute samples. Measure all prompt sizes the same way. Add a next_call
-object with session_id, agent_id, prompt_bytes
-and targets, an array of {"target":"route","model":"a"} objects. The first target is
-the comparison baseline. A null prediction means the session lacks enough samples."#;
+Uses bundled rates or a TOML/JSON pricing file; model IDs match exactly.
+prompt_tokens includes cached_tokens and cache_creation_tokens (which includes cache_creation_1h_tokens).
+Omit cache counts for 0, or pass null for unknown. provider_reported_usd tracks provider charges separately.
+For predictions, pass calls in completion order with session_id, target (default model), agent_id,
+success, and prompt_bytes, plus next_call {session_id, agent_id, prompt_bytes, targets:[{target,model}]}.
+The first target is the comparison baseline; null prediction means too few samples.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,10 +113,9 @@ struct Prediction<'a> {
 }
 
 fn validate_id(id: &str) -> Result<(), &'static str> {
-    if id.is_empty() || id.trim() != id {
-        return Err("IDs must be nonempty and have no leading or trailing whitespace");
-    }
-    Ok(())
+    (!id.is_empty() && id.trim() == id)
+        .then_some(())
+        .ok_or("IDs must be nonempty and have no leading or trailing whitespace")
 }
 
 impl Call {
@@ -145,15 +134,16 @@ impl Call {
         if self.provider_reported_usd.is_some_and(|usd| usd < 0.0) {
             return Err("provider_reported_usd cannot be negative");
         }
-        let read = self.cached_tokens;
-        let write = self.cache_creation_tokens;
-        let hour = self.cache_creation_1h_tokens;
-        if let (Some(hour), Some(write)) = (hour, write)
-            && hour > write
+        let (read, write, hour) = (
+            self.cached_tokens,
+            self.cache_creation_tokens,
+            self.cache_creation_1h_tokens,
+        );
+        if let (Some(h), Some(w)) = (hour, write)
+            && h > w
         {
             return Err("cache_creation_1h_tokens exceeds cache_creation_tokens");
         }
-        // Even a partial record has a lower bound on the prompt size.
         let cached = read
             .unwrap_or(0)
             .checked_add(write.or(hour).unwrap_or(0))
@@ -162,18 +152,19 @@ impl Call {
             return Err("cache reads plus writes exceed prompt_tokens");
         }
         let known = read.is_some() && write.is_some() && hour.is_some();
+        // The predictor needs explicit zero cache reads to record a cache miss.
+        let cache = (known && (for_prediction || cached > 0)).then(|| {
+            Box::new(InputCacheUsage {
+                cached_input_tokens: read,
+                cache_creation_input_tokens: write,
+                cache_creation_1h_input_tokens: hour,
+            })
+        });
         Ok(Usage {
             provider_cost: self.provider_reported_usd,
             input_tokens: self.prompt_tokens.filter(|_| known).map(|n| n - cached),
             output_tokens: self.completion_tokens,
-            // The predictor needs explicit zero reads as evidence of a cache miss.
-            cache: (known && (for_prediction || cached > 0)).then(|| {
-                Box::new(InputCacheUsage {
-                    cached_input_tokens: read,
-                    cache_creation_input_tokens: write,
-                    cache_creation_1h_input_tokens: hour,
-                })
-            }),
+            cache,
             ..Usage::default()
         })
     }
@@ -182,7 +173,7 @@ impl Call {
 impl<'a> Totals<'a> {
     fn quote(&mut self, pricing: &Pricing, call: &Call, usage: &Usage) -> Quote<'a> {
         let model = call.model.as_deref();
-        let estimate = model
+        let est = model
             .and_then(|id| pricing.estimate_components(id, usage))
             .unwrap_or_default();
         let no_cache = model.and_then(|id| {
@@ -197,7 +188,7 @@ impl<'a> Totals<'a> {
         });
         self.provider_reported
             .add(RecordedCost::from_provider(usage));
-        self.estimated.add(estimate.cost);
+        self.estimated.add(est.cost);
         self.no_cache.add(no_cache);
         let alternatives = self
             .alternatives
@@ -205,126 +196,80 @@ impl<'a> Totals<'a> {
             .map(|(&id, total)| {
                 let cost = pricing.estimate(id, usage);
                 total.add(cost);
-                (id, cost.map(|cost| cost.usd))
+                (id, cost.map(|c| c.usd))
             })
             .collect();
         Quote {
             provider_reported_usd: call.provider_reported_usd,
-            estimated_usd: estimate.cost.map(|cost| cost.usd),
-            input_usd: estimate.input_usd,
-            output_usd: estimate.output_usd,
-            cache_read_usd: estimate.cache_read_usd,
-            cache_write_usd: estimate.cache_write_usd,
-            no_cache_usd: no_cache.map(|cost| cost.usd),
+            estimated_usd: est.cost.map(|c| c.usd),
+            input_usd: est.input_usd,
+            output_usd: est.output_usd,
+            cache_read_usd: est.cache_read_usd,
+            cache_write_usd: est.cache_write_usd,
+            no_cache_usd: no_cache.map(|c| c.usd),
             alternatives,
         }
     }
 }
 
-struct History<'a> {
-    next: &'a NextCall,
-    models: HashMap<&'a ModelId, &'a ModelId>,
-    session: SessionState,
-    request: Arc<LlmRequest>,
+fn init_session(next: &NextCall) -> Result<SessionState, &'static str> {
+    if next.targets.is_empty() || next.prompt_bytes == 0 {
+        return Err("next_call needs at least one target and a positive prompt_bytes count");
+    }
+    validate_id(&next.session_id)?;
+    if let Some(id) = &next.agent_id {
+        validate_id(id)?;
+    }
+    for (i, t) in next.targets.iter().enumerate() {
+        validate_id(&t.model)?;
+        validate_id(&t.target)?;
+        if next.targets[..i].iter().any(|p| p.target == t.target) {
+            return Err("duplicate next_call target");
+        }
+    }
+    Ok(SessionState::new(&next.session_id, Vec::new()))
 }
 
-impl<'a> History<'a> {
-    fn new(next: &'a NextCall) -> Result<Self, &'static str> {
-        validate_id(&next.session_id)?;
-        if let Some(agent) = &next.agent_id {
-            validate_id(agent)?;
-        }
-        if next.targets.is_empty() || next.prompt_bytes == 0 {
-            return Err("next_call needs at least one target and a positive prompt_bytes count");
-        }
-        let mut models = HashMap::new();
-        for target in &next.targets {
-            validate_id(&target.model)?;
-            validate_id(&target.target)?;
-            if models.insert(&target.target, &target.model).is_some() {
-                return Err("duplicate next_call target");
-            }
-        }
-        Ok(Self {
-            next,
-            models,
-            session: SessionState::new(&next.session_id, Vec::new()),
-            request: Arc::default(),
-        })
-    }
-
-    fn record(&mut self, call: Call, usage: Usage) -> Result<(), Box<dyn std::error::Error>> {
-        let Some(model) = call.model else {
-            return Ok(());
-        };
-        let target = call.target.as_ref().unwrap_or(&model);
-        if self.models.get(target).is_some_and(|id| **id != model) {
-            return Err(
-                format!("target {target:?} served a different model in this session").into(),
-            );
-        }
-        let mut record = SessionCall::new(ObservedCall {
-            request: Arc::clone(&self.request),
-            response: None,
-            outcome: ModelCallObservation {
-                logical_call_id: None,
-                selected_model: model,
-                duration: Duration::ZERO,
-                is_success: true,
-                usage: Some(usage),
-            },
-        });
-        record.request_metadata = Some(Metadata {
-            agent_id: call.agent_id,
-            ..Metadata::default()
-        });
-        if let Some(target) = call.target {
-            record.response_metadata = Some(Metadata {
-                served_model: Some(target),
-                ..Metadata::default()
-            });
-        }
-        if let Some(bytes) = call.prompt_bytes {
-            record.record_sent_request(bytes);
-        }
-        self.session.append_call(record)?;
-        Ok(())
-    }
-
-    fn predict(&self, pricing: &Pricing) -> Vec<Prediction<'a>> {
-        let mut predictions: Vec<Prediction<'a>> = Vec::with_capacity(self.next.targets.len());
-        for target in &self.next.targets {
-            let request = PredictionRequest::NextCall {
-                agent_id: self.next.agent_id.as_deref(),
+fn predict<'a>(
+    next: &'a NextCall,
+    session: &SessionState,
+    pricing: &Pricing,
+) -> Vec<Prediction<'a>> {
+    let mut out: Vec<Prediction<'a>> = Vec::with_capacity(next.targets.len());
+    for target in &next.targets {
+        let usage = session
+            .predict_cost(PredictionRequest::NextCall {
+                agent_id: next.agent_id.as_deref(),
                 target: &target.target,
-                prompt_bytes: self.next.prompt_bytes,
+                prompt_bytes: next.prompt_bytes,
                 method: PredictionMethod::CalibrationSamples,
-            };
-            let usage = self.session.predict_cost(request).usage;
-            let comparison = usage.as_ref().and_then(|candidate| {
-                let first = predictions.first()?;
-                pricing.compare_estimates(
-                    (&first.target.model, first.usage.as_ref()?),
-                    (&target.model, candidate),
-                )
-            });
-            let estimated_usd = match comparison {
-                Some(quote) if quote.includes_output => Some(quote.candidate_usd),
-                _ => usage.and_then(|u| {
+            })
+            .usage;
+        let comparison = usage.as_ref().and_then(|cand| {
+            let first = out.first()?;
+            pricing.compare_estimates(
+                (&first.target.model, first.usage.as_ref()?),
+                (&target.model, cand),
+            )
+        });
+        let estimated_usd = comparison
+            .filter(|q| q.includes_output)
+            .map(|q| q.candidate_usd)
+            .or_else(|| {
+                usage.and_then(|u| {
                     pricing
                         .estimate(&target.model, &u.usage(true))
-                        .map(|cost| cost.usd)
-                }),
-            };
-            predictions.push(Prediction {
-                target,
-                usage,
-                estimated_usd,
-                comparison,
+                        .map(|c| c.usd)
+                })
             });
-        }
-        predictions
+        out.push(Prediction {
+            target,
+            usage,
+            estimated_usd,
+            comparison,
+        });
     }
+    out
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -339,23 +284,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("usage: switchyard-quote [--pricing-file FILE]".into()),
     };
     let (pricing, fingerprint) = Pricing::load_with_fingerprint(path)?;
-    let mut input = io::stdin().lock();
-    // Serde also accepts positional arrays for structs. Require named fields here.
-    loop {
-        let bytes = input.fill_buf()?;
-        match bytes.iter().find(|b| !b.is_ascii_whitespace()) {
-            Some(b'{') => break,
-            None if !bytes.is_empty() => {
-                let len = bytes.len();
-                input.consume(len);
-            }
-            _ => return Err("expected a JSON object on stdin".into()),
-        }
+    let input = io::read_to_string(io::stdin())?;
+    if !input.trim_start().starts_with('{') {
+        return Err("expected a JSON object on stdin".into());
     }
-    let request: Request = serde_json::from_reader(input)?;
-    let mut history = request.next_call.as_ref().map(History::new).transpose()?;
+    let req: Request = serde_json::from_str(&input)?;
+    let mut session = req.next_call.as_ref().map(init_session).transpose()?;
+    let dummy_req = Arc::<LlmRequest>::default();
     let mut totals = Totals::default();
-    for id in request.alternatives.iter().flatten() {
+    for id in req.alternatives.iter().flatten() {
         validate_id(id)?;
         if totals
             .alternatives
@@ -365,18 +302,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("duplicate alternative model {id:?}").into());
         }
     }
-    let mut calls = Vec::with_capacity(request.calls.len());
-    for (index, call) in request.calls.into_iter().enumerate() {
-        let session = history.as_mut().filter(|history| {
-            call.session_id.as_deref() == Some(history.session.session_id())
-                && call.success == Some(true)
+    let mut calls = Vec::with_capacity(req.calls.len());
+    for (i, call) in req.calls.into_iter().enumerate() {
+        let next = req.next_call.as_ref();
+        let active = next.is_some_and(|n| {
+            call.session_id.as_deref() == Some(&n.session_id) && call.success == Some(true)
         });
-        let usage = call
-            .usage(session.is_some())
-            .map_err(|error| format!("calls[{index}]: {error}"))?;
+        let usage = call.usage(active).map_err(|e| format!("calls[{i}]: {e}"))?;
         calls.push(totals.quote(&pricing, &call, &usage));
-        if let Some(session) = session {
-            session.record(call, usage)?;
+        if active
+            && let (Some(next), Some(state), Some(model)) = (next, session.as_mut(), call.model)
+        {
+            let target = call.target.as_ref().unwrap_or(&model);
+            if next
+                .targets
+                .iter()
+                .any(|t| &t.target == target && t.model != model)
+            {
+                return Err(
+                    format!("target {target:?} served a different model in this session").into(),
+                );
+            }
+            let mut rec = SessionCall::new(ObservedCall {
+                request: Arc::clone(&dummy_req),
+                response: None,
+                outcome: ModelCallObservation {
+                    logical_call_id: None,
+                    selected_model: model,
+                    duration: Duration::ZERO,
+                    is_success: true,
+                    usage: Some(usage),
+                },
+            });
+            rec.request_metadata = Some(Metadata {
+                agent_id: call.agent_id,
+                ..Metadata::default()
+            });
+            rec.response_metadata = call.target.map(|t| Metadata {
+                served_model: Some(t),
+                ..Metadata::default()
+            });
+            if let Some(bytes) = call.prompt_bytes {
+                rec.record_sent_request(bytes);
+            }
+            state.append_call(rec)?;
         }
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
@@ -386,20 +355,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             pricing_blake3: fingerprint.to_hex().as_str(),
             calls,
             totals,
-            next_call: history.map(|h| h.predict(&pricing)).unwrap_or_default(),
+            next_call: req
+                .next_call
+                .as_ref()
+                .zip(session.as_ref())
+                .map(|(n, s)| predict(n, s, &pricing))
+                .unwrap_or_default(),
         },
     )?;
     writeln!(out)?;
-    out.flush()?;
-    Ok(())
+    Ok(out.flush()?)
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("switchyard-quote: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    run().map(|()| ExitCode::SUCCESS).unwrap_or_else(|e| {
+        eprintln!("switchyard-quote: {e}");
+        ExitCode::FAILURE
+    })
 }

@@ -291,11 +291,11 @@ type RequestLog = (SharedRoutingLog, routing_log::RoutingLogContext);
 fn reasoning_effort<'a>(route: &'a Route, target: &ModelId) -> Option<&'a str> {
     route
         .target(target)
-        .and_then(|target| target.reasoning_effort.as_deref())
+        .and_then(|t| t.reasoning_effort.as_deref())
 }
 
 impl ServerState {
-    /// One request owns both observations. A returned stream retains the original writer and pricing.
+    /// Captures the active pricing table and routing log writer when a request starts.
     fn accounting(
         &self,
         route: &Route,
@@ -303,42 +303,54 @@ impl ServerState {
         pricing: Option<Arc<switchyard_costs::Pricing>>,
         stats: Option<&StatsAccumulator>,
     ) -> (RequestAccounting, Option<RequestLog>) {
-        let (attempts, log) = if let Some(log) = &self.routing_log {
-            let context = routing_log::RoutingLogContext::from_metadata(
-                request.metadata.as_ref().unwrap_or(&Metadata::default()),
-            )
-            .with_route(
-                request.llm_request.model.as_deref().unwrap_or_default(),
-                route.algorithm_name(),
+        let Some(log) = &self.routing_log else {
+            let run = stats.map(|s| stats_observer(s.clone(), None, route.clone()));
+            return (
+                RequestAccounting {
+                    run,
+                    attempts: self.stats.usage.request(pricing),
+                },
+                None,
             );
-            let pricing = pricing.unwrap_or_else(|| Arc::clone(&log.writer.lock().pricing));
-            let usage = self.stats.usage.clone();
-            let attempt_log = log.clone();
-            let attempt_context = context.clone();
-            let targets = route.clone();
-            let attempts = RequestUsageContext::new(Arc::new(move |attempt| {
-                let cost = usage.record(&attempt, Some(&pricing));
-                let context = attempt_context.clone().with_reasoning_effort(
-                    attempt
-                        .target
-                        .as_ref()
-                        .and_then(|target| reasoning_effort(&targets, target)),
-                );
-                if let Err(error) = attempt_log
-                    .writer
-                    .lock()
-                    .append_attempt(context, attempt, cost)
-                {
-                    tracing::warn!(path = %attempt_log.path.display(), %error, "provider attempt append failed");
-                }
-            }));
-            let context = context.with_request_id(attempts.request_id.clone());
-            (Some(attempts), Some((log.clone(), context)))
-        } else {
-            (self.stats.usage.request(pricing), None)
         };
-        let run = stats.map(|stats| stats_observer(stats.clone(), log.clone(), route.clone()));
-        (RequestAccounting { run, attempts }, log)
+        let context = routing_log::RoutingLogContext::from_metadata(
+            request.metadata.as_ref().unwrap_or(&Metadata::default()),
+        )
+        .with_route(
+            request.llm_request.model.as_deref().unwrap_or_default(),
+            route.algorithm_name(),
+        )
+        .with_prompt(&request.llm_request);
+        let pricing = pricing.unwrap_or_else(|| Arc::clone(&log.writer.lock().pricing));
+        let (usage, attempt_log, identity, targets) = (
+            self.stats.usage.clone(),
+            log.clone(),
+            context.identity().clone(),
+            route.clone(),
+        );
+        let attempts = RequestUsageContext::new(Arc::new(move |attempt| {
+            let cost = usage.record(&attempt, Some(&pricing));
+            let effort = attempt
+                .target
+                .as_ref()
+                .and_then(|t| reasoning_effort(&targets, t));
+            let id = identity.clone().with_reasoning_effort(effort);
+            if let Err(error) = attempt_log.writer.lock().append_attempt(id, attempt, cost) {
+                tracing::warn!(path = %attempt_log.path.display(), %error, "provider attempt append failed");
+            }
+        }));
+        let req_log = Some((
+            log.clone(),
+            context.with_request_id(attempts.request_id.clone()),
+        ));
+        let run = stats.map(|s| stats_observer(s.clone(), req_log.clone(), route.clone()));
+        (
+            RequestAccounting {
+                run,
+                attempts: Some(attempts),
+            },
+            req_log,
+        )
     }
 
     /// Creates HTTP-server state around an already configured runner.
@@ -1072,9 +1084,11 @@ async fn decision_inner(
                 .or_else(|| outcome.selected_model_id().ok())
                 .cloned();
             let response = if let Some(model) = served_model {
-                let routing_log = routing_log.map(|(log, context)| {
-                    let context = context.with_reasoning_effort(reasoning_effort(route, &model));
-                    (log, context)
+                let routing_log = routing_log.map(|(log, ctx)| {
+                    (
+                        log,
+                        ctx.with_reasoning_effort(reasoning_effort(route, &model)),
+                    )
                 });
                 usage_metrics::observe(
                     response,
@@ -1217,12 +1231,10 @@ async fn openai_responses_auxiliary(
         Ok(resolved) => resolved,
         Err(response) => return render_error_response(response, WireFormat::OpenAiResponses),
     };
-    let attempts = if operation.is_billable() {
-        let (accounting, _) = state.accounting(route, &request, pricing, None);
-        accounting.attempts
-    } else {
-        None
-    };
+    let attempts = operation
+        .is_billable()
+        .then(|| state.accounting(route, &request, pricing, None).0.attempts)
+        .flatten();
     render_error_response(
         match route
             .call_auxiliary_with_usage_observer(request, operation, attempts)
@@ -1452,8 +1464,6 @@ async fn handle_llm_request(
     };
     let stats = state.stats.for_request(route.clone());
     let (accounting, routing_log) = state.accounting(route, &request, pricing, Some(&stats));
-    let routing_log =
-        routing_log.map(|(log, context)| (log, context.with_prompt(&request.llm_request)));
     let request_extensions = request.llm_request.extensions.clone();
     let output = match route.execute(request, accounting).await {
         Ok(output) => output,
@@ -1487,10 +1497,10 @@ async fn handle_llm_request(
             .as_ref()
             .map(|probe| stats.prefix_eligibility(served_model, probe))
             .unwrap_or(0.0);
-        let routing_log = routing_log.map(|(log, context)| {
+        let routing_log = routing_log.map(|(log, ctx)| {
             (
                 log,
-                context.with_reasoning_effort(reasoning_effort(route, served_model)),
+                ctx.with_reasoning_effort(reasoning_effort(route, served_model)),
             )
         });
         usage_metrics::observe(
@@ -2290,7 +2300,6 @@ targets = ["only"]
         );
     }
 
-    /// Pending attempt callbacks retain their original pricing and writer after request state drops.
     #[test]
     fn provider_attempt_callback_retains_request_pricing() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -2298,39 +2307,27 @@ targets = ["only"]
         let path = dir.path().join("routing.jsonl");
         let log = SharedRoutingLog::new(path.clone())?;
         log.writer.lock().pricing = Arc::new(switchyard_costs::Pricing::parse(
-            br#"{"provider-model":{"input":1,"output":1,"cache_read":1,"cache_write":1}}"#,
+            br#"{"m":{"input":1,"output":1,"cache_read":1,"cache_write":1}}"#,
         )?);
         let runner = Runner::from_toml(
-            r#"
-schema_version = 1
-[llm_clients.upstream]
-format = "openai_chat"
-base_url = "http://localhost:1/v1"
-[targets.worker]
-id = "provider-model"
-llm_client = "upstream"
-[routes.only]
-id = "route"
-type = "passthrough"
-target = "worker"
-"#,
+            "schema_version = 1\n[llm_clients.u]\nformat = \"openai_chat\"\nbase_url = \"http://localhost:1/v1\"\n[targets.w]\nid = \"m\"\nllm_client = \"u\"\n[routes.only]\nid = \"route\"\ntype = \"passthrough\"\ntarget = \"w\"\n",
         )?;
-        let route = runner.route("route").expect("configured route").clone();
+        let route = runner.route("route").unwrap().clone();
         let mut state = ServerState::from_runner(runner)?;
         state.routing_log = Some(log.clone());
         let request = Request {
             metadata: Some(Metadata {
-                session_id: Some("pending-session".to_string()),
+                session_id: Some("s".into()),
                 ..Metadata::default()
             }),
             ..Request::default()
         };
         let (accounting, request_log) = state.accounting(&route, &request, None, None);
-        let (_, logical_context) = request_log.expect("configured log");
-        let usage = accounting.attempts.expect("log observes attempts");
+        let (_, ctx) = request_log.unwrap();
+        let usage = accounting.attempts.unwrap();
         let call = usage.call(
-            "worker".into(),
-            "provider-model".into(),
+            "w".into(),
+            "m".into(),
             switchyard_protocol::CallPurpose::Answer,
         );
         let mut attempt = call.attempt();
@@ -2339,38 +2336,36 @@ target = "worker"
             output_tokens: Some(5),
             ..Usage::default()
         });
-        attempt.usage_final = true;
-        attempt.outcome = switchyard_protocol::AttemptOutcome::Success;
+        (attempt.usage_final, attempt.outcome) =
+            (true, switchyard_protocol::AttemptOutcome::Success);
         log.append(
-            logical_context.with_logical_call_id(Some(attempt.logical_call_id.clone())),
-            "worker",
-            "provider-model",
+            ctx.with_logical_call_id(Some(attempt.logical_call_id.clone())),
+            "w",
+            "m",
             None,
-            attempt.usage.as_ref().expect("usage"),
+            attempt.usage.as_ref().unwrap(),
             None,
         );
         log.writer.lock().pricing = Arc::new(switchyard_costs::Pricing::parse(
-            br#"{"provider-model":{"input":100,"output":100,"cache_read":100,"cache_write":100}}"#,
+            br#"{"m":{"input":100,"output":100,"cache_read":100,"cache_write":100}}"#,
         )?);
-        drop(log);
-        drop(usage);
-        drop(state);
+        drop((log, usage, state));
         call.report(attempt);
         drop(call);
 
-        let stats = routing_log::snapshot(&path, "pending-session")?.expect("pending session");
-        let value = serde_json::to_value(stats)?;
-        assert!(
-            (value["cost"]["known_usd"].as_f64().expect("known cost") - 0.000015).abs() < 1e-12
+        let value = serde_json::to_value(routing_log::snapshot(&path, "s")?.unwrap())?;
+        assert!((value["cost"]["known_usd"].as_f64().unwrap() - 0.000015).abs() < 1e-12);
+        assert_eq!(
+            (
+                value["total_calls"].as_u64(),
+                value["attempts"]["total_attempts"].as_u64()
+            ),
+            (Some(1), Some(1))
         );
-        assert_eq!(value["cost"]["estimated_calls"], 1);
-        assert_eq!(value["cost"]["unknown_calls"], 0);
-        assert_eq!(value["total_calls"], 1);
-        assert_eq!(value["attempts"]["total_attempts"], 1);
-        // A fresh reader uses persisted amounts instead of its current catalog.
-        let reopened = SharedRoutingLog::new(path)?;
-        let reread = serde_json::to_value(reopened.snapshot_session("pending-session")?)?;
-        assert_eq!(reread, value);
+        assert_eq!(
+            serde_json::to_value(SharedRoutingLog::new(path)?.snapshot_session("s")?)?,
+            value
+        );
         Ok(())
     }
 

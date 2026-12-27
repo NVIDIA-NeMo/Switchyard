@@ -1,137 +1,71 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fork a conversation for a specialist and validate its explicit handback."""
+"""Build specialist requests and validate specialist handbacks."""
 
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from typing import Any
 
-_REASONING_TYPES = {"reasoning", "thinking", "redacted_thinking", "reasoning_text"}
 HANDBACK = "switchyard_handback"
 _STATUSES = ("completed", "blocked", "needs_review")
-_HANDOFF = (
-    "You are the specialist. Work on the assignment below using the shared history "
-    "and the tools available to you. "
-    "When finished, blocked, or ready for review, call switchyard_handback alone. "
-    "Plain text does not return control."
-)
-
-
-def _handback_tool(inherit_trajectory: bool) -> dict[str, Any]:
-    return {
-        "name": HANDBACK,
-        "description": (
-            "Return control to the lead with a short outcome or blocker."
-            if inherit_trajectory
-            else "Return the complete result or blocker to the lead in summary."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "status": {"type": "string", "enum": list(_STATUSES)},
-                "summary": {"type": "string", "minLength": 1},
-            },
-            "required": ["status", "summary"],
-            "additionalProperties": False,
-        },
-    }
+_REASONING_TYPES = {"reasoning", "thinking", "redacted_thinking", "reasoning_text"}
+_REASONING_KEYS = ("reasoning", "reasoning_content", "reasoning_details", "encrypted_content")
+_VISIBLE_KEYS = ("content", "tool_calls", "function_call", "refusal", "audio")
+_HANDOFF = "You are the specialist. Use the shared history and tools to finish the assignment. Call switchyard_handback alone when done, blocked, or ready for review. Plain text does not return control."
 
 
 def validate_handback(args: Any) -> None:
-    """Check the decoded handback before ending the specialist loop."""
-    if not (
-        isinstance(args, dict)
-        and args.keys() == {"status", "summary"}
-        and args["status"] in _STATUSES
-        and isinstance(args["summary"], str)
-        and args["summary"].strip()
-    ):
+    """Reject handbacks with missing keys, invalid status, or blank summary."""
+    if not (isinstance(args, dict) and args.keys() == {"status", "summary"} and args["status"] in _STATUSES and isinstance(args["summary"], str) and args["summary"].strip()):
         raise ValueError("Invalid handback status or summary")
 
 
 def visible_history(history: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Copy visible turns across model boundaries without forwarding private reasoning."""
+    """Copy turns and strip private reasoning before crossing a model boundary."""
     messages = []
     for item in history:
-        if item.get("type") in _REASONING_TYPES:
+        if item.get("type") in _REASONING_TYPES or item.get("type") == "additional_tools":
             continue
-        message = deepcopy(dict(item))
-        # Keep tool arguments, outputs and call IDs intact, even when a tool
-        # returns data with keys like "reasoning".
-        if message.get("role") == "assistant":
-            for key in ("reasoning", "reasoning_content", "reasoning_details", "encrypted_content"):
-                message.pop(key, None)
-            if isinstance(message.get("content"), list):
-                message["content"] = [
-                    part for part in message["content"] if part.get("type") not in _REASONING_TYPES
-                ]
-            if not (
-                message.get("content")
-                or message.get("tool_calls")
-                or message.get("function_call")
-                or message.get("refusal")
-                or message.get("audio")
-            ):
+        msg = deepcopy(dict(item))
+        if msg.get("role") == "assistant":
+            for key in _REASONING_KEYS:
+                msg.pop(key, None)
+            if isinstance(msg.get("content"), list):
+                msg["content"] = [p for p in msg["content"] if p.get("type") not in _REASONING_TYPES]
+            if not any(msg.get(k) for k in _VISIBLE_KEYS):
                 continue
-        messages.append(message)
-
+        messages.append(msg)
     return messages
 
 
-def specialist_messages(
-    history: Iterable[Mapping[str, Any]], assignment: str, inherit_trajectory: bool = True
-) -> list[dict[str, Any]]:
-    """Append the lead's objective to a copy of the pre-routing history."""
+def specialist_messages(history: Iterable[Mapping[str, Any]], assignment: str, inherit_trajectory: bool = True) -> list[dict[str, Any]]:
+    """Append the assignment to a cleaned copy of the shared history."""
     if not isinstance(assignment, str) or not assignment.strip():
         raise ValueError("Expected a nonempty assignment")
     if not isinstance(inherit_trajectory, bool):
         raise ValueError("Expected a boolean inherit_trajectory")
-    guidance = (
-        "Put the work in your messages or tool actions. The lead receives all visible turns. "
-        "Briefly summarize the outcome and any issues."
-        if inherit_trajectory
-        else "The lead receives only your handback. Include the complete result or blocker "
-        "in summary, with any evidence needed for review."
-    )
-    messages = visible_history(history)
-    messages.append({"role": "user", "content": f"{_HANDOFF} {guidance}\nAssignment: {assignment}"})
-    return messages
+    guidance = "Put work in your messages or tool calls. Summarize the outcome and any issues." if inherit_trajectory else "The lead receives only your handback. Put the complete result or blocker in summary."
+    return [*visible_history(history), {"role": "user", "content": f"{_HANDOFF} {guidance}\nAssignment: {assignment}"}]
 
 
-def specialist_request(
-    request: Mapping[str, Any],
-    assignment: str,
-    inherit_trajectory: bool = True,
-    tools: Iterable[Mapping[str, Any]] = (),
-) -> dict[str, Any]:
-    """Fork a Chat or Responses request with explicitly authorized tools plus handback.
-
-    Pass the full snapshot from before routing. The host supplies work tools in
-    the same wire format and selects the specialist's own client and settings.
-    """
+def specialist_request(request: Mapping[str, Any], assignment: str, inherit_trajectory: bool = True, tools: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """Fork a Chat or Responses request for a specialist with allowed tools and handback."""
     chat = "messages" in request
     key = "messages" if chat else "input"
-    history = request[key]
-    if isinstance(history, str):
-        history = [{"role": "user", "content": history}]
+    raw = request[key]
+    history = [{"role": "user", "content": raw}] if isinstance(raw, str) else raw
     definitions = []
     for tool in tools:
-        definition = tool.get("function") if chat else tool
-        if tool.get("type") != "function" or not definition or not definition.get("name"):
+        defn = tool.get("function") if chat else tool
+        if tool.get("type") != "function" or not defn or not defn.get("name"):
             raise ValueError("Expected a function tool in the request format")
-        if definition["name"] not in {"switchyard_delegate", HANDBACK}:
+        if defn["name"] not in {"switchyard_delegate", HANDBACK}:
             definitions.append(deepcopy(dict(tool)))
-    handback = _handback_tool(inherit_trajectory)
-    definitions.append(
-        {"type": "function", "function": handback} if chat else {"type": "function", **handback}
-    )
-    body: dict[str, Any] = {
-        key: specialist_messages(
-            history, assignment=assignment, inherit_trajectory=inherit_trajectory
-        ),
-        "tools": definitions,
-    }
+    desc = "Return control to the lead with a short outcome or blocker." if inherit_trajectory else "Return the complete result or blocker to the lead in summary."
+    handback = {"name": HANDBACK, "description": desc, "parameters": {"type": "object", "properties": {"status": {"type": "string", "enum": list(_STATUSES)}, "summary": {"type": "string", "minLength": 1}}, "required": ["status", "summary"], "additionalProperties": False}}
+    definitions.append({"type": "function", "function": handback} if chat else {"type": "function", **handback})
+    body: dict[str, Any] = {key: specialist_messages(history, assignment, inherit_trajectory), "tools": definitions}
     if not chat and "instructions" in request:
         body["instructions"] = request["instructions"]
     return body

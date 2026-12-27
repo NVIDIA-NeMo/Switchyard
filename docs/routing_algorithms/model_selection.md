@@ -50,10 +50,10 @@ type = "passthrough"
 target = "efficient"
 ```
 
-Routing logs also contain provider-attempt and outcome records. The routing-log
-examples below select completed call records, which have a `model` and no
-`record_type`. For session cost including retries, failed or cancelled attempts,
-and auxiliary calls, use
+Routing logs also include provider-attempt and outcome records. The `jq`
+commands below filter to completed calls, which have a `model` and no
+`record_type`. For full session cost (including retries, failed or cancelled
+attempts, and auxiliary calls), use
 `GET /v1/routing/session-stats?session_id=...`.
 
 ### 1. Tool calling

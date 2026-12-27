@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tracks one dispatched provider attempt through response decoding and stream drop.
+//! Tracks usage and outcome for one dispatched HTTP attempt.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -17,7 +17,7 @@ use switchyard_protocol::{
 };
 use switchyard_translation::{
     UsageAccumulator, WireFormat, extract_system_one_usage, is_final_usage_event,
-    is_terminal_stream_event,
+    stops_stream_at_event,
 };
 
 pub(crate) fn header_cost(headers: &HeaderMap) -> Option<f64> {
@@ -34,7 +34,7 @@ pub(crate) enum UsageFormat {
     SystemOne,
 }
 
-/// Reports a dispatched attempt exactly once, including when its owner is dropped.
+/// Reports one dispatched attempt once, including when the future or stream is dropped.
 pub(crate) struct AttemptUsageGuard {
     pending: Option<PendingAttempt>,
     started: Instant,
@@ -50,7 +50,6 @@ struct PendingAttempt {
 }
 
 impl AttemptUsageGuard {
-    /// Starts reporting after the HTTP request has been built and before dispatch.
     pub(crate) fn dispatched(context: CallUsageContext, retry: bool, format: UsageFormat) -> Self {
         let mut record = context.attempt();
         record.retry = retry;
@@ -65,24 +64,19 @@ impl AttemptUsageGuard {
     }
 
     pub(crate) fn capture_response(&mut self, response: &reqwest::Response) {
-        if let Some(PendingAttempt { record, .. }) = &mut self.pending {
-            record.status_code = Some(response.status().as_u16());
-            // Later snapshots replace this charge only if the body reports a valid cost.
-            if let Some(cost) = header_cost(response.headers()) {
-                self.usage.observe_usage(Usage {
-                    provider_cost: Some(cost),
-                    ..Usage::default()
-                });
-            }
+        let Some(PendingAttempt { record, .. }) = &mut self.pending else {
+            return;
+        };
+        record.status_code = Some(response.status().as_u16());
+        if let Some(cost) = header_cost(response.headers()) {
+            self.usage.observe_usage(Usage {
+                provider_cost: Some(cost),
+                ..Usage::default()
+            });
         }
     }
 
-    pub(crate) fn provider_cost(&self) -> Option<f64> {
-        self.usage.usage().provider_cost
-    }
-
-    // A provider can send a complete JSON object before the HTTP body fails.
-    // Keep that evidence, but only mark it final after both JSON and HTTP EOF.
+    // Parses whatever JSON arrived and marks usage final only at a clean HTTP EOF.
     fn parse_body(&mut self, complete: bool) -> serde_json::Result<Value> {
         let mut decoder = serde_json::Deserializer::from_slice(&self.partial_body);
         let body = Value::deserialize(&mut decoder)?;
@@ -102,26 +96,18 @@ impl AttemptUsageGuard {
         end.map(|()| body)
     }
 
-    /// Captures raw usage before semantic failures can stop stream consumption.
     pub(crate) fn observe_event(&mut self, event: &LlmResponseStreamEvent, format: WireFormat) {
         let Some(PendingAttempt { record, .. }) = &mut self.pending else {
             return;
         };
         let preserved = event.preservation();
-        if let Some(preserved) = preserved {
-            let observed = self.usage.observe(preserved.raw(), format);
-            record.usage_final |= observed && is_final_usage_event(preserved.raw(), format);
-            if format == WireFormat::OpenAiChat {
-                if observed {
-                    self.chat_usage_is_latest = true;
-                } else if preserved
-                    .raw()
-                    .get("choices")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|choices| !choices.is_empty())
-                {
-                    self.chat_usage_is_latest = false;
-                }
+        if let Some(raw) = preserved.map(|frame| frame.raw()) {
+            let observed = self.usage.observe(raw, format);
+            record.usage_final |= observed && is_final_usage_event(raw, format);
+            if format == WireFormat::OpenAiChat
+                && (observed || raw["choices"].as_array().is_some_and(|c| !c.is_empty()))
+            {
+                self.chat_usage_is_latest = observed;
             }
         }
         for chunk in event.normalized() {
@@ -138,40 +124,38 @@ impl AttemptUsageGuard {
                 _ => {}
             }
         }
-        if preserved.is_some_and(is_terminal_stream_event) {
+        if preserved.is_some_and(stops_stream_at_event) {
             self.finish(AttemptOutcome::Success);
         }
     }
 
-    /// A clean Chat EOF confirms the last usage snapshot when no dedicated final frame exists.
-    fn finalize_body_usage(&mut self) {
-        if self.chat_usage_is_latest
-            && let Some(PendingAttempt { record, .. }) = &mut self.pending
-            && record.outcome != AttemptOutcome::Error
-        {
-            record.usage_final = true;
-        }
+    pub(crate) fn finish_ok(&mut self, ok: bool) {
+        self.finish(if ok {
+            AttemptOutcome::Success
+        } else {
+            AttemptOutcome::Error
+        });
     }
 
-    /// Delivers the terminal record; subsequent finishes and drops are inert.
     pub(crate) fn finish(&mut self, outcome: AttemptOutcome) {
         if !self.partial_body.is_empty() {
             let _ = self.parse_body(false);
             self.partial_body.clear();
         }
-        if let Some(PendingAttempt {
+        let Some(PendingAttempt {
             context,
             mut record,
         }) = self.pending.take()
-        {
-            if record.outcome != AttemptOutcome::Error {
-                record.outcome = outcome;
-            }
-            let usage = std::mem::take(&mut self.usage).into_usage();
-            record.usage = (usage != Usage::default()).then_some(usage);
-            record.duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
-            context.report(record);
+        else {
+            return;
+        };
+        if record.outcome != AttemptOutcome::Error {
+            record.outcome = outcome;
         }
+        let usage = std::mem::take(&mut self.usage).into_usage();
+        record.usage = (usage != Usage::default()).then_some(usage);
+        record.duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        context.report(record);
     }
 }
 
@@ -181,25 +165,22 @@ impl Drop for AttemptUsageGuard {
     }
 }
 
-/// A failed read or a deadline leaves the bytes with the guard. On EOF the caller
-/// can reuse the parsed JSON or decode the original bytes with a strict schema.
-pub(crate) async fn read_response_body<T>(
+/// Reads the response body into the guard so failed reads still report partial usage.
+pub(crate) async fn read_response_body(
     mut response: reqwest::Response,
     guard: Option<&mut AttemptUsageGuard>,
-    decode: impl FnOnce(&[u8], Option<serde_json::Result<Value>>) -> T,
-) -> reqwest::Result<T> {
+) -> reqwest::Result<(Vec<u8>, Option<serde_json::Result<Value>>)> {
     let Some(guard) = guard else {
-        return Ok(decode(&response.bytes().await?, None));
+        return Ok((response.bytes().await?.into(), None));
     };
     while let Some(chunk) = response.chunk().await? {
         guard.partial_body.extend_from_slice(&chunk);
     }
     let json = guard.parse_body(true);
-    let body = std::mem::take(&mut guard.partial_body);
-    Ok(decode(&body, Some(json)))
+    Ok((std::mem::take(&mut guard.partial_body), Some(json)))
 }
 
-/// Keeps reporting alive even when the returned stream has never been polled.
+/// Wraps a response stream so dropping it before completion still reports the attempt.
 pub(crate) fn observe_attempt_stream(
     chunks: LlmResponseStream,
     guard: AttemptUsageGuard,
@@ -216,12 +197,11 @@ pub(crate) fn observe_attempt_stream(
     })
 }
 
-/// Owns the guard outside async generator bodies so dropping an unpolled stream reports it.
 struct AttemptUsageStream {
     chunks: LlmResponseStream,
     guard: AttemptUsageGuard,
     format: WireFormat,
-    // prepare_response_stream already observed the first event before returning the stream.
+    // prepare_response_stream already observed the first event.
     prefetched: bool,
 }
 
@@ -230,25 +210,22 @@ impl Stream for AttemptUsageStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match this.chunks.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(event))) => {
-                if !std::mem::take(&mut this.prefetched) {
-                    this.guard.observe_event(&event, this.format);
-                }
-                Poll::Ready(Some(Ok(event)))
+        let poll = this.chunks.as_mut().poll_next(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(event))) if !std::mem::take(&mut this.prefetched) => {
+                this.guard.observe_event(event, this.format);
             }
-            Poll::Ready(Some(Err(error))) => {
-                this.guard.finish(AttemptOutcome::Error);
-                Poll::Ready(Some(Err(error)))
-            }
+            Poll::Ready(Some(Err(_))) => this.guard.finish(AttemptOutcome::Error),
             Poll::Ready(None) => {
-                if this.format == WireFormat::OpenAiChat {
-                    this.guard.finalize_body_usage();
+                if this.guard.chat_usage_is_latest
+                    && let Some(PendingAttempt { record, .. }) = &mut this.guard.pending
+                {
+                    record.usage_final |= record.outcome != AttemptOutcome::Error;
                 }
                 this.guard.finish(AttemptOutcome::Success);
-                Poll::Ready(None)
             }
-            Poll::Pending => Poll::Pending,
+            _ => {}
         }
+        poll
     }
 }

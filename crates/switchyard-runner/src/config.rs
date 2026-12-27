@@ -40,8 +40,7 @@ const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 #[cfg(not(target_os = "wasi"))]
 const MAX_CONFIGURED_RETRIES: u32 = 10;
 
-/// This function returns a deployment's declared credential variable names without reading their values.
-/// It parses the deployment and checks its schema version before returning names from LLM and decision clients.
+/// Returns every credential environment variable name declared in `source` without reading its value.
 pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> {
     let config = DeploymentConfig::parse(source).map_err(|_| {
         RunnerError::configuration(
@@ -75,41 +74,37 @@ pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> 
     Ok(variables)
 }
 
-/// RouteTargets lists the targets one route calls, as the runner reads them from the server config.
+/// Lists the targets one route calls, as parsed from the server config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteTargets {
-    /// This field names the route's table under `[routes]`.
+    /// Table name under `[routes]`.
     pub name: String,
-    /// This field holds the public model ID that callers send.
+    /// Public model ID that callers send.
     pub id: ModelId,
-    /// This field holds the route's `type`, such as `stage_router`.
+    /// Route `type`, such as `stage_router`.
     pub kind: &'static str,
-    /// This field lists the targets that answer requests, in algorithm order. It includes
-    /// targets that only delegated sub-agent work uses.
+    /// Targets that answer requests, in algorithm order, including sub-agent targets.
     pub answer_targets: Vec<ConfiguredTarget>,
-    /// This field lists the targets the route calls only to decide, such as a judge or an advisor.
+    /// Targets called only to decide, such as a judge or an advisor.
     pub judge_targets: Vec<ConfiguredTarget>,
 }
 
-/// ConfiguredTarget names one target that a route uses.
+/// One target referenced by a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfiguredTarget {
     pub name: String,
-    /// This field holds the client and model from the `[targets]` or `[decision_targets]`
-    /// entry with this name. It is `None` when no entry has the name; the server refuses to
-    /// start with such a config.
+    /// Client and model from `[targets]` or `[decision_targets]`, or `None` if missing.
     pub model: Option<TargetModel>,
 }
 
-/// TargetModel identifies the model a target sends requests to and the client that serves it.
+/// Upstream client and model ID for a configured target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetModel {
     pub client: String,
     pub id: ModelId,
 }
 
-/// This function lists each route's targets without building clients or reading credentials.
-/// It returns the same parse error the server reports for a config that does not match the schema.
+/// Lists each route's targets without building clients or reading credentials.
 pub fn route_targets(source: &str) -> Result<Vec<RouteTargets>, RunnerError> {
     let config = DeploymentConfig::parse(source)?;
     config.check_schema_version()?;
@@ -3151,8 +3146,7 @@ classify_trigger"#,
     fn stage_validates_handoff_on() {
         let config = stage_config().replace(
             r#"picker = "efficient_first""#,
-            r#"picker = "capable_first"
-handoff_on = { tool = "validate_plan", output = "READY" }"#,
+            "picker = \"capable_first\"\nhandoff_on = { tool = \"validate_plan\", output = \"READY\" }",
         );
         assert!(error_message(&config).contains("without a pool or classifier"));
         let route = config
@@ -3160,14 +3154,23 @@ handoff_on = { tool = "validate_plan", output = "READY" }"#,
             .next()
             .unwrap();
         assert!(runner_from_toml(route).is_ok());
-        assert!(
-            error_message(&route.replace("capable_first", "efficient_first"))
-                .contains("requires a standalone capable_first")
-        );
-        for value in ["READY", "validate_plan"] {
-            assert!(error_message(&route.replace(value, " ")).contains("nonempty"));
+        for (from, to, expected) in [
+            (
+                "capable_first",
+                "efficient_first",
+                "requires a standalone capable_first",
+            ),
+            ("READY", " ", "nonempty"),
+            ("validate_plan", " ", "nonempty"),
+            (
+                "picker = \"capable_first\"",
+                "picker = \"capable_first\"\ncache_aware = true",
+                "cannot be combined with cache_aware",
+            ),
+            ("output =", "typo =", "typo"),
+        ] {
+            assert!(error_message(&route.replace(from, to)).contains(expected));
         }
-        assert!(error_message(&route.replace("output =", "typo =")).contains("typo"));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use switchyard_protocol::{
 };
 
 use crate::attempt_usage::UsageFormat;
-use crate::decision_usage::DecisionEndpoint;
+use crate::decision_usage::{DecisionEndpoint, decode_json};
 use crate::{LlmClientError, Result};
 
 /// Serves decision requests through a System One endpoint, such as TypeSafe's Jev API.
@@ -43,11 +43,12 @@ impl SystemOneClient {
         &self.0.usage
     }
 
-    fn decode(request: DecisionRequest, body: &[u8]) -> Result<DecisionResponse> {
-        let response: WireResponse =
-            serde_json::from_slice(body).map_err(|source| LlmClientError::InvalidResponse {
-                source: Box::new(source),
-            })?;
+    fn decode(
+        request: DecisionRequest,
+        body: &[u8],
+        parsed: Option<serde_json::Result<Value>>,
+    ) -> Result<DecisionResponse> {
+        let response: WireResponse = decode_json(body, parsed)?;
         if !response.answers.keys().eq(request.questions.keys()) {
             return Err(LlmClientError::ResponseTranslation(
                 "System One answer keys do not match the requested question keys".into(),

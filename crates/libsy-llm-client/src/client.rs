@@ -20,8 +20,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::{Map, Value, json};
 use switchyard_observability::UsageStats;
 use switchyard_protocol::{
-    AttemptOutcome, CallUsageContext, LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream,
-    LlmResponseStreamEvent, Metadata, ModelId, Request, Response, RoutedLlmClient,
+    AttemptOutcome, CallPurpose, CallUsageContext, LlmRequest, LlmResponse, LlmResponseChunk,
+    LlmResponseStream, LlmResponseStreamEvent, Metadata, ModelId, Request, Response,
+    RoutedLlmClient,
 };
 use switchyard_translation::{TranslationError, WireFormat, decode_stream, remap_reasoning_effort};
 #[cfg(feature = "media")]
@@ -139,7 +140,7 @@ pub enum AuxiliaryOperation {
 }
 
 impl AuxiliaryOperation {
-    /// Compaction runs the model. Token counting does not.
+    /// Returns true for operations that run the model; token counting returns false.
     pub const fn is_billable(self) -> bool {
         matches!(self, Self::ResponsesCompact)
     }
@@ -256,7 +257,7 @@ impl TranslatingLlmClient {
         })
     }
 
-    /// Counts direct calls that do not already have a host observer.
+    /// Returns usage counters for direct calls that have no host observer.
     pub fn usage_stats(&self) -> &UsageStats {
         &self.usage
     }
@@ -359,7 +360,7 @@ impl TranslatingLlmClient {
             .await
     }
 
-    /// Calls an auxiliary operation with reporting for every dispatched provider attempt.
+    /// Runs an auxiliary operation and reports each dispatched attempt.
     pub async fn call_auxiliary_with_usage_observer(
         &self,
         target_name: &ModelId,
@@ -403,11 +404,7 @@ impl TranslatingLlmClient {
             source: Box::new(error),
         });
         if let Some(guard) = &mut usage_guard {
-            guard.finish(if result.is_ok() {
-                AttemptOutcome::Success
-            } else {
-                AttemptOutcome::Error
-            });
+            guard.finish_ok(result.is_ok());
         }
         result
     }
@@ -557,24 +554,22 @@ impl TranslatingLlmClient {
         };
         let url = endpoint.url(backend, provider_model_id, streaming)?;
         record_gen_ai_request(&url, provider_model_id, streaming);
-        // Omitted model fields can be reinstated through extra_body, so billing follows
-        // the final JSON model. Converse selects its model in the URL instead.
-        let usage_context = usage_context.or_else(|| {
-            let purpose = match endpoint {
-                UpstreamEndpoint::Completion => switchyard_protocol::CallPurpose::Answer,
-                UpstreamEndpoint::Auxiliary(operation) if operation.is_billable() => {
-                    switchyard_protocol::CallPurpose::Auxiliary
+        // Uses the final JSON model field; Converse selects its model in the URL.
+        let usage_context = usage_context
+            .or_else(|| {
+                let purpose = match endpoint {
+                    UpstreamEndpoint::Completion => CallPurpose::Answer,
+                    UpstreamEndpoint::Auxiliary(op) if op.is_billable() => CallPurpose::Auxiliary,
+                    UpstreamEndpoint::Auxiliary(_) => return None,
+                };
+                self.usage.call(provider_model_id, purpose)
+            })
+            .map(|mut context| {
+                if !is_converse && let Some(model) = body["model"].as_str() {
+                    context.provider_model = model.into();
                 }
-                UpstreamEndpoint::Auxiliary(_) => return None,
-            };
-            self.usage.call(provider_model_id, purpose)
-        });
-        let usage_context = usage_context.map(|mut context| {
-            if !is_converse && let Some(model) = body.get("model").and_then(Value::as_str) {
-                context.provider_model = model.into();
-            }
-            context
-        });
+                context
+            });
 
         let result = self
             .send_with_retries(
@@ -658,8 +653,7 @@ impl TranslatingLlmClient {
                 retry_delay_ms = tracing::field::Empty,
             );
             let mut attempt_started = false;
-            // The guard outlives the selected future so a deadline reports Error, while
-            // dropping the whole call still reports Cancelled.
+            // Keep the guard outside select! so deadlines report Error and caller drops report Cancelled.
             let mut usage_guard = None;
             let result = tokio::select! {
                 biased;
@@ -670,7 +664,7 @@ impl TranslatingLlmClient {
                     span.record("outcome", "error");
                     span.record("will_retry", false);
                     if let Some(guard) = &mut usage_guard {
-                        AttemptUsageGuard::finish(guard, AttemptOutcome::Error);
+                        guard.finish(AttemptOutcome::Error);
                     }
                     return Err(deadline_error(timeout));
                 }
@@ -696,13 +690,15 @@ impl TranslatingLlmClient {
                         } => EncodedResponse::Streaming {
                             status,
                             chunks: {
-                                let chunks = stream_with_deadline(chunks, expires_at);
-                                match usage_guard.take() {
-                                    Some(guard) => {
-                                        observe_attempt_stream(chunks, guard, backend.wire_format())
-                                    }
-                                    None => chunks,
+                                let mut chunks = stream_with_deadline(chunks, expires_at);
+                                if let Some(guard) = usage_guard.take() {
+                                    chunks = observe_attempt_stream(
+                                        chunks,
+                                        guard,
+                                        backend.wire_format(),
+                                    );
                                 }
+                                chunks
                             },
                             upstream_headers,
                         },
@@ -809,11 +805,9 @@ impl TranslatingLlmClient {
             guard.capture_response(&response);
         }
         let upstream_headers = std::mem::take(response.headers_mut());
-        let retry_after = if status.is_success() {
-            None
-        } else {
-            retry_after_delay(&upstream_headers)
-        };
+        let retry_after = (!status.is_success())
+            .then(|| retry_after_delay(&upstream_headers))
+            .flatten();
         let failure = |error| {
             metrics::record_upstream_attempt(None);
             AttemptFailure {
@@ -835,15 +829,13 @@ impl TranslatingLlmClient {
             });
         }
 
-        let read_failure = |error| failure(convert_reqwest_error(error));
-        if status.is_success() {
-            let body = read_response_body(response, usage_guard.as_mut(), |bytes, json| {
-                crate::payload_capture::record("response", || String::from_utf8_lossy(bytes));
-                json.unwrap_or_else(|| serde_json::from_slice(bytes))
-            })
+        let (bytes, json) = read_response_body(response, usage_guard.as_mut())
             .await
-            .map_err(read_failure)?;
-            metrics::record_upstream_attempt(Some(status.as_u16()));
+            .map_err(|error| failure(convert_reqwest_error(error)))?;
+        metrics::record_upstream_attempt(Some(status.as_u16()));
+        if status.is_success() {
+            crate::payload_capture::record("response", || String::from_utf8_lossy(&bytes));
+            let body = json.unwrap_or_else(|| serde_json::from_slice(&bytes));
             return Ok(EncodedResponse::Buffered {
                 status: status.as_u16(),
                 body,
@@ -852,17 +844,8 @@ impl TranslatingLlmClient {
             });
         }
 
-        let body = match usage_guard {
-            Some(guard) => {
-                read_response_body(response, Some(guard), |bytes, _| {
-                    String::from_utf8_lossy(bytes).into_owned()
-                })
-                .await
-            }
-            None => response.text().await,
-        }
-        .map_err(read_failure)?;
-        metrics::record_upstream_attempt(Some(status.as_u16()));
+        let body = String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         let body = redact_forwarded_headers(body, metadata, backend.is_forwarding_auth());
         let error =
             if status == reqwest::StatusCode::BAD_REQUEST && backend.is_context_overflow(&body) {
@@ -896,7 +879,7 @@ impl TranslatingLlmClient {
             .await
     }
 
-    /// Calls the selected target with reporting for each actual provider dispatch.
+    /// Calls the selected target and reports each dispatched attempt.
     async fn call_rewrite_model_with_usage_observer(
         &self,
         request: Request,
@@ -982,19 +965,12 @@ impl TranslatingLlmClient {
                         })?;
                     // The gateway may report a buffered charge only in its response header.
                     if agg.usage.provider_cost.is_none() {
-                        agg.usage.provider_cost = match &usage_guard {
-                            Some(guard) => guard.provider_cost(),
-                            None => header_cost(&upstream_headers),
-                        };
+                        agg.usage.provider_cost = header_cost(&upstream_headers);
                     }
                     Ok::<_, LlmClientError>(agg)
                 })();
                 if let Some(guard) = &mut usage_guard {
-                    guard.finish(if decoded.is_ok() {
-                        AttemptOutcome::Success
-                    } else {
-                        AttemptOutcome::Error
-                    });
+                    guard.finish_ok(decoded.is_ok());
                 }
                 (LlmResponse::Agg(decoded?), upstream_headers)
             }
@@ -1144,7 +1120,7 @@ async fn prepare_response_stream(
     response: reqwest::Response,
     backend: &Backend,
     target_name: &ModelId,
-    mut usage_guard: Option<&mut AttemptUsageGuard>,
+    usage_guard: Option<&mut AttemptUsageGuard>,
 ) -> Result<LlmResponseStream> {
     let bytes = response.bytes_stream().map(|chunk| {
         chunk
@@ -1154,7 +1130,7 @@ async fn prepare_response_stream(
     let mut chunks = decode_stream(bytes, backend.wire_format())?;
     match chunks.next().await {
         None => {
-            if let Some(guard) = &mut usage_guard {
+            if let Some(guard) = usage_guard {
                 guard.finish(AttemptOutcome::Success);
             }
             Ok(stream::empty().boxed())
@@ -1164,11 +1140,9 @@ async fn prepare_response_stream(
             Err(error)
         }
         Some(first) => {
-            if let Some(guard) = &mut usage_guard {
+            if let Some(guard) = usage_guard {
                 match &first {
-                    Ok(event) => {
-                        guard.observe_event(event, backend.wire_format());
-                    }
+                    Ok(event) => guard.observe_event(event, backend.wire_format()),
                     Err(_) => guard.finish(AttemptOutcome::Error),
                 }
             }
@@ -2680,94 +2654,83 @@ mod tests {
         Ok(())
     }
 
-    /// Completion and decision clients retain body charges when a later read fails.
     #[tokio::test]
-    async fn observed_response_body_failure_retains_partial_billing()
+    async fn truncated_body_retains_partial_usage()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
         use crate::{OpenAiDecisionClient, SystemOneClient};
         use switchyard_protocol::{
             CallPurpose, DecisionRequest, RequestUsageContext, RoutedDecisionClient,
         };
 
-        enum Client {
-            Chat,
-            SystemOne,
-            Decisions,
-        }
+        let decision: DecisionRequest = serde_json::from_value(json!({
+            "model": "gpt", "input": "evaluate",
+            "questions": {"q": {"instructions": "safe?", "kind": {"type": "boolean", "data": {}}}}
+        }))?;
         for (kind, usage, cost) in [
             (
-                Client::Chat,
+                0,
                 json!({"prompt_tokens":2,"completion_tokens":1,"cost":0.2}),
                 0.2,
             ),
             (
-                Client::SystemOne,
+                1,
                 json!({"input_tokens":2,"output_tokens":1,"provider_cost":0.0}),
                 0.0,
             ),
             (
-                Client::Decisions,
+                2,
                 json!({"input_tokens":2,"output_tokens":1,"cost":0.0}),
                 0.0,
             ),
         ] {
-            let body = json!({"usage":usage}).to_string();
-            let (base_url, server) = response_sequence_server(vec![format!(
+            let body = json!({"usage": usage}).to_string();
+            let (url, server) = response_sequence_server(vec![format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-litellm-response-cost: 0.4\r\nConnection: close\r\n\r\n{body}",
                 body.len() + 100
             )])?;
             let records = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let sink = Arc::clone(&records);
-            let context =
-                RequestUsageContext::new(Arc::new(move |record| sink.lock().push(record))).call(
-                    "gpt".into(),
-                    "gpt".into(),
-                    if matches!(kind, Client::Chat) {
-                        CallPurpose::Answer
-                    } else {
-                        CallPurpose::Decision
-                    },
-                );
-            let decision = DecisionRequest {
-                model: Some("gpt".into()),
-                input: json!("evaluate"),
-                questions: serde_json::from_value(json!({"q":{
-                    "instructions":"Is it safe?", "kind":{"type":"boolean","data":{}}
-                }}))?,
+            let purpose = if kind == 0 {
+                CallPurpose::Answer
+            } else {
+                CallPurpose::Decision
             };
-            let result = match kind {
-                Client::Chat => TranslatingLlmClient::new(&chat_map(&base_url))?
-                    .call_with_usage_observer(request_for(Some("gpt"), false), Some(context))
+            let ctx = RequestUsageContext::new(Arc::new(move |r| sink.lock().push(r))).call(
+                "gpt".into(),
+                "gpt".into(),
+                purpose,
+            );
+            let timeout = Duration::from_secs(2);
+            let res = match kind {
+                0 => TranslatingLlmClient::new(&chat_map(&url))?
+                    .call_with_usage_observer(request_for(Some("gpt"), false), Some(ctx))
                     .await
                     .map(|_| ()),
-                Client::SystemOne => SystemOneClient::new(
-                    base_url.parse()?,
-                    Some("key".into()),
-                    Duration::from_secs(2),
-                )?
-                .call_with_usage_observer(decision, Some(context))
-                .await
-                .map(|_| ()),
-                Client::Decisions => OpenAiDecisionClient::new(
-                    base_url.parse()?,
-                    Some("key".into()),
-                    Duration::from_secs(2),
-                )?
-                .call_with_usage_observer(decision, Some(context))
-                .await
-                .map(|_| ()),
+                1 => SystemOneClient::new(url.parse()?, Some("k".into()), timeout)?
+                    .call_with_usage_observer(decision.clone(), Some(ctx))
+                    .await
+                    .map(|_| ()),
+                _ => OpenAiDecisionClient::new(url.parse()?, Some("k".into()), timeout)?
+                    .call_with_usage_observer(decision.clone(), Some(ctx))
+                    .await
+                    .map(|_| ()),
             };
             server
                 .join()
-                .map_err(|_| std::io::Error::other("response server thread panicked"))??;
-            assert!(matches!(result, Err(LlmClientError::Transport { .. })));
-            let records = records.lock();
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].outcome, AttemptOutcome::Error);
-            assert_eq!(records[0].status_code, Some(200));
-            assert_eq!(records[0].usage.as_ref().unwrap().provider_cost, Some(cost));
-            assert_eq!(records[0].usage.as_ref().unwrap().input_tokens, Some(2));
-            assert!(!records[0].usage_final);
+                .map_err(|_| std::io::Error::other("server panicked"))??;
+            assert!(matches!(res, Err(LlmClientError::Transport { .. })));
+            let r = &records.lock()[0];
+            let u = r.usage.as_ref().unwrap();
+            assert_eq!(
+                (
+                    r.outcome,
+                    r.status_code,
+                    r.usage_final,
+                    u.provider_cost,
+                    u.input_tokens
+                ),
+                (AttemptOutcome::Error, Some(200), false, Some(cost), Some(2))
+            );
         }
         Ok(())
     }

@@ -1453,13 +1453,13 @@ fn namespaced_custom_and_function_calls_match_by_qualified_name() -> TestResult 
     let items = |output: &[Value]| -> Vec<Value> {
         output
             .iter()
-            .map(|item| {
+            .map(|i| {
                 json!([
-                    item["type"],
-                    item["name"],
-                    item["namespace"],
-                    item["input"],
-                    item["arguments"]
+                    i["type"],
+                    i["name"],
+                    i["namespace"],
+                    i["input"],
+                    i["arguments"]
                 ])
             })
             .collect()
@@ -1496,7 +1496,6 @@ fn namespaced_custom_and_function_calls_match_by_qualified_name() -> TestResult 
         .ok_or("output should be an array")?;
     assert_eq!(items(output), expected, "buffered");
 
-    // Native calls already carry their namespace. Preserve it even after a rebuild.
     for replay in [policy.clone(), normalized_policy()] {
         let same = engine
             .translate_response_with_extensions(
@@ -1507,8 +1506,11 @@ fn namespaced_custom_and_function_calls_match_by_qualified_name() -> TestResult 
                 &replay,
             )?
             .body;
-        let output = same["output"].as_array().ok_or("expected native output")?;
-        assert_eq!(items(output), expected, "native");
+        assert_eq!(
+            items(same["output"].as_array().ok_or("native output")?),
+            expected,
+            "native"
+        );
     }
 
     let mut sse = String::new();
@@ -1532,16 +1534,16 @@ fn namespaced_custom_and_function_calls_match_by_qualified_name() -> TestResult 
     )?;
     let added = events
         .iter()
-        .find(|event| {
-            event["type"] == "response.output_item.added" && event["item"]["call_id"] == "call_3"
-        })
+        .find(|e| e["type"] == "response.output_item.added" && e["item"]["call_id"] == "call_3")
         .ok_or("missing custom call")?;
-    assert_eq!(added["item"]["type"], "custom_tool_call");
-    assert_eq!(added["item"]["namespace"], "functions");
-    assert!(!events.iter().any(|event| {
-        event["output_index"] == added["output_index"]
+    assert_eq!(
+        (&added["item"]["type"], &added["item"]["namespace"]),
+        (&json!("custom_tool_call"), &json!("functions"))
+    );
+    assert!(!events.iter().any(|e| {
+        e["output_index"] == added["output_index"]
             && matches!(
-                event["type"].as_str(),
+                e["type"].as_str(),
                 Some(
                     "response.function_call_arguments.delta"
                         | "response.function_call_arguments.done"
@@ -1812,11 +1814,9 @@ fn incomplete_responses_source_survives_translation() -> TestResult {
 
 #[test]
 fn unknown_incomplete_reason_does_not_authorize_a_tool_call() -> TestResult {
-    let body = json!({
-        "status":"incomplete", "incomplete_details":{"reason":"other"},
-        "output":[{"type":"function_call","call_id":"call_1","name":"write","arguments":"{}"}]
-    });
-    let error = TranslationEngine::default()
+    let body = json!({"status": "incomplete", "incomplete_details": {"reason": "other"},
+        "output": [{"type": "function_call", "call_id": "call_1", "name": "write", "arguments": "{}"}]});
+    let err = TranslationEngine::default()
         .translate_response(
             WireFormat::OpenAiResponses,
             WireFormat::OpenAiChat,
@@ -1824,8 +1824,8 @@ fn unknown_incomplete_reason_does_not_authorize_a_tool_call() -> TestResult {
             &TranslationPolicy::default(),
         )
         .err()
-        .ok_or("accepted an incomplete tool call")?;
-    assert_eq!(error.kind(), "UpstreamFailure");
+        .ok_or("accepted incomplete tool call")?;
+    assert_eq!(err.kind(), "UpstreamFailure");
     Ok(())
 }
 

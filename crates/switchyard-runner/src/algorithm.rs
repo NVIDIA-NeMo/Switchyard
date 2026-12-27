@@ -412,13 +412,13 @@ pub enum AlgorithmSpec {
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
     },
-    /// Gives an orchestrator a specialist tool executed by the harness.
+    /// Adds a delegation tool that the host executes for specialist targets.
     Delegation {
-        /// Target that receives each orchestrator turn.
+        /// Target that answers each orchestrator turn.
         orchestrator_target: String,
-        /// Dedicated destination for forward_image, separate from ordinary delegates.
+        /// Target that handles `forward_image` calls, separate from `delegates`.
         image_target: Option<String>,
-        /// Specialist targets available to the harness.
+        /// Specialist targets that the host can call.
         delegates: Vec<libsy::Delegate>,
     },
     /// Asks a judge model which target should serve the request.
@@ -433,7 +433,7 @@ pub enum AlgorithmSpec {
         efficient_target: String,
         #[serde(default)]
         capable_first_threshold: f64,
-        /// Switch to efficient when a named tool returns the configured text.
+        /// Switches to the efficient tier when a named tool returns the configured text.
         #[serde(default)]
         handoff_on: Option<HandoffCondition>,
         /// Enables the switch-cost check on this standalone Stage route.
@@ -1303,7 +1303,7 @@ impl AlgorithmSpec {
     /// a classifier also calls its judge, and that call needs a client too.
     pub fn callable_target_names(&self) -> Vec<&str> {
         let mut names = self.routing_target_names();
-        // The host needs specialist client IDs, but only the orchestrator can answer a turn.
+        // Expose specialist targets for client lookup while keeping only the orchestrator in routing_target_names.
         if let Self::Delegation {
             delegates,
             image_target,
@@ -2054,23 +2054,30 @@ fn build_algorithm(
             let lead = resolve_target_model_id(route_name, orchestrator_target, targets)?;
             let specialist = |name: &str| {
                 let target = resolve_target_model_id(route_name, name, targets)?;
-                if target == lead {
-                    return Err(AlgorithmConfigError::new(format!(
+                (target != lead).then_some(target).ok_or_else(|| {
+                    AlgorithmConfigError::new(format!(
                         "delegation route {route_name} cannot delegate to its orchestrator"
-                    )));
-                }
-                Ok(target)
+                    ))
+                })
             };
-            // Use the approved binding when target requirements select an alternative.
             let image_target = image_target.as_deref().map(specialist).transpose()?;
-            let mut delegates = delegates.clone();
-            for delegate in &mut delegates {
-                delegate.target = specialist(&delegate.target)?.to_string();
-            }
-            let algorithm = libsy::Delegation::new(&delegates, image_target).map_err(|error| {
-                AlgorithmConfigError::new(format!("delegation route {route_name}: {error}"))
-            })?;
-            Ok(Arc::new(algorithm))
+            let delegates = delegates
+                .iter()
+                .map(|d| {
+                    Ok(libsy::Delegate {
+                        target: specialist(&d.target)?.to_string(),
+                        ..d.clone()
+                    })
+                })
+                .collect::<AlgorithmResult<Vec<_>>>()?;
+            libsy::Delegation::new(&delegates, image_target)
+                .map(|algorithm| Arc::new(algorithm) as Arc<dyn Algorithm>)
+                .map_err(|error| {
+                    AlgorithmConfigError::with_source(
+                        format!("delegation route {route_name}: {error}"),
+                        error,
+                    )
+                })
         }
         AlgorithmSpec::Random {
             targets: names,

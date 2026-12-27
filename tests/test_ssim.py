@@ -145,7 +145,7 @@ def judge():
             except BrokenPipeError:
                 pass
 
-        def log_message(self, *args):
+        def log_message(self, format, a=None, b=None, c=None):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -397,7 +397,7 @@ def test_empty_selection_is_an_error():
         model, targets = "auto", ["a", "b"]
         classifier_mode = "capability"
 
-        def decide(self, request, **_):
+        def decide(self, request, headers=None, timeout=None):
             return SimpleNamespace(selected_model_ids=[], metadata=None)
 
     tasks = pair_baselines({"a": [Record("id", "easy", 1, 1)], "b": [Record("id", "easy", 1, 3)]})

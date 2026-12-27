@@ -1,28 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Codex tool namespace preservation across a Responses/Chat translation.
+//! Preserves Codex tool namespaces across Responses and Chat translation.
 //!
-//! Codex groups tools into non-standard ``namespace`` containers — MCP servers,
-//! usually behind an `mcp__` prefix, plus builtin groups such as
-//! `multi_agent_v1` — and dispatches on the pair of tool name and namespace. It
-//! therefore expects the namespace back on the call it receives:
-//! `{"type": "function_call", "name": "search", "namespace": "mcp__docs"}`.
-//!
-//! OpenAI-compatible upstreams accept only flat `function` tools, so the request
-//! codec flattens the containers and names each child `<namespace>__<tool>`.
-//! Two tools differing only by namespace therefore stay distinct upstream, and
-//! the conversation history uses the same spelling so the transcript never
-//! teaches the model a name the upstream was not offered.
-//!
-//! The qualified-name to namespace mapping rides in the request's
-//! [`ProviderExtensions`], so no provider-neutral type grows a Codex-specific
-//! field. No codec copies unknown extension keys into an outbound body, so the
-//! mapping reaches neither the upstream nor the client.
-//!
-//! No container is filtered by its name, because Codex resolves a call with no
-//! namespace against its default group: dropping a builtin group's namespace
-//! would look the call up in the wrong place.
+//! Codex groups tools into `namespace` containers (such as `mcp__docs` or
+//! `multi_agent_v1`) and expects tool calls to return both `name` and
+//! `namespace`. Flat upstreams only accept top-level tools, so the codec
+//! flattens each child to `<namespace>__<tool>`, stores the mapping in
+//! [`ProviderExtensions`], and restores both fields on outbound tool calls.
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,12 +18,12 @@ pub use switchyard_protocol::codex_namespaces::{
     NAMESPACE_SEPARATOR, TOOL_NAMESPACES_KEY, split_qualified_name, tool_namespaces,
 };
 
-/// Joins a namespace and a tool name into the name used on the wire.
+/// Joins a namespace and a tool name with `__`.
 pub fn qualified_tool_name(namespace: &str, tool: &str) -> String {
     format!("{namespace}{NAMESPACE_SEPARATOR}{tool}")
 }
 
-/// Calls and forced choices must use the same qualified name as the definition.
+/// Returns the wire tool name, qualifying `name` with `namespace` when present.
 pub fn wire_tool_name(item: &Map<String, Value>) -> Option<String> {
     let name = item.get("name")?.as_str()?;
     let namespace = item
@@ -105,7 +90,7 @@ pub fn qualified_tool_origins(
         .collect()
 }
 
-/// Restore the Codex tool name and namespace on tool calls and argument completions.
+/// Restores the Codex tool name and namespace on tool calls and argument completions.
 ///
 /// Walks the whole value, covering tool calls in buffered responses
 /// and streaming events, plus the top-level name in
@@ -146,30 +131,39 @@ pub fn restore_qualified_tool_names(body: &mut Value, origins: &HashMap<String, 
     }
 }
 
-/// Flattens Codex namespaces in an outbound Responses body for an OpenAI-compatible provider.
-///
-/// The Responses encoder rebuilds `namespace` containers and `namespace` fields on
-/// calls for the client, and a replayed preserved body still holds them as sent.
-/// Flatten top-level tools and their references together. Codex also embeds
-/// custom tools in `additional_tools`, which keeps the native namespace.
+/// Flattens top-level tool namespaces and their references for Responses providers.
+/// Leaves `additional_tools` custom tools in their native namespace.
 pub fn flatten_codex_namespaces_for_provider(body: &mut Value) {
     let Value::Object(object) = body else {
         return;
     };
-    let mut custom = HashSet::new();
+    let (mut custom, mut top_level_custom) = (HashSet::new(), HashSet::new());
     if let Some(Value::Array(tools)) = object.get_mut("tools") {
         let mut flat = Vec::with_capacity(tools.len());
         for tool in std::mem::take(tools) {
+            if tool.get("type").and_then(Value::as_str) == Some("custom")
+                && let Some(name) = tool.get("name").and_then(Value::as_str)
+            {
+                top_level_custom.insert(name.to_owned());
+            }
             push_flat_tool(&mut flat, tool, &mut custom);
         }
         *tools = flat;
     }
+    custom.retain(|name| !top_level_custom.contains(name));
     let flatten = |item: &mut Map<String, Value>| match item.get("type").and_then(Value::as_str) {
-        Some("function" | "function_call") => move_namespace_into_name(item),
-        Some("custom" | "custom_tool_call")
-            if wire_tool_name(item).is_some_and(|name| custom.contains(&name)) =>
-        {
-            move_namespace_into_name(item);
+        Some("function" | "function_call") => {
+            if let Some(Value::String(ns)) = item.remove("namespace") {
+                qualify_name(item, &ns);
+            }
+        }
+        Some("custom" | "custom_tool_call") => {
+            if let Some(qualified) = wire_tool_name(item)
+                && custom.contains(&qualified)
+                && item.remove("namespace").is_some()
+            {
+                item.insert("name".to_string(), Value::String(qualified));
+            }
         }
         _ => {}
     };
@@ -195,44 +189,37 @@ fn push_flat_tool(out: &mut Vec<Value>, tool: Value, custom: &mut HashSet<String
         out.push(tool);
         return;
     };
-    if object.get("type").and_then(Value::as_str) == Some("namespace") {
-        let namespace = object
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let Some(Value::Array(children)) = object.remove("tools") else {
-            out.push(Value::Object(object));
-            return;
-        };
-        for child in children {
-            let Value::Object(mut child) = child else {
-                out.push(child);
-                continue;
-            };
-            if matches!(
-                child.get("type").and_then(Value::as_str),
-                Some("function" | "custom")
-            ) {
-                qualify_name(&mut child, &namespace);
-                ensure_function_description(&mut child);
-                if child.get("type").and_then(Value::as_str) == Some("custom")
-                    && let Some(name) = child.get("name").and_then(Value::as_str)
-                {
-                    custom.insert(name.to_owned());
-                }
-            }
-            out.push(Value::Object(child));
-        }
+    if object.get("type").and_then(Value::as_str) != Some("namespace") {
+        ensure_function_description(&mut object);
+        out.push(Value::Object(object));
         return;
     }
-    ensure_function_description(&mut object);
-    out.push(Value::Object(object));
-}
-
-fn move_namespace_into_name(object: &mut Map<String, Value>) {
-    if let Some(Value::String(namespace)) = object.remove("namespace") {
-        qualify_name(object, &namespace);
+    let Some(Value::Array(children)) = object.remove("tools") else {
+        out.push(Value::Object(object));
+        return;
+    };
+    let namespace = object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    for mut child in children {
+        if let Value::Object(obj) = &mut child {
+            match obj.get("type").and_then(Value::as_str) {
+                Some("function") => {
+                    qualify_name(obj, &namespace);
+                    ensure_function_description(obj);
+                }
+                Some("custom") => {
+                    qualify_name(obj, &namespace);
+                    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                        custom.insert(name.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(child);
     }
 }
 
@@ -302,97 +289,54 @@ mod tests {
     }
 
     #[test]
-    fn leaves_unqualified_names_alone() {
-        let origins = qualified_tool_origins(&extensions(&[("mcp__docs", "search")]));
-        let mut response = json!([
-            {"output": [{"type": "function_call", "name": "search"}]},
-            {"type": "response.output_item.done", "item": {
-                "type": "function_call", "name": "docs__search"
-            }},
-            {"type": "response.function_call_arguments.done", "name": "docs__search"}
+    fn restores_qualified_names_and_preserves_existing_namespaces() {
+        let origins = qualified_tool_origins(&extensions(&[
+            ("mcp__docs", "search"),
+            ("multi_agent_v1", "spawn_agent"),
+            ("alpha", "lookup"),
+        ]));
+        let mut body = json!([
+            {"type": "function_call", "name": "search"},
+            {"type": "response.function_call_arguments.done", "name": "docs__search"},
+            {"type": "function_call", "name": "multi_agent_v1__spawn_agent"},
+            {"type": "function_call", "name": "alpha__lookup", "namespace": null},
+            {"type": "function_call", "name": "alpha__lookup", "namespace": "kept"}
         ]);
-        let before = response.clone();
-
-        restore_qualified_tool_names(&mut response, &origins);
-
-        assert_eq!(response, before);
-    }
-
-    // Codex namespaces builtin groups too, so nothing may key on `mcp__`.
-    #[test]
-    fn resolves_namespaces_that_are_not_mcp_servers() {
-        let origins = qualified_tool_origins(&extensions(&[("multi_agent_v1", "spawn_agent")]));
-        let mut response = json!({
-            "output": [{"type": "function_call", "name": "multi_agent_v1__spawn_agent"}]
-        });
-
-        restore_qualified_tool_names(&mut response, &origins);
-
-        assert_eq!(response["output"][0]["name"], "spawn_agent");
-        assert_eq!(response["output"][0]["namespace"], "multi_agent_v1");
-    }
-
-    #[test]
-    fn restores_namespace_when_upstream_sends_null_namespace() {
-        let origins = qualified_tool_origins(&extensions(&[("alpha", "lookup")]));
-        let mut response = json!({
-            "output": [
-                {"type": "function_call", "name": "alpha__lookup", "namespace": null},
-                {"type": "function_call", "name": "alpha__lookup", "namespace": "kept"}
-            ]
-        });
-
-        restore_qualified_tool_names(&mut response, &origins);
-
-        assert_eq!(response["output"][0]["name"], "lookup");
-        assert_eq!(response["output"][0]["namespace"], "alpha");
-        assert_eq!(response["output"][1]["name"], "lookup");
-        assert_eq!(response["output"][1]["namespace"], "kept");
+        restore_qualified_tool_names(&mut body, &origins);
+        assert_eq!(
+            body,
+            json!([
+                {"type": "function_call", "name": "search"},
+                {"type": "response.function_call_arguments.done", "name": "docs__search"},
+                {"type": "function_call", "name": "spawn_agent", "namespace": "multi_agent_v1"},
+                {"type": "function_call", "name": "lookup", "namespace": "alpha"},
+                {"type": "function_call", "name": "lookup", "namespace": "kept"}
+            ])
+        );
     }
 
     #[test]
     fn flattens_allowed_tools_function_namespaces_for_provider() {
         let mut body = json!({
-            "tools": [{
-                "type": "namespace",
-                "name": "alpha",
-                "tools": [{
-                    "type": "function",
-                    "name": "lookup",
-                    "description": "Read one record.",
-                    "parameters": {"type": "object"}
-                }]
-            }, {
-                "type": "function",
-                "name": "plain",
-                "description": "Plain tool.",
-                "parameters": {"type": "object"}
-            }],
-            "tool_choice": {
-                "type": "allowed_tools",
-                "mode": "required",
-                "tools": [
-                    {"type": "function", "name": "lookup", "namespace": "alpha"},
-                    {"type": "function", "name": "plain"},
-                    {"type": "image_generation"}
-                ]
-            }
+            "tools": [
+                {"type": "namespace", "name": "alpha", "tools": [{"type": "function", "name": "lookup", "parameters": {}}]},
+                {"type": "function", "name": "plain", "parameters": {}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": [
+                {"type": "function", "name": "lookup", "namespace": "alpha"},
+                {"type": "function", "name": "plain"},
+                {"type": "image_generation"}
+            ]}
         });
-
         flatten_codex_namespaces_for_provider(&mut body);
-
         assert_eq!(body["tools"][0]["name"], "alpha__lookup");
         assert_eq!(
-            body["tool_choice"],
-            json!({
-                "type": "allowed_tools",
-                "mode": "required",
-                "tools": [
-                    {"type": "function", "name": "alpha__lookup"},
-                    {"type": "function", "name": "plain"},
-                    {"type": "image_generation"}
-                ]
-            })
+            body["tool_choice"]["tools"],
+            json!([
+                {"type": "function", "name": "alpha__lookup"},
+                {"type": "function", "name": "plain"},
+                {"type": "image_generation"}
+            ])
         );
     }
 }

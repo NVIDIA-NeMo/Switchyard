@@ -24,7 +24,7 @@ static DEFAULT_TRANSLATION_ENGINE: LazyLock<TranslationEngine> =
 
 /// Returns true when the decoder stops at this frame without waiting for more data.
 /// Chat and Converse may still send usage after the model stops generating text.
-pub fn is_terminal_stream_event(frame: &crate::ProviderStreamEvent) -> bool {
+pub fn stops_stream_at_event(frame: &crate::ProviderStreamEvent) -> bool {
     DEFAULT_TRANSLATION_ENGINE.stream_registry.stops_at(frame)
 }
 

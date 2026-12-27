@@ -19,7 +19,7 @@ use switchyard_protocol::{
 use switchyard_translation::{WireFormat, uncached_input_tokens};
 
 use crate::attempt_usage::UsageFormat;
-use crate::decision_usage::DecisionEndpoint;
+use crate::decision_usage::{DecisionEndpoint, decode_json};
 use crate::{LlmClientError, Result};
 
 /// Serves typed questions through OpenAI's Decisions API.
@@ -44,11 +44,12 @@ impl OpenAiDecisionClient {
         &self.0.usage
     }
 
-    fn decode(request: DecisionRequest, body: &[u8]) -> Result<DecisionResponse> {
-        let response: WireResponse =
-            serde_json::from_slice(body).map_err(|source| LlmClientError::InvalidResponse {
-                source: Box::new(source),
-            })?;
+    fn decode(
+        request: DecisionRequest,
+        body: &[u8],
+        parsed: Option<serde_json::Result<Value>>,
+    ) -> Result<DecisionResponse> {
+        let response: WireResponse = decode_json(body, parsed)?;
         let mut questions = request.questions;
         let mut answers = BTreeMap::new();
         for answer in response.answers {

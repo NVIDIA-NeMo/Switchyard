@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use switchyard_protocol::{
-    AggLlmResponse, Category, InstructionBlock, LlmRequest, Message, ModelId, OutputParams, Role,
-    completion_text,
+    AggLlmResponse, CallPurpose, Category, InstructionBlock, LlmRequest, Message, ModelId,
+    OutputParams, Role, completion_text,
 };
 
 use super::robustness::{safe_client_error, safe_error_summary};
@@ -338,10 +338,11 @@ where
         let judge_request = self.judge.build_request(state, request);
         let consult = async {
             let response = match driver
-                .call_model_with_error_recovery(
+                .call_model_with_purpose(
                     judge_request,
                     judge_models.to_vec(),
                     self.recover_errors,
+                    CallPurpose::Routing,
                 )
                 .await
             {

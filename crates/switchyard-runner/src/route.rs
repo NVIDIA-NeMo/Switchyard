@@ -267,7 +267,7 @@ impl Route {
         &self.standard.models
     }
 
-    /// All execution lanes use the route's counters unless a host supplies its own observer.
+    /// Returns the shared usage counters for every execution lane on this route.
     pub fn usage_stats(&self) -> &UsageStats {
         self.standard.clients.usage_stats()
     }
@@ -311,8 +311,8 @@ impl Route {
             .await
     }
 
-    /// Executes a route and gives the host the finalized answer call to append to
-    /// its session. For a streamed answer, drain the response to receive the call.
+    /// Executes a route and passes the finished answer call to `session_observer`.
+    /// For a streamed answer, drain the response stream to trigger the callback.
     pub async fn execute_with_session_observer(
         &self,
         request: Request,
@@ -429,7 +429,7 @@ impl Route {
             .await
     }
 
-    /// Only compaction generates a model response. Token-count requests do not incur generation costs.
+    /// Runs an auxiliary provider operation and reports usage when the operation is billable.
     pub async fn call_auxiliary_with_usage_observer(
         &self,
         request: Request,
@@ -445,18 +445,17 @@ impl Route {
         }
         .as_ref()
         .ok_or(RunnerError::AuxiliaryUnsupported)?;
-        let usage_context = if operation.is_billable() {
-            usage_context.or_else(|| self.usage_stats().request(self.pricing.clone()))
-        } else {
-            None
-        };
-        let context = usage_context.map(|context| {
-            context.call(
-                target.model.clone(),
-                target.client.provider_model(&target.model).clone(),
-                CallPurpose::Auxiliary,
-            )
-        });
+        let context = operation
+            .is_billable()
+            .then(|| usage_context.or_else(|| self.usage_stats().request(self.pricing.clone())))
+            .flatten()
+            .map(|ctx| {
+                ctx.call(
+                    target.model.clone(),
+                    target.client.provider_model(&target.model).clone(),
+                    CallPurpose::Auxiliary,
+                )
+            });
         target
             .client
             .call_auxiliary_with_usage_observer(&target.model, request, operation, context)

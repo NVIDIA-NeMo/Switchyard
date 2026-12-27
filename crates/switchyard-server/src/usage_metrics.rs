@@ -8,26 +8,24 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use opentelemetry::{KeyValue, global};
 use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
-use switchyard_translation::is_terminal_stream_event;
+use switchyard_translation::stops_stream_at_event;
 
 use crate::SharedRoutingLog;
 use crate::routing_log::RoutingLogContext;
 use crate::stats::{StatsAccumulator, TokenUsage};
 
-/// A dropped response is a request failure even if its backend dispatched successfully.
-struct RequestCompletion {
-    stats: Option<StatsAccumulator>,
-}
+/// Records a request failure if a stream drops before reaching a terminal event.
+struct RequestCompletion(Option<StatsAccumulator>);
 
 impl RequestCompletion {
     fn finish(&mut self) {
-        self.stats = None;
+        self.0 = None;
     }
 }
 
 impl Drop for RequestCompletion {
     fn drop(&mut self) {
-        if let Some(stats) = &self.stats {
+        if let Some(stats) = &self.0 {
             stats.record_request_failure();
         }
     }
@@ -62,9 +60,7 @@ pub(crate) fn observe(
             LlmResponse::Agg(agg)
         }
         LlmResponse::Stream(mut stream) => {
-            let mut completion = RequestCompletion {
-                stats: Some(stats.clone()),
-            };
+            let mut completion = RequestCompletion(Some(stats.clone()));
             let wrapped = async_stream::stream! {
                 let mut latest_usage = None;
                 let mut terminal_seen = false;
@@ -81,7 +77,7 @@ pub(crate) fn observe(
                         }),
                     };
                     if failed {
-                        // Only usage in the error event is final. Earlier counts can be partial.
+                        // Discard earlier partial counts so only usage on the error event is recorded.
                         latest_usage = None;
                         stats.record_response_error(model.as_str());
                         completion.finish();
@@ -116,9 +112,9 @@ pub(crate) fn observe(
                             );
                         }
                     }
-                    // A consumer can stop at the terminal event without polling EOF.
+                    // Clients may stop polling at the terminal event without reading EOF.
                     if !failed && let Ok(event) = &item
-                        && event.preservation().map_or(terminal_seen, is_terminal_stream_event)
+                        && event.preservation().map_or(terminal_seen, stops_stream_at_event)
                     {
                         completion.finish();
                     }
@@ -227,16 +223,12 @@ mod tests {
 
     use super::*;
 
-    /// An OpenAI Responses client may stop polling immediately after receiving the
-    /// terminal `response.completed` event. Switchyard must record usage and routing
-    /// data before returning that event because the stream wrapper will not resume
-    /// after the client drops it.
     #[tokio::test]
     async fn terminal_event_is_recorded_before_the_client_drops_the_stream() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let log = SharedRoutingLog::new(dir.path().join("routing.jsonl")).expect("routing log");
+        let dir = tempfile::tempdir().unwrap();
+        let log = SharedRoutingLog::new(dir.path().join("routing.jsonl")).unwrap();
         let context = RoutingLogContext::from_metadata(&Metadata {
-            session_id: Some("streaming-session".to_string()),
+            session_id: Some("streaming-session".into()),
             ..Metadata::default()
         });
         context.dispatched(Duration::from_millis(50), None);
@@ -264,18 +256,15 @@ mod tests {
             0.0,
             Some((log.clone(), context)),
         );
-
         let LlmResponse::Stream(mut observed) = observed.llm_response else {
-            panic!("expected stream");
+            panic!("expected stream")
         };
         assert!(observed.next().await.is_some());
         drop(observed);
 
-        let routing = log
-            .snapshot_session("streaming-session")
-            .expect("read routing log")
-            .expect("terminal event was recorded");
-        let routing = serde_json::to_value(routing).expect("serialize routing stats");
+        let routing =
+            serde_json::to_value(log.snapshot_session("streaming-session").unwrap().unwrap())
+                .unwrap();
         assert_eq!(routing["models"]["model/worker"]["calls"], 1);
         assert_eq!(routing["models"]["model/worker"]["prompt_tokens"], 10);
         assert_eq!(routing["models"]["model/worker"]["completion_tokens"], 3);

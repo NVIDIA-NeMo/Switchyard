@@ -36,7 +36,8 @@ pub(crate) struct StatsAccumulator {
     pub(crate) usage: UsageStats,
     inner: Arc<Mutex<StatsAccumulatorInner>>,
     route: Option<Route>,
-    request_failed: Option<Arc<AtomicBool>>,
+    /// Tracks whether one accepted request already recorded its failure; `None` counts each backend call as a request.
+    request_scope: Option<Arc<AtomicBool>>,
 }
 
 impl Default for StatsAccumulator {
@@ -55,7 +56,7 @@ impl StatsAccumulator {
             inner: Arc::new(Mutex::new(StatsAccumulatorInner::new(registry, algorithms))),
             usage: Default::default(),
             route: None,
-            request_failed: None,
+            request_scope: None,
         }
     }
 
@@ -70,26 +71,28 @@ impl StatsAccumulator {
             inner: Arc::clone(&self.inner),
             usage: self.usage.clone(),
             route: Some(route),
-            request_failed: self.request_failed.clone(),
+            request_scope: self.request_scope.clone(),
         }
     }
 
-    /// Starts one accepted logical request; model fallback keeps this same scope.
+    /// Starts stats tracking for one accepted request, shared across fallback candidates.
     pub(crate) fn for_request(&self, route: Route) -> Self {
         let mut stats = self.for_route(route);
-        stats.request_failed = Some(Arc::new(AtomicBool::new(false)));
+        stats.request_scope = Some(Arc::new(AtomicBool::new(false)));
         let mut inner = self.lock();
         inner.total_requests = inner.total_requests.saturating_add(1);
         stats
     }
 
-    /// Counts a terminal request failure once, independently of failed candidates.
-    pub(crate) fn record_request_failure(&self) {
-        if self
-            .request_failed
+    fn claim_request_failure(&self) -> bool {
+        self.request_scope
             .as_ref()
             .is_none_or(|failed| !failed.swap(true, Ordering::Relaxed))
-        {
+    }
+
+    /// Counts one terminal request error without double-counting failed fallback candidates.
+    pub(crate) fn record_request_failure(&self) {
+        if self.claim_request_failure() {
             let mut inner = self.lock();
             inner.total_errors = inner.total_errors.saturating_add(1);
         }
@@ -106,7 +109,7 @@ impl StatsAccumulator {
     /// Records one successful routed backend call.
     pub(crate) fn record_success(&self, model: impl Into<ModelId>, backend_latency_ms: f64) {
         let mut inner = self.lock();
-        if self.request_failed.is_none() {
+        if self.request_scope.is_none() {
             inner.total_requests = inner.total_requests.saturating_add(1);
         }
         for stats in inner.model_stats_mut(model.into(), self.route.as_ref()) {
@@ -118,7 +121,7 @@ impl StatsAccumulator {
     /// Records one failed routed backend call.
     pub(crate) fn record_error(&self, model: impl Into<ModelId>) {
         let mut inner = self.lock();
-        if self.request_failed.is_none() {
+        if self.request_scope.is_none() {
             inner.total_requests = inner.total_requests.saturating_add(1);
             inner.total_errors = inner.total_errors.saturating_add(1);
         }
@@ -130,8 +133,11 @@ impl StatsAccumulator {
     /// Record a failure while processing a buffered response or stream after its routed call
     /// was already counted.
     pub(crate) fn record_response_error(&self, model: impl Into<ModelId>) {
-        self.record_request_failure();
+        let count_request_error = self.claim_request_failure();
         let mut inner = self.lock();
+        if count_request_error {
+            inner.total_errors = inner.total_errors.saturating_add(1);
+        }
         for stats in inner.model_stats_mut(model.into(), self.route.as_ref()) {
             stats.errors = stats.errors.saturating_add(1);
         }
@@ -203,10 +209,7 @@ impl StatsAccumulator {
     /// Returns a serializable point-in-time snapshot.
     pub(crate) fn snapshot(&self) -> StatsSnapshot {
         let mut snapshot = self.lock().snapshot();
-        snapshot.provider_usage = self
-            .usage
-            .snapshot()
-            .filter(|usage| usage.total.attempts != 0);
+        snapshot.provider_usage = self.usage.snapshot().filter(|u| u.total.attempts != 0);
         snapshot
     }
 

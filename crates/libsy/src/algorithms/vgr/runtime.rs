@@ -660,7 +660,7 @@ impl VgrClassifier {
         self.within_budget(context.started, async {
             let response = context
                 .driver
-                .call_model_with_error_recovery(call, vec![target.clone()], true)
+                .call_model_with_purpose(call, vec![target.clone()], true, CallPurpose::Routing)
                 .await?;
             response
                 .llm_response

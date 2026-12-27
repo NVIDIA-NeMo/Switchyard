@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::buffered::{decode_anthropic_refusal, update_anthropic_usage};
+use super::buffered::{AnthropicMessagesCodec, decode_anthropic_refusal};
 use crate::codecs::stream::{
     StreamCodec, StreamTranslationState, record_source_identity, state_source_is,
     target_message_id_or_source_message_id, target_model_or_source_model,
@@ -112,7 +112,8 @@ fn decode_anthropic_stream(
             if let Some(message) = message
                 && let Some(usage) = message.get("usage")
             {
-                update_anthropic_usage(&mut state.usage, usage);
+                let decoded = AnthropicMessagesCodec::decode_usage_snapshot(usage);
+                crate::usage::merge_usage(&mut state.usage, decoded.usage);
             }
             vec![LlmResponseChunk::MessageStart {
                 id: state.message_id.clone(),
@@ -140,7 +141,11 @@ fn decode_anthropic_stream(
         Some("message_delta") => {
             let mut out = Vec::new();
             if let Some(usage) = object.get("usage") {
-                update_anthropic_usage(&mut state.usage, usage);
+                let decoded = AnthropicMessagesCodec::decode_usage_snapshot(usage);
+                crate::usage::merge_usage(&mut state.usage, decoded.usage);
+                if decoded.explicit_total_tokens.is_none() {
+                    state.usage.total_tokens = crate::usage::anthropic_total(&state.usage);
+                }
                 out.push(LlmResponseChunk::Usage(state.usage.clone()));
             }
             if let Some(stop_reason) = object

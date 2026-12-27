@@ -38,8 +38,15 @@ pub struct Entry {
     pub cost: Option<switchyard_costs::RecordedCost>,
 }
 
-/// Completed-call history excludes validated provider attempts and routing outcomes.
+const RECORD_TYPE_KEY: &[u8] = b"\"record_type\"";
+
+/// Parses one call entry, skipping valid provider attempts and routing outcomes.
 pub(crate) fn parse_entry(line: &[u8]) -> serde_json::Result<Option<Entry>> {
+    if !line.windows(RECORD_TYPE_KEY.len()).any(|w| w == RECORD_TYPE_KEY)
+        && let Ok(entry) = serde_json::from_slice::<Entry>(line)
+    {
+        return Ok(Some(entry));
+    }
     let record: serde_json::Value = serde_json::from_slice(line)?;
     if let Some(kind) = record.get("record_type") {
         return if kind == "provider_attempt" {
@@ -48,13 +55,11 @@ pub(crate) fn parse_entry(line: &[u8]) -> serde_json::Result<Option<Entry>> {
             Err(serde::de::Error::custom("unknown routing record type"))
         };
     }
-    let is_outcome = record.as_object().is_some_and(|record| {
-        record
-            .get("outcome")
-            .is_some_and(serde_json::Value::is_object)
-            && record
+    let is_outcome = record.as_object().is_some_and(|obj| {
+        obj.get("outcome").is_some_and(serde_json::Value::is_object)
+            && obj
                 .keys()
-                .all(|key| matches!(key.as_str(), "session_id" | "request_id" | "outcome"))
+                .all(|k| matches!(k.as_str(), "session_id" | "request_id" | "outcome"))
     });
     if is_outcome {
         Ok(None)
@@ -176,10 +181,11 @@ mod tests {
         let second = r#"{"ts":"2026-10-08T12:00:01Z","model":"astra"}"#;
         let invalid_usage = r#"{"outcome":{},"prompt_tokens":100}"#;
         let invalid_cost = r#"{"outcome":{},"cost":{}}"#;
+        let unknown_typed = r#"{"record_type":"future_event","ts":"2026-10-08T12:00:02Z","model":"luna"}"#;
         std::fs::write(
             &path,
             format!(
-                "{outcome}\n{first}\n{attempt}\n{linked_outcome}\n{outcome}\nnot json\n{invalid_usage}\n{second}\n{invalid_cost}\n{outcome}\n"
+                "{outcome}\n{first}\n{attempt}\n{linked_outcome}\n{outcome}\nnot json\n{invalid_usage}\n{second}\n{invalid_cost}\n{unknown_typed}\n{outcome}\n"
             ),
         )
         .expect("write log");
@@ -187,7 +193,7 @@ mod tests {
         assert_eq!(history.entries.len(), 2);
         assert_eq!(history.entries[0].model, "luna");
         assert_eq!(history.entries[1].model, "astra");
-        assert_eq!(history.skipped, 3);
+        assert_eq!(history.skipped, 4);
         assert!(!history.limited);
     }
 

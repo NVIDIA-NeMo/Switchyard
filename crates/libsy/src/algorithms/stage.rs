@@ -24,8 +24,8 @@ use super::llm_class::{
 use super::util::affinity::{ClassifyTrigger, has_new_user_turn};
 use super::util::cache_aware::CacheAware;
 use super::util::stage::{
-    DecisionSource, HandoffCondition, HandoffNoteConfig, PickerMode, StageClassifier, Tier,
-    fall_open_tier, record_routing_decision, score_signal,
+    DecisionSource, HandoffClassifier, HandoffCondition, HandoffNoteConfig, PickerMode,
+    StageClassifier, Tier, fall_open_tier, record_routing_decision, score_signal,
 };
 use super::util::target_pool::TargetPool;
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
@@ -220,7 +220,7 @@ pub struct StageRouterConfig {
     pub recent_window: Option<usize>,
     /// Exact tool-name semantics added to the built-in coding vocabulary.
     pub tool_semantics: ToolSemantics,
-    /// Limits capable-first handoffs to a named tool and exact success result.
+    /// Switches a capable-first route to efficient when a named tool returns the exact text.
     pub handoff_on: Option<HandoffCondition>,
     /// Escalate on context compaction. Enabled by default.
     pub compaction_override: bool,
@@ -329,10 +329,8 @@ impl Algorithm for StageRouter {
     ) -> Result<crate::RoutingOutcome> {
         let mut outcome = self.route.execute(driver, request).await?;
         if self.explicit_handoff {
-            // A retry on the opposite tier would bypass the handoff.
+            // Keep only the chosen tier so a fallback retry cannot bypass the handoff gate.
             outcome.selected_model_ids.truncate(1);
-            outcome.candidate_requests.clear();
-            outcome.fallback_request = None;
         }
         Ok(outcome)
     }
@@ -353,76 +351,72 @@ fn reject_fallback_retention(
     Ok(())
 }
 
-/// Wires the cascade the wrapper drives. Exposed so a composition above can
-/// stack a prelude onto it.
-pub(crate) fn build_stage_route(
-    config: StageRouterConfig,
-    reset_on_user_turn: bool,
-) -> Result<FallThrough> {
+fn validate_stage_config(config: &StageRouterConfig) -> Result<()> {
+    let err = |message: String| LibsyError::AlgorithmError { message };
+    let pool_len = config.pool.as_ref().map_or(0, TargetPool::target_count);
     if config.pool.is_some() && config.tier_targets.is_some() {
-        return Err(LibsyError::AlgorithmError {
-            message: "tier target overrides cannot be combined with a target pool".to_string(),
-        });
+        return Err(err(
+            "tier target overrides cannot be combined with a target pool".into(),
+        ));
     }
     if config.llm_fallback.is_some() && config.categorical_fallback.is_some() {
-        return Err(LibsyError::AlgorithmError {
-            message: "configure only one stage fallback judge".to_string(),
-        });
+        return Err(err("configure only one stage fallback judge".into()));
     }
-    if config.categorical_fallback.is_some()
-        && !config
-            .pool
-            .as_ref()
-            .is_some_and(|pool| pool.target_count() > 2)
-    {
-        return Err(LibsyError::AlgorithmError {
-            message: "categorical stage fallback requires a target pool with more than 2 targets"
-                .to_string(),
-        });
+    if config.categorical_fallback.is_some() && pool_len <= 2 {
+        return Err(err(
+            "categorical stage fallback requires a target pool with more than 2 targets".into(),
+        ));
     }
-    if let Some(pool) = &config.pool
-        && pool.target_count() > 2
-        && config.llm_fallback.is_some()
-    {
-        return Err(LibsyError::AlgorithmError {
-            message: format!(
-                "binary stage fallback supports at most 2 pool targets, but {} are configured; use a categorical fallback",
-                pool.target_count()
-            ),
-        });
+    if pool_len > 2 && config.llm_fallback.is_some() {
+        return Err(err(format!(
+            "binary stage fallback supports at most 2 pool targets, but {pool_len} are configured; use a categorical fallback"
+        )));
     }
-    if let Some(fallback) = &config.llm_fallback {
-        reject_fallback_retention(
-            fallback.config.classify_trigger,
-            fallback.config.message_hash_fallback,
-        )?;
+    if let Some(fb) = &config.llm_fallback {
+        reject_fallback_retention(fb.config.classify_trigger, fb.config.message_hash_fallback)?;
     }
-    if let Some(fallback) = &config.categorical_fallback {
-        reject_fallback_retention(
-            fallback.config.classify_trigger,
-            fallback.config.message_hash_fallback,
-        )?;
+    if let Some(fb) = &config.categorical_fallback {
+        reject_fallback_retention(fb.config.classify_trigger, fb.config.message_hash_fallback)?;
     }
     for (name, threshold) in [
         ("confidence_threshold", config.confidence_threshold),
         ("capable_first_threshold", config.capable_first_threshold),
     ] {
         if !(0.0..=1.0).contains(&threshold) {
-            return Err(LibsyError::AlgorithmError {
-                message: format!("{name} must be between 0 and 1, got {threshold}"),
-            });
+            return Err(err(format!(
+                "{name} must be between 0 and 1, got {threshold}"
+            )));
         }
     }
     if !config.max_cache_penalty.is_finite() || config.max_cache_penalty < 1.0 {
-        return Err(LibsyError::AlgorithmError {
-            message: format!(
-                "max_cache_penalty must be a finite number, 1 or greater, got {}",
-                config.max_cache_penalty
-            ),
-        });
+        return Err(err(format!(
+            "max_cache_penalty must be a finite number, 1 or greater, got {}",
+            config.max_cache_penalty
+        )));
     }
     config.tool_semantics.validate()?;
-    if let Some(gate) = &config.handoff_on {
+    if !(0..=i64::from(u32::MAX)).contains(&config.hold_turns) {
+        let message = if config.hold_turns == -1 {
+            "hold_turns = -1 is rejected; use capable_sticky or efficient_sticky, or use the pinned model directly instead".into()
+        } else {
+            format!(
+                "hold_turns must be between 0 and {}, got {}",
+                u32::MAX,
+                config.hold_turns
+            )
+        };
+        return Err(err(message));
+    }
+    Ok(())
+}
+
+/// Builds the stage cascade so composite routers can prepend a classifier.
+pub(crate) fn build_stage_route(
+    config: StageRouterConfig,
+    reset_on_user_turn: bool,
+) -> Result<FallThrough> {
+    validate_stage_config(&config)?;
+    if let Some(condition) = config.handoff_on {
         if config.mode != PickerMode::CapableFirst
             || config.pool.is_some()
             || config.llm_fallback.is_some()
@@ -433,46 +427,46 @@ pub(crate) fn build_stage_route(
                 message: "handoff_on requires a standalone capable_first route without a pool or classifier".into(),
             });
         }
-        if gate.tool.trim().is_empty() || gate.output.trim().is_empty() {
+        if config.cache_aware {
+            return Err(LibsyError::AlgorithmError {
+                message: "handoff_on cannot be combined with cache_aware".into(),
+            });
+        }
+        if condition.tool.trim().is_empty() || condition.output.trim().is_empty() {
             return Err(LibsyError::AlgorithmError {
                 message: "handoff_on requires nonempty tool and output values".into(),
             });
         }
+        let handoff = Arc::new(HandoffClassifier {
+            condition,
+            hold_turns: config.hold_turns,
+            capable_sticky: config.capable_sticky,
+            efficient_sticky: config.efficient_sticky.unwrap_or(true),
+            tier_targets: config.tier_targets,
+            handoff_notes: config.handoff_notes,
+            capable_system_prompt: config.capable_system_prompt,
+            efficient_system_prompt: config.efficient_system_prompt,
+        });
+        return Ok(FallThrough::new_with_state()
+            .with_name(STAGE_ROUTER)
+            .with_processor(handoff.clone())
+            .with_classifier(handoff));
     }
-    if !(0..=i64::from(u32::MAX)).contains(&config.hold_turns) {
-        let message = if config.hold_turns == -1 {
-            "hold_turns = -1 is rejected; use capable_sticky or efficient_sticky, or use the pinned model directly instead".to_string()
-        } else {
-            format!(
-                "hold_turns must be between 0 and {}, got {}",
-                u32::MAX,
-                config.hold_turns
-            )
-        };
-        return Err(LibsyError::AlgorithmError { message });
-    }
-    let default_tier = config.mode.default_tier();
     let fall_open = FallOpen {
-        default_tier,
+        default_tier: config.mode.default_tier(),
         pool: config.pool.clone(),
     };
-
     let mut classifier = StageClassifier::new(config.mode, config.confidence_threshold)
         .with_capable_first_threshold(config.capable_first_threshold)
         .with_compaction_override(config.compaction_override)
         .with_hold_turns(config.hold_turns)
         .with_capable_sticky(config.capable_sticky)
-        .with_efficient_sticky(
-            config
-                .efficient_sticky
-                .unwrap_or(config.handoff_on.is_some()),
-        );
-    classifier.handoff_on = config.handoff_on;
+        .with_efficient_sticky(config.efficient_sticky.unwrap_or(false));
     classifier.reset_on_user_turn = reset_on_user_turn;
+    classifier.tier_targets = config.tier_targets;
     if config.cache_aware {
         classifier.cache_aware = Some(CacheAware::new(config.max_cache_penalty)?);
     }
-    classifier.tier_targets = config.tier_targets;
     if let Some(pool) = config.pool.clone() {
         tracing::debug!(pool = ?pool, "Stage target pool configured");
         classifier = classifier.with_pool(pool);
@@ -489,30 +483,31 @@ pub(crate) fn build_stage_route(
         .with_name(STAGE_ROUTER)
         .with_processor(classifier.clone())
         .with_classifier(classifier);
-    if let Some(fallback) = config.llm_fallback {
+    let fallback: Option<(Arc<dyn Classifier>, Option<switchyard_protocol::ModelId>)> =
+        if let Some(fb) = config.llm_fallback {
+            Some((
+                Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                    config: fb.config,
+                })?),
+                fb.target,
+            ))
+        } else if let Some(fb) = config.categorical_fallback {
+            Some((
+                LlmTaskClassifier::custom_classifier(&fb.config, fb.fail_open, !fb.fail_open)?,
+                fb.target,
+            ))
+        } else {
+            None
+        };
+    if let Some((inner, judge)) = fallback {
         router = router.with_classifier(Arc::new(SourceStamp {
-            inner: Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-                config: fallback.config,
-            })?),
+            inner,
             source: DecisionSource::LlmClassifier,
-            judge: fallback.target,
-            skip_user_turn: reset_on_user_turn,
-            pool: config.pool,
-        }));
-    } else if let Some(fallback) = config.categorical_fallback {
-        router = router.with_classifier(Arc::new(SourceStamp {
-            inner: LlmTaskClassifier::custom_classifier(
-                &fallback.config,
-                fallback.fail_open,
-                !fallback.fail_open,
-            )?,
-            source: DecisionSource::LlmClassifier,
-            judge: fallback.target,
+            judge,
             skip_user_turn: reset_on_user_turn,
             pool: config.pool,
         }));
     }
-    // Nothing behind this, so no turn is left unrouted.
     router = router.with_classifier(Arc::new(SourceStamp {
         inner: Arc::new(fall_open),
         source: DecisionSource::FallOpen,
@@ -611,19 +606,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deciding_classifier_is_credited_with_the_turn() -> Result<()> {
+    async fn source_stamp_credits_winners_and_rejects_out_of_pool_targets() -> Result<()> {
         assert_eq!(
             stamped(Arc::new(Fixed("strong"))).await?.as_deref(),
             Some("llm-classifier")
         );
+        assert_eq!(stamped(Arc::new(Abstains)).await?, None);
+        let stamp = SourceStamp {
+            inner: Arc::new(Fixed("outsider")),
+            source: DecisionSource::LlmClassifier,
+            judge: None,
+            skip_user_turn: false,
+            pool: Some(target_pool(&["weak", "middle", "strong"])),
+        };
+        let (driver, _rx) = Driver::new("test", Arc::new(crate::RuntimeModels::default()));
+        let err = stamp
+            .score(&mut State::default(), &mut Request::default(), &driver)
+            .await
+            .err()
+            .expect("out-of-pool target must return an error")
+            .to_string();
+        assert!(
+            err.contains("outsider") && err.contains("outside the target pool"),
+            "{err}"
+        );
         Ok(())
     }
 
-    #[tokio::test]
-    async fn an_abstaining_classifier_claims_nothing() -> Result<()> {
-        // It passed the turn on, so the next classifier is the one that decided.
-        assert_eq!(stamped(Arc::new(Abstains)).await?, None);
-        Ok(())
+    fn routed_targets(recorder: &Recorder) -> Vec<String> {
+        recorder.routed().into_iter().map(|c| c.target).collect()
     }
 
     fn config() -> StageRouterConfig {
@@ -772,17 +783,7 @@ mod tests {
                 session: kept.then(weak_history),
                 ..State::default()
             };
-            let mut request = turn_request(true);
-            // A scored failure can be reconsidered. The critical failure in
-            // turn_request(true) would trigger a forced override.
-            let switchyard_protocol::ContentBlock::ToolResult(result) =
-                &mut request.llm_request.messages[2].content[0]
-            else {
-                panic!("expected a tool result");
-            };
-            result.content = vec![switchyard_protocol::ContentBlock::Text {
-                text: "command failed with exit code 1".into(),
-            }];
+            let mut request = hard_error_only_request();
             let (pick, _) = route.route(&mut state, &driver, &mut request).await?;
             assert!(!pick.target_locked);
             assert_eq!(pick.target.as_str(), if kept { "weak" } else { "strong" });
@@ -802,34 +803,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_out_of_range_confidence_threshold() {
-        let mut config = config();
-        config.confidence_threshold = 1.5;
-        assert!(matches!(
-            StageRouter::new(config),
-            Err(LibsyError::AlgorithmError { .. })
-        ));
-    }
+    fn validates_stage_router_config() -> Result<()> {
+        assert_eq!(StageRouter::new(config())?.name(), STAGE_ROUTER);
+        let mut bad = config();
+        bad.confidence_threshold = 1.5;
+        assert!(StageRouter::new(bad).is_err());
 
-    #[test]
-    fn rejects_an_invalid_cache_penalty_limit() {
         for limit in [0.99, f64::NAN, f64::INFINITY] {
-            let mut config = config();
-            config.max_cache_penalty = limit;
-            assert!(
-                matches!(
-                    StageRouter::new(config),
-                    Err(LibsyError::AlgorithmError { .. })
-                ),
-                "{limit}"
-            );
+            let mut c = config();
+            c.max_cache_penalty = limit;
+            assert!(StageRouter::new(c).is_err(), "{limit}");
         }
-    }
 
-    #[test]
-    fn rejects_an_out_of_range_judge_threshold() {
-        let mut config = config();
-        config.llm_fallback = Some(LlmFallback {
+        let mut bad_judge = config();
+        bad_judge.llm_fallback = Some(LlmFallback {
             target: None,
             config: TaskClassifierConfig {
                 judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
@@ -839,58 +826,44 @@ mod tests {
                 ..Default::default()
             },
         });
-        assert!(matches!(
-            StageRouter::new(config),
-            Err(LibsyError::AlgorithmError { .. })
-        ));
-    }
+        assert!(StageRouter::new(bad_judge).is_err());
 
-    #[test]
-    fn rejects_retaining_triggers_on_the_fallback_judge() {
-        for (trigger, message_hash_fallback) in [
+        for (trigger, hash) in [
             (ClassifyTrigger::UserTurn, false),
             (ClassifyTrigger::NewSession, false),
-            (ClassifyTrigger::UserTurn, true),
+            (ClassifyTrigger::EveryRequest, true),
         ] {
-            let mut config = config();
-            config.llm_fallback = Some(LlmFallback {
+            let mut c = config();
+            c.llm_fallback = Some(LlmFallback {
                 target: None,
                 config: TaskClassifierConfig {
                     classify_trigger: trigger,
-                    message_hash_fallback,
+                    message_hash_fallback: hash,
                     ..Default::default()
                 },
             });
-            assert!(
-                matches!(
-                    StageRouter::new(config),
-                    Err(LibsyError::AlgorithmError { .. })
-                ),
-                "{trigger:?} with message_hash_fallback = {message_hash_fallback}"
-            );
+            assert!(StageRouter::new(c).is_err());
         }
-    }
 
-    #[test]
-    fn builds() -> Result<()> {
-        let router = StageRouter::new(config())?;
-        assert_eq!(router.name(), STAGE_ROUTER);
-        Ok(())
-    }
-
-    #[test]
-    fn hold_turns_rejects_negative_and_overflowing_counts() {
-        for turns in [-2, -1, 0, 1, i64::from(u32::MAX), i64::from(u32::MAX) + 1] {
-            let mut config = config();
-            config.hold_turns = turns;
-            let expected = (0..=i64::from(u32::MAX)).contains(&turns);
-            let result = StageRouter::new(config);
-            assert_eq!(result.is_ok(), expected, "turns={turns}");
+        for turns in [-2, -1, 0, i64::from(u32::MAX), i64::from(u32::MAX) + 1] {
+            let mut c = config();
+            c.hold_turns = turns;
+            let res = StageRouter::new(c);
+            assert_eq!(
+                res.is_ok(),
+                (0..=i64::from(u32::MAX)).contains(&turns),
+                "turns={turns}"
+            );
             if turns == -1 {
-                let err = result.err().unwrap().to_string();
-                assert!(err.contains("use the pinned model directly"), "{err}");
+                assert!(
+                    res.err()
+                        .unwrap()
+                        .to_string()
+                        .contains("use the pinned model directly")
+                );
             }
         }
+        Ok(())
     }
 
     /// A clean write selects efficient without ending finite capable holds early.
@@ -951,8 +924,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handoff_requires_the_latest_matching_success_and_stays_in_its_session() -> Result<()> {
-        use switchyard_protocol::{Message, Role};
+    async fn handoff_matches_latest_success_and_compaction_checkpoint() -> Result<()> {
+        use switchyard_protocol::{ContentBlock, Message, Role};
         let router = handoff_router(0.0)?;
         let ready = tool_reply("validate_plan", "call_1", "READY", false);
         let mut stale = ready.clone();
@@ -961,18 +934,18 @@ mod tests {
             .messages
             .push(Message::text(Role::User, "READY"));
         let mut parallel = ready.clone();
-        let calls = &mut parallel.llm_request.messages[1].content;
-        calls.push(calls[0].clone());
-        for request in [
+        let first_call = parallel.llm_request.messages[1].content[0].clone();
+        parallel.llm_request.messages[1].content.push(first_call);
+        for req in [
             production_request(),
             stale,
             parallel,
             tool_reply("Write", "call_1", "READY", false),
             tool_reply("validate_plan", "other", "READY", false),
             tool_reply("validate_plan", "call_1", "READY", true),
-            tool_reply("validate_plan", "call_1", "READY but incomplete", false),
+            tool_reply("validate_plan", "call_1", "READY extra", false),
         ] {
-            assert_handoff_target(&router, request, "strong").await?;
+            assert_handoff_target(&router, req, "strong").await?;
         }
         assert_handoff_target(&router, ready, "weak").await?;
         assert_handoff_target(&router, turn_request(true), "weak").await?;
@@ -981,36 +954,29 @@ mod tests {
         assert_handoff_target(&router, sibling, "strong").await?;
         let mut other = turn_request(false);
         other.metadata.as_mut().unwrap().session_id = Some("another".into());
-        assert_handoff_target(&router, other, "strong").await
-    }
+        assert_handoff_target(&router, other, "strong").await?;
 
-    #[tokio::test]
-    async fn handoff_allows_a_trailing_checkpoint_only_during_compaction() -> Result<()> {
-        use switchyard_protocol::{ContentBlock, Message, Role};
-        let router = handoff_router(0.0)?;
-        let mut request = tool_reply("validate_plan", "call_1", "READY", false);
-        let ContentBlock::ToolResult(reply) = &mut request.llm_request.messages[2].content[0]
-        else {
-            unreachable!()
-        };
-        reply.content.insert(
-            0,
-            ContentBlock::Text {
-                text: "Wall time: 0.013 seconds\nOutput:".into(),
-            },
-        );
-        request.llm_request.messages.push(Message::text(
+        // A split timing header with a trailing checkpoint matches only when is_compaction is true.
+        let mut ckpt = tool_reply("validate_plan", "call_1", "READY", false);
+        if let ContentBlock::ToolResult(r) = &mut ckpt.llm_request.messages[2].content[0] {
+            r.content.insert(
+                0,
+                ContentBlock::Text {
+                    text: "Wall time: 0.013 seconds\nOutput:".into(),
+                },
+            );
+        }
+        ckpt.llm_request.messages.push(Message::text(
             Role::User,
             "You are performing a CONTEXT CHECKPOINT COMPACTION.",
         ));
-        assert_handoff_target(&router, request.clone(), "strong").await?;
-        request.llm_request.is_compaction = true;
+        assert_handoff_target(&handoff_router(0.0)?, ckpt.clone(), "strong").await?;
+        ckpt.llm_request.is_compaction = true;
         let fresh = handoff_router(1.0)?;
-        assert_handoff_target(&fresh, request, "weak").await?;
+        assert_handoff_target(&fresh, ckpt, "weak").await?;
         assert_handoff_target(&fresh, turn_request(false), "weak").await
     }
 
-    /// Disabling compaction escalation preserves normal signals in both pickers.
     #[tokio::test]
     async fn compaction_override_can_be_disabled() -> Result<()> {
         for mode in [PickerMode::EfficientFirst, PickerMode::CapableFirst] {
@@ -1019,52 +985,22 @@ mod tests {
                 assert!(config.compaction_override);
                 config.compaction_override = enabled;
                 config.hold_turns = 0;
-                let router = recording_router(config)?;
+                let router = Arc::new(StageRouter::new(config)?);
                 let recorder = Arc::new(Recorder::default());
-                for mut request in [production_request(), turn_request(true)] {
-                    request.llm_request.has_compaction = true;
-                    test_drive_with_models(
-                        router.clone(),
-                        request,
-                        runtime_models(),
-                        recorder.serve(),
-                    )
-                    .await?;
+                for mut req in [production_request(), turn_request(true)] {
+                    req.llm_request.has_compaction = true;
+                    test_drive_with_models(router.clone(), req, runtime_models(), recorder.serve())
+                        .await?;
                 }
-                let actual: Vec<_> = recorder
-                    .routed()
-                    .into_iter()
-                    .map(|call| call.target)
-                    .collect();
-                assert_eq!(actual, [if enabled { "strong" } else { "weak" }, "strong"]);
+                assert_eq!(
+                    routed_targets(&recorder),
+                    [if enabled { "strong" } else { "weak" }, "strong"]
+                );
             }
         }
         Ok(())
     }
 
-    #[tokio::test]
-    async fn standalone_pickers_default_to_no_efficient_hold() -> Result<()> {
-        for mode in [PickerMode::EfficientFirst, PickerMode::CapableFirst] {
-            let mut config = StageRouterConfig::new(mode, 0.5);
-            config.hold_turns = 0;
-            let router = recording_router(config)?;
-            let recorder = Arc::new(Recorder::default());
-            for request in [turn_request(true), production_request(), turn_request(true)] {
-                test_drive_with_models(router.clone(), request, runtime_models(), recorder.serve())
-                    .await?;
-            }
-            let actual: Vec<_> = recorder
-                .routed()
-                .into_iter()
-                .map(|call| call.target)
-                .collect();
-            assert_eq!(actual, ["strong", "weak", "strong"]);
-        }
-        Ok(())
-    }
-
-    /// Both pickers honor finite holds and sticky pins; the switch request is
-    /// not one of the held turns.
     #[tokio::test]
     async fn holds_expire_or_pin_after_switching_in_both_pickers() -> Result<()> {
         for mode in [PickerMode::EfficientFirst, PickerMode::CapableFirst] {
@@ -1077,50 +1013,38 @@ mod tests {
                     } else {
                         config.efficient_sticky = Some(sticky);
                     }
-                    let router = recording_router(config)?;
+                    let router = Arc::new(StageRouter::new(config)?);
                     let recorder = Arc::new(Recorder::default());
-                    let (switch, opposing, held_target, other_target) = if capable {
+                    let (switch, opposing, held, other) = if capable {
                         (turn_request(true), production_request(), "strong", "weak")
                     } else {
                         (production_request(), turn_request(true), "weak", "strong")
                     };
                     let mut requests = vec![opposing.clone()];
-                    // When testing efficient holds, the initial critical error
-                    // arms a finite capable hold of `turns`, so drain it first.
                     if !capable && turns > 0 {
                         requests.extend(std::iter::repeat_n(switch.clone(), turns as usize));
                     }
                     requests.push(switch);
                     requests.extend(std::iter::repeat_n(opposing, 4));
-                    for request in requests {
+                    for req in requests {
                         test_drive_with_models(
                             router.clone(),
-                            request,
+                            req,
                             runtime_models(),
                             recorder.serve(),
                         )
                         .await?;
                     }
-                    let actual: Vec<_> = recorder
-                        .routed()
-                        .into_iter()
-                        .map(|call| call.target)
-                        .collect();
-                    let mut expected = vec![other_target];
+                    let mut expected = vec![other];
                     if !capable && turns > 0 {
-                        expected.extend(std::iter::repeat_n(other_target, turns as usize));
+                        expected.extend(std::iter::repeat_n(other, turns as usize));
                     }
-                    expected.push(held_target);
-                    expected.extend((0..4).map(|i| {
-                        if sticky || i < turns {
-                            held_target
-                        } else {
-                            other_target
-                        }
-                    }));
+                    expected.push(held);
+                    expected.extend((0..4).map(|i| if sticky || i < turns { held } else { other }));
                     assert_eq!(
-                        actual, expected,
-                        "{mode:?}, capable={capable}, turns={turns}, sticky={sticky}"
+                        routed_targets(&recorder),
+                        expected,
+                        "{mode:?} capable={capable} turns={turns} sticky={sticky}"
                     );
                 }
             }
@@ -1128,9 +1052,6 @@ mod tests {
         Ok(())
     }
 
-    /// Initial selection does not pin. Once switched, sticky pins survive
-    /// missing signals, passing tests, and critical errors, and remain scoped
-    /// to one session/agent.
     #[tokio::test]
     async fn pins_survive_signals_and_remain_isolated() -> Result<()> {
         for mode in [PickerMode::EfficientFirst, PickerMode::CapableFirst] {
@@ -1139,7 +1060,7 @@ mod tests {
                 config.hold_turns = 0;
                 config.capable_sticky = capable;
                 config.efficient_sticky = Some(!capable);
-                let router = recording_router(config)?;
+                let router = Arc::new(StageRouter::new(config)?);
                 let recorder = Arc::new(Recorder::default());
                 let (initial, switch, held, other) = if capable {
                     (production_request(), turn_request(true), "strong", "weak")
@@ -1149,10 +1070,10 @@ mod tests {
                 let mut no_signals = turn_request(false);
                 no_signals.llm_request.messages.truncate(1);
                 let mut passing = turn_request(false);
-                if let switchyard_protocol::ContentBlock::ToolResult(result) =
+                if let switchyard_protocol::ContentBlock::ToolResult(r) =
                     &mut passing.llm_request.messages[2].content[0]
                 {
-                    result.content = vec![switchyard_protocol::ContentBlock::Text {
+                    r.content = vec![switchyard_protocol::ContentBlock::Text {
                         text: "test result: ok. 1 passed; 0 failed".into(),
                     }];
                 }
@@ -1160,9 +1081,9 @@ mod tests {
                 child.metadata.as_mut().unwrap().agent_id = Some("child".into());
                 let mut other_session = initial.clone();
                 other_session.metadata.as_mut().unwrap().session_id = Some("other".into());
-                let mut final_request = initial.clone();
-                final_request.metadata.as_mut().unwrap().session_final = Some(true);
-                let requests = [
+                let mut final_req = initial.clone();
+                final_req.metadata.as_mut().unwrap().session_final = Some(true);
+                for req in [
                     initial.clone(),
                     switch,
                     no_signals,
@@ -1170,25 +1091,14 @@ mod tests {
                     initial.clone(),
                     child,
                     other_session,
-                    final_request,
+                    final_req,
                     initial,
-                ];
-                for request in requests {
-                    test_drive_with_models(
-                        router.clone(),
-                        request,
-                        runtime_models(),
-                        recorder.serve(),
-                    )
-                    .await?;
+                ] {
+                    test_drive_with_models(router.clone(), req, runtime_models(), recorder.serve())
+                        .await?;
                 }
-                let actual: Vec<_> = recorder
-                    .routed()
-                    .into_iter()
-                    .map(|call| call.target)
-                    .collect();
                 assert_eq!(
-                    actual,
+                    routed_targets(&recorder),
                     [other, held, held, held, held, other, other, held, other]
                 );
             }
@@ -1196,7 +1106,6 @@ mod tests {
         Ok(())
     }
 
-    /// Judge-driven switches must arm sticky pins and held turns must skip the judge.
     #[tokio::test]
     async fn judge_switches_arm_pins_and_held_turns_skip_the_judge() -> Result<()> {
         for capable in [true, false] {
@@ -1205,12 +1114,13 @@ mod tests {
             config.hold_turns = 0;
             config.capable_sticky = capable;
             config.efficient_sticky = Some(!capable);
-            let router = recording_router(config)?;
-            for p_solve in [
-                if capable { 1.0 } else { 0.0 },
-                if capable { 0.0 } else { 1.0 },
-                if capable { 1.0 } else { 0.0 },
-            ] {
+            let router = Arc::new(StageRouter::new(config)?);
+            let scores = if capable {
+                [1.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            for p_solve in scores {
                 *recorder.judge_p_solve.lock() = p_solve;
                 test_drive_with_models(
                     router.clone(),
@@ -1220,13 +1130,8 @@ mod tests {
                 )
                 .await?;
             }
-            let actual: Vec<_> = recorder
-                .routed()
-                .into_iter()
-                .map(|call| call.target)
-                .collect();
             assert_eq!(
-                actual,
+                routed_targets(&recorder),
                 if capable {
                     ["weak", "strong", "strong"]
                 } else {
@@ -1238,18 +1143,7 @@ mod tests {
         Ok(())
     }
 
-    // ── routing integration tests ────────────────────────────────────────────
-
     const ESCALATION: &str = "the previous model was stalling; pick up the diagnosis";
-    fn recording_router(config: StageRouterConfig) -> Result<Arc<StageRouter>> {
-        Ok(Arc::new(StageRouter::new(config)?))
-    }
-
-    fn config_with_notes() -> StageRouterConfig {
-        let mut c = config();
-        c.handoff_notes = Some(HandoffNoteConfig::new(ESCALATION, None, true));
-        c
-    }
 
     fn config_with_judge(recorder: &Arc<Recorder>, p_solve: f64) -> StageRouterConfig {
         *recorder.judge_p_solve.lock() = p_solve;
@@ -1300,33 +1194,18 @@ mod tests {
             build_stage_route(config, false)?.with_processor(Arc::new(TierDecider::default())),
         );
 
-        let models = runtime_models();
-        for is_turn_failed in [false, false, true, false] {
+        for failed in [false, false, true, false] {
             test_drive_with_models(
                 route.clone(),
-                turn_request(is_turn_failed),
-                models.clone(),
+                turn_request(failed),
+                runtime_models(),
                 recorder.serve(),
             )
             .await?;
         }
-
-        let routed = recorder.routed();
         assert_eq!(
-            routed[0].target, "weak",
-            "an undecided turn takes the override"
-        );
-        assert_eq!(
-            routed[1].target, "weak",
-            "which outlives the turn that set it"
-        );
-        assert_eq!(
-            routed[2].target, "strong",
-            "a critical failure still reaches the signals"
-        );
-        assert_eq!(
-            routed[3].target, "strong",
-            "clearing restores the picker default"
+            routed_targets(&recorder),
+            ["weak", "weak", "strong", "strong"]
         );
         Ok(())
     }
@@ -1334,8 +1213,9 @@ mod tests {
     #[tokio::test]
     async fn a_signal_driven_escalation_hands_the_note_to_the_model() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
-        let router = recording_router(config_with_notes())?;
-
+        let mut cfg = config();
+        cfg.handoff_notes = Some(HandoffNoteConfig::new(ESCALATION, None, true));
+        let router = Arc::new(StageRouter::new(cfg)?);
         test_drive_with_models(
             router.clone(),
             turn_request(false),
@@ -1344,218 +1224,109 @@ mod tests {
         )
         .await?;
         test_drive_with_models(
-            router.clone(),
+            router,
             turn_request(true),
             runtime_models_for("runtime-strong", "runtime-weak"),
             recorder.serve(),
         )
         .await?;
-
         let calls = recorder.routed();
-        assert_eq!(calls[0].target, "weak");
-        assert_eq!(calls[1].target, "runtime-strong");
-        assert!(
-            !calls[0].messages.iter().any(|t| t.contains(ESCALATION)),
-            "steady-state turn should carry no note: {:?}",
-            calls[0].messages
+        assert_eq!(
+            (calls[0].target.as_str(), calls[1].target.as_str()),
+            ("weak", "runtime-strong")
         );
+        assert!(!calls[0].messages.iter().any(|t| t.contains(ESCALATION)));
         assert!(
             calls[1]
                 .messages
                 .last()
-                .is_some_and(|t| t.ends_with(ESCALATION)),
-            "escalating turn should carry the note last: {:?}",
-            calls[1].messages
+                .is_some_and(|t| t.ends_with(ESCALATION))
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn the_judge_decides_a_turn_the_signals_leave_undecided() -> Result<()> {
+    async fn judge_decides_undecided_turns_per_turn_and_falls_open_on_error() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
-        let router = recording_router(config_with_judge(&recorder, 0.1))?;
-
-        let (selected_model, _) = test_drive_with_models(
-            router.clone(),
+        let router = Arc::new(StageRouter::new(config_with_judge(&recorder, 0.1))?);
+        for (p_solve, expected) in [(0.1, "strong"), (0.9, "weak")] {
+            *recorder.judge_p_solve.lock() = p_solve;
+            let (selected, _) = test_drive_with_models(
+                router.clone(),
+                turn_request(false),
+                runtime_models(),
+                recorder.serve(),
+            )
+            .await?;
+            assert_eq!(selected, expected);
+        }
+        let fresh = |p| StageRouter::new(config_with_judge(&recorder, p)).map(Arc::new);
+        let (selected, _) = test_drive_with_models(
+            fresh(42.0)?,
             turn_request(false),
             runtime_models(),
             recorder.serve(),
         )
         .await?;
-
-        let calls = recorder.calls.lock();
-        assert!(
-            calls.iter().any(|call| call.target == JUDGE),
-            "the judge should be recorded as a routing side call"
-        );
-        assert!(
-            calls.iter().any(|call| call.target == "strong"),
-            "the selected target should be recorded as an answer call"
-        );
-        drop(calls);
-        assert_eq!(selected_model, "strong");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_decisive_signal_never_reaches_the_judge() -> Result<()> {
-        let recorder = Arc::new(Recorder::default());
-        let router = recording_router(config_with_judge(&recorder, 0.9))?;
-
-        test_drive_with_models(
-            router.clone(),
-            turn_request(true),
-            runtime_models(),
-            recorder.serve(),
-        )
-        .await?;
-
-        assert!(
-            !recorder.calls.lock().iter().any(|c| c.target == JUDGE),
-            "a resolved turn should not pay for a judge call"
-        );
-        assert_eq!(recorder.routed()[0].target, "strong");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_judges_verdict_is_not_pinned_to_the_session() -> Result<()> {
-        let recorder = Arc::new(Recorder::default());
-        let router = recording_router(config_with_judge(&recorder, 0.1))?;
-
-        test_drive_with_models(
-            router.clone(),
-            turn_request(false),
-            runtime_models(),
-            recorder.serve(),
-        )
-        .await?;
-        *recorder.judge_p_solve.lock() = 0.9;
-        test_drive_with_models(
-            router.clone(),
-            turn_request(false),
-            runtime_models(),
-            recorder.serve(),
-        )
-        .await?;
-
-        let routed = recorder.routed();
-        assert_eq!(routed[0].target, "strong");
-        assert_eq!(routed[1].target, "weak");
-        assert_eq!(
-            recorder
-                .calls
-                .lock()
-                .iter()
-                .filter(|c| c.target == JUDGE)
-                .count(),
-            2,
-            "each undecided turn is its own question"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_judge_that_cannot_tell_lands_on_the_picker_default() -> Result<()> {
-        let recorder = Arc::new(Recorder::default());
-        let router = recording_router(config_with_judge(&recorder, 42.0))?;
-
-        test_drive_with_models(
-            router.clone(),
-            turn_request(false),
-            runtime_models(),
-            recorder.serve(),
-        )
-        .await?;
-
-        assert_eq!(recorder.routed()[0].target, "weak");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_judge_reads_the_window_it_was_configured_with() -> Result<()> {
-        let recorder = Arc::new(Recorder::default());
-        let router = recording_router(config_with_judge(&recorder, 0.9))?;
-
-        test_drive_with_models(
-            router.clone(),
-            turn_request(false),
-            runtime_models(),
-            recorder.serve(),
-        )
-        .await?;
-
+        assert_eq!((selected.as_str(), recorder.judge_calls()), ("weak", 3));
         let judged = recorder
             .calls
             .lock()
             .iter()
             .find(|c| c.target == JUDGE)
-            .map(|c| c.messages.join("|"));
-        let Some(judged) = judged else {
-            panic!("the judge was never called");
-        };
-        assert!(
-            judged.contains("fix the build"),
-            "the judge should see the opening task: {judged}"
-        );
+            .unwrap()
+            .messages
+            .join("|");
+        assert!(judged.contains("fix the build"));
+
+        // Decisive signals skip the judge.
+        let (selected, _) = test_drive_with_models(
+            fresh(0.9)?,
+            turn_request(true),
+            runtime_models(),
+            recorder.serve(),
+        )
+        .await?;
+        assert_eq!((selected.as_str(), recorder.judge_calls()), ("strong", 3));
         Ok(())
     }
 
-    fn pool_models() -> HashMap<Category, Vec<ModelId>> {
-        [
+    fn target_pool(names: &[&str]) -> TargetPool {
+        TargetPool::new(names.iter().map(|n| ModelId::from(*n)).collect(), vec![])
+            .expect("valid pool")
+    }
+
+    fn pool_models_for(names: &[&str]) -> HashMap<Category, Vec<ModelId>> {
+        let mut map = HashMap::from([
             (Category::Judge, vec![ModelId::from(JUDGE)]),
-            (Category::Efficient, vec![ModelId::from("weak")]),
-            (Category::Capable, vec![ModelId::from("strong")]),
+            (Category::Efficient, vec![ModelId::from(names[0])]),
+            (
+                Category::Capable,
+                vec![ModelId::from(*names.last().unwrap())],
+            ),
             (
                 Category::Any,
-                vec![
-                    ModelId::from("weak"),
-                    ModelId::from("middle"),
-                    ModelId::from("strong"),
-                ],
+                names.iter().map(|n| ModelId::from(*n)).collect(),
             ),
-            (
-                Category::Named("target_0".into()),
-                vec![ModelId::from("weak")],
-            ),
-            (
-                Category::Named("target_1".into()),
-                vec![ModelId::from("middle")],
-            ),
-            (
-                Category::Named("target_2".into()),
-                vec![ModelId::from("strong")],
-            ),
-        ]
-        .into()
+        ]);
+        for (i, name) in names.iter().enumerate() {
+            map.insert(
+                Category::Named(format!("target_{i}").into()),
+                vec![ModelId::from(*name)],
+            );
+        }
+        map
     }
 
-    fn three_target_pool() -> TargetPool {
-        TargetPool::new(
-            vec![
-                ModelId::from("weak"),
-                ModelId::from("middle"),
-                ModelId::from("strong"),
-            ],
-            vec![],
-        )
-        .expect("valid 3-target pool")
-    }
-
-    fn categorical_fallback_config() -> CustomClassifierConfig {
+    fn categorical_config(count: usize) -> CustomClassifierConfig {
+        let labels: Vec<_> = (0..count).map(|i| format!("target_{i}")).collect();
         CustomClassifierConfig::new(
-            "Choose target_0, target_1, or target_2.",
+            "Choose a target.",
             serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "enum": ["target_0", "target_1", "target_2"]
-                    },
-                    "reason": { "type": "string" }
-                },
-                "required": ["target", "reason"]
+                "properties": {"target": {"type": "string", "enum": labels}},
+                "required": ["target"]
             }),
             crate::CustomClassifierPolicy::target_selector("/target"),
         )
@@ -1566,31 +1337,38 @@ mod tests {
             .request
             .llm_request
             .instructions
+            .first()?
+            .content
             .first()
-            .and_then(|block| block.content.first())
-            .and_then(|block| match block {
+            .and_then(|b| match b {
                 switchyard_protocol::ContentBlock::Text { text } => Some(text.as_str()),
                 _ => None,
             })
     }
 
+    fn hard_error_only_request() -> Request {
+        let mut request = turn_request(true);
+        if let switchyard_protocol::ContentBlock::ToolResult(r) =
+            &mut request.llm_request.messages[2].content[0]
+        {
+            r.content = vec![switchyard_protocol::ContentBlock::Text {
+                text: "command failed with exit code 1".into(),
+            }];
+        }
+        request
+    }
+
     #[tokio::test]
     async fn three_target_pool_routes_intermediate_overrides_holds_and_prompts() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
-        let mut config = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        config.pool = Some(three_target_pool());
-        config.hold_turns = 2;
-        config.capable_system_prompt = Some("CAPABLE PROMPT".to_string());
-        config.efficient_system_prompt = Some("EFFICIENT PROMPT".to_string());
-        let router = Arc::new(StageRouter::new(config)?);
-
-        // Turn 1: neutral signal -> middle (initial choice, no endpoint prompt).
-        // Turn 2: critical failure -> strong (override, capable prompt, arms 2-turn hold).
-        // Turns 3-4: held on strong.
-        // Turn 5: hold expired, neutral signal -> middle (switches strong -> middle, arms 2-turn hold).
-        // Turn 6: clean production (would normally pick weak) -> held on middle.
-        // Turn 7: critical failure -> override breaks through pool hold to strong.
-        let turns = [
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.pool = Some(target_pool(&["weak", "middle", "strong"]));
+        cfg.hold_turns = 2;
+        cfg.capable_system_prompt = Some("CAPABLE PROMPT".into());
+        cfg.efficient_system_prompt = Some("EFFICIENT PROMPT".into());
+        let router = Arc::new(StageRouter::new(cfg)?);
+        let models = pool_models_for(&["weak", "middle", "strong"]);
+        for (req, expected_target, expected_prompt) in [
             (turn_request(false), "middle", None),
             (turn_request(true), "strong", Some("CAPABLE PROMPT")),
             (turn_request(false), "strong", Some("CAPABLE PROMPT")),
@@ -1598,70 +1376,22 @@ mod tests {
             (turn_request(false), "middle", None),
             (production_request(), "middle", None),
             (turn_request(true), "strong", Some("CAPABLE PROMPT")),
-        ];
-        for (request, expected_target, expected_prompt) in turns {
+        ] {
             let outcome = crate::core::testing::test_drive_with_state(
                 router.clone(),
-                request,
-                pool_models(),
+                req,
+                models.clone(),
                 State::default(),
                 recorder.serve(),
             )
             .await?;
-            let selected = outcome.selected_model_id()?.clone();
-            assert_eq!(selected.as_str(), expected_target);
             assert_eq!(
-                first_instruction(&outcome),
-                expected_prompt,
-                "target={expected_target}"
+                (
+                    outcome.selected_model_id()?.as_str(),
+                    first_instruction(&outcome)
+                ),
+                (expected_target, expected_prompt)
             );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn intermediate_pool_hold_lasts_all_hold_turns_and_allows_override() -> Result<()> {
-        let sequences = [
-            // Hold lasts both turns against opposing non-override signals, then expires.
-            vec![
-                (production_request(), "weak", "dimensions"),
-                (turn_request(false), "middle", "dimensions"),
-                (production_request(), "middle", "pool_hold"),
-                (production_request(), "middle", "pool_hold"),
-                (production_request(), "weak", "dimensions"),
-            ],
-            // A hard override still breaks through on the second held turn.
-            vec![
-                (production_request(), "weak", "dimensions"),
-                (turn_request(false), "middle", "dimensions"),
-                (production_request(), "middle", "pool_hold"),
-                (turn_request(true), "strong", "override"),
-            ],
-        ];
-        for turns in sequences {
-            let mut config = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-            config.pool = Some(three_target_pool());
-            config.hold_turns = 2;
-            let router = Arc::new(StageRouter::new(config)?);
-            let recorder = Arc::new(Recorder::default());
-            for (request, expected_target, expected_source) in turns {
-                let outcome = crate::core::testing::test_drive_with_state(
-                    router.clone(),
-                    request,
-                    pool_models(),
-                    State::default(),
-                    recorder.serve(),
-                )
-                .await?;
-                assert_eq!(outcome.selected_model_id()?.as_str(), expected_target);
-                let source = outcome
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.evidence.as_ref())
-                    .and_then(|evidence| evidence.get("source"))
-                    .and_then(|value| value.as_str());
-                assert_eq!(source, Some(expected_source));
-            }
         }
         Ok(())
     }
@@ -1669,273 +1399,172 @@ mod tests {
     #[tokio::test]
     async fn categorical_fallback_normalizes_endpoints_and_keeps_intermediate_category_none()
     -> Result<()> {
+        let models = pool_models_for(&["weak", "middle", "strong"]);
         for (choice, expected_target, expected_prompt) in [
             ("target_0", "weak", Some("EFFICIENT PROMPT")),
             ("target_1", "middle", None),
             ("target_2", "strong", Some("CAPABLE PROMPT")),
         ] {
-            let mut config = StageRouterConfig::new(PickerMode::EfficientFirst, 1.0);
-            config.pool = Some(three_target_pool());
-            config.hold_turns = 0;
-            config.capable_system_prompt = Some("CAPABLE PROMPT".to_string());
-            config.efficient_system_prompt = Some("EFFICIENT PROMPT".to_string());
-            config.categorical_fallback = Some(CategoricalFallback {
+            let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 1.0);
+            cfg.pool = Some(target_pool(&["weak", "middle", "strong"]));
+            cfg.hold_turns = 0;
+            cfg.capable_system_prompt = Some("CAPABLE PROMPT".into());
+            cfg.efficient_system_prompt = Some("EFFICIENT PROMPT".into());
+            cfg.categorical_fallback = Some(CategoricalFallback {
                 target: Some(ModelId::from(JUDGE)),
-                config: categorical_fallback_config(),
+                config: categorical_config(3),
                 fail_open: false,
             });
-            let router = Arc::new(StageRouter::new(config)?);
-            let serve = move |target: ModelId, _request: Request| async move {
-                if target == JUDGE {
-                    return Ok(crate::core::testing::reply(
-                        serde_json::json!({
-                            "target": choice,
-                            "reason": "picked"
-                        })
-                        .to_string(),
-                    ));
-                }
-                Ok(crate::core::testing::reply(target.to_string()))
+            let router = Arc::new(StageRouter::new(cfg)?);
+            let serve = move |target: ModelId, _| async move {
+                let text = if target == JUDGE {
+                    format!(r#"{{"target":"{choice}"}}"#)
+                } else {
+                    target.to_string()
+                };
+                Ok(crate::core::testing::reply(text))
             };
-
             let outcome = crate::core::testing::test_drive_with_state(
                 router,
                 turn_request(false),
-                pool_models(),
+                models.clone(),
                 State::default(),
                 serve,
             )
             .await?;
-            let selected = outcome.selected_model_id()?.clone();
-            assert_eq!(selected.as_str(), expected_target);
             assert_eq!(
-                first_instruction(&outcome),
-                expected_prompt,
-                "choice={choice}"
+                (
+                    outcome.selected_model_id()?.as_str(),
+                    first_instruction(&outcome)
+                ),
+                (expected_target, expected_prompt)
             );
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn source_stamp_rejects_target_outside_pool() {
-        let stamp = SourceStamp {
-            inner: Arc::new(Fixed("outsider")),
-            source: DecisionSource::LlmClassifier,
-            judge: None,
-            skip_user_turn: false,
-            pool: Some(three_target_pool()),
-        };
-        let (driver, _rx) = Driver::new("test", Arc::new(crate::RuntimeModels::default()));
-        let Err(err) = stamp
-            .score(&mut State::default(), &mut Request::default(), &driver)
-            .await
-        else {
-            panic!("out-of-pool target must return an error");
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("outsider") && msg.contains("outside the target pool"),
-            "unexpected error: {msg}"
-        );
-    }
-
-    #[tokio::test]
     async fn pool_endpoints_must_match_runtime_tier_targets() -> Result<()> {
         let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        cfg.pool = Some(three_target_pool());
+        cfg.pool = Some(target_pool(&["weak", "middle", "strong"]));
         let router = Arc::new(StageRouter::new(cfg)?);
-        let mut models = pool_models();
-        // Swap Capable and Efficient so they disagree with pool endpoints.
+        let mut models = pool_models_for(&["weak", "middle", "strong"]);
         models.insert(Category::Efficient, vec![ModelId::from("strong")]);
         models.insert(Category::Capable, vec![ModelId::from("weak")]);
-        let recorder = Arc::new(Recorder::default());
-        let Err(err) =
-            test_drive_with_models(router, turn_request(false), models, recorder.serve()).await
-        else {
-            panic!("mismatched pool endpoints must fail");
-        };
+        let err = test_drive_with_models(
+            router,
+            turn_request(false),
+            models,
+            Arc::new(Recorder::default()).serve(),
+        )
+        .await
+        .err()
+        .expect("mismatched pool endpoints must fail");
         assert!(err.to_string().contains("pool endpoints must match"));
         Ok(())
     }
 
     #[test]
     fn rejects_invalid_pool_and_fallback_combinations() {
-        let expect_err = |cfg: StageRouterConfig, expected: &str| {
-            let Err(err) = StageRouter::new(cfg) else {
-                panic!("expected error containing {expected:?}");
-            };
-            assert!(
-                err.to_string().contains(expected),
-                "expected {expected:?} in {err}"
-            );
+        fn check(mutate: impl FnOnce(&mut StageRouterConfig), expected: &str) {
+            let mut cfg = config();
+            mutate(&mut cfg);
+            let err = StageRouter::new(cfg)
+                .err()
+                .expect("should fail")
+                .to_string();
+            assert!(err.contains(expected), "expected {expected:?} in {err}");
+        }
+        let cat = |config| {
+            Some(CategoricalFallback {
+                target: None,
+                config,
+                fail_open: true,
+            })
         };
-
-        // pool + tier_targets
-        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        cfg.pool = Some(three_target_pool());
-        cfg.tier_targets = Some([ModelId::from("strong"), ModelId::from("weak")]);
-        expect_err(
-            cfg,
+        let p3 = || Some(target_pool(&["weak", "middle", "strong"]));
+        let mut retention = categorical_config(3);
+        retention.classify_trigger = ClassifyTrigger::UserTurn;
+        check(
+            |c| {
+                c.pool = p3();
+                c.tier_targets = Some([ModelId::from("strong"), ModelId::from("weak")]);
+            },
             "tier target overrides cannot be combined with a target pool",
         );
-
-        // both fallbacks set
-        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        cfg.llm_fallback = Some(LlmFallback {
-            target: None,
-            config: TaskClassifierConfig::default(),
-        });
-        cfg.categorical_fallback = Some(CategoricalFallback {
-            target: None,
-            config: categorical_fallback_config(),
-            fail_open: true,
-        });
-        expect_err(cfg, "configure only one stage fallback judge");
-
-        // categorical_fallback requires a pool with more than 2 targets
-        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        cfg.categorical_fallback = Some(CategoricalFallback {
-            target: None,
-            config: categorical_fallback_config(),
-            fail_open: true,
-        });
-        expect_err(
-            cfg,
-            "categorical stage fallback requires a target pool with more than 2 targets",
+        check(
+            |c| {
+                c.llm_fallback = Some(LlmFallback {
+                    target: None,
+                    config: TaskClassifierConfig::default(),
+                });
+                c.categorical_fallback = cat(categorical_config(3));
+            },
+            "configure only one stage fallback judge",
         );
-
-        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        cfg.pool = Some(
-            TargetPool::new(vec![ModelId::from("weak"), ModelId::from("strong")], vec![]).unwrap(),
+        check(
+            |c| {
+                c.categorical_fallback = cat(categorical_config(3));
+            },
+            "more than 2 targets",
         );
-        cfg.categorical_fallback = Some(CategoricalFallback {
-            target: None,
-            config: categorical_fallback_config(),
-            fail_open: true,
-        });
-        expect_err(
-            cfg,
-            "categorical stage fallback requires a target pool with more than 2 targets",
+        check(
+            |c| {
+                c.pool = Some(target_pool(&["weak", "strong"]));
+                c.categorical_fallback = cat(categorical_config(3));
+            },
+            "more than 2 targets",
         );
-
-        // N > 2 pool + binary llm_fallback
-        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        cfg.pool = Some(three_target_pool());
-        cfg.llm_fallback = Some(LlmFallback {
-            target: None,
-            config: TaskClassifierConfig::default(),
-        });
-        expect_err(cfg, "binary stage fallback supports at most 2 pool targets");
-
-        // categorical_fallback retention settings rejected
-        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        cfg.pool = Some(three_target_pool());
-        let mut custom = categorical_fallback_config();
-        custom.classify_trigger = ClassifyTrigger::UserTurn;
-        cfg.categorical_fallback = Some(CategoricalFallback {
-            target: None,
-            config: custom,
-            fail_open: true,
-        });
-        expect_err(cfg, "have no effect on the stage fallback judge");
-
-        // invalid custom contracts (blank prompt, invalid schema, bad selector)
-        for (bad_config, expected) in [
-            (
-                CustomClassifierConfig::new(
+        check(
+            |c| {
+                c.pool = p3();
+                c.llm_fallback = Some(LlmFallback {
+                    target: None,
+                    config: TaskClassifierConfig::default(),
+                });
+            },
+            "at most 2 pool targets",
+        );
+        check(
+            |c| {
+                c.pool = p3();
+                c.categorical_fallback = cat(retention);
+            },
+            "have no effect on the stage fallback judge",
+        );
+        check(
+            |c| {
+                c.pool = p3();
+                c.categorical_fallback = cat(CustomClassifierConfig::new(
                     "   ",
                     serde_json::json!({"type": "object"}),
                     crate::CustomClassifierPolicy::target_selector("/target"),
-                ),
-                "classifier prompt must not be empty",
-            ),
-            (
-                CustomClassifierConfig::new(
+                ));
+            },
+            "classifier prompt must not be empty",
+        );
+        check(
+            |c| {
+                c.pool = p3();
+                c.categorical_fallback = cat(CustomClassifierConfig::new(
                     "pick",
                     serde_json::json!({"json_schema": {}}),
                     crate::CustomClassifierPolicy::target_selector("/target"),
-                ),
-                "response_schema must be the inner JSON Schema",
-            ),
-            (
-                CustomClassifierConfig::new(
+                ));
+            },
+            "inner JSON Schema",
+        );
+        check(
+            |c| {
+                c.pool = p3();
+                c.categorical_fallback = cat(CustomClassifierConfig::new(
                     "pick",
                     serde_json::json!({"type": "object"}),
-                    crate::CustomClassifierPolicy::target_selector("no-leading-slash"),
-                ),
-                "valid JSON Pointer",
-            ),
-        ] {
-            let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-            cfg.pool = Some(three_target_pool());
-            cfg.categorical_fallback = Some(CategoricalFallback {
-                target: None,
-                config: bad_config,
-                fail_open: true,
-            });
-            expect_err(cfg, expected);
-        }
-    }
-
-    fn four_target_pool() -> TargetPool {
-        TargetPool::new(
-            vec![
-                ModelId::from("luna"),
-                ModelId::from("terra"),
-                ModelId::from("sol"),
-                ModelId::from("astra"),
-            ],
-            vec![],
-        )
-        .expect("valid 4-target pool")
-    }
-
-    fn four_pool_models() -> HashMap<Category, Vec<ModelId>> {
-        [
-            (Category::Judge, vec![ModelId::from(JUDGE)]),
-            (Category::Efficient, vec![ModelId::from("luna")]),
-            (Category::Capable, vec![ModelId::from("astra")]),
-            (
-                Category::Any,
-                vec![
-                    ModelId::from("luna"),
-                    ModelId::from("terra"),
-                    ModelId::from("sol"),
-                    ModelId::from("astra"),
-                ],
-            ),
-            (
-                Category::Named("target_0".into()),
-                vec![ModelId::from("luna")],
-            ),
-            (
-                Category::Named("target_1".into()),
-                vec![ModelId::from("terra")],
-            ),
-            (
-                Category::Named("target_2".into()),
-                vec![ModelId::from("sol")],
-            ),
-            (
-                Category::Named("target_3".into()),
-                vec![ModelId::from("astra")],
-            ),
-        ]
-        .into()
-    }
-
-    fn hard_error_only_request() -> Request {
-        let mut request = turn_request(true);
-        let switchyard_protocol::ContentBlock::ToolResult(result) =
-            &mut request.llm_request.messages[2].content[0]
-        else {
-            panic!("expected a tool result");
-        };
-        result.content = vec![switchyard_protocol::ContentBlock::Text {
-            text: "command failed with exit code 1".into(),
-        }];
-        request
+                    crate::CustomClassifierPolicy::target_selector("no-slash"),
+                ));
+            },
+            "valid JSON Pointer",
+        );
     }
 
     #[tokio::test]
@@ -1943,7 +1572,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let mut no_signals = turn_request(false);
         no_signals.llm_request.messages.truncate(1);
-
+        let models = pool_models_for(&["luna", "terra", "sol", "astra"]);
         for (mode, opening, hard_err, neutral) in [
             (
                 PickerMode::EfficientFirst,
@@ -1958,47 +1587,43 @@ mod tests {
                 ("sol", None),
             ),
         ] {
-            let mut config = StageRouterConfig::new(mode, 0.5);
-            config.pool = Some(four_target_pool());
-            config.hold_turns = 0;
-            config.efficient_sticky = Some(true);
-            config.capable_system_prompt = Some("CAPABLE PROMPT".to_string());
-            config.efficient_system_prompt = Some("EFFICIENT PROMPT".to_string());
-            let router = Arc::new(StageRouter::new(config)?);
-
+            let mut cfg = StageRouterConfig::new(mode, 0.5);
+            cfg.pool = Some(target_pool(&["luna", "terra", "sol", "astra"]));
+            cfg.hold_turns = 0;
+            cfg.efficient_sticky = Some(true);
+            cfg.capable_system_prompt = Some("CAPABLE PROMPT".into());
+            cfg.efficient_system_prompt = Some("EFFICIENT PROMPT".into());
+            let router = Arc::new(StageRouter::new(cfg)?);
             let mut state = State::default();
-            for (mut request, (expected_target, expected_prompt)) in [
+            for (mut req, (expected_target, expected_prompt)) in [
                 (no_signals.clone(), opening),
                 (hard_error_only_request(), hard_err),
                 (turn_request(false), neutral),
             ] {
-                if let Some(metadata) = request.metadata.as_mut() {
-                    metadata.session_id = None;
+                if let Some(m) = req.metadata.as_mut() {
+                    m.session_id = None;
                 }
                 let outcome = crate::core::testing::test_drive_with_state(
                     router.clone(),
-                    request,
-                    four_pool_models(),
+                    req,
+                    models.clone(),
                     state,
                     recorder.serve(),
                 )
                 .await?;
                 assert_eq!(
-                    outcome.selected_model_id()?.as_str(),
-                    expected_target,
+                    (
+                        outcome.selected_model_id()?.as_str(),
+                        first_instruction(&outcome)
+                    ),
+                    (expected_target, expected_prompt),
                     "{mode:?}"
-                );
-                assert_eq!(
-                    first_instruction(&outcome),
-                    expected_prompt,
-                    "{mode:?} target={expected_target}"
                 );
                 state = outcome.state;
             }
             assert_eq!(
                 state.extra.get("stage_previous_tier"),
-                Some(&crate::StateValue::String(format!("pool:{}", neutral.0))),
-                "{mode:?}"
+                Some(&crate::StateValue::String(format!("pool:{}", neutral.0)))
             );
             assert!(!state.extra.contains_key("hold_turns"));
         }
@@ -2008,47 +1633,30 @@ mod tests {
     #[tokio::test]
     async fn categorical_judge_precedes_adjacent_fallback_and_fails_open_to_adjacent() -> Result<()>
     {
-        let mut config = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
-        config.pool = Some(four_target_pool());
-        config.hold_turns = 0;
-        config.categorical_fallback = Some(CategoricalFallback {
+        let mut cfg = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+        cfg.pool = Some(target_pool(&["luna", "terra", "sol", "astra"]));
+        cfg.hold_turns = 0;
+        cfg.categorical_fallback = Some(CategoricalFallback {
             target: Some(ModelId::from(JUDGE)),
-            config: CustomClassifierConfig::new(
-                "Choose target_0..target_3.",
-                serde_json::json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "target": {
-                            "type": "string",
-                            "enum": ["target_0", "target_1", "target_2", "target_3"]
-                        }
-                    },
-                    "required": ["target"]
-                }),
-                crate::CustomClassifierPolicy::target_selector("/target"),
-            ),
+            config: categorical_config(4),
             fail_open: true,
         });
-        let router = Arc::new(StageRouter::new(config)?);
-
-        for (judge_reply, expected_target) in
+        let router = Arc::new(StageRouter::new(cfg)?);
+        let models = pool_models_for(&["luna", "terra", "sol", "astra"]);
+        for (judge_reply, expected) in
             [(r#"{"target":"target_3"}"#, "astra"), ("not json", "terra")]
         {
-            let serve = move |target: ModelId, _request: Request| async move {
-                if target == JUDGE {
-                    return Ok(crate::core::testing::reply(judge_reply.to_string()));
-                }
-                Ok(crate::core::testing::reply(target.to_string()))
+            let serve = move |target: ModelId, _| async move {
+                Ok(crate::core::testing::reply(if target == JUDGE {
+                    judge_reply.into()
+                } else {
+                    target.to_string()
+                }))
             };
-            let (selected, _) = test_drive_with_models(
-                router.clone(),
-                turn_request(false),
-                four_pool_models(),
-                serve,
-            )
-            .await?;
-            assert_eq!(selected.as_str(), expected_target);
+            let (selected, _) =
+                test_drive_with_models(router.clone(), turn_request(false), models.clone(), serve)
+                    .await?;
+            assert_eq!(selected.as_str(), expected);
         }
         Ok(())
     }

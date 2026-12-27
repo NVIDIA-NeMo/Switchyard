@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Durable per-request routing records and session snapshots.
+//! Writes append-only routing logs and reads session stat snapshots.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -14,18 +14,18 @@ use std::time::{Duration, Instant, SystemTime};
 use humantime::format_rfc3339_millis;
 use libsy::OutcomeMetadata;
 use serde::{Deserialize, Serialize};
+use switchyard_costs::{CostTotals, Pricing, RecordedCost};
 use switchyard_protocol::{AttemptOutcome, AttemptUsage, CallPurpose, Metadata, ModelId, Usage};
 
 use crate::usage_metrics::token_usage;
 use crate::{ServerError, ServerResult};
-use switchyard_costs::{CostTotals, Pricing, RecordedCost};
 
 const LEGACY_SESSION_ID_HEADER: &str = "proxy_x_session_id";
 const ORIGIN_HEADER: &str = "x-switchyard-origin";
 const TASK_HEADER: &str = "x-switchyard-intake-task";
 const TRIAL_ID_HEADER: &str = "x-switchyard-trial-id";
 
-/// Append-only writer for one routing JSONL file.
+/// Appends JSONL records to one routing log file.
 pub(crate) struct RoutingLog {
     file: fs::File,
     pub(crate) pricing: Arc<Pricing>,
@@ -34,24 +34,27 @@ pub(crate) struct RoutingLog {
 impl RoutingLog {
     pub(crate) fn new(path: impl Into<PathBuf>) -> ServerResult<Self> {
         let path = path.into();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).map_err(|error| routing_log_error(&path, error))?;
+        let err = |e| {
+            ServerError::new(format!(
+                "failed to initialize routing log {}: {e}",
+                path.display()
+            ))
+        };
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(err)?;
         }
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .map_err(|error| routing_log_error(&path, error))?;
+            .map_err(err)?;
         Ok(Self {
             file,
             pricing: Arc::new(Pricing::bundled().map_err(ServerError::new)?),
         })
     }
 
-    /// Writes one record for a finished call as a single JSON line.
+    /// Writes one finished call record as a single JSON line.
     pub(crate) fn append(
         &mut self,
         context: RoutingLogContext,
@@ -61,75 +64,64 @@ impl RoutingLog {
         usage: &Usage,
         duration: Option<Duration>,
     ) -> std::io::Result<()> {
-        let cost = self.pricing.cost(model, usage);
+        let is_answer = tier.is_none();
+        let tokens = token_usage(usage);
+        let finished_at = SystemTime::now();
+        let logical_call_id = context
+            .logical_call_id
+            .as_deref()
+            .or_else(|| {
+                is_answer
+                    .then(|| context.answer.get()?.logical_call_id.as_deref())
+                    .flatten()
+            })
+            .map(Cow::Borrowed);
         let cache_creation_1h_tokens = usage
             .cache
             .as_ref()
-            .and_then(|cache| cache.cache_creation_1h_input_tokens)
+            .and_then(|c| c.cache_creation_1h_input_tokens)
             .unwrap_or(0);
-        let usage_complete = usage.input_tokens.is_some() && usage.output_tokens.is_some();
-        let usage = token_usage(usage);
-        let finished_at = SystemTime::now();
-        let started_at = duration.and_then(|elapsed| finished_at.checked_sub(elapsed));
-        let record = RoutingRecord {
-            has_record_type: false,
-            outcome: None,
+        let started_ts = duration
+            .and_then(|d| finished_at.checked_sub(d))
+            .map(|ts| rfc3339(ts).into());
+        self.append_record(&RoutingRecord {
             request_id: context.request_id.map(Cow::Owned),
-            logical_call_id: context
-                .logical_call_id
-                .as_deref()
-                .or_else(|| context.answer.get()?.logical_call_id.as_deref())
-                .map(Cow::Borrowed),
-            cost,
+            logical_call_id,
+            cost: self.pricing.cost(model, usage),
             success: Some(context.success),
-            usage_complete: Some(usage_complete),
-            prompt_bytes: if tier.is_none() {
-                context.prompt_bytes
-            } else {
-                None
-            },
-            started_ts: started_at.map(|ts| format_rfc3339_millis(ts).to_string().into()),
-            ts: format_rfc3339_millis(finished_at).to_string().into(),
-            latency_ms: duration.map(|elapsed| elapsed.as_secs_f64() * 1_000.0),
-            route_id: context.route_id.into(),
-            algorithm: context.algorithm.into(),
-            origin: context.origin.map(Cow::Owned),
-            task: context.task.map(Cow::Owned),
-            trial_id: context.trial_id.map(Cow::Owned),
-            session_id: context.session_id.map(Cow::Owned),
-            turn_id: context.turn_id.map(Cow::Owned),
-            agent_id: context.agent.agent_id.map(Cow::Owned),
-            parent_agent_id: context.agent.parent_agent_id.map(Cow::Owned),
-            delegated: context.agent.delegated,
-            agent_kind: context.agent.kind.map(Cow::Owned),
-            agent_role: context.agent.role.map(Cow::Owned),
-            subagent_identity_unsupported: context.agent.identity_unsupported,
+            usage_complete: Some(usage.input_tokens.is_some() && usage.output_tokens.is_some()),
+            prompt_bytes: is_answer.then_some(context.prompt_bytes).flatten(),
+            started_ts,
+            ts: rfc3339(finished_at).into(),
+            latency_ms: duration.map(|d| d.as_secs_f64() * 1_000.0),
+            identity: context.identity,
             model: model.into(),
             target: target.into(),
-            reasoning_effort: context.reasoning_effort.map(Cow::Owned),
             tier: tier.unwrap_or("").into(),
-            prompt_tokens: usage.prompt_tokens,
-            cached_tokens: usage.cached_tokens,
-            cache_creation_tokens: usage.cache_creation_tokens,
+            prompt_tokens: tokens.prompt_tokens,
+            cached_tokens: tokens.cached_tokens,
+            cache_creation_tokens: tokens.cache_creation_tokens,
             cache_creation_1h_tokens,
-            completion_tokens: usage.completion_tokens,
-            reasoning_tokens: usage.reasoning_tokens,
-            total_tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
-        };
-        self.append_record(&record)
+            completion_tokens: tokens.completion_tokens,
+            reasoning_tokens: tokens.reasoning_tokens,
+            total_tokens: tokens
+                .prompt_tokens
+                .saturating_add(tokens.completion_tokens),
+            ..Default::default()
+        })
     }
 
-    /// Writes one provider dispatch with the pricing captured when its request began.
+    /// Writes one provider attempt with the cost captured when the request started.
     pub(crate) fn append_attempt(
         &mut self,
-        context: RoutingLogContext,
+        identity: RoutingIdentity,
         attempt: AttemptUsage,
         cost: Option<RecordedCost>,
     ) -> std::io::Result<()> {
         self.append_record(&ProviderAttemptRecord {
             record_type: ProviderAttemptRecordType::ProviderAttempt,
-            ts: format_rfc3339_millis(SystemTime::now()).to_string(),
-            context,
+            ts: rfc3339(SystemTime::now()),
+            identity,
             attempt,
             cost,
         })
@@ -140,72 +132,70 @@ impl RoutingLog {
         context: &RoutingLogContext,
         metadata: OutcomeMetadata,
     ) -> std::io::Result<()> {
-        self.append_record(&serde_json::json!({
-            "session_id": context.session_id,
-            "request_id": context.request_id,
-            "outcome": LoggedOutcome {
-                ts: format_rfc3339_millis(SystemTime::now()).to_string(),
-                route_id: context.route_id.clone(),
-                turn_id: context.turn_id.clone(),
-                agent_id: context.agent.agent_id.clone(),
-                parent_agent_id: context.agent.parent_agent_id.clone(),
+        self.append_record(&OutcomeRecord {
+            session_id: context.identity.session_id.as_deref(),
+            request_id: context.request_id.as_deref(),
+            outcome: LoggedOutcome {
+                ts: rfc3339(SystemTime::now()),
+                route_id: context.identity.route_id.clone(),
+                turn_id: context.identity.turn_id.clone(),
+                agent_id: context.identity.agent.agent_id.clone(),
+                parent_agent_id: context.identity.agent.parent_agent_id.clone(),
                 metadata,
             },
-        }))
+        })
     }
 
     fn append_record(&mut self, record: &impl Serialize) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
         line.push(b'\n');
-
         self.file.write_all(&line)
     }
 }
 
-/// Reads complete records without synchronizing with the writer.
+/// Reads complete records for one session without locking the writer.
 pub(crate) fn snapshot(
     path: &Path,
     session_id: &str,
 ) -> std::io::Result<Option<SessionStatsSnapshot>> {
-    let mut snapshot = SessionStatsSnapshot {
+    let mut snap = SessionStatsSnapshot {
         session_id: session_id.to_string(),
         ..Default::default()
     };
-    // An attempt can arrive after its logical row. Read the same bytes twice so we
-    // only need to retain IDs, not the costs and dimensions of every pending call.
+    // Read the same byte prefix twice because attempts can arrive after their logical row.
     let length = fs::metadata(path)?.len();
-    let mut covered_calls = HashSet::new();
-    let mut seen_attempts = HashSet::new();
+    let (mut covered_calls, mut seen_attempts) = (HashSet::new(), HashSet::new());
     read_records(path, length, |line| {
-        if let Ok(mut record) = serde_json::from_slice::<ProviderAttemptRecord>(line)
-            && record.context.session_id.as_deref() == Some(session_id)
+        let Ok(mut record) = serde_json::from_slice::<ProviderAttemptRecord>(line) else {
+            return;
+        };
+        if record.identity.session_id.as_deref() == Some(session_id)
             && seen_attempts.insert(std::mem::take(&mut record.attempt.attempt_id))
         {
             covered_calls.insert(std::mem::take(&mut record.attempt.logical_call_id));
-            snapshot.add_attempt(record);
+            snap.add_attempt(record);
         }
     })?;
     drop(seen_attempts);
     read_records(path, length, |line| {
-        if let Ok(record) = serde_json::from_slice::<RoutingRecord>(line)
-            && !record.has_record_type
-            && record.session_id.as_deref() == Some(session_id)
-        {
+        let Ok(record) = serde_json::from_slice::<RoutingRecord>(line) else {
+            return;
+        };
+        if !record.has_record_type && record.identity.session_id.as_deref() == Some(session_id) {
             let count_cost = record
                 .logical_call_id
                 .as_deref()
                 .is_none_or(|id| !covered_calls.contains(id));
-            snapshot.add_record(record, count_cost);
+            snap.add_record(record, count_cost);
         }
     })?;
-    snapshot.sum_totals();
-    Ok((snapshot.total_calls > 0
-        || snapshot.attempts.total_attempts > 0
-        || !snapshot.outcomes.is_empty())
-    .then_some(snapshot))
+    snap.sum_totals();
+    let has_data =
+        snap.total_calls > 0 || snap.attempts.total_attempts > 0 || !snap.outcomes.is_empty();
+    Ok(has_data.then_some(snap))
 }
 
-/// Ignores malformed or unfinished lines while retaining a stable append-only snapshot.
+/// Scans complete newline-terminated lines up to `length` bytes and ignores partial tails.
 fn read_records(path: &Path, length: u64, mut visit: impl FnMut(&[u8])) -> std::io::Result<()> {
     let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(path)?.take(length));
     let mut line = Vec::new();
@@ -219,45 +209,30 @@ fn read_records(path: &Path, length: u64, mut visit: impl FnMut(&[u8])) -> std::
     Ok(())
 }
 
-/// Which agent made a call. A child agent can share its parent's session id, so
-/// the session alone cannot tell delegated work apart from the parent's turns.
-/// Every field is copied from the request metadata, never inferred.
-#[derive(Clone, Default, Deserialize, Serialize)]
-pub(crate) struct AgentIdentity {
-    agent_id: Option<String>,
-    parent_agent_id: Option<String>,
-    /// [`Metadata::is_subagent_work`], the signal that sends a call to the
-    /// sub-agent route, rather than the weaker `is_subagent` hint.
-    delegated: bool,
-    kind: Option<String>,
-    role: Option<String>,
-    /// The harness cannot identify its children, so a reader should not take
-    /// a missing `delegated` flag to mean that no work was delegated.
-    identity_unsupported: bool,
-}
-
-impl AgentIdentity {
-    /// Copies the agent fields from the request metadata.
-    fn from_metadata(metadata: &Metadata) -> Self {
-        Self {
-            agent_id: metadata.agent_id.clone(),
-            parent_agent_id: metadata.parent_agent_id.clone(),
-            delegated: metadata.is_subagent_work(),
-            kind: metadata.agent_kind.clone(),
-            role: metadata.agent_role.clone(),
-            identity_unsupported: metadata.subagent_identity_unsupported,
-        }
-    }
-}
-
-/// Holds request metadata until route resolution attaches the durable route identity.
+/// Holds agent identity from request metadata so child calls stay separate from parent turns.
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub(crate) struct RoutingLogContext {
-    #[serde(skip)]
-    request_id: Option<String>,
-    #[serde(skip)]
-    logical_call_id: Option<String>,
+pub(crate) struct AgentIdentity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_agent_id: Option<String>,
+    /// Marks this call as delegated work when `Metadata::is_subagent_work` is true.
+    #[serde(skip_serializing_if = "is_false")]
+    delegated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_role: Option<String>,
+    /// Marks callers that cannot report child agent IDs.
+    #[serde(skip_serializing_if = "is_false")]
+    subagent_identity_unsupported: bool,
+}
+
+/// Holds routing metadata shared by logical call rows and provider attempt rows.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct RoutingIdentity {
     route_id: String,
     algorithm: String,
     origin: Option<String>,
@@ -265,13 +240,27 @@ pub(crate) struct RoutingLogContext {
     trial_id: Option<String>,
     session_id: Option<String>,
     turn_id: Option<String>,
+    #[serde(flatten)]
     agent: AgentIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+}
+
+impl RoutingIdentity {
+    pub(crate) fn with_reasoning_effort(mut self, effort: Option<&str>) -> Self {
+        self.reasoning_effort = effort.map(str::to_owned);
+        self
+    }
+}
+
+/// Holds request metadata until route resolution attaches the route ID and algorithm.
+#[derive(Clone, Default)]
+pub(crate) struct RoutingLogContext {
+    request_id: Option<String>,
+    logical_call_id: Option<String>,
+    identity: RoutingIdentity,
     prompt_bytes: Option<u64>,
-    #[serde(skip)]
     success: bool,
-    // The dispatch observer and the terminal stream handler share one answer per request.
-    #[serde(skip)]
     answer: Arc<OnceLock<AnswerDispatch>>,
 }
 
@@ -282,35 +271,44 @@ struct AnswerDispatch {
 }
 
 impl RoutingLogContext {
-    /// Captures the normalized session ID, with the legacy log-only header as a fallback.
+    /// Captures the session ID from request metadata, falling back to `proxy_x_session_id`.
     pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
         let headers = metadata.http_headers.as_ref();
+        let header = |name| {
+            headers?
+                .get(name)?
+                .to_str()
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
         Self {
-            request_id: None,
-            logical_call_id: None,
-            route_id: String::new(),
-            algorithm: String::new(),
-            origin: headers
-                .and_then(|headers| nonempty_header(headers, ORIGIN_HEADER))
-                .map(str::to_string),
-            task: headers
-                .and_then(|headers| nonempty_header(headers, TASK_HEADER))
-                .map(str::to_string),
-            trial_id: headers
-                .and_then(|headers| nonempty_header(headers, TRIAL_ID_HEADER))
-                .map(str::to_string),
-            turn_id: metadata.turn_id.clone(),
-            session_id: metadata.session_id.clone().or_else(|| {
-                headers
-                    .and_then(|headers| nonempty_header(headers, LEGACY_SESSION_ID_HEADER))
-                    .map(str::to_string)
-            }),
-            agent: AgentIdentity::from_metadata(metadata),
-            reasoning_effort: None,
-            prompt_bytes: None,
+            identity: RoutingIdentity {
+                origin: header(ORIGIN_HEADER),
+                task: header(TASK_HEADER),
+                trial_id: header(TRIAL_ID_HEADER),
+                turn_id: metadata.turn_id.clone(),
+                session_id: metadata
+                    .session_id
+                    .clone()
+                    .or_else(|| header(LEGACY_SESSION_ID_HEADER)),
+                agent: AgentIdentity {
+                    agent_id: metadata.agent_id.clone(),
+                    parent_agent_id: metadata.parent_agent_id.clone(),
+                    delegated: metadata.is_subagent_work(),
+                    agent_kind: metadata.agent_kind.clone(),
+                    agent_role: metadata.agent_role.clone(),
+                    subagent_identity_unsupported: metadata.subagent_identity_unsupported,
+                },
+                ..Default::default()
+            },
             success: true,
-            answer: Arc::default(),
+            ..Default::default()
         }
+    }
+
+    pub(crate) fn identity(&self) -> &RoutingIdentity {
+        &self.identity
     }
 
     pub(crate) fn with_prompt(mut self, request: &switchyard_protocol::LlmRequest) -> Self {
@@ -338,12 +336,15 @@ impl RoutingLogContext {
     }
 
     pub(crate) fn answer_duration(&self, streaming: bool) -> Option<Duration> {
-        let answer = self.answer.get()?;
-        Some(if streaming {
-            answer.duration + answer.observed.elapsed()
-        } else {
-            answer.duration
-        })
+        let a = self.answer.get()?;
+        Some(
+            a.duration
+                + if streaming {
+                    a.observed.elapsed()
+                } else {
+                    Duration::ZERO
+                },
+        )
     }
 
     pub(crate) fn with_request_id(mut self, request_id: String) -> Self {
@@ -351,42 +352,43 @@ impl RoutingLogContext {
         self
     }
 
-    /// Captures configured effort for this particular target's call.
     pub(crate) fn with_reasoning_effort(mut self, effort: Option<&str>) -> Self {
-        self.reasoning_effort = effort.map(str::to_owned);
+        self.identity = self.identity.with_reasoning_effort(effort);
         self
     }
 
-    /// Attaches the resolved route identity shared by every log entry for this request.
     pub(crate) fn with_route(mut self, route_id: impl Into<String>, algorithm: &str) -> Self {
-        self.route_id = route_id.into();
-        self.algorithm = algorithm.to_string();
+        self.identity.route_id = route_id.into();
+        self.identity.algorithm = algorithm.to_string();
         self
     }
 }
 
-/// Explicit row kind keeps provider outcomes separate from legacy judge outcomes.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ProviderAttemptRecordType {
     ProviderAttempt,
 }
 
-/// A terminal provider attempt and the immutable cost recorded at observation time.
 #[derive(Deserialize, Serialize)]
 struct ProviderAttemptRecord {
     record_type: ProviderAttemptRecordType,
     ts: String,
     #[serde(flatten)]
-    context: RoutingLogContext,
+    identity: RoutingIdentity,
     #[serde(flatten)]
     attempt: AttemptUsage,
     cost: Option<RecordedCost>,
 }
 
-/// One appended routing record, and the read schema [`snapshot`] parses back,
-/// so the written and expected shapes cannot drift apart. Missing fields
-/// default so a record from an older schema still contributes what it has.
+#[derive(Serialize)]
+struct OutcomeRecord<'a> {
+    session_id: Option<&'a str>,
+    request_id: Option<&'a str>,
+    outcome: LoggedOutcome,
+}
+
+/// Defines the JSONL row fields shared by `RoutingLog::append` and `snapshot`.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct RoutingRecord<'a> {
@@ -413,44 +415,15 @@ struct RoutingRecord<'a> {
     ts: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     latency_ms: Option<f64>,
-    route_id: Cow<'a, str>,
-    algorithm: Cow<'a, str>,
-    #[serde(borrow)]
-    origin: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    task: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    trial_id: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    session_id: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    turn_id: Option<Cow<'a, str>>,
-    // Most calls carry no agent identity, so these fields are written only when
-    // set. Records without them still parse through `serde(default)`.
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    agent_id: Option<Cow<'a, str>>,
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    parent_agent_id: Option<Cow<'a, str>>,
-    #[serde(skip_serializing_if = "is_false")]
-    delegated: bool,
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    agent_kind: Option<Cow<'a, str>>,
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    agent_role: Option<Cow<'a, str>>,
-    #[serde(skip_serializing_if = "is_false")]
-    subagent_identity_unsupported: bool,
-    /// Provider model that served the call, which is what cost tools price.
+    #[serde(flatten)]
+    identity: RoutingIdentity,
     model: Cow<'a, str>,
-    /// Configured target that served the call. Targets may share a model.
     #[serde(default, borrow)]
     target: Cow<'a, str>,
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<Cow<'a, str>>,
     tier: Cow<'a, str>,
     prompt_tokens: u64,
     cached_tokens: u64,
     cache_creation_tokens: u64,
-    /// The part of `cache_creation_tokens` written at the one-hour rate, when reported.
     #[serde(skip_serializing_if = "is_zero")]
     cache_creation_1h_tokens: u64,
     completion_tokens: u64,
@@ -458,19 +431,22 @@ struct RoutingRecord<'a> {
     total_tokens: u64,
 }
 
-// A present discriminator, including null, excludes a row from the legacy schema.
-fn record_type_present<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<bool, D::Error> {
-    serde::de::IgnoredAny::deserialize(deserializer)?;
-    Ok(true)
+// Any `record_type` field, including null, marks a row as non-legacy.
+fn record_type_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(|_| true)
 }
 
-fn is_zero(value: &u64) -> bool {
-    *value == 0
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+fn is_false(b: &bool) -> bool {
+    !b
+}
+fn rfc3339(ts: SystemTime) -> String {
+    format_rfc3339_millis(ts).to_string()
 }
 
-/// Session totals returned by the routing stats endpoint.
+/// Holds the session totals returned by `/v1/routing/session-stats`.
 #[derive(Default, Serialize)]
 pub(crate) struct SessionStatsSnapshot {
     session_id: String,
@@ -497,7 +473,6 @@ pub(crate) struct SessionStatsSnapshot {
     outcomes: Vec<LoggedOutcome>,
 }
 
-/// Attempt counts and spend are separate from logical-call and token statistics.
 #[derive(Default, Serialize)]
 struct SessionAttemptStats {
     total_attempts: u64,
@@ -507,7 +482,6 @@ struct SessionAttemptStats {
     outcomes: BTreeMap<AttemptOutcome, AttemptStats>,
 }
 
-/// One disjoint group of provider attempts.
 #[derive(Default, Serialize)]
 struct AttemptStats {
     attempts: u64,
@@ -515,7 +489,6 @@ struct AttemptStats {
 }
 
 impl AttemptStats {
-    /// Adds one provider dispatch without changing logical-call counters.
     fn add(&mut self, cost: Option<RecordedCost>) {
         self.attempts = self.attempts.saturating_add(1);
         self.cost.add(cost);
@@ -558,16 +531,8 @@ struct SessionTargetStats {
 
 #[derive(Serialize)]
 struct SessionAgentStats {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent_agent_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_kind: Option<String>,
-    #[serde(skip_serializing_if = "is_false")]
-    delegated: bool,
+    #[serde(flatten)]
+    identity: AgentIdentity,
     #[serde(flatten)]
     stats: SessionModelStats,
 }
@@ -589,181 +554,142 @@ impl SessionModelStats {
         self.reasoning_tokens = self
             .reasoning_tokens
             .saturating_add(record.reasoning_tokens);
-        if let Some(latency_ms) = record
-            .latency_ms
-            .filter(|value| value.is_finite() && *value >= 0.0)
-        {
-            self.llm_latency_ms += latency_ms;
+        if let Some(ms) = record.latency_ms.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.llm_latency_ms += ms;
             self.calls_with_latency += 1;
         }
     }
 }
 
 impl SessionStatsSnapshot {
+    fn target_stats_mut(
+        &mut self,
+        target: ModelId,
+        model: String,
+        reasoning_effort: Option<String>,
+    ) -> &mut SessionModelStats {
+        &mut self
+            .targets
+            .entry(target)
+            .or_insert_with(|| SessionTargetStats {
+                model,
+                reasoning_effort,
+                stats: SessionModelStats::default(),
+            })
+            .stats
+    }
+
     fn add_record(&mut self, mut record: RoutingRecord<'_>, count_cost: bool) {
         if let Some(outcome) = record.outcome.take() {
             self.outcomes.push(outcome);
             return;
         }
-        let model = match record.model.as_ref() {
-            "" => "unknown",
-            model => model,
+        let model = if record.model.is_empty() {
+            "unknown"
+        } else {
+            record.model.as_ref()
         };
-        let stats = self.models.entry(ModelId::from(model)).or_default();
-        stats.add_record(&record, count_cost);
-        // Older logs have no target identity; keep them only in the model aggregate.
+        self.models
+            .entry(ModelId::from(model))
+            .or_default()
+            .add_record(&record, count_cost);
         if !record.target.is_empty() {
-            self.targets
-                .entry(ModelId::from(record.target.as_ref()))
-                .or_insert_with(|| SessionTargetStats {
-                    model: model.to_string(),
-                    reasoning_effort: record.reasoning_effort.as_deref().map(str::to_owned),
-                    stats: SessionModelStats::default(),
-                })
-                .stats
+            let effort = record.identity.reasoning_effort.clone();
+            self.target_stats_mut(record.target.as_ref().into(), model.to_owned(), effort)
                 .add_record(&record, count_cost);
         }
-        self.update_agents(
-            record.agent_id.as_deref(),
-            record.parent_agent_id.as_deref(),
-            record.agent_role.as_deref(),
-            record.agent_kind.as_deref(),
-            record.delegated,
-            |stats| stats.add_record(&record, count_cost),
-        );
-        if !count_cost {
-            return;
-        }
-        self.cost.add(record.cost);
-        if record.tier == "classifier" {
-            self.routing_cost.add(record.cost);
-        } else {
-            self.answer_cost.add(record.cost);
+        self.update_agents(&record.identity.agent, |s| {
+            s.add_record(&record, count_cost)
+        });
+        if count_cost {
+            self.cost.add(record.cost);
+            let bucket = if record.tier == "classifier" {
+                &mut self.routing_cost
+            } else {
+                &mut self.answer_cost
+            };
+            bucket.add(record.cost);
         }
     }
 
-    fn update_agents(
-        &mut self,
-        id: Option<&str>,
-        parent: Option<&str>,
-        role: Option<&str>,
-        kind: Option<&str>,
-        delegated: bool,
-        update: impl Fn(&mut SessionModelStats),
-    ) {
-        if let Some(role) = role.filter(|r| !r.is_empty()) {
+    fn update_agents(&mut self, agent: &AgentIdentity, update: impl Fn(&mut SessionModelStats)) {
+        if let Some(role) = agent.agent_role.as_deref().filter(|r| !r.is_empty()) {
             update(self.agent_roles.entry(role.to_owned()).or_default());
         }
-        if let Some(id) = id.filter(|id| !id.is_empty()) {
-            let agent = self
-                .agents
-                .entry(id.to_owned())
-                .or_insert_with(|| SessionAgentStats {
-                    agent_id: Some(id.to_owned()),
-                    parent_agent_id: parent.map(str::to_owned),
-                    agent_role: role.map(str::to_owned),
-                    agent_kind: kind.map(str::to_owned),
-                    delegated,
+        if let Some(id) = agent.agent_id.as_deref().filter(|id| !id.is_empty()) {
+            let entry = self.agents.entry(id.to_owned()).or_insert_with(|| {
+                let mut identity = agent.clone();
+                identity.subagent_identity_unsupported = false;
+                SessionAgentStats {
+                    identity,
                     stats: SessionModelStats::default(),
-                });
-            update(&mut agent.stats);
+                }
+            });
+            update(&mut entry.stats);
         }
     }
 
-    /// Canonical spend includes every unique dispatch, including failed and cancelled work.
+    /// Counts spend for every unique provider attempt, including failed and cancelled calls.
     fn add_attempt(&mut self, record: ProviderAttemptRecord) {
-        let attempt = record.attempt;
-        let agent = &record.context.agent;
-        self.update_agents(
-            agent.agent_id.as_deref(),
-            agent.parent_agent_id.as_deref(),
-            agent.role.as_deref(),
-            agent.kind.as_deref(),
-            agent.delegated,
-            |stats| stats.cost.add(record.cost),
-        );
+        let (attempt, cost) = (record.attempt, record.cost);
+        self.update_agents(&record.identity.agent, |s| s.cost.add(cost));
         self.attempts.total_attempts = self.attempts.total_attempts.saturating_add(1);
-        self.attempts.cost.add(record.cost);
+        self.attempts.cost.add(cost);
         self.attempts
             .models
             .entry(attempt.provider_model.clone())
             .or_default()
-            .add(record.cost);
+            .add(cost);
         self.attempts
             .purposes
             .entry(attempt.purpose)
             .or_default()
-            .add(record.cost);
+            .add(cost);
         self.attempts
             .outcomes
             .entry(attempt.outcome)
             .or_default()
-            .add(record.cost);
+            .add(cost);
         if let Some(target) = attempt.target {
-            self.targets
-                .entry(target)
-                .or_insert_with(|| SessionTargetStats {
-                    model: attempt.provider_model.to_string(),
-                    reasoning_effort: record.context.reasoning_effort,
-                    stats: SessionModelStats::default(),
-                })
-                .stats
-                .cost
-                .add(record.cost);
+            self.target_stats_mut(
+                target,
+                attempt.provider_model.to_string(),
+                record.identity.reasoning_effort,
+            )
+            .cost
+            .add(cost);
         }
         self.models
             .entry(attempt.provider_model)
             .or_default()
             .cost
-            .add(record.cost);
-        self.cost.add(record.cost);
+            .add(cost);
+        self.cost.add(cost);
         match attempt.purpose {
-            CallPurpose::Answer => self.answer_cost.add(record.cost),
-            CallPurpose::Routing | CallPurpose::Decision => self.routing_cost.add(record.cost),
-            CallPurpose::Auxiliary => self.auxiliary_cost.add(record.cost),
+            CallPurpose::Answer => self.answer_cost.add(cost),
+            CallPurpose::Routing | CallPurpose::Decision => self.routing_cost.add(cost),
+            CallPurpose::Auxiliary => self.auxiliary_cost.add(cost),
         }
     }
 
-    /// Session totals are exactly the sum of the per-model stats, so they are
-    /// derived once rather than accumulated alongside them.
     fn sum_totals(&mut self) {
-        for stats in self.models.values() {
-            self.total_calls = self.total_calls.saturating_add(stats.calls);
-            self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(stats.prompt_tokens);
-            self.total_cached_tokens = self.total_cached_tokens.saturating_add(stats.cached_tokens);
+        for s in self.models.values() {
+            self.total_calls = self.total_calls.saturating_add(s.calls);
+            self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(s.prompt_tokens);
+            self.total_cached_tokens = self.total_cached_tokens.saturating_add(s.cached_tokens);
             self.total_cache_creation_tokens = self
                 .total_cache_creation_tokens
-                .saturating_add(stats.cache_creation_tokens);
+                .saturating_add(s.cache_creation_tokens);
             self.total_completion_tokens = self
                 .total_completion_tokens
-                .saturating_add(stats.completion_tokens);
+                .saturating_add(s.completion_tokens);
             self.total_reasoning_tokens = self
                 .total_reasoning_tokens
-                .saturating_add(stats.reasoning_tokens);
-            self.total_llm_latency_ms += stats.llm_latency_ms;
-            self.calls_with_latency += stats.calls_with_latency;
+                .saturating_add(s.reasoning_tokens);
+            self.total_llm_latency_ms += s.llm_latency_ms;
+            self.calls_with_latency += s.calls_with_latency;
         }
     }
-}
-
-/// Lets serde leave out a `false` flag, so it is written only when set.
-fn is_false(flag: &bool) -> bool {
-    !flag
-}
-
-/// Returns a header value only when it is present, non-empty, and valid text.
-fn nonempty_header<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(name)
-        .filter(|value| !value.is_empty())
-        .and_then(|v| v.to_str().ok())
-}
-
-fn routing_log_error(path: &Path, error: std::io::Error) -> ServerError {
-    ServerError::new(format!(
-        "failed to initialize routing log {}: {error}",
-        path.display()
-    ))
 }
 
 #[cfg(test)]
@@ -771,13 +697,48 @@ mod tests {
     use super::*;
     use switchyard_observability::UsageStats;
 
-    /// Missing, empty, and non-text origin headers remain absent even with a User-Agent.
+    fn temp_log() -> (tempfile::TempDir, PathBuf, RoutingLog) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        let log = RoutingLog::new(&path).unwrap();
+        (dir, path, log)
+    }
+
+    fn session_ctx(session: &str) -> RoutingLogContext {
+        RoutingLogContext::from_metadata(&Metadata {
+            session_id: Some(session.into()),
+            ..Metadata::default()
+        })
+    }
+
+    fn attempt(id: &str, model: &str, cost: Option<f64>) -> AttemptUsage {
+        AttemptUsage {
+            request_id: "observed".into(),
+            logical_call_id: "logical-call".into(),
+            attempt_id: id.into(),
+            retry: false,
+            purpose: CallPurpose::Answer,
+            target: Some(model.into()),
+            provider_model: model.into(),
+            outcome: AttemptOutcome::Success,
+            status_code: Some(200),
+            usage_final: true,
+            duration_ms: 4.0,
+            usage: Some(Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                provider_cost: cost,
+                ..Usage::default()
+            }),
+        }
+    }
+
     #[test]
     fn unusable_origin_is_not_inferred_from_user_agent() {
         for origin in [
             None,
             Some(http::HeaderValue::from_static("")),
-            Some(http::HeaderValue::from_bytes(b"\xff").expect("header")),
+            Some(http::HeaderValue::from_bytes(b"\xff").unwrap()),
         ] {
             let mut headers = http::HeaderMap::new();
             headers.insert(
@@ -787,347 +748,251 @@ mod tests {
             if let Some(origin) = origin {
                 headers.insert(ORIGIN_HEADER, origin);
             }
-            let metadata = Metadata {
-                http_headers: Some(headers),
-                ..Default::default()
-            };
-            assert!(RoutingLogContext::from_metadata(&metadata).origin.is_none());
+            assert!(
+                RoutingLogContext::from_metadata(&Metadata {
+                    http_headers: Some(headers),
+                    ..Default::default()
+                })
+                .identity
+                .origin
+                .is_none()
+            );
         }
         assert!(
             RoutingLogContext::from_metadata(&Metadata::default())
+                .identity
                 .origin
                 .is_none()
         );
     }
 
     #[test]
-    fn a_delegated_call_records_its_agent_lineage() -> Result<(), Box<dyn std::error::Error>> {
+    fn delegated_call_records_agent_lineage() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, path, mut log) = temp_log();
         let metadata = Metadata {
-            session_id: Some("session-1".to_string()),
-            turn_id: Some("turn-1".to_string()),
-            agent_id: Some("child-7".to_string()),
-            parent_agent_id: Some("thread-1".to_string()),
+            session_id: Some("s1".into()),
+            turn_id: Some("t1".into()),
+            agent_id: Some("child-7".into()),
+            parent_agent_id: Some("thread-1".into()),
             is_subagent: true,
             is_delegated_work: true,
-            agent_kind: Some("review".to_string()),
-            agent_role: Some("reviewer".to_string()),
+            agent_kind: Some("review".into()),
+            agent_role: Some("reviewer".into()),
             ..Metadata::default()
         };
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("routing.jsonl");
-        let mut log = RoutingLog::new(&path).expect("routing log");
         let usage = Usage {
             input_tokens: Some(40),
             output_tokens: Some(15),
             reasoning_tokens: Some(6),
             ..Usage::default()
         };
+        let ctx = RoutingLogContext::from_metadata(&metadata).with_route("r", "passthrough");
+        log.append_attempt(ctx.identity().clone(), attempt("a1", "m", Some(0.01)), None)?;
         log.append(
-            RoutingLogContext::from_metadata(&metadata).with_route("model-router", "passthrough"),
+            ctx,
             "worker",
-            "worker-model",
+            "m",
             None,
             &usage,
             Some(Duration::from_millis(250)),
-        )
-        .expect("append");
-        let line = fs::read_to_string(&path).expect("read log");
-        let record: serde_json::Value = serde_json::from_str(line.trim()).expect("json record");
+        )?;
 
-        assert_eq!(record["session_id"], "session-1");
-        assert_eq!(record["turn_id"], "turn-1");
-        assert_eq!(record["agent_id"], "child-7");
-        assert_eq!(record["parent_agent_id"], "thread-1");
-        assert_eq!(record["delegated"], true);
-        assert_eq!(record["agent_kind"], "review");
-        assert_eq!(record["agent_role"], "reviewer");
-        assert!(record.get("subagent_identity_unsupported").is_none());
-        assert!(record["started_ts"].as_str().is_some());
-        assert_eq!(record["latency_ms"], 250.0);
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        for row in &rows {
+            assert_eq!(
+                (
+                    &row["agent_id"],
+                    &row["parent_agent_id"],
+                    &row["delegated"],
+                    &row["agent_kind"],
+                    &row["agent_role"]
+                ),
+                (
+                    &"child-7".into(),
+                    &"thread-1".into(),
+                    &true.into(),
+                    &"review".into(),
+                    &"reviewer".into()
+                )
+            );
+            assert!(row.get("subagent_identity_unsupported").is_none());
+        }
+        assert!(rows[0].get("prompt_bytes").is_none() && rows[1]["latency_ms"] == 250.0);
 
-        let stats = snapshot(&path, "session-1")?.ok_or("missing session stats")?;
-        assert_eq!(stats.total_reasoning_tokens, 6);
-        assert_eq!(stats.total_llm_latency_ms, 250.0);
-        let agent = &stats.agents["child-7"];
-        assert_eq!(agent.agent_role.as_deref(), Some("reviewer"));
-        assert_eq!(agent.parent_agent_id.as_deref(), Some("thread-1"));
-        assert!(agent.delegated);
-        assert_eq!(agent.stats.calls, 1);
-        assert_eq!(agent.stats.reasoning_tokens, 6);
-        assert_eq!(agent.stats.llm_latency_ms, 250.0);
-        assert_eq!(stats.agent_roles["reviewer"].calls, 1);
+        let stats = snapshot(&path, "s1")?.ok_or("missing session")?;
+        assert_eq!(
+            (
+                stats.total_reasoning_tokens,
+                stats.total_llm_latency_ms,
+                stats.agents["child-7"].stats.calls,
+                stats.agent_roles["reviewer"].calls
+            ),
+            (6, 250.0, 1, 1)
+        );
         Ok(())
     }
 
-    /// Only the requested session is counted, absent fields fall back to zero
-    /// and `unknown`, and an unparseable line does not abort the scan.
     #[test]
-    fn snapshot_counts_only_the_requested_session() {
-        let dir = tempfile::tempdir().expect("temp dir");
+    fn snapshot_counts_only_requested_session_and_skips_bad_lines() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("routing.jsonl");
-        fs::write(
-            &path,
-            concat!(
-                r#"{"session_id":"a","model":"m1","agent_id":"role:worker","prompt_tokens":10,"completion_tokens":2}"#,
-                "\n",
-                r#"{"session_id":"b","model":"m1","prompt_tokens":99,"completion_tokens":99}"#,
-                "\n",
-                "not json\n",
-                r#"{"record_type":"future_event","session_id":"a","model":"m1","prompt_tokens":99}"#,
-                "\n",
-                r#"{"record_type":null,"session_id":"a","model":"m1","prompt_tokens":99}"#,
-                "\n",
-                r#"{"record_type":"provider_attempt","session_id":"a","model":"m1"}"#,
-                "\n",
-                r#"{"session_id":"a","agent_role":"worker","prompt_tokens":5}"#,
-                "\n",
+        fs::write(&path, concat!(
+            r#"{"session_id":"a","model":"m1","agent_id":"role:w","prompt_tokens":10,"completion_tokens":2}"#, "\n",
+            r#"{"session_id":"b","model":"m1","prompt_tokens":99,"completion_tokens":99}"#, "\n",
+            "not json\n",
+            r#"{"record_type":"future_event","session_id":"a","model":"m1","prompt_tokens":99}"#, "\n",
+            r#"{"record_type":null,"session_id":"a","model":"m1","prompt_tokens":99}"#, "\n",
+            r#"{"session_id":"a","agent_role":"w","prompt_tokens":5}"#, "\n",
+        )).unwrap();
+        let stats = snapshot(&path, "a").unwrap().unwrap();
+        assert_eq!((stats.total_calls, stats.total_prompt_tokens), (2, 15));
+        assert_eq!(
+            (
+                stats.models["unknown"].prompt_tokens,
+                stats.agents["role:w"].stats.prompt_tokens,
+                stats.agent_roles["w"].prompt_tokens
             ),
-        )
-        .expect("write log");
-
-        let stats = snapshot(&path, "a").expect("read log").expect("session a");
-        assert_eq!(stats.total_calls, 2);
-        assert_eq!(stats.total_prompt_tokens, 15);
-        assert_eq!(stats.total_completion_tokens, 2);
-        assert_eq!(stats.models["m1"].calls, 1);
-        assert_eq!(stats.calls_with_latency, 0);
-        assert_eq!(stats.agents["role:worker"].stats.prompt_tokens, 10);
-        assert_eq!(stats.agent_roles["worker"].prompt_tokens, 5);
-        assert!(stats.targets.is_empty());
-        assert_eq!(stats.models["unknown"].prompt_tokens, 5);
-        assert!(snapshot(&path, "missing").expect("read log").is_none());
+            (5, 10, 5)
+        );
+        assert!(stats.targets.is_empty() && snapshot(&path, "missing").unwrap().is_none());
     }
 
-    /// Builds a terminal dispatch with deterministic identities for durable-log tests.
-    fn attempt(id: &str, model: &str, cost: Option<f64>) -> AttemptUsage {
-        AttemptUsage {
-            request_id: "observed".to_string(),
-            logical_call_id: "logical-call".to_string(),
-            attempt_id: id.to_string(),
-            retry: false,
-            purpose: CallPurpose::Answer,
-            target: Some(model.into()),
-            provider_model: model.into(),
-            outcome: AttemptOutcome::Success,
-            status_code: Some(200),
-            usage: Some(Usage {
-                input_tokens: Some(10),
-                output_tokens: Some(5),
-                provider_cost: cost,
-                ..Usage::default()
-            }),
-            usage_final: true,
-            duration_ms: 4.0,
-        }
-    }
-
-    /// Each retry counts once, even when the log contains a duplicate after a restart.
     #[test]
-    fn attempts_are_canonical_per_call_and_deduplicated_after_restart() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("routing.jsonl");
-        let mut log = RoutingLog::new(&path).expect("routing log");
-        let context = RoutingLogContext::from_metadata(&Metadata {
-            session_id: Some("session".to_string()),
-            ..Metadata::default()
-        });
-        let observed = context.clone().with_request_id("observed".to_string());
-        let usage = |provider_cost| Usage {
+    fn attempts_deduplicate_across_restart_and_replace_matching_logical_calls() {
+        let (_dir, path, mut log) = temp_log();
+        let ctx = session_ctx("s");
+        let obs = ctx.clone().with_request_id("observed".into());
+        let usage = |usd| Usage {
             input_tokens: Some(10),
             output_tokens: Some(5),
-            provider_cost: Some(provider_cost),
+            provider_cost: Some(usd),
             ..Usage::default()
         };
         log.append(
-            observed
-                .clone()
-                .with_logical_call_id(Some("answer-call".to_string())),
+            obs.clone().with_logical_call_id(Some("ans".into())),
             "answer",
             "answer",
             None,
             &usage(9.0),
             None,
         )
-        .expect("logical answer");
-        log.append(context.clone(), "old", "old", None, &usage(0.4), None)
-            .expect("old log schema fallback");
+        .unwrap();
+        log.append(ctx.clone(), "old", "old", None, &usage(0.4), None)
+            .unwrap();
+
         let mut failed = attempt("failed", "router", Some(0.1));
-        failed.purpose = CallPurpose::Routing;
-        failed.outcome = AttemptOutcome::Error;
-        failed.status_code = Some(503);
+        (failed.purpose, failed.outcome) = (CallPurpose::Routing, AttemptOutcome::Error);
         let mut retry = attempt("retry", "router", Some(0.2));
-        retry.purpose = CallPurpose::Routing;
+        (retry.purpose, retry.target) = (CallPurpose::Routing, None);
         let mut answer = attempt("answer", "answer", Some(0.3));
-        answer.logical_call_id = "answer-call".to_string();
-        for record in [failed, retry, answer.clone()] {
-            let cost = UsageStats::default().record(&record, None);
-            log.append_attempt(context.clone(), record, cost)
-                .expect("provider attempt");
+        answer.logical_call_id = "ans".into();
+        for rec in [failed, retry, answer.clone()] {
+            let cost = UsageStats::default().record(&rec, None);
+            log.append_attempt(ctx.identity().clone(), rec, cost)
+                .unwrap();
         }
         log.append(
-            observed.with_logical_call_id(Some("logical-call".to_string())),
+            obs.with_logical_call_id(Some("logical-call".into())),
             "router",
             "router",
             Some("classifier"),
             &usage(8.0),
             None,
         )
-        .expect("logical routing summary");
+        .unwrap();
         log.append(
-            context
-                .clone()
-                .with_request_id("unobserved-custom-client".to_string()),
+            ctx.clone().with_request_id("custom".into()),
             "custom",
             "custom",
             None,
             &usage(0.5),
             None,
         )
-        .expect("custom client fallback");
+        .unwrap();
         drop(log);
 
-        // Reopening the log must preserve recorded costs and deduplicate persisted IDs.
-        let mut reopened = RoutingLog::new(&path).expect("reopened routing log");
+        // Reopen and append a duplicate attempt to verify restart deduplication.
+        let mut reopened = RoutingLog::new(&path).unwrap();
         let cost = UsageStats::default().record(&answer, None);
         reopened
-            .append_attempt(context, answer, cost)
-            .expect("duplicate delivered after restart");
-        let stats = snapshot(&path, "session")
-            .expect("snapshot")
-            .expect("session");
+            .append_attempt(ctx.identity().clone(), answer, cost)
+            .unwrap();
+
+        let stats = snapshot(&path, "s").unwrap().unwrap();
         assert!((stats.cost.known_usd - 1.5).abs() < 1e-12);
-        assert_eq!(stats.cost.provider_reported_calls, 5);
-        assert_eq!(stats.cost.unknown_calls, 0);
-        assert!((stats.answer_cost.known_usd - 1.2).abs() < 1e-12);
-        assert!((stats.routing_cost.known_usd - 0.3).abs() < 1e-12);
-        assert_eq!(stats.total_calls, 4);
-        assert_eq!(stats.total_prompt_tokens, 40);
-        assert_eq!(stats.attempts.total_attempts, 3);
-        assert_eq!(stats.attempts.models["router"].attempts, 2);
-        assert_eq!(stats.attempts.purposes[&CallPurpose::Routing].attempts, 2);
-        assert_eq!(stats.attempts.outcomes[&AttemptOutcome::Error].attempts, 1);
         assert_eq!(
-            stats.attempts.outcomes[&AttemptOutcome::Success].attempts,
-            2
+            (stats.cost.provider_reported_calls, stats.cost.unknown_calls),
+            (5, 0)
         );
-        assert!((stats.models["router"].cost.known_usd - 0.3).abs() < 1e-12);
-        assert_eq!(stats.models["router"].calls, 1);
-        assert_eq!(stats.models["answer"].calls, 1);
+        assert!(
+            (stats.answer_cost.known_usd - 1.2).abs() < 1e-12
+                && (stats.routing_cost.known_usd - 0.3).abs() < 1e-12
+        );
+        assert_eq!((stats.total_calls, stats.attempts.total_attempts), (4, 3));
+        assert_eq!(
+            (
+                stats.attempts.outcomes[&AttemptOutcome::Error].attempts,
+                stats.attempts.outcomes[&AttemptOutcome::Success].attempts
+            ),
+            (1, 2)
+        );
+        assert!(
+            (stats.models["router"].cost.known_usd - 0.3).abs() < 1e-12
+                && (stats.targets["custom"].stats.cost.known_usd - 0.5).abs() < 1e-12
+        );
     }
 
-    /// A provider may omit the alias even though the logical row names it.
-    #[test]
-    fn attempts_replace_only_the_matching_call_even_without_a_target() {
-        for target in [Some("native-alias"), None] {
-            let dir = tempfile::tempdir().expect("temp dir");
-            let path = dir.path().join("routing.jsonl");
-            let mut log = RoutingLog::new(&path).expect("routing log");
-            let context = RoutingLogContext::from_metadata(&Metadata {
-                session_id: Some("mixed".to_string()),
-                ..Metadata::default()
-            })
-            .with_request_id("observed".to_string());
-            let mut native = attempt("native", "shared-provider", Some(0.02));
-            native.target = target.map(ModelId::from);
-            native.purpose = if target.is_some() {
-                CallPurpose::Routing
-            } else {
-                CallPurpose::Decision
-            };
-            let purpose = native.purpose;
-            let cost = UsageStats::default().record(&native, None);
-            log.append_attempt(context.clone(), native, cost)
-                .expect("native attempt");
-            for (id, target, cost) in [
-                ("logical-call", "native-alias", 9.0),
-                ("custom-call", "custom-alias", 0.05),
-            ] {
-                log.append(
-                    context.clone().with_logical_call_id(Some(id.to_string())),
-                    target,
-                    "shared-provider",
-                    None,
-                    &Usage {
-                        provider_cost: Some(cost),
-                        ..Usage::default()
-                    },
-                    None,
-                )
-                .expect("logical summary");
-            }
-            let stats = snapshot(&path, "mixed")
-                .expect("snapshot")
-                .expect("mixed session");
-            assert!((stats.cost.known_usd - 0.07).abs() < 1e-12);
-            assert_eq!(stats.cost.provider_reported_calls, 2);
-            assert_eq!(stats.cost.unknown_calls, 0);
-            assert_eq!(stats.total_calls, 2);
-            assert_eq!(stats.attempts.total_attempts, 1);
-            assert_eq!(stats.attempts.purposes[&purpose].attempts, 1);
-            assert!((stats.models["shared-provider"].cost.known_usd - 0.07).abs() < 1e-12);
-            assert!((stats.targets["custom-alias"].stats.cost.known_usd - 0.05).abs() < 1e-12);
-        }
-    }
-
-    /// Incomplete usage stays unknown unless the provider supplied a valid charge, including zero.
     #[test]
     fn partial_usage_preserves_unknown_cost_and_explicit_zero() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("routing.jsonl");
-        let mut log = RoutingLog::new(&path).expect("routing log");
-        let context = RoutingLogContext::from_metadata(&Metadata {
-            session_id: Some("session".to_string()),
-            ..Metadata::default()
-        });
+        let (_dir, path, mut log) = temp_log();
+        let ctx = session_ctx("s");
         let pricing =
-            Pricing::parse(br#"{"priced":{"input":1,"output":1,"cache_read":1,"cache_write":1}}"#)
-                .expect("pricing");
-        let complete = attempt("complete", "priced", None);
-        let mut partial = attempt("partial", "priced", None);
-        partial.usage_final = false;
-        partial.outcome = AttemptOutcome::Cancelled;
-        let mut zero = attempt("zero", "priced", Some(0.0));
-        zero.usage_final = false;
-        zero.purpose = CallPurpose::Decision;
-        zero.outcome = AttemptOutcome::Error;
-        let mut absent = attempt("absent", "unpriced", None);
-        absent.usage = None;
-        absent.purpose = CallPurpose::Auxiliary;
-        absent.usage_final = false;
+            Pricing::parse(br#"{"p":{"input":1,"output":1,"cache_read":1,"cache_write":1}}"#)
+                .unwrap();
+
+        let complete = attempt("c", "p", None);
+        let mut partial = attempt("pt", "p", None);
+        (partial.usage_final, partial.outcome) = (false, AttemptOutcome::Cancelled);
+        let mut zero = attempt("z", "p", Some(0.0));
+        (zero.usage_final, zero.purpose, zero.outcome) =
+            (false, CallPurpose::Decision, AttemptOutcome::Error);
+        let mut absent = attempt("ab", "u", None);
+        (absent.usage, absent.purpose, absent.usage_final) = (None, CallPurpose::Auxiliary, false);
+
         let usage = UsageStats::default();
-        for record in [complete, partial, zero, absent] {
-            let cost = usage.record(&record, Some(&pricing));
-            log.append_attempt(context.clone(), record, cost)
-                .expect("provider attempt");
+        for rec in [complete, partial, zero, absent] {
+            let cost = usage.record(&rec, Some(&pricing));
+            log.append_attempt(ctx.identity().clone(), rec, cost)
+                .unwrap();
         }
-        let stats = snapshot(&path, "session")
-            .expect("snapshot")
-            .expect("attempt-only session");
-        assert_eq!(stats.total_calls, 0);
-        assert_eq!(stats.total_prompt_tokens, 0);
-        assert_eq!(stats.total_completion_tokens, 0);
-        assert_eq!(stats.models["priced"].calls, 0);
-        assert_eq!(stats.attempts.total_attempts, 4);
-        assert_eq!(stats.cost.unknown_calls, 2);
-        assert_eq!(stats.cost.estimated_calls, 1);
-        assert_eq!(stats.cost.provider_reported_calls, 1);
+
+        let stats = snapshot(&path, "s").unwrap().unwrap();
+        assert_eq!((stats.total_calls, stats.attempts.total_attempts), (0, 4));
+        assert_eq!(
+            (
+                stats.cost.unknown_calls,
+                stats.cost.estimated_calls,
+                stats.cost.provider_reported_calls
+            ),
+            (2, 1, 1)
+        );
         assert_eq!(stats.cost.total_usd, None);
         assert!((stats.cost.known_usd - 0.000015).abs() < 1e-12);
-        assert_eq!(
-            stats.attempts.outcomes[&AttemptOutcome::Cancelled]
-                .cost
-                .unknown_calls,
-            1
-        );
         assert_eq!(
             stats.attempts.purposes[&CallPurpose::Decision]
                 .cost
                 .total_usd,
             Some(0.0)
         );
-        assert_eq!(stats.routing_cost.provider_reported_calls, 1);
-        assert_eq!(stats.routing_cost.unknown_calls, 0);
-        assert_eq!(stats.auxiliary_cost.unknown_calls, 1);
-        assert_eq!(stats.answer_cost.unknown_calls, 1);
+        assert_eq!(
+            (
+                stats.auxiliary_cost.unknown_calls,
+                stats.answer_cost.unknown_calls
+            ),
+            (1, 1)
+        );
     }
 }

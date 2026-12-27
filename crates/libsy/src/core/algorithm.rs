@@ -194,7 +194,7 @@ pub struct CallModel {
 }
 
 impl CallModel {
-    /// Why the algorithm issued this model call, independent of its execution phase.
+    /// Returns why the algorithm issued this model call, independent of execution phase.
     pub fn purpose(&self) -> CallPurpose {
         self.purpose
     }
@@ -571,18 +571,7 @@ impl Driver {
     /// waiting algorithm has been cancelled. The provider call itself is the
     /// host's, and is instrumented by whoever makes it.
     pub async fn call_model(&self, request: Request, models: Vec<ModelId>) -> Result<Response> {
-        self.call_model_with_error_recovery(request, models, false)
-            .await
-    }
-
-    /// Allows a routing policy to handle a failed call when recovery is enabled.
-    pub(crate) async fn call_model_with_error_recovery(
-        &self,
-        request: Request,
-        models: Vec<ModelId>,
-        recover_errors: bool,
-    ) -> Result<Response> {
-        self.call_model_with_purpose(request, models, recover_errors, CallPurpose::Routing)
+        self.call_model_with_purpose(request, models, false, CallPurpose::Routing)
             .await
     }
 

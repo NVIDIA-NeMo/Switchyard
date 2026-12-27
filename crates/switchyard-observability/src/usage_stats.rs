@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! In-memory totals for the client or host that owns a request.
+//! In-memory usage totals for a client or host.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
@@ -15,60 +15,64 @@ use switchyard_protocol::{
 
 const MAX_MODELS: usize = 128;
 const MAX_MODEL_BYTES: usize = 256;
-static BUNDLED: LazyLock<Option<Pricing>> = LazyLock::new(|| Pricing::bundled().ok());
+static BUNDLED: LazyLock<Option<Pricing>> = LazyLock::new(|| {
+    Pricing::bundled()
+        .inspect_err(
+            |error| tracing::warn!(%error, "Failed to load bundled pricing; estimates disabled"),
+        )
+        .ok()
+});
 
-/// Each token field reports a known subtotal and the number of observations behind it.
+/// Token subtotal and observation count.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Counter {
-    /// This subtotal excludes missing counts and additions that would overflow.
+    /// Sum of reported values that did not overflow `u64`.
     pub known: u64,
-    /// This flag records whether any addition exceeded `u64::MAX`.
+    /// True if any addition overflowed `u64::MAX`.
     pub overflow: bool,
-    /// This count includes each attempt that reported the field, even if it reported zero.
+    /// Number of attempts that reported this field, including zero.
     pub observations: u64,
 }
 
 impl Counter {
     fn add(&mut self, value: Option<u64>) {
-        if let Some(value) = value {
-            if let Some(sum) = self.known.checked_add(value) {
-                self.known = sum;
-            } else {
-                self.overflow = true;
-            }
-            self.observations += 1;
+        let Some(value) = value else { return };
+        match self.known.checked_add(value) {
+            Some(sum) => self.known = sum,
+            None => self.overflow = true,
         }
+        self.observations += 1;
     }
 }
 
-/// Provider attempts include failed and cancelled dispatches. Durations can overlap.
+/// Totals across provider attempts, including failures and cancellations.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct AttemptTotals {
-    /// Each provider dispatch counts as one attempt, including retries.
+    /// Total provider dispatches, including retries.
     pub attempts: u64,
-    /// This count excludes the first attempt of each call.
+    /// Retry dispatches after the first attempt.
     pub retries: u64,
-    /// These attempts ended in an error.
+    /// Attempts that ended in error.
     pub errors: u64,
-    /// The caller dropped these attempts before they finished.
+    /// Attempts dropped before finishing.
     pub cancelled: u64,
-    /// These attempts ended without final usage counts.
+    /// Attempts without final usage counts.
     pub missing_final_usage: u64,
-    /// The sum of attempt durations excludes delays between retries.
+    /// Sum of attempt durations in milliseconds, excluding retry delays.
     pub duration_ms: f64,
-    /// This counter excludes tokens read from or written to the cache.
+    /// Input tokens not read from or written to cache.
     pub uncached_input: Counter,
-    /// The provider read these input tokens from its cache.
+    /// Input tokens read from cache.
     pub cache_read: Counter,
-    /// The provider wrote these input tokens to its cache.
+    /// Input tokens written to cache.
     pub cache_write: Counter,
-    /// This count includes reasoning tokens when the provider counts them as output.
+    /// Output tokens, including reasoning when billed as output.
     pub output: Counter,
-    /// The provider reported these reasoning tokens separately.
+    /// Reasoning tokens reported separately.
     pub reasoning: Counter,
-    /// These totals use the charges that providers reported.
+    /// Costs reported by providers.
     pub reported: CostTotals,
-    /// These totals use token prices only when the provider supplied final usage.
+    /// Costs estimated from final token counts.
     pub estimated: CostTotals,
 }
 
@@ -97,50 +101,49 @@ impl AttemptTotals {
     }
 }
 
-/// These are separate views of the same attempts. The total includes ungrouped models.
+/// Point-in-time usage totals grouped by overall, model, and purpose.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct UsageSnapshot {
-    /// These totals cover all attempts since the last reset.
+    /// All attempts since the last reset.
     pub total: AttemptTotals,
-    /// The first 128 distinct provider model IDs of at most 256 bytes get separate totals.
+    /// Per-model totals for the first 128 models up to 256 bytes each.
     pub models: BTreeMap<ModelId, AttemptTotals>,
-    /// These totals group all attempts by the reason for the call.
+    /// Totals grouped by call purpose.
     pub purposes: BTreeMap<CallPurpose, AttemptTotals>,
-    /// These attempts exceeded the model count or ID length limit.
+    /// Attempts omitted from `models` after hitting the model count or name length cap.
     pub ungrouped_attempts: u64,
 }
 
-/// Clients, hosts, and outstanding streams share counters through clones.
-/// Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before creating the counters to disable them.
+/// Shared usage counters. Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` to disable.
 #[derive(Clone)]
 pub struct UsageStats(Option<Arc<Mutex<UsageSnapshot>>>);
 
 impl Default for UsageStats {
     fn default() -> Self {
-        let disabled = std::env::var("SWITCHYARD_ACCOUNTING_OPT_OUT").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
+        let disabled = std::env::var("SWITCHYARD_ACCOUNTING_OPT_OUT").is_ok_and(|v| {
+            let v = v.trim();
+            ["1", "true", "yes", "on"]
+                .iter()
+                .any(|s| v.eq_ignore_ascii_case(s))
         });
         Self((!disabled).then(Arc::default))
     }
 }
 
 impl UsageStats {
-    /// Returns `None` when the owner opted out of local measurement.
+    /// Returns a snapshot, or `None` when counters are disabled.
     pub fn snapshot(&self) -> Option<UsageSnapshot> {
         self.0.as_ref().map(|stats| stats.lock().clone())
     }
 
-    /// In-flight calls contribute when they finish.
+    /// Clears all counters. In-flight calls still record when they finish.
     pub fn reset(&self) {
         if let Some(stats) = &self.0 {
             *stats.lock() = UsageSnapshot::default();
         }
     }
 
-    /// Captures the deployment's pricing for the lifetime of this request.
+    /// Creates a request context that records attempts with the given pricing.
     pub fn request(&self, pricing: Option<Arc<Pricing>>) -> Option<RequestUsageContext> {
         self.0.as_ref()?;
         let stats = self.clone();
@@ -149,14 +152,13 @@ impl UsageStats {
         })))
     }
 
-    /// Starts a standalone call that uses the same ID for the target and provider model.
+    /// Starts a standalone call where target and provider model share one ID.
     pub fn call(&self, model: &ModelId, purpose: CallPurpose) -> Option<CallUsageContext> {
         self.request(None)
             .map(|request| request.call(model.clone(), model.clone(), purpose))
     }
 
-    /// Return the charge for the routing log even when local counters are disabled.
-    /// A provider charge, including zero, takes precedence over a final token estimate.
+    /// Records an attempt and returns the provider cost, or the estimate if none was reported.
     pub fn record(
         &self,
         attempt: &AttemptUsage,
@@ -171,20 +173,13 @@ impl UsageStats {
         let cost = reported.or(estimate);
         let Some(stats) = &self.0 else { return cost };
         let mut stats = stats.lock();
-        stats.total.add(attempt, reported, estimate);
-        stats
-            .purposes
-            .entry(attempt.purpose)
-            .or_default()
-            .add(attempt, reported, estimate);
+        let add = |totals: &mut AttemptTotals| totals.add(attempt, reported, estimate);
+        add(&mut stats.total);
+        add(stats.purposes.entry(attempt.purpose).or_default());
         if let Some(bucket) = stats.models.get_mut(model) {
-            bucket.add(attempt, reported, estimate);
+            add(bucket);
         } else if stats.models.len() < MAX_MODELS && model.len() <= MAX_MODEL_BYTES {
-            stats
-                .models
-                .entry(model.clone())
-                .or_default()
-                .add(attempt, reported, estimate);
+            add(stats.models.entry(model.clone()).or_default());
         } else {
             stats.ungrouped_attempts += 1;
         }
