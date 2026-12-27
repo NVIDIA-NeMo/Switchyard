@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Model call and provider attempt usage reports.
+//! Defines usage report types and observer contexts for model calls and provider attempts.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,95 +10,95 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AggLlmResponse, LlmRequest, ModelId, Usage};
 
-/// Outcome of one model call. Streams may report dispatch before EOF.
+/// Summarizes the outcome of one model call. Streams may report dispatch before EOF.
 #[derive(Clone, Debug)]
 pub struct ModelCallObservation {
-    /// Links this call to its provider attempts when usage tracking is on.
+    /// Links this call to its provider attempts when usage tracking is enabled.
     pub logical_call_id: Option<String>,
-    /// Model selected for the call.
+    /// Identifies the model selected for this call.
     pub selected_model: ModelId,
-    /// True if the call succeeded at report time.
+    /// Reports whether the call succeeded at report time.
     pub is_success: bool,
-    /// Elapsed time up to the report.
+    /// Measures elapsed time from call start to this report.
     pub duration: Duration,
-    /// Provider usage counts available at report time.
+    /// Holds the provider token and cost counts available at report time.
     pub usage: Option<Usage>,
 }
 
-/// Completed model call with shared request and response handles.
+/// Bundles a completed model call with its shared request and response handles.
 #[derive(Clone, Debug)]
 pub struct ObservedCall {
-    /// Final status, elapsed time, model, and usage.
+    /// Holds the call status, elapsed time, selected model, and usage counts.
     pub outcome: ModelCallObservation,
-    /// Normalized request sent to the provider.
+    /// Holds the internal `LlmRequest` sent to the provider.
     pub request: Arc<LlmRequest>,
-    /// Final or partial response; check `outcome.is_success` for success.
+    /// Holds the final or partial response; check `outcome.is_success` before treating it as complete.
     pub response: Option<Arc<AggLlmResponse>>,
 }
 
-/// Reason the caller issued a model call.
+/// Classifies why the caller issued a model call.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallPurpose {
-    /// Generate the routed answer.
+    /// Generates the routed answer.
     Answer,
-    /// Run LLM routing, classification, or judging.
+    /// Runs LLM routing, classification, or judging.
     Routing,
-    /// Evaluate a typed decision request.
+    /// Evaluates a typed decision request.
     Decision,
-    /// Run a model endpoint outside completions.
+    /// Calls a model endpoint outside completions.
     Auxiliary,
 }
 
-/// Final state of one dispatched provider attempt.
+/// Records the final state of one dispatched provider attempt.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptOutcome {
-    /// Provider call succeeded.
+    /// The provider call succeeded.
     Success,
-    /// Transport, provider, or decoding failed.
+    /// The HTTP request, provider response, or JSON decoder failed.
     Error,
-    /// Caller dropped the call or stream before it finished.
+    /// The caller dropped the call or stream before it finished.
     Cancelled,
 }
 
-/// Usage recorded for one dispatched provider attempt.
+/// Records usage, status, and timing for one dispatched provider attempt.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AttemptUsage {
-    /// Internal ID for the incoming request.
+    /// Identifies the incoming request.
     pub request_id: String,
-    /// ID for the logical call, shared across retries.
+    /// Identifies the logical call across every retry.
     pub logical_call_id: String,
-    /// Unique ID for this HTTP dispatch.
+    /// Uniquely identifies this HTTP dispatch.
     pub attempt_id: String,
-    /// True if this attempt retried an earlier dispatch.
+    /// Reports whether this attempt retried an earlier dispatch.
     #[serde(default)]
     pub retry: bool,
-    /// Why the call was made.
+    /// Records why the caller issued this model call.
     pub purpose: CallPurpose,
-    /// Configured target, or `None` when several aliases share a dispatch key.
+    /// Names the configured target, or holds `None` when several aliases share one dispatch key.
     pub target: Option<ModelId>,
-    /// Provider model sent in the outgoing request.
+    /// Names the provider model sent in the outgoing request.
     pub provider_model: ModelId,
-    /// Final attempt state.
+    /// Records the final state of this attempt.
     pub outcome: AttemptOutcome,
-    /// HTTP status code if response headers arrived.
+    /// Holds the HTTP status code when response headers arrive.
     pub status_code: Option<u16>,
-    /// Normalized usage received before the attempt ended.
+    /// Holds the token and cost counts received before the attempt ended.
     pub usage: Option<Usage>,
-    /// True if the provider sent final usage counts.
+    /// Reports whether the provider sent final usage counts.
     pub usage_final: bool,
-    /// Dispatch-to-finish time in milliseconds, excluding retry delays.
+    /// Measures dispatch-to-finish time in milliseconds, excluding retry delays.
     pub duration_ms: f64,
 }
 
-/// Callback invoked once per finished attempt; must not block.
+/// Receives each finished `AttemptUsage` record; implementations must not block.
 pub type UsageObserver = Arc<dyn Fn(AttemptUsage) + Send + Sync>;
 
-/// Request ID and callback shared by all calls in one request.
+/// Shares one request ID and observer callback across every call in a request.
 #[derive(Clone)]
 pub struct RequestUsageContext {
-    /// Internal request ID.
+    /// Identifies this incoming request.
     pub request_id: String,
     observer: UsageObserver,
 }
@@ -130,18 +130,18 @@ impl RequestUsageContext {
     }
 }
 
-/// Call identity and callback shared across retries and streaming.
+/// Shares call metadata and the observer callback across retries and streaming.
 #[derive(Clone)]
 pub struct CallUsageContext {
-    /// Incoming request ID.
+    /// Identifies the incoming request.
     pub request_id: String,
-    /// Logical call ID shared by retries.
+    /// Identifies the logical call across every retry.
     pub logical_call_id: String,
-    /// Why the call was made.
+    /// Records why the caller issued this model call.
     pub purpose: CallPurpose,
-    /// Configured target, or `None` when several aliases share a dispatch key.
+    /// Names the configured target, or holds `None` when several aliases share one dispatch key.
     pub target: Option<ModelId>,
-    /// Provider model sent in the outgoing request.
+    /// Names the provider model sent in the outgoing request.
     pub provider_model: ModelId,
     observer: UsageObserver,
 }

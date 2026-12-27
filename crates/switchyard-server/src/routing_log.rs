@@ -182,6 +182,8 @@ pub(crate) fn snapshot(
             return;
         };
         if !record.has_record_type && record.identity.session_id.as_deref() == Some(session_id) {
+            // Skip logical-row cost when pass 1 already saw provider attempts for this call; only
+            // legacy logs without attempt rows use logical-row spend.
             let count_cost = record
                 .logical_call_id
                 .as_deref()
@@ -431,7 +433,7 @@ struct RoutingRecord<'a> {
     total_tokens: u64,
 }
 
-// Any `record_type` field, including null, marks a row as non-legacy.
+// Any `record_type` field, including null, marks a typed row so pass 2 skips it as a logical call.
 fn record_type_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     serde::de::IgnoredAny::deserialize(d).map(|_| true)
 }

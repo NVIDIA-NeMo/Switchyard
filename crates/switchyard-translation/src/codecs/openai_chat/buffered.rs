@@ -1389,7 +1389,7 @@ impl OpenAiChatCodec {
     }
 }
 
-/// Normalizes OpenAI usage fields.
+/// Decodes OpenAI usage JSON into a `Usage` struct with uncached input counts.
 pub(crate) fn decode_openai_usage(value: Option<&Value>) -> Usage {
     value
         .map(OpenAiChatCodec::decode_usage_snapshot)

@@ -146,7 +146,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 }
             }
         }
-        // Top-level custom tools keep their flat wire name even if a namespace child flattens to it.
+        // Top-level custom tools keep their flat JSON name even if a namespaced child flattens to the same name.
         for tool in body
             .get("tools")
             .and_then(Value::as_array)
@@ -1036,7 +1036,8 @@ fn decode_responses_tools(
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty());
             let description = tool.get("description").and_then(Value::as_str);
-            // A sibling's wire name can also be a valid bare child name.
+            // A sibling container's flattened JSON name can match a bare child name in this namespace,
+            // so collect nested mappings separately before merging.
             let mut nested = Map::new();
             let mut local_custom = Map::new();
             let children =
@@ -1063,7 +1064,8 @@ fn decode_responses_tools(
             }
             namespaces.extend(nested);
         } else if tool.get("type").and_then(Value::as_str) == Some("custom") {
-            // Chat uses a single input argument. Responses needs the original definition.
+            // Chat encodes freeform tools as a single `input` argument, so save the original JSON
+            // definition in `custom_tools` for Responses upstreams.
             if let Some(name) = tool
                 .get("name")
                 .and_then(Value::as_str)

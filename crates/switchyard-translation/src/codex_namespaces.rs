@@ -18,12 +18,12 @@ pub use switchyard_protocol::codex_namespaces::{
     NAMESPACE_SEPARATOR, TOOL_NAMESPACES_KEY, split_qualified_name, tool_namespaces,
 };
 
-/// Joins a namespace and a tool name with `__`.
+/// Formats a flattened tool name (`<namespace>__<tool>`) for providers that accept only top-level tools.
 pub fn qualified_tool_name(namespace: &str, tool: &str) -> String {
     format!("{namespace}{NAMESPACE_SEPARATOR}{tool}")
 }
 
-/// Returns the wire tool name, qualifying `name` with `namespace` when present.
+/// Returns the tool name sent in JSON, joining `namespace` and `name` with `__` when `namespace` is present.
 pub fn wire_tool_name(item: &Map<String, Value>) -> Option<String> {
     let name = item.get("name")?.as_str()?;
     let namespace = item
@@ -150,6 +150,8 @@ pub fn flatten_codex_namespaces_for_provider(body: &mut Value) {
         }
         *tools = flat;
     }
+    // Leave namespaced custom tool calls untouched when their flattened name collides with
+    // an existing top-level custom tool.
     custom.retain(|name| !top_level_custom.contains(name));
     let flatten = |item: &mut Map<String, Value>| match item.get("type").and_then(Value::as_str) {
         Some("function" | "function_call") => {

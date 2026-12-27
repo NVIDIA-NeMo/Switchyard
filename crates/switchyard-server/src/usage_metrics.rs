@@ -77,7 +77,7 @@ pub(crate) fn observe(
                         }),
                     };
                     if failed {
-                        // Discard earlier partial counts so only usage on the error event is recorded.
+                        // Discard earlier partial counts so stats record only usage from the error event.
                         latest_usage = None;
                         stats.record_response_error(model.as_str());
                         completion.finish();
@@ -112,7 +112,8 @@ pub(crate) fn observe(
                             );
                         }
                     }
-                    // Clients may stop polling at the terminal event without reading EOF.
+                    // Clear `RequestCompletion` before yielding so a client that stops polling at
+                    // the terminal event does not trigger `Drop` and record a failure.
                     if !failed && let Ok(event) = &item
                         && event.preservation().map_or(terminal_seen, stops_stream_at_event)
                     {

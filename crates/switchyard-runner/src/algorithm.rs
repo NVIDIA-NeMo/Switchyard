@@ -414,11 +414,11 @@ pub enum AlgorithmSpec {
     },
     /// Adds a delegation tool that the host executes for specialist targets.
     Delegation {
-        /// Target that answers each orchestrator turn.
+        /// Names the target that answers each orchestrator turn.
         orchestrator_target: String,
-        /// Target that handles `forward_image` calls, separate from `delegates`.
+        /// Names the target that handles `forward_image` calls, separate from `delegates`.
         image_target: Option<String>,
-        /// Specialist targets that the host can call.
+        /// Lists the specialist targets that the host can call.
         delegates: Vec<libsy::Delegate>,
     },
     /// Asks a judge model which target should serve the request.
@@ -1303,7 +1303,8 @@ impl AlgorithmSpec {
     /// a classifier also calls its judge, and that call needs a client too.
     pub fn callable_target_names(&self) -> Vec<&str> {
         let mut names = self.routing_target_names();
-        // Expose specialist targets for client lookup while keeping only the orchestrator in routing_target_names.
+        // Expose specialist targets for client lookup while keeping only the orchestrator
+        // in `routing_target_names`.
         if let Self::Delegation {
             delegates,
             image_target,

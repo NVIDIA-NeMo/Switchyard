@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Provider attempt usage reporting across retries, errors, and streams.
+//! Tests provider attempt usage reporting across retries, errors, and streams.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{

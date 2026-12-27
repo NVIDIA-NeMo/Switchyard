@@ -62,7 +62,7 @@ impl PyRunner {
         })
     }
 
-    /// Return local provider totals, or None if local accounting is off.
+    /// Return local provider totals, or None when local accounting is disabled.
     fn usage_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         crate::py_serde::to_python(py, &self.route.usage_stats().snapshot())
     }

@@ -34,7 +34,7 @@ pub(crate) enum UsageFormat {
     SystemOne,
 }
 
-/// Reports one dispatched attempt once, including when the future or stream is dropped.
+/// Reports one dispatched attempt once, even when the caller drops the future or stream.
 pub(crate) struct AttemptUsageGuard {
     pending: Option<PendingAttempt>,
     started: Instant,
@@ -104,6 +104,9 @@ impl AttemptUsageGuard {
         if let Some(raw) = preserved.map(|frame| frame.raw()) {
             let observed = self.usage.observe(raw, format);
             record.usage_final |= observed && is_final_usage_event(raw, format);
+            // Some OpenAI-compatible streams report usage on a non-empty choices chunk instead of
+            // a trailing empty-choices chunk, so promote that usage to final only if no later
+            // choices arrive before EOF.
             if format == WireFormat::OpenAiChat
                 && (observed || raw["choices"].as_array().is_some_and(|c| !c.is_empty()))
             {
@@ -149,6 +152,8 @@ impl AttemptUsageGuard {
         else {
             return;
         };
+        // Preserve an earlier DecodeError or StreamError so stream EOF or Drop cannot downgrade it
+        // to Success or Cancelled.
         if record.outcome != AttemptOutcome::Error {
             record.outcome = outcome;
         }
@@ -165,7 +170,7 @@ impl Drop for AttemptUsageGuard {
     }
 }
 
-/// Reads the response body into the guard so failed reads still report partial usage.
+/// Stores response chunks in `AttemptUsageGuard` so failed reads still report partial usage.
 pub(crate) async fn read_response_body(
     mut response: reqwest::Response,
     guard: Option<&mut AttemptUsageGuard>,

@@ -63,7 +63,7 @@ impl UsageAccumulator {
         self.usage
     }
 
-    /// Reads raw usage from `body` and returns whether any usage field was found.
+    /// Reads raw usage from `body` and returns `true` when `body` contains any usage field.
     pub fn observe(&mut self, body: &Value, format: WireFormat) -> bool {
         let Some(raw) = raw_usage(body, format) else {
             return false;
@@ -77,6 +77,8 @@ impl UsageAccumulator {
             .or(self.aggregate_input_tokens);
         self.explicit_total_tokens = decoded.explicit_total_tokens.or(self.explicit_total_tokens);
         self.observe_usage(decoded.usage);
+        // Recompute uncached input tokens from `aggregate_input_tokens` on every snapshot so later
+        // cache-count updates do not subtract cached tokens twice.
         if let Some(agg) = self.aggregate_input_tokens {
             self.usage.input_tokens = Some(uncached_input_tokens(
                 agg,

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared HTTP dispatch and usage reporting for decision endpoints.
+//! Dispatches decision HTTP requests and reports per-attempt usage.
 
 use std::time::Duration;
 

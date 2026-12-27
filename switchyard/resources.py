@@ -29,7 +29,7 @@ def _pids(path: Path) -> set[int]:
 
 @dataclass(frozen=True)
 class GpuSample:
-    """Process-scoped GPU reading with utilization summed across devices."""
+    """Store one GPU reading for the cgroup's PIDs with utilization summed across devices."""
     matched_pids: tuple[int, ...] = ()
     gpu_util_pct: int | None = None
     vram_mb: int | None = None
@@ -51,6 +51,8 @@ def _parse_pmon(text: str, before: set[int], after: set[int]) -> GpuSample:
             return _NO_GPU
         if fields[1] == "-":
             continue
+        # Discard the probe if a PID joined or left the cgroup while nvidia-smi ran; otherwise GPU
+        # usage can belong to a process outside the cgroup.
         if not fields[1].isdecimal() or ((pid := int(fields[1])) in before) != (pid in after):
             return _NO_GPU
         if pid in before and rows.setdefault((int(fields[0]), pid), val := (fields[3], fields[fb_col] if fb_col is not None and fb_col < len(fields) else "-")) != val:
@@ -59,6 +61,8 @@ def _parse_pmon(text: str, before: set[int], after: set[int]) -> GpuSample:
         return _NO_GPU
     sms = [(dev, int(sm)) for (dev, _), (sm, _) in rows.items() if sm.isdecimal() and int(sm) <= 100]
     active = [(dev, pct) for dev, pct in sms if pct]
+    # Omit utilization when two active processes share one GPU, because summing per-process SM
+    # percentages can double-count overlapping work.
     util = sum(pct for _, pct in active) if len(sms) == len(rows) and len({d for d, _ in active}) == len(active) else None
     vram = sum(int(m) for _, m in rows.values()) if all(m.isdecimal() for _, m in rows.values()) else None
     return GpuSample(tuple(sorted({pid for _, pid in rows})), util, vram)
@@ -117,6 +121,8 @@ class CgroupResources:
         elapsed, self._last_ts = now - self._last_ts, now
         if not self._gpu_requested or elapsed == 0:
             return
+        # Treat a gap longer than twice the sample interval as missing so stop() withholds
+        # gpu_sec instead of extrapolating across stale readings.
         if util is None or elapsed > 2 * self._interval:
             self._missing += 1
             return

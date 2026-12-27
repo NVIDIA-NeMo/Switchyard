@@ -34,7 +34,7 @@ if TYPE_CHECKING:
             ...
 
         def usage_stats(self) -> dict[str, object] | None:
-            """Return local provider totals, or None if local accounting is off."""
+            """Return local provider totals, or None when local accounting is disabled."""
             ...
 
         def decide(

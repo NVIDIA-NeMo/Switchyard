@@ -230,8 +230,8 @@ pub struct StageRouterConfig {
     /// Pin the capable tier after switching to it until the session resets.
     pub capable_sticky: bool,
     /// Pin the efficient tier after switching to it until the session resets.
-    /// Defaults to `true` with `handoff_on` or composite's capable-first profile.
-    /// Otherwise defaults to `false`.
+    /// Defaults to `true` with `handoff_on` or a composite capable-first profile,
+    /// and `false` otherwise.
     pub efficient_sticky: Option<bool>,
     /// Note handed to the model on a signal-driven escalation, and on a
     /// hand-back to the efficient tier when a de-escalation note is configured.

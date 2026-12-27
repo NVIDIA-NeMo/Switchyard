@@ -60,6 +60,7 @@ def specialist_request(request: Mapping[str, Any], assignment: str, inherit_traj
         defn = tool.get("function") if chat else tool
         if tool.get("type") != "function" or not defn or not defn.get("name"):
             raise ValueError("Expected a function tool in the request format")
+        # Strip switchyard_delegate to prevent nested delegation and replace any existing handback schema.
         if defn["name"] not in {"switchyard_delegate", HANDBACK}:
             definitions.append(deepcopy(dict(tool)))
     desc = "Return control to the lead with a short outcome or blocker." if inherit_trajectory else "Return the complete result or blocker to the lead in summary."

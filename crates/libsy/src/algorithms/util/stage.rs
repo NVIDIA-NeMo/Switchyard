@@ -120,7 +120,7 @@ impl Tier {
     }
 }
 
-/// Why the host discarded a complete answer before executing any tools.
+/// Explains why the host discarded a complete answer before running any tools.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RejectedOutput {
     /// The provider explicitly reported an output token limit.
@@ -553,7 +553,7 @@ fn ratio(numerator: u32, denominator: u32) -> f64 {
     }
 }
 
-/// Tool result that switches an explicit `handoff_on` route from capable to efficient.
+/// Defines the tool result that switches an explicit `handoff_on` route from capable to efficient.
 ///
 /// Matches an exact single-block text result, a Codex `exec_command` reply with
 /// exit code 0, a Codex split timing-header block, and an optional trailing
@@ -561,9 +561,9 @@ fn ratio(numerator: u32, denominator: u32) -> f64 {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffCondition {
-    /// Tool name as it appears in the request.
+    /// Names the tool as it appears in the request.
     pub tool: String,
-    /// Exact text the tool returns on success.
+    /// Specifies the exact text the tool returns on success.
     pub output: String,
 }
 
@@ -627,6 +627,8 @@ impl HandoffCondition {
             ContentBlock::ToolCall(call) => Some(call),
             _ => None,
         });
+        // Require a single tool call on the assistant turn so parallel tool calls
+        // cannot trigger a handoff.
         let (Some(call), None) = (calls.next(), calls.next()) else {
             return false;
         };
@@ -661,7 +663,7 @@ impl HandoffCondition {
     }
 }
 
-/// Classifier for explicit `handoff_on` stage routes.
+/// Classifies turns for explicit `handoff_on` stage routes.
 ///
 /// Routes to capable until the latest tool reply matches `condition`, then switches
 /// to efficient and applies `hold_turns` or sticky pins.
@@ -1088,7 +1090,8 @@ impl Processor for StageClassifier {
                     state.tool_signals = None;
                     return Ok(());
                 }
-                // Endpoint holds skip signal extraction; pool holds extract signals so overrides break through.
+                // Endpoint holds skip signal extraction; pool holds still extract signals so
+                // override rules can end the hold early.
                 let hold_key = agent_key(request, HOLD_TURNS_KEY);
                 let previous_key = agent_key(request, PREVIOUS_TIER_KEY);
                 if is_hold_active(state, &hold_key)
@@ -1516,7 +1519,7 @@ mod tests {
             assert!((score_signal(&signal).score - expected).abs() < 0.0005);
         }
 
-        // Exact threshold sits on the closed ambiguous boundary.
+        // Treat a score equal to the threshold as ambiguous rather than decisive.
         let hard = ToolSignals {
             severity: HARD_SEVERITY as f32,
             ..Default::default()
@@ -1722,7 +1725,7 @@ mod tests {
                 .is_none()
         );
 
-        // Holds are scoped per agent_id.
+        // Track each hold per `agent_id` so parallel subagents do not overwrite each other.
         let mut scoped = state_with(critical());
         let req_for = |id: &str| Request {
             metadata: Some(Metadata {

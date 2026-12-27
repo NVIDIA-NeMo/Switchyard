@@ -77,27 +77,27 @@ pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> 
 /// Lists the targets one route calls, as parsed from the server config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteTargets {
-    /// Table name under `[routes]`.
+    /// Holds the table name under `[routes]`.
     pub name: String,
-    /// Public model ID that callers send.
+    /// Holds the public model ID that callers send.
     pub id: ModelId,
-    /// Route `type`, such as `stage_router`.
+    /// Holds the route `type`, such as `stage_router`.
     pub kind: &'static str,
-    /// Targets that answer requests, in algorithm order, including sub-agent targets.
+    /// Lists the targets that answer requests, in algorithm order, including sub-agent targets.
     pub answer_targets: Vec<ConfiguredTarget>,
-    /// Targets called only to decide, such as a judge or an advisor.
+    /// Lists the targets called only to decide, such as a judge or an advisor.
     pub judge_targets: Vec<ConfiguredTarget>,
 }
 
-/// One target referenced by a route.
+/// Represents one target referenced by a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfiguredTarget {
     pub name: String,
-    /// Client and model from `[targets]` or `[decision_targets]`, or `None` if missing.
+    /// Holds the client and model from `[targets]` or `[decision_targets]`, or `None` if missing.
     pub model: Option<TargetModel>,
 }
 
-/// Upstream client and model ID for a configured target.
+/// Holds the upstream client and model ID for a configured target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetModel {
     pub client: String,

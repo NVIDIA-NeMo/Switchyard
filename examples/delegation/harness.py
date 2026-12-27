@@ -79,6 +79,8 @@ def merge_forks(history, answer, results, forks):
         for msg in trajectory:
             for tool in msg.get("tool_calls") or []:
                 old = tool["id"]
+                # Replace duplicate tool call IDs from specialist turns so the merged history keeps
+                # unique IDs across all turns.
                 tool["id"] = ids[old] = f"call_{uuid4().hex}" if old in used else old
                 used.add(tool["id"])
             if msg["role"] == "tool":

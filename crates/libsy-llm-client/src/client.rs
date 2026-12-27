@@ -653,7 +653,8 @@ impl TranslatingLlmClient {
                 retry_delay_ms = tracing::field::Empty,
             );
             let mut attempt_started = false;
-            // Keep the guard outside select! so deadlines report Error and caller drops report Cancelled.
+            // Keep `usage_guard` outside `select!` so deadlines report `Error` and caller drops
+            // report `Cancelled`.
             let mut usage_guard = None;
             let result = tokio::select! {
                 biased;
@@ -1023,7 +1024,7 @@ impl UpstreamEndpoint {
     }
 }
 
-/// Fixed dispatch inputs shared by the attempts of one encoded call.
+/// Holds the immutable request inputs shared across every retry of one encoded call.
 #[derive(Clone, Copy)]
 struct PreparedCall<'a> {
     url: &'a str,

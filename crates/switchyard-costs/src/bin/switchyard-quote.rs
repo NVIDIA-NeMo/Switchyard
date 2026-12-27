@@ -162,6 +162,8 @@ impl Call {
         });
         Ok(Usage {
             provider_cost: self.provider_reported_usd,
+            // Omit uncached input tokens whenever any cache field is null, because prompt_tokens
+            // includes cached and cache-write tokens.
             input_tokens: self.prompt_tokens.filter(|_| known).map(|n| n - cached),
             output_tokens: self.completion_tokens,
             cache,
@@ -252,6 +254,8 @@ fn predict<'a>(
                 (&target.model, cand),
             )
         });
+        // Reuse `candidate_usd` only when the comparison includes output tokens;
+        // otherwise estimate full usage directly.
         let estimated_usd = comparison
             .filter(|q| q.includes_output)
             .map(|q| q.candidate_usd)

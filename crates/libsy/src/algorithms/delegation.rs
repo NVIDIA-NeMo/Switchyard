@@ -14,20 +14,20 @@ use crate::{Algorithm, Driver, LibsyError, Result, RoutingOutcome};
 
 const TOOL: &str = "switchyard_delegate";
 
-/// Specialist target that the host can invoke by name.
+/// Configures a specialist target that the host can call by name.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delegate {
-    /// Target name passed to the delegation tool.
+    /// Names the target passed to the delegation tool.
     pub target: String,
-    /// Short summary of what this specialist handles.
+    /// Summarizes what this specialist handles.
     pub description: String,
-    /// Guidance on when the orchestrator should pick this target.
+    /// Explains when the orchestrator should pick this target.
     pub when: String,
-    /// Reason the orchestrator should delegate to this target.
+    /// Explains why the orchestrator should delegate to this target.
     #[serde(default = "cost_reason")]
     pub reason: String,
-    /// Review rule for checking this specialist's reply.
+    /// Selects the review rule for checking this specialist's reply.
     #[serde(default)]
     pub review: Review,
 }
@@ -36,7 +36,7 @@ fn cost_reason() -> String {
     "Reduce inference cost".into()
 }
 
-/// Review rule shown to the orchestrator for a delegate's reply.
+/// Selects the review rule shown to the orchestrator for a delegate's reply.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Review {
@@ -156,6 +156,8 @@ impl Algorithm for Delegation {
     ) -> Result<RoutingOutcome> {
         let target = driver.first_model_for(&Category::Any)?.clone();
         let llm = &mut request.llm_request;
+        // Skip adding the delegation tool and prompt on compaction turns because compaction
+        // summarizes history without calling tools.
         if llm.is_compaction {
             return Ok(RoutingOutcome::route_to(target, vec![], request));
         }

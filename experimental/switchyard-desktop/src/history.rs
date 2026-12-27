@@ -42,6 +42,7 @@ const RECORD_TYPE_KEY: &[u8] = b"\"record_type\"";
 
 /// Parses one call entry, skipping valid provider attempts and routing outcomes.
 pub(crate) fn parse_entry(line: &[u8]) -> serde_json::Result<Option<Entry>> {
+    // Skip direct `Entry` deserialization when `record_type` appears so typed rows cannot parse as call entries.
     if !line.windows(RECORD_TYPE_KEY.len()).any(|w| w == RECORD_TYPE_KEY)
         && let Ok(entry) = serde_json::from_slice::<Entry>(line)
     {

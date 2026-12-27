@@ -36,7 +36,8 @@ pub(crate) struct StatsAccumulator {
     pub(crate) usage: UsageStats,
     inner: Arc<Mutex<StatsAccumulatorInner>>,
     route: Option<Route>,
-    /// Tracks whether one accepted request already recorded its failure; `None` counts each backend call as a request.
+    /// Tracks whether one accepted request already recorded its failure.
+    /// When `None`, each backend call counts as a separate request.
     request_scope: Option<Arc<AtomicBool>>,
 }
 

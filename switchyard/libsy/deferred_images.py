@@ -19,6 +19,8 @@ class DeferredImages:
         for i, msg in enumerate(self.history):
             if msg.get("role") != "user":
                 continue
+            # Reset `_current` on every user turn so omitting `image_ids` never reuses images
+            # from an earlier message.
             self._current = []
             parts = msg.get("content")
             if not isinstance(parts, list):

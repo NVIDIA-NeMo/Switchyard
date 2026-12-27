@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Decision adapter usage reporting across success, failure, and cancellation.
+//! Tests decision adapter usage reporting across success, failure, and cancellation.
 
 use std::{sync::Arc, time::Duration};
 
