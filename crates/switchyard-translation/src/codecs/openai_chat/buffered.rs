@@ -124,6 +124,7 @@ impl FormatCodec for OpenAiChatCodec {
                 )?;
                 let mut content = decode_openai_content(
                     message.get("content").unwrap_or(&Value::Null),
+                    role == Role::Assistant,
                     WireFormat::OpenAiChat,
                     &mut diagnostics,
                     policy,
@@ -351,6 +352,7 @@ impl FormatCodec for OpenAiChatCodec {
                 None | Some(Value::Null) => Vec::new(),
                 Some(content) => decode_openai_content(
                     content,
+                    true,
                     WireFormat::OpenAiChat,
                     &mut Vec::new(),
                     &TranslationPolicy::default(),
@@ -607,6 +609,7 @@ pub(crate) fn role_from_openai(role: Option<&str>, path: &str) -> Result<Role> {
 /// Decodes OpenAI-style content into normalized content blocks.
 pub(crate) fn decode_openai_content(
     content: &Value,
+    is_assistant: bool,
     provider: WireFormat,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
@@ -639,8 +642,10 @@ pub(crate) fn decode_openai_content(
                                 .to_string(),
                         });
                     }
-                    // Only Mistral's list form; other thinking shapes pass through unchanged.
-                    Some("thinking") if block.get("thinking").is_some_and(Value::is_array) => {
+                    // Only Mistral's list form from the assistant; anything else passes through unchanged.
+                    Some("thinking")
+                        if is_assistant && block.get("thinking").is_some_and(Value::is_array) =>
+                    {
                         content.push(ContentBlock::Reasoning {
                             text: thinking_part_text(block),
                             signature: None,

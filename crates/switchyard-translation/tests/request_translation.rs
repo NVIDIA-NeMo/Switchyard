@@ -5895,3 +5895,23 @@ fn non_anthropic_formats_add_cache_control_for_anthropic_models_unless_disabled(
     assert!(converse_other.get("additionalModelRequestFields").is_none());
     Ok(())
 }
+
+#[test]
+fn openai_chat_user_thinking_part_is_not_reasoning() -> TestResult {
+    let body = json!({"model": "m", "messages": [{"role": "user", "content": [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "kept"}]}
+    ]}]});
+    let output = TranslationEngine::default().translate_request(
+        WireFormat::OpenAiChat,
+        WireFormat::AmazonConverse,
+        &body,
+        &normalized_policy(),
+    )?;
+    assert_eq!(output.diagnostics.len(), 1);
+    assert!(
+        output.body["messages"][0]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("kept"))
+    );
+    Ok(())
+}
