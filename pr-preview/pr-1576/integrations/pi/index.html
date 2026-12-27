@@ -2750,8 +2750,8 @@ lists each target model with its call count. For a step-by-step check with an
 escalating request, see
 <a href="../../operations/local_evaluation/#verify-routing-is-active">Verify routing is active</a>. Every response carries the header
 <code>x-model-router-selected-model</code>. With <code>--routing-log-file PATH</code>, the server writes
-completed-call records alongside provider-attempt and outcome records. In the
-completed-call record below, <code>session_id</code> is the value of pi's <code>x-session-id</code> header:</p>
+completed-call, provider-attempt, and outcome records. In the completed-call record
+below, <code>session_id</code> is the value of pi's <code>x-session-id</code> header:</p>
 <div class="language-json highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p">{</span><span class="nt">&quot;route_id&quot;</span><span class="p">:</span><span class="s2">&quot;switchyard&quot;</span><span class="p">,</span><span class="nt">&quot;algorithm&quot;</span><span class="p">:</span><span class="s2">&quot;stage_router&quot;</span><span class="p">,</span><span class="nt">&quot;model&quot;</span><span class="p">:</span><span class="s2">&quot;azure/anthropic/claude-haiku-4-5&quot;</span><span class="p">,</span><span class="nt">&quot;session_id&quot;</span><span class="p">:</span><span class="s2">&quot;01a0caac-e421-7328-adaf-79d3440c0406&quot;</span><span class="p">,</span><span class="nt">&quot;prompt_tokens&quot;</span><span class="p">:</span><span class="mi">2659</span><span class="p">,</span><span class="nt">&quot;completion_tokens&quot;</span><span class="p">:</span><span class="mi">97</span><span class="p">}</span>
 </span></code></pre></div>
 <h2 id="which-request-api">Which request API<a class="headerlink" href="#which-request-api" title="Permanent link">&para;</a></h2>
@@ -2790,7 +2790,7 @@ message. When routing picks another target on the next turn, pi treats the chang
 model switch: it drops thinking signatures and turns off overflow compaction. pi's OpenAI
 clients keep the local id <code>switchyard</code> instead.</p>
 <p>Set <code>cost</code> on the model entry if you want pi to show a non-zero cost.
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/benchmark/README.md"><code>benchmark/run-baseline.sh</code></a> runs Terminal-Bench tasks with
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/benchmark/README.md"><code>benchmark/run-baseline.sh</code></a> runs Terminal-Bench tasks with
 pi through Switchyard when you pass <code>--agent pi</code>.</p>
 <h2 id="claude-through-an-llm-gateway">Claude through an LLM gateway<a class="headerlink" href="#claude-through-an-llm-gateway" title="Permanent link">&para;</a></h2>
 <p>An LLM gateway, such as a LiteLLM proxy, can serve Claude on three endpoints:

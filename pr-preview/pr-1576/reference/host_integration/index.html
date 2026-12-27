@@ -2730,42 +2730,36 @@ host's observations. Configure telemetry collection in your application and
 instrument model I/O performed by your own clients. See the
 <a href="../opentelemetry/#host-setup">OpenTelemetry reference</a>.</p>
 <p>For existing integrations, check <a href="../../integrations/nemo_relay/">NeMo Relay</a>
-or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/litellm/README.md#supported-algorithm-semantics">LiteLLM compatibility notes</a>.
+or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/litellm/README.md#supported-algorithm-semantics">LiteLLM compatibility notes</a>.
 The experimental LiteLLM plugin supports decision-only routing and cannot serve
 intermediate model calls.</p>
 <h2 id="measure-a-local-workload-in-python">Measure a local workload in Python<a class="headerlink" href="#measure-a-local-workload-in-python" title="Permanent link">&para;</a></h2>
-<p><code>switchyard.resources</code> reads a Linux cgroup v2 directory you choose. Run it
-on the host with a dedicated leaf cgroup for the workload. The collector
-starts no background threads and writes no files. Your application calls
-<code>start()</code> and <code>stop()</code> around each period of work. Reuse the collector to
-add periods together without counting the gaps.</p>
+<p><code>switchyard.resources</code> reads a dedicated Linux cgroup v2 leaf directory on the
+host. <code>CgroupResources</code> starts no threads and writes no files: call <code>start()</code>
+and <code>stop()</code> around each work period, reusing the collector to sum periods
+without counting gaps.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">switchyard.resources</span><span class="w"> </span><span class="kn">import</span> <span class="n">CgroupResources</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">usage</span> <span class="o">=</span> <span class="n">CgroupResources</span><span class="p">(</span><span class="s2">&quot;/sys/fs/cgroup/my-workload&quot;</span><span class="p">,</span> <span class="n">interval_sec</span><span class="o">=</span><span class="mf">1.0</span><span class="p">)</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">usage</span><span class="o">.</span><span class="n">start</span><span class="p">()</span>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="c1"># Call this once per second while the workload runs.</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="c1"># Call once per second while the workload runs.</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="n">point</span> <span class="o">=</span> <span class="n">usage</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">usage</span><span class="o">.</span><span class="n">read_gpu</span><span class="p">())</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="n">report</span> <span class="o">=</span> <span class="n">usage</span><span class="o">.</span><span class="n">stop</span><span class="p">()</span>
 </span></code></pre></div>
-<p>Call <code>usage.sample()</code> instead for CPU and memory only. <code>cpu.cpu_core_sec</code>
-counts CPU time across cores, including work between samples. A missing or
-decreasing counter at a boundary leaves the total unknown. <code>peak_memory_mb</code>
-includes the page cache. <code>peak_rss_mb</code> estimates resident memory from anonymous
-and mapped file pages. Both are sampled peaks in MiB, including the start and
-stop readings. Short spikes can fall between readings.</p>
-<p><code>read_gpu()</code> runs <code>nvidia-smi pmon</code> once. Run it in the host PID namespace.
-It uses only processes listed in <code>cgroup.procs</code> before and after the probe.
-GPU sampling also works with a cgroup v1 process list. CPU and memory
-measurements require the v2 counters.
-<code>gpu.gpu_sec</code> estimates busy seconds from sampled SM utilization. Each
-reading covers the preceding interval, and the last reading covers the
-short final interval through <code>stop()</code>. Two busy devices can contribute
-two seconds per second. When two active processes share a device, their
-busy periods may overlap, so the collector leaves the total unknown.</p>
-<p>Missing tools, unsupported counters, unmatched PIDs and gaps longer than
-twice <code>interval_sec</code> also leave <code>gpu_sec</code> unknown. <code>observed_gpu_sec</code> and
-<code>covered_sec</code> describe the intervals the collector could measure. These
-estimates do not measure device reservations, energy or remote inference.</p>
+<p>Call <code>usage.sample()</code> for CPU and memory only. <code>cpu.cpu_core_sec</code> sums CPU time
+across cores, including work between samples; missing or decreasing counters
+leave it unknown. <code>peak_memory_mb</code> (including page cache) and <code>peak_rss_mb</code>
+(anonymous plus mapped file pages) are sampled MiB peaks across start, sample,
+and stop, so short spikes can fall between readings.</p>
+<p><code>read_gpu()</code> runs <code>nvidia-smi pmon</code> once in the host PID namespace and keeps
+only PIDs present in <code>cgroup.procs</code> before and after the probe (works on cgroup
+v1 process lists too; CPU and memory require cgroup v2). <code>gpu.gpu_sec</code>
+integrates SM utilization across intervals through <code>stop()</code>, so two busy GPUs
+add two seconds per second. Shared GPUs with multiple active processes, missing
+tools, unsupported counters, unmatched PIDs, or gaps over <code>2 * interval_sec</code>
+leave <code>gpu_sec</code> unknown; <code>observed_gpu_sec</code> and <code>covered_sec</code> report the
+succeeded intervals. Reservations, energy, and remote inference are not
+measured.</p>
 <h2 id="serve-routing-time-calls">Serve routing-time calls<a class="headerlink" href="#serve-routing-time-calls" title="Permanent link">&para;</a></h2>
 <p>Use your existing client as shown in the <a href="../../mechanics_of_libsy/#read-the-next-step">Step loop</a>.
 The shared client traits below are optional.</p>
@@ -2801,7 +2795,7 @@ adapt errors to <a href="../../rust/switchyard_libsy/enum.LibsyError.html"><code
 <h2 id="python-bindings">Python bindings<a class="headerlink" href="#python-bindings" title="Permanent link">&para;</a></h2>
 <p>The bindings run the same Rust algorithms. Install <code>nemo-switchyard==0.5.0</code>
 for the asynchronous callbacks, target requirements, and cleanup described below.
-See the complete <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/libsy.py">Python host example</a>.</p>
+See the complete <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/libsy.py">Python host example</a>.</p>
 <details>
 <summary>Python setup, callbacks, and metadata</summary>
 <p>With Python 3.10+ and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>,
@@ -2853,7 +2847,7 @@ labels and route eligibility. Build once and reuse the returned handles:</p>
 <p>For each <code>Step.CallModel</code>, resolve the returned target before calling your client.
 Here <code>clients</code> is supplied by the gateway and keyed by the TOML client aliases,
 not a new Switchyard interface. Its clients follow the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/libsy.py">Python host example</a>: they accept a normalized request
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/libsy.py">Python host example</a>: they accept a normalized request
 and provider model ID, and return <code>LlmResponse.Agg</code> or <code>LlmResponse.Stream</code>.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">serve_model</span><span class="p">(</span><span class="n">call</span><span class="p">):</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="n">target</span> <span class="o">=</span> <span class="n">targets</span><span class="p">[</span><span class="n">call</span><span class="o">.</span><span class="n">models</span><span class="p">[</span><span class="mi">0</span><span class="p">]]</span>
@@ -2881,7 +2875,7 @@ Pass the coroutine itself to <code>respond</code>:</p>
 </span></code></pre></div>
 <p><code>respond</code> cancels and awaits the supplied provider work before returning.
 For concurrent algorithms, create handler tasks and cancel and await the remaining
-handlers when the run ends, as in the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/libsy.py">Python host example</a>.
+handlers when the run ends, as in the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/libsy.py">Python host example</a>.
 Awaiting one handler at a time serializes execution. <code>call.fail(error)</code> is also
 awaitable; decision calls use the same reply pattern.</p>
 <p>For the shared cancellation behavior and upstream limits, see

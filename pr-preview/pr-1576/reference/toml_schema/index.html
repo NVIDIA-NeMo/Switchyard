@@ -3536,7 +3536,7 @@ The client does not sign requests with AWS Signature Version 4 (SigV4).</p>
 <td><code>media</code></td>
 <td style="text-align: center;">No</td>
 <td>unset</td>
-<td>Requires the <code>media</code> Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/crates/libsy-llm-client/MEDIA.md">media settings</a>.</td>
+<td>Requires the <code>media</code> Cargo feature. Per-target image resizing, video format, frame sampling, and preparation limits. See the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/crates/libsy-llm-client/MEDIA.md">media settings</a>.</td>
 </tr>
 </tbody>
 </table>
@@ -3760,7 +3760,7 @@ counts. Plain <code>decide</code> and <code>execute</code> retain task routing. 
 </span></code></pre></div>
 <p>All keys are required. Limits must be positive. Missing or stale observations retain
 the task decision. See the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing">Dynamo PreProc example</a>
 for collection and capacity safeguards.</p>
 <h3 id="noop"><code>noop</code><a class="headerlink" href="#noop" title="Permanent link">&para;</a></h3>
 <p>Returns a buffered assistant response containing <code>OK</code> without calling an
@@ -3800,16 +3800,14 @@ see <a href="../../routing_algorithms/subagent_routing/">Sub-Agent-Aware Routing
 </tbody>
 </table>
 <h3 id="delegation"><code>delegation</code><a class="headerlink" href="#delegation" title="Permanent link">&para;</a></h3>
-<p>The lead calls <code>switchyard_delegate(target, assignment)</code> to start a specialist
-on a copy of the conversation. Give a short objective, such as "Translate the
-last section and preserve names." The harness supplies the source material from
-history. The specialist can use approved tools across multiple turns and returns
-control with <code>switchyard_handback(status, summary)</code>.</p>
-<p>By default the lead inherits the specialist's visible turns. For a self-contained
-result, call <code>switchyard_delegate(target, assignment, inherit_trajectory=false)</code>.
-The specialist still sees the same history and can use the same tools. Only its
-status and summary return to the lead. The summary must include the full result
-or blocker. This choice applies to one call and leaves <code>review</code> unchanged.</p>
+<p>The lead calls <code>switchyard_delegate(target, assignment)</code> to run a specialist on
+a copy of the conversation. Pass a short goal; the caller supplies the history.
+The specialist can call approved tools across turns and returns control with
+<code>switchyard_handback(status, summary)</code>.</p>
+<p>By default, the lead receives the specialist's visible turns. Pass
+<code>inherit_trajectory=false</code> to return only <code>status</code> and <code>summary</code> (holding the
+full result or blocker); the specialist still sees the same history and tools,
+and <code>review</code> is unchanged.</p>
 <div class="language-toml highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="k">[routes.team]</span>
 </span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;team&quot;</span>
 </span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="n">type</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;delegation&quot;</span>
@@ -3833,59 +3831,53 @@ or blocker. This choice applies to one call and leaves <code>review</code> uncha
 <tbody>
 <tr>
 <td><code>target</code></td>
-<td>Local LLM target name, distinct from the orchestrator.</td>
+<td>Local LLM target name, distinct from <code>orchestrator_target</code>.</td>
 </tr>
 <tr>
 <td><code>description</code></td>
-<td>The specialist's strengths.</td>
+<td>What the specialist does well.</td>
 </tr>
 <tr>
 <td><code>when</code></td>
-<td>Conditions for sending work to this specialist.</td>
+<td>When to delegate to this specialist.</td>
 </tr>
 <tr>
 <td><code>reason</code></td>
-<td>Motivation, such as a quality requirement. Defaults to reducing inference cost.</td>
+<td>Why to delegate (defaults to lower inference cost).</td>
 </tr>
 <tr>
 <td><code>review</code></td>
-<td><code>material</code> (default) checks for consequential errors. <code>verify</code> requests a detailed check. <code>preserve</code> asks the orchestrator to keep the output verbatim and flag concerns separately.</td>
+<td><code>material</code> (default) checks for major errors; <code>verify</code> requests a full check; <code>preserve</code> asks the lead to keep the output verbatim and note issues separately.</td>
 </tr>
 </tbody>
 </table>
-<p>Review settings guide the lead. Enforce exact output in the harness if required.</p>
+<p><code>review</code> guides the lead; enforce exact output in the caller if needed.</p>
 <h4 id="run-a-specialist">Run a specialist<a class="headerlink" href="#run-a-specialist" title="Permanent link">&para;</a></h4>
 <ol>
-<li>Use <code>AlgorithmFactory.build_configured()</code> and <code>target_models()</code> to resolve
-   the lead and specialist clients. Save the full history before routing. Check
-   the requested target against this turn's tool enum. Authorize that target to
-   see the instructions, messages, tool arguments and results before sharing them.</li>
-<li>Fork the saved history and append the required assignment. Each sibling starts
-   from the same snapshot without pending calls, private reasoning or the lead's
-   routing prompt. Only pass work tools approved for that specialist.</li>
-<li>Keep calling the same specialist through the harness's instrumented client.
-   Append its messages, execute work tools and append each matching result.
-   Record usage for every call. A text response alone leaves the specialist active.</li>
-<li>End the fork on a sole <code>switchyard_handback</code> call with a nonempty
-   <code>summary</code> and a <code>status</code> of <code>completed</code>, <code>blocked</code> or <code>needs_review</code>. The lead
-   can review completed work, address a blocker or check a flagged result.</li>
-<li>Pair every pending lead call with its result first. For calls with
-   <code>inherit_trajectory=false</code>, put the status and summary in that result and
-   skip the fork when merging. For all other calls, append the specialist's
-   new visible turns in delegation order, including tool calls, outputs and a
-   matching handback acknowledgement identifying the target and delegation ID.
-   Resume the lead with the combined history. The shared prefix appears once.</li>
+<li>Resolve clients with <code>AlgorithmFactory.build_configured()</code> and
+   <code>target_models()</code>. Save full history before routing, check <code>target</code> against
+   this turn's tool enum, and verify it may see the prompt and tool history.</li>
+<li>Fork the saved history and append the assignment. Siblings share one snapshot
+   without pending calls, private reasoning, or the lead's routing prompt. Pass
+   only approved work tools.</li>
+<li>Call the specialist through your metered client, appending messages and tool
+   results and recording usage on every turn. Plain text does not end the fork.</li>
+<li>Stop on a lone <code>switchyard_handback</code> call with a nonempty <code>summary</code> and
+   <code>status</code> in <code>completed</code>, <code>blocked</code>, or <code>needs_review</code>.</li>
+<li>Pair pending lead tool calls with their results first. With
+   <code>inherit_trajectory=false</code>, return status and summary and drop the fork;
+   otherwise append the specialist's new visible turns in delegation order plus
+   a handback acknowledgement naming the target and delegation ID, then resume
+   the lead.</li>
 </ol>
-<p>The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/delegation/harness.py">Python example</a> runs this loop for
-Chat Completions. Its <code>work_tools</code> argument accepts pairs of Chat function
-definitions and async handlers approved for both models. The specialist gets
-handback instead of delegation. The example displays completed text from inherited forks
-and marks it as visible to the lead. Set <code>specialist_turn_limit</code> to enforce a
-per-fork budget. The default has no specialist turn cap. Hitting a limit raises
-an error and never reports success.</p>
-<p>The Python helper prepares the initial request for either Chat or Responses.
-Supply the full history because a provider's <code>previous_response_id</code> cannot
-reconstruct the lead's conversation on a different model.</p>
+<p>The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/delegation/harness.py">Python example</a> runs this Chat
+Completions loop with <code>(schema, async_handler)</code> <code>work_tools</code>. Specialists get
+<code>switchyard_handback</code> instead of <code>switchyard_delegate</code>; completed text from
+inherited forks prints to stdout and is marked visible to the lead.
+<code>specialist_turn_limit</code> caps turns per fork (uncapped by default) and raises on
+overflow.</p>
+<p><code>specialist_request</code> builds the initial Chat or Responses request. Pass full
+history; <code>previous_response_id</code> cannot move the conversation to another model.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">switchyard.libsy.delegation</span><span class="w"> </span><span class="kn">import</span> <span class="n">specialist_request</span>
 </span><span id="__span-15-2"><a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a>
 </span><span id="__span-15-3"><a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a><span class="n">original</span> <span class="o">=</span> <span class="p">{</span>
@@ -3896,23 +3888,20 @@ reconstruct the lead's conversation on a different model.</p>
 </span></code></pre></div>
 <p>Switchyard skips injection on compaction, restricted tool choices, and requests
 already defining the reserved function.</p>
-<p>To run the example, install the Python bindings from this checkout and set the
-provider URL and model IDs in <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/delegation/routes.toml"><code>routes.toml</code></a>.
-The example uses an OpenAI-compatible provider without authentication.</p>
+<p>Install the Python bindings from this checkout and set the provider URL and
+model IDs in <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/delegation/routes.toml"><code>routes.toml</code></a> (unauthenticated
+OpenAI-compatible provider):</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>python3<span class="w"> </span>examples/delegation/harness.py<span class="w"> </span><span class="s2">&quot;Translate Hello into Spanish using the specialist.&quot;</span><span class="w"> </span><span class="m">2</span>&gt;calls.jsonl
 </span></code></pre></div>
-<p>The example writes one JSON record per model response to standard error, including
-specialist turns. Each record contains the target, model and token counts, without
-the messages. Missing counts stay <code>null</code>, so an incomplete estimate is not a zero
-charge. To price the saved responses, use a rate file with the provider model IDs
-from <code>routes.toml</code>:</p>
+<p>Stderr receives one JSON record per model response (including specialist turns)
+with target, model, and token counts (missing counts stay <code>null</code>). Price saved
+responses with a rate file matching the model IDs in <code>routes.toml</code>:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>jq<span class="w"> </span>-s<span class="w"> </span><span class="s1">&#39;{calls: .}&#39;</span><span class="w"> </span>calls.jsonl<span class="w"> </span><span class="p">|</span><span class="w"> </span>switchyard-quote<span class="w"> </span>--pricing-file<span class="w"> </span>prices.toml
 </span></code></pre></div>
 <h4 id="defer-user-images">Defer user images<a class="headerlink" href="#defer-user-images" title="Permanent link">&para;</a></h4>
-<p>Set the optional <code>image_target</code> on the delegation route to choose one model
-for simple image work. The lead decides whether to forward or inspect an image.
-The route chooses the destination. Omit <code>image_target</code> to send images directly
-to the lead as usual.</p>
+<p>Set <code>image_target</code> on the delegation route to name a vision specialist. The lead
+decides whether to forward or inspect each image; omitting <code>image_target</code> sends
+images directly to the lead.</p>
 <div class="language-toml highlight"><pre><span></span><code><span id="__span-18-1"><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a><span class="k">[routes.team]</span>
 </span><span id="__span-18-2"><a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;team&quot;</span>
 </span><span id="__span-18-3"><a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="n">type</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;delegation&quot;</span>
@@ -3924,12 +3913,11 @@ to the lead as usual.</p>
 </span><span id="__span-18-9"><a id="__codelineno-18-9" name="__codelineno-18-9" href="#__codelineno-18-9"></a><span class="n">description</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;English to Spanish translation&quot;</span>
 </span><span id="__span-18-10"><a id="__codelineno-18-10" name="__codelineno-18-10" href="#__codelineno-18-10"></a><span class="n">when</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Translate everyday text.&quot;</span>
 </span></code></pre></div>
-<p>Here <code>switchyard_delegate</code> offers only <code>translator</code>. The harness sends
-<code>forward_image()</code> calls to <code>vision</code>. Use models that support images and tool
-calls for <code>lead</code> and <code>vision</code>. Authorize the vision model to see the conversation
-and selected images. The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/delegation/routes.toml">example route</a>
-defines all three targets. Set their provider model IDs and run this from the
-repository root with two PNG files of English signs.</p>
+<p><code>switchyard_delegate</code> offers only <code>translator</code>, while <code>forward_image()</code> routes
+to <code>vision</code>. Both <code>lead</code> and <code>vision</code> need image and tool-call support, and
+<code>vision</code> must be allowed to see the conversation and selected images. With model
+IDs set in the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/delegation/routes.toml">example route</a> and two
+PNGs in the repo root:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-19-2"><a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">base64</span>
 </span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
@@ -3944,28 +3932,24 @@ repository root with two PNG files of English signs.</p>
 </span><span id="__span-19-12"><a id="__codelineno-19-12" name="__codelineno-19-12" href="#__codelineno-19-12"></a><span class="n">history</span> <span class="o">=</span> <span class="p">[{</span><span class="s2">&quot;role&quot;</span><span class="p">:</span> <span class="s2">&quot;user&quot;</span><span class="p">,</span> <span class="s2">&quot;content&quot;</span><span class="p">:</span> <span class="n">parts</span><span class="p">}]</span>
 </span><span id="__span-19-13"><a id="__codelineno-19-13" name="__codelineno-19-13" href="#__codelineno-19-13"></a><span class="nb">print</span><span class="p">(</span><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">run</span><span class="p">(</span><span class="n">history</span><span class="p">)))</span>
 </span></code></pre></div>
-<p>The lead first sees the text and numbered references such as <code>img_1</code> and
-<code>img_2</code>. It can call either tool or use both in sequence.</p>
+<p>The lead first sees only text and placeholders (<code>img_1</code>, <code>img_2</code>), and can call
+either or both tools:</p>
 <ul>
-<li><code>forward_image()</code> sends the images and the user's request
-  to the configured image specialist. Optional <code>assignment</code> and <code>image_ids</code> narrow the work.
-  The lead receives a self-contained handback with <code>inherit_trajectory=false</code>.</li>
-<li><code>attach_image(image_ids=["img_2"])</code> lets the lead inspect the second image.
-  It stays visible on subsequent lead turns in this run. Ordinary delegates
-  still see only references.</li>
+<li><code>forward_image()</code> sends selected images and the user's request (plus optional
+  <code>assignment</code> and <code>image_ids</code>) to the image specialist and returns a
+  self-contained handback (<code>inherit_trajectory=false</code>).</li>
+<li><code>attach_image(image_ids=["img_2"])</code> restores the selected images on later lead
+  turns in this run while keeping them hidden from ordinary delegates.</li>
 </ul>
-<p>Omitting <code>image_ids</code> selects all images in the latest user message. Use explicit
-IDs for earlier images. Multiple selections preserve their original order.
-IDs are local to one run.</p>
-<p>The <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/switchyard/libsy/deferred_images.py">Python helper</a> handles user
-<code>image_url</code> parts in Chat and <code>input_image</code> parts in Responses. Start with
-<code>DeferredImages(history)</code> before the first model call. Append turns to the
-masked history and use <code>lead_view</code> or <code>forward</code> to build each recipient's copy.
-Pass this turn's <code>outcome.metadata.evidence["image_target"]</code> to <code>forward</code> so
-target requirements apply even when the route selects an alternative.
-Use <code>tools(chat=False)</code> for Responses. The host manages any media in
-tool outputs separately. The helper does not fetch URLs or control text the
-specialist chooses to include in its handback.</p>
+<p>Omitting <code>image_ids</code> selects all images in the latest user message; pass IDs for
+earlier images. IDs are local to one run and keep their original order.</p>
+<p><a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/switchyard/libsy/deferred_images.py"><code>DeferredImages</code></a> masks Chat
+<code>image_url</code> and Responses <code>input_image</code> parts. Construct
+<code>DeferredImages(history)</code> before the first call, append turns to its masked
+<code>history</code>, and build recipient copies with <code>lead_view</code> or <code>forward</code> (passing
+<code>outcome.metadata.evidence["image_target"]</code>, and <code>tools(chat=False)</code> for
+Responses). Tool-output media is handled by the host; <code>DeferredImages</code> never
+fetches URLs or filters handback text.</p>
 <h3 id="random"><code>random</code><a class="headerlink" href="#random" title="Permanent link">&para;</a></h3>
 <p>Splits traffic across targets. See
 <a href="../../routing_algorithms/random_routing/">Random Routing</a>.</p>
@@ -4525,7 +4509,7 @@ the signals work and for tuning.</p>
 <td><code>handoff_on</code></td>
 <td style="text-align: center;">No</td>
 <td>unset</td>
-<td>Switch to efficient when <code>tool</code> returns exactly <code>output</code>. Requires standalone <code>capable_first</code> without a pool or judge. Disables cross-tier retries.</td>
+<td>Switch to efficient when <code>tool</code> returns exactly <code>output</code>. Requires standalone <code>capable_first</code> without a pool, judge, or <code>cache_aware</code>. Disables cross-tier retries.</td>
 </tr>
 <tr>
 <td><code>tool_semantics.observe</code></td>
@@ -5231,7 +5215,7 @@ verification policy, tool turns, handoff behavior, and serving modes.</p>
 </tbody>
 </table>
 <p>Start with the <a href="../../routing_algorithms/vgr_routing/#configure-a-route">route configuration</a>
-or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/ac543235474de1a0218db4c6014af8cde8be7fd0/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
+or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/21939abf10bd4b8afb176a58169122946dc25186/examples/vgr-local-servers.toml">complete local-server example</a>.</p>
 <h2 id="validation-errors">Validation Errors<a class="headerlink" href="#validation-errors" title="Permanent link">&para;</a></h2>
 <p><code>--dry-run</code> prefixes configuration failures with
 <code>invalid server config &lt;path&gt;:</code>. Within that wrapper, TOML deserialization
