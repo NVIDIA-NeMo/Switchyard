@@ -470,7 +470,7 @@ fn parallel_calls_share_one_user_turn_and_keep_their_ids() -> Result<()> {
     assert!(matches!(
         translate(&namespaced),
         Err(switchyard_translation::TranslationError::InvalidValue { path, message })
-            if path == "$.toolConfig.tools" && message == "duplicate tool name: \"a__b__search\""
+            if path == "$.tools" && message == "duplicate tool name: \"a__b__search\""
     ));
     namespaced["tools"][1]["tools"][0]["name"] = json!("lookup");
     let distinct = translate(&namespaced)?.body;

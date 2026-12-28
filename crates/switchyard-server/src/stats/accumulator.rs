@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use super::algorithms::{AlgorithmStats, AlgorithmStatsSnapshot};
 use super::cache_eligibility::PrefixProbe;
+use switchyard_llm_client::{UsageSnapshot, UsageStats};
 use switchyard_protocol::ModelId;
 use switchyard_runner::{DecisionTarget, Route};
 
@@ -31,8 +32,34 @@ pub(crate) struct TokenUsage {
 /// Thread-safe process-local stats store.
 #[derive(Clone)]
 pub(crate) struct StatsAccumulator {
+    pub(crate) usage: UsageStats,
     inner: Arc<Mutex<StatsAccumulatorInner>>,
     route: Option<Route>,
+    /// Decision previews count each answer call. Inference counts the incoming request instead.
+    count_per_call: bool,
+}
+
+/// The handler owns completion until it hands a stream to the client.
+#[derive(Default)]
+pub(crate) struct RequestCompletion(Option<Arc<Mutex<StatsAccumulatorInner>>>);
+
+impl RequestCompletion {
+    pub(crate) fn pending(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if let Some(inner) = &self.0 {
+            let mut inner = inner.lock();
+            inner.total_errors = inner.total_errors.saturating_add(1);
+        }
+    }
 }
 
 impl Default for StatsAccumulator {
@@ -49,7 +76,9 @@ impl StatsAccumulator {
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(StatsAccumulatorInner::new(registry, algorithms))),
+            usage: Default::default(),
             route: None,
+            count_per_call: true,
         }
     }
 
@@ -62,22 +91,38 @@ impl StatsAccumulator {
     pub(crate) fn for_route(&self, route: Route) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            usage: self.usage.clone(),
             route: Some(route),
+            count_per_call: self.count_per_call,
         }
     }
 
+    /// Fallback candidates share one incoming request but keep their own model counters.
+    pub(crate) fn for_request(&self, route: Route) -> (Self, RequestCompletion) {
+        let mut stats = self.for_route(route);
+        stats.count_per_call = false;
+        let mut inner = self.lock();
+        inner.total_requests = inner.total_requests.saturating_add(1);
+        (stats, self.completion())
+    }
+
+    pub(crate) fn completion(&self) -> RequestCompletion {
+        RequestCompletion(Some(Arc::clone(&self.inner)))
+    }
+
     /// Resolves a stats key to the model used by existing metric labels.
-    pub(crate) fn provider_model(&self, target: &ModelId) -> ModelId {
+    pub(crate) fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
         self.route
             .as_ref()
             .map_or(target, |route| route.provider_model(target))
-            .clone()
     }
 
     /// Records one successful routed backend call.
     pub(crate) fn record_success(&self, model: impl Into<ModelId>, backend_latency_ms: f64) {
         let mut inner = self.lock();
-        inner.total_requests = inner.total_requests.saturating_add(1);
+        if self.count_per_call {
+            inner.total_requests = inner.total_requests.saturating_add(1);
+        }
         for stats in inner.model_stats_mut(model.into(), self.route.as_ref()) {
             stats.calls = stats.calls.saturating_add(1);
             stats.model_call_latency.record(backend_latency_ms);
@@ -87,8 +132,10 @@ impl StatsAccumulator {
     /// Records one failed routed backend call.
     pub(crate) fn record_error(&self, model: impl Into<ModelId>) {
         let mut inner = self.lock();
-        inner.total_requests = inner.total_requests.saturating_add(1);
-        inner.total_errors = inner.total_errors.saturating_add(1);
+        if self.count_per_call {
+            inner.total_requests = inner.total_requests.saturating_add(1);
+            inner.total_errors = inner.total_errors.saturating_add(1);
+        }
         for stats in inner.model_stats_mut(model.into(), self.route.as_ref()) {
             stats.errors = stats.errors.saturating_add(1);
         }
@@ -96,7 +143,12 @@ impl StatsAccumulator {
 
     /// Record a failure while processing a buffered response or stream after its routed call
     /// was already counted.
-    pub(crate) fn record_response_error(&self, model: impl Into<ModelId>) {
+    pub(crate) fn record_response_error(
+        &self,
+        model: impl Into<ModelId>,
+        completion: &mut RequestCompletion,
+    ) {
+        completion.finish();
         let mut inner = self.lock();
         inner.total_errors = inner.total_errors.saturating_add(1);
         for stats in inner.model_stats_mut(model.into(), self.route.as_ref()) {
@@ -104,7 +156,7 @@ impl StatsAccumulator {
         }
     }
 
-    /// Records usage and terminal latency after a successful routed call.
+    /// Records final usage and latency, even when the last event reports an error.
     pub(crate) fn record_usage(
         &self,
         model: impl Into<ModelId>,
@@ -127,12 +179,13 @@ impl StatsAccumulator {
     pub(crate) fn record_classifier_success(
         &self,
         model: impl Into<ModelId>,
+        target: Option<&DecisionTarget>,
         usage: Option<TokenUsage>,
         latency_ms: f64,
     ) {
         let mut inner = self.lock();
         inner.classifier_requests = inner.classifier_requests.saturating_add(1);
-        for stats in inner.classifier_stats_mut(model.into(), self.route.as_ref()) {
+        for stats in inner.classifier_stats_mut(model.into(), target) {
             stats.calls = stats.calls.saturating_add(1);
             if let Some(usage) = usage {
                 stats.add_usage(usage);
@@ -143,11 +196,15 @@ impl StatsAccumulator {
     }
 
     /// Records one failed classifier or judge call.
-    pub(crate) fn record_classifier_error(&self, model: impl Into<ModelId>) {
+    pub(crate) fn record_classifier_error(
+        &self,
+        model: impl Into<ModelId>,
+        target: Option<&DecisionTarget>,
+    ) {
         let mut inner = self.lock();
         inner.classifier_requests = inner.classifier_requests.saturating_add(1);
         inner.classifier_errors = inner.classifier_errors.saturating_add(1);
-        for stats in inner.classifier_stats_mut(model.into(), self.route.as_ref()) {
+        for stats in inner.classifier_stats_mut(model.into(), target) {
             stats.errors = stats.errors.saturating_add(1);
         }
     }
@@ -169,12 +226,15 @@ impl StatsAccumulator {
 
     /// Returns a serializable point-in-time snapshot.
     pub(crate) fn snapshot(&self) -> StatsSnapshot {
-        self.lock().snapshot()
+        let mut snapshot = self.lock().snapshot();
+        snapshot.provider_usage = self.usage.snapshot().filter(|u| u.total.attempts != 0);
+        snapshot
     }
 
     /// Clears all accumulated stats.
     pub(crate) fn reset(&self) {
         self.lock().reset();
+        self.usage.reset();
     }
 
     fn lock(&self) -> MutexGuard<'_, StatsAccumulatorInner> {
@@ -218,19 +278,20 @@ impl StatsAccumulatorInner {
         selected: ModelId,
         route: Option<&Route>,
     ) -> impl Iterator<Item = &mut ModelStats> {
-        stats_entries(&mut self.by_model, &mut self.by_target, selected, route)
+        let target = route.and_then(|route| route.target(&selected));
+        stats_entries(&mut self.by_model, &mut self.by_target, selected, target)
     }
 
     fn classifier_stats_mut(
         &mut self,
         selected: ModelId,
-        route: Option<&Route>,
+        target: Option<&DecisionTarget>,
     ) -> impl Iterator<Item = &mut ModelStats> {
         stats_entries(
             &mut self.by_classifier,
             &mut self.by_classifier_target,
             selected,
-            route,
+            target,
         )
     }
 
@@ -245,6 +306,7 @@ impl StatsAccumulatorInner {
         classifier.targets =
             build_target_snapshots(&self.by_classifier_target, self.classifier_requests);
         StatsSnapshot {
+            provider_usage: None,
             targets: build_target_snapshots(&self.by_target, self.total_requests),
             total_requests: self.total_requests,
             total_errors: self.total_errors,
@@ -292,22 +354,20 @@ fn stats_entries<'a>(
     models: &'a mut BTreeMap<ModelId, ModelStats>,
     targets: &'a mut BTreeMap<ModelId, TargetStats>,
     selected: ModelId,
-    route: Option<&Route>,
+    target: Option<&DecisionTarget>,
 ) -> impl Iterator<Item = &'a mut ModelStats> + use<'a> {
-    let target = route.and_then(|route| route.target(&selected));
-    let model = target.map_or(&selected, |target| &target.model).clone();
-    let model_stats = models.entry(model).or_default();
-    let target_stats = target.map(|target: &DecisionTarget| {
-        &mut targets
-            .entry(selected)
-            .or_insert_with(|| TargetStats {
+    let (model, target_stats) = match target {
+        Some(target) => {
+            let entry = targets.entry(selected).or_insert_with(|| TargetStats {
                 model: target.model.clone(),
                 reasoning_effort: target.reasoning_effort.clone(),
                 stats: ModelStats::default(),
-            })
-            .stats
-    });
-    std::iter::once(model_stats).chain(target_stats)
+            });
+            (target.model.clone(), Some(&mut entry.stats))
+        }
+        None => (selected, None),
+    };
+    std::iter::once(models.entry(model).or_default()).chain(target_stats)
 }
 
 fn build_target_snapshots(
@@ -433,6 +493,8 @@ impl LatencyHistogram {
 /// Full JSON stats snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct StatsSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_usage: Option<UsageSnapshot>,
     pub total_requests: u64,
     pub total_errors: u64,
     pub total_tokens: TokenTotals,
@@ -615,7 +677,8 @@ mod tests {
 
     /// Shared-model targets contribute once to totals, with independent errors and cache state.
     #[test]
-    fn shared_model_targets_keep_independent_counters_and_reset_together() {
+    fn shared_model_targets_keep_independent_counters_and_reset_together()
+    -> Result<(), Box<dyn std::error::Error>> {
         let runner = switchyard_runner::Runner::from_toml(
             r#"
 schema_version = 1
@@ -635,18 +698,20 @@ id = "route"
 type = "random"
 targets = ["efficient", "capable"]
 "#,
-        )
-        .unwrap();
+        )?;
         let root = StatsAccumulator::default();
-        let stats = root.for_route(runner.route("route").unwrap().clone());
+        let route = runner.route("route").ok_or("missing route")?;
+        let stats = root.for_route(route.clone());
         for target in ["efficient", "capable"] {
             stats.record_success(target, 10.0);
             stats.record_usage(target, usage(10, 2), 15.0);
-            stats.record_classifier_success(target, Some(usage(5, 1)), 3.0);
+            let selected = ModelId::from(target);
+            let metadata = route.target(&selected);
+            stats.record_classifier_success(selected, metadata, Some(usage(5, 1)), 3.0);
         }
         stats.record_error("efficient");
-        stats.record_response_error("capable");
-        stats.record_classifier_error("capable");
+        stats.record_response_error("capable", &mut stats.completion());
+        stats.record_classifier_error("capable", route.target(&"capable".into()));
         let snapshot = root.snapshot();
         assert_eq!(snapshot.total_requests, 3);
         assert_eq!(snapshot.total_errors, 2);
@@ -672,6 +737,7 @@ targets = ["efficient", "capable"]
         root.reset();
         assert_eq!(root.snapshot(), StatsSnapshot::default());
         assert_eq!(stats.prefix_eligibility(&"efficient".into(), &probe), 0.0);
+        Ok(())
     }
 
     #[test]
@@ -692,7 +758,7 @@ targets = ["efficient", "capable"]
         stats.record_success("model/weak", 20.0);
         stats.record_usage("model/weak", usage(20, 10), 30.0);
         stats.record_routing_overhead(10.0);
-        stats.record_classifier_success("gemini-3.5-flash", Some(usage(1_000_000, 0)), 8.0);
+        stats.record_classifier_success("gemini-3.5-flash", None, Some(usage(1_000_000, 0)), 8.0);
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.total_tokens.prompt, 30);
         assert_eq!(snapshot.total_tokens.cached, 4);
@@ -716,7 +782,7 @@ targets = ["efficient", "capable"]
         stats.record_success("model/a", 10.0);
         stats.record_usage("model/a", usage(10, 5), 15.0);
         stats.record_routing_overhead(5.0);
-        stats.record_classifier_success("model/classifier", Some(usage(4, 1)), 2.0);
+        stats.record_classifier_success("model/classifier", None, Some(usage(4, 1)), 2.0);
         let probe = prefix_probe(&json!({
             "messages": [{"role": "user", "content": "repeat me"}],
         }));

@@ -236,6 +236,7 @@ mod tests {
                 cache.as_mut().unwrap().cache_creation_1h_input_tokens = Some(written);
                 let mut call = SessionCall::new(switchyard_observability::ObservedCall {
                     outcome: switchyard_observability::ModelCallObservation {
+                        logical_call_id: None,
                         selected_model: format!("provider/{target}").into(),
                         is_success: true,
                         duration: std::time::Duration::ZERO,

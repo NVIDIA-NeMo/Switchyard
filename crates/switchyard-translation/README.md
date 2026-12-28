@@ -95,6 +95,11 @@ Pass `&decoded_request.request.extensions` from the original request returned by
 `decode_request`. Empty extensions preserve the behavior of `translate_response`.
 Extensions apply after encoding, including when a same-format response is preserved.
 
+Responses decoding rejects tool names that would become ambiguous. For example,
+a top-level `a__run` and `run` inside namespace `a` both become `a__run`.
+Switchyard cannot tell which tool the provider called. This check also applies
+to `additional_tools` and requests sent to another Responses endpoint.
+
 ## Translation policy
 
 The examples above use `TranslationPolicy::default()`. A translation policy decides what happens

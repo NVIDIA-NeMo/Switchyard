@@ -5,7 +5,8 @@
 
 use serde_json::{Map, Value, json};
 use switchyard_protocol::{
-    ANTHROPIC_REQUEST_KEY, ContentBlock, InstructionBlock, LlmRequest, Message, Role, WireFormat,
+    ANTHROPIC_REQUEST_KEY, ContentBlock, InstructionBlock, LlmRequest, Message, Role, Tool,
+    ToolDefinition, WireFormat,
 };
 
 /// Prepends a system prompt and updates supported preserved provider bodies.
@@ -36,6 +37,34 @@ pub fn prepend_system_prompt(request: &mut LlmRequest, prompt: &str) {
         } else {
             false
         }
+    });
+}
+
+/// Keep hosted tools and other provider fields when the lead uses the caller's API.
+pub(crate) fn append_function(request: &mut LlmRequest, function: &ToolDefinition) {
+    request.tools.push(Tool::Function(function.clone()));
+    request.preservation.requests.retain(|format, body| {
+        let tool = if format.as_str() == WireFormat::OpenAiResponses.as_str() {
+            let mut tool = json!(function);
+            tool["type"] = json!("function");
+            tool
+        } else if format.as_str() == WireFormat::OpenAiChat.as_str() {
+            json!({"type": "function", "function": function})
+        } else if format.as_str() == WireFormat::AnthropicMessages.as_str() {
+            json!({
+                "name": function.name,
+                "description": function.description,
+                "input_schema": function.parameters,
+            })
+        } else {
+            return false;
+        };
+        match &mut body["tools"] {
+            Value::Array(tools) => tools.push(tool),
+            slot @ Value::Null => *slot = Value::Array(vec![tool]),
+            _ => return false,
+        }
+        true
     });
 }
 

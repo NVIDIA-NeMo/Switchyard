@@ -47,6 +47,7 @@ fn response(content: Vec<ContentBlock>, stop_reason: StopReason) -> AggLlmRespon
 fn call(request: LlmRequest, response: Option<AggLlmResponse>, turn: Option<&str>) -> SessionCall {
     let mut call = SessionCall::new(ObservedCall {
         outcome: ModelCallObservation {
+            logical_call_id: None,
             selected_model: "selected-model".into(),
             is_success: response.is_some(),
             duration: Duration::from_millis(12),

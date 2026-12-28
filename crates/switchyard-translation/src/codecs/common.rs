@@ -380,12 +380,18 @@ pub(crate) fn provider_extensions(
     extensions
 }
 
+/// Returns true for finite nonnegative USD amounts.
+pub(crate) fn is_valid_cost(cost: f64) -> bool {
+    cost.is_finite() && cost >= 0.0
+}
+
 /// Invalid charges remain unknown so accounting can use configured token rates.
+pub(crate) fn valid_cost(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|&cost| is_valid_cost(cost))
+}
+
 pub(crate) fn provider_cost(value: &Map<String, Value>) -> Option<f64> {
-    value
-        .get("cost")
-        .and_then(Value::as_f64)
-        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    value.get("cost").and_then(valid_cost)
 }
 
 /// Reads `cost_details.upstream_inference_cost` when reported as a finite nonnegative USD amount.
@@ -393,8 +399,7 @@ pub(crate) fn cost_details(value: &Map<String, Value>) -> Option<crate::llm::Cos
     let upstream_inference_cost = value
         .get("cost_details")
         .and_then(|details| details.get("upstream_inference_cost"))
-        .and_then(Value::as_f64)
-        .filter(|cost| cost.is_finite() && *cost >= 0.0)?;
+        .and_then(valid_cost)?;
     Some(crate::llm::CostDetails {
         upstream_inference_cost: Some(upstream_inference_cost),
     })
@@ -433,15 +438,12 @@ pub(crate) fn total_tokens(usage: &crate::llm::Usage) -> Option<u64> {
 
 /// These fields preserve provider charges and cache duration across response formats.
 pub(crate) fn encode_usage_metadata(mut value: Value, usage: &crate::llm::Usage) -> Value {
-    if let Some(cost) = usage
-        .provider_cost
-        .filter(|cost| cost.is_finite() && *cost >= 0.0)
-    {
+    if let Some(cost) = usage.provider_cost.filter(|&cost| is_valid_cost(cost)) {
         value["cost"] = serde_json::json!(cost);
     }
     if let Some(cost) = usage
         .upstream_inference_cost()
-        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        .filter(|&cost| is_valid_cost(cost))
     {
         if let Some(details) = value.get_mut("cost_details").and_then(Value::as_object_mut) {
             details.insert(

@@ -1330,51 +1330,71 @@ pub(crate) fn encode_openai_tool_choice(choice: &ToolChoice) -> Value {
     }
 }
 
-/// Normalizes OpenAI usage fields.
-pub(crate) fn decode_openai_usage(value: Option<&Value>) -> Usage {
-    let Some(value) = value.and_then(Value::as_object) else {
-        return Usage::default();
-    };
-    let cached_input_tokens = value
-        .get("prompt_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_creation_input_tokens = value
-        .get("prompt_tokens_details")
-        .and_then(|details| {
-            details
-                .get("cache_write_tokens")
-                .or_else(|| details.get("cache_creation_tokens"))
-        })
-        .and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(value),
-        cost_details: crate::codecs::common::cost_details(value),
-        input_tokens: value
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
-            .map(|tokens| {
-                tokens
-                    .saturating_sub(cached_input_tokens.unwrap_or(0))
-                    .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
-            }),
-        cache: crate::codecs::common::cache_usage_details(
-            value,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens: value.get("completion_tokens").and_then(Value::as_u64),
-        total_tokens: value.get("total_tokens").and_then(Value::as_u64),
-        reasoning_tokens: value
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| {
-                value
-                    .get("output_tokens_details")
-                    .and_then(|details| details.get("reasoning_tokens"))
+impl OpenAiChatCodec {
+    pub(crate) fn decode_usage_snapshot(raw: &Value) -> crate::usage::DecodedUsage {
+        let Some(value) = raw.as_object() else {
+            return crate::usage::DecodedUsage::default();
+        };
+        let aggregate_input_tokens = value.get("prompt_tokens").and_then(Value::as_u64);
+        let explicit_total_tokens = value.get("total_tokens").and_then(Value::as_u64);
+        let cached_input_tokens = value
+            .get("prompt_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_u64);
+        let cache_creation_input_tokens = value
+            .get("prompt_tokens_details")
+            .and_then(|details| {
+                details
+                    .get("cache_write_tokens")
+                    .or_else(|| details.get("cache_creation_tokens"))
             })
-            .and_then(Value::as_u64),
+            .and_then(Value::as_u64);
+        let output_tokens = value.get("completion_tokens").and_then(Value::as_u64);
+        let usage = Usage {
+            provider_cost: crate::codecs::common::provider_cost(value),
+            cost_details: crate::codecs::common::cost_details(value),
+            input_tokens: aggregate_input_tokens.map(|tokens| {
+                crate::uncached_input_tokens(
+                    tokens,
+                    cached_input_tokens,
+                    cache_creation_input_tokens,
+                )
+            }),
+            cache: crate::codecs::common::cache_usage_details(
+                value,
+                cached_input_tokens,
+                cache_creation_input_tokens,
+            ),
+            output_tokens,
+            total_tokens: explicit_total_tokens.or_else(|| {
+                aggregate_input_tokens
+                    .zip(output_tokens)
+                    .and_then(|(input, output)| input.checked_add(output))
+            }),
+            reasoning_tokens: value
+                .get("completion_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens"))
+                .or_else(|| {
+                    value
+                        .get("output_tokens_details")
+                        .and_then(|details| details.get("reasoning_tokens"))
+                })
+                .and_then(Value::as_u64),
+        };
+        crate::usage::DecodedUsage {
+            usage,
+            aggregate_input_tokens,
+            explicit_total_tokens,
+        }
     }
+}
+
+/// Decodes OpenAI usage JSON into a `Usage` struct with uncached input counts.
+pub(crate) fn decode_openai_usage(value: Option<&Value>) -> Usage {
+    value
+        .map(OpenAiChatCodec::decode_usage_snapshot)
+        .map(|decoded| decoded.usage)
+        .unwrap_or_default()
 }
 
 /// Encodes normalized usage into OpenAI Chat usage JSON.

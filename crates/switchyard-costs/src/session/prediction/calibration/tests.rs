@@ -51,6 +51,7 @@ fn session(calls: &[Call]) -> SessionState {
         };
         let mut record = SessionCall::new(ObservedCall {
             outcome: ModelCallObservation {
+                logical_call_id: None,
                 selected_model: "provider-model".into(),
                 is_success: !call.failed,
                 duration: Duration::ZERO,

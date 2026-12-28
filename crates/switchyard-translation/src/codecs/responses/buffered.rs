@@ -3,7 +3,7 @@
 
 //! Buffered codec for OpenAI Responses request and response JSON.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 use switchyard_protocol::MAX_IR_TEMPERATURE;
@@ -22,6 +22,9 @@ use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
+};
+use crate::codex_namespaces::{
+    NAMESPACE_SEPARATOR, qualified_tool_name, record_tool_namespace, wire_tool_name,
 };
 use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
@@ -46,8 +49,8 @@ impl FormatCodec for OpenAiResponsesCodec {
         WireFormat::OpenAiResponses.into()
     }
 
-    fn decode_request(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
-        let body = crate::util::object(body, "$")?;
+    fn decode_request(&self, raw: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
+        let body = crate::util::object(raw, "$")?;
         let mut diagnostics = Vec::new();
         let response_format = decode_responses_text_format(body.get("text"));
         let mut request = LlmRequest {
@@ -83,11 +86,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 top_k: None,
             },
             stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
-            preservation: capture_request_preservation(
-                WireFormat::OpenAiResponses,
-                &Value::Object(body.clone()),
-                policy,
-            ),
+            preservation: capture_request_preservation(WireFormat::OpenAiResponses, raw, policy),
             ..LlmRequest::default()
         };
         if let Some(instructions) = body.get("instructions").and_then(Value::as_str)
@@ -106,45 +105,20 @@ impl FormatCodec for OpenAiResponsesCodec {
             .get("previous_response_id")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty());
+        let mut tools = ResponsesTools::default();
+        if let Some(definitions) = body.get("tools").and_then(Value::as_array) {
+            tools.decode(definitions, format_args!("$.tools"))?;
+        }
         let mut custom_call_outputs = Vec::new();
         request.messages = decode_responses_input(
-            body.get("input").unwrap_or(&Value::String(String::new())),
+            body.get("input"),
             stored_state,
+            &mut tools,
             &mut custom_call_outputs,
             &mut diagnostics,
             policy,
         )?;
-        let mut tool_namespaces = Map::new();
-        let mut custom_tools = Map::new();
-        request.tools =
-            decode_responses_tools(body.get("tools"), &mut tool_namespaces, &mut custom_tools)
-                .into_iter()
-                .map(Tool::from)
-                .collect();
-        // Responses-lite clients (Codex with a GPT-5 model) carry the tool definitions inside
-        // `input` as an `additional_tools` developer item instead of top-level `tools`. Those
-        // definitions are the request's tools; the item itself is kept verbatim so the request
-        // can be re-emitted in the shape the client used.
-        let mut additional_tools = Vec::new();
-        if let Some(items) = body.get("input").and_then(Value::as_array) {
-            for item in items {
-                if let Some(item) = item.as_object()
-                    && item.get("type").and_then(Value::as_str) == Some("additional_tools")
-                    && let Some(tools) = item.get("tools").and_then(Value::as_array)
-                {
-                    request.tools.extend(
-                        decode_responses_tools(
-                            Some(&Value::Array(tools.clone())),
-                            &mut tool_namespaces,
-                            &mut custom_tools,
-                        )
-                        .into_iter()
-                        .map(Tool::from),
-                    );
-                    additional_tools.extend(tools.iter().cloned());
-                }
-            }
-        }
+        request.tools = tools.definitions;
         request.tool_choice = body
             .get("tool_choice")
             .and_then(decode_responses_tool_choice);
@@ -169,15 +143,15 @@ impl FormatCodec for OpenAiResponsesCodec {
             .extensions
             .fields
             .insert(OPENAI_REQUEST_KEY.to_string(), Value::Bool(true));
-        crate::codex_namespaces::attach_tool_namespaces(&mut request.extensions, tool_namespaces);
-        crate::codex_custom_tools::attach_custom_tools(&mut request.extensions, custom_tools);
+        crate::codex_namespaces::attach_tool_namespaces(&mut request.extensions, tools.namespaces);
+        crate::codex_custom_tools::attach_custom_tools(&mut request.extensions, tools.custom);
         crate::codex_custom_tools::attach_custom_call_outputs(
             &mut request.extensions,
             custom_call_outputs,
         );
         crate::codex_custom_tools::attach_additional_tools(
             &mut request.extensions,
-            additional_tools,
+            tools.additional,
         );
         Ok(DecodedRequest {
             request,
@@ -220,40 +194,27 @@ impl FormatCodec for OpenAiResponsesCodec {
         if !instructions.is_empty() {
             body.insert("instructions".to_string(), Value::String(instructions));
         }
+        let namespaces = crate::codex_namespaces::tool_namespaces(&request.extensions);
+        let custom_tools = crate::codex_custom_tools::custom_tools(&request.extensions);
+        let additional = crate::codex_custom_tools::additional_tools(&request.extensions);
         body.insert(
             "input".to_string(),
             encode_responses_input(
                 &request.messages,
                 &mut diagnostics,
                 policy,
-                crate::codex_namespaces::tool_namespaces(&request.extensions),
-                &crate::codex_custom_tools::custom_tool_names(&request.extensions),
+                namespaces,
+                custom_tools,
                 crate::codex_custom_tools::custom_call_outputs(&request.extensions),
+                additional,
             )?,
         );
-        if let Some(additional) = crate::codex_custom_tools::additional_tools(&request.extensions) {
-            // A Responses-lite request carried its tools inside `input`; give them back the same
-            // way, verbatim, and leave top-level `tools` absent as the client did.
-            let item = json!({
-                "type": "additional_tools",
-                "role": "developer",
-                "tools": additional,
-            });
-            match body.get_mut("input") {
-                Some(Value::Array(input)) => input.insert(0, item),
-                _ => body
-                    .insert("input".to_string(), Value::Array(vec![item]))
-                    .map_or((), |_| ()),
+        if !request.tools.is_empty() {
+            let tools =
+                encode_responses_tools(&request.tools, namespaces, custom_tools, additional)?;
+            if !tools.is_empty() {
+                body.insert("tools".to_string(), Value::Array(tools));
             }
-        } else if !request.tools.is_empty() {
-            body.insert(
-                "tools".to_string(),
-                encode_responses_tools(
-                    &request.tools,
-                    crate::codex_namespaces::tool_namespaces(&request.extensions),
-                    crate::codex_custom_tools::custom_tools(&request.extensions),
-                )?,
-            );
         }
         if let Some(choice) = &request.tool_choice {
             body.insert(
@@ -390,7 +351,11 @@ impl FormatCodec for OpenAiResponsesCodec {
             {
                 Some("max_output_tokens") => stop_reason = Some(StopReason::MaxTokens),
                 Some("content_filter") => stop_reason = Some(StopReason::ContentFilter),
-                _ => {}
+                _ => {
+                    return Err(TranslationError::UpstreamFailure {
+                        error: json!({"message": "incomplete response without a recognized reason"}),
+                    });
+                }
             }
         }
         let outputs = vec![if has_output {
@@ -486,16 +451,18 @@ impl FormatCodec for OpenAiResponsesCodec {
 }
 
 /// Decodes Responses `input` into ordered normalized messages.
-fn decode_responses_input(
-    value: &Value,
+fn decode_responses_input<'a>(
+    value: Option<&'a Value>,
     stored_state: bool,
+    tools: &mut ResponsesTools<'a>,
     custom_call_outputs: &mut Vec<String>,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<Vec<Message>> {
     match value {
-        Value::String(text) => Ok(vec![Message::text(Role::User, text)]),
-        Value::Array(items) => {
+        None => Ok(vec![Message::text(Role::User, "")]),
+        Some(Value::String(text)) => Ok(vec![Message::text(Role::User, text)]),
+        Some(Value::Array(items)) => {
             let mut messages = Vec::new();
             let mut pending_tool_calls = Vec::new();
             let mut pending_tool_outputs = Vec::new();
@@ -615,7 +582,7 @@ fn decode_responses_input(
                         }
                         pending_reasoning.extend(decode_responses_reasoning_item(item));
                     }
-                    Some("function_call") => {
+                    Some("function_call" | "custom_tool_call") => {
                         if !pending_tool_outputs.is_empty() {
                             flush_responses_tool_block(
                                 &mut messages,
@@ -636,27 +603,9 @@ fn decode_responses_input(
                                 }
                                 DeterministicIdPolicy::Preserve => String::new(),
                             });
-                        // History has to spell a tool the way its definition
-                        // does, or the transcript teaches the model a name the
-                        // upstream was never offered.
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let name = match item
-                            .get("namespace")
-                            .and_then(Value::as_str)
-                            .filter(|namespace| !namespace.is_empty())
-                        {
-                            Some(namespace) => {
-                                crate::codex_namespaces::qualified_tool_name(namespace, &name)
-                            }
-                            None => name,
-                        };
                         pending_tool_calls.push(ToolCall {
                             id,
-                            name,
+                            name: wire_tool_name(item).unwrap_or_default(),
                             arguments: decode_tool_arguments(item),
                         });
                     }
@@ -708,45 +657,6 @@ fn decode_responses_input(
                             is_error: None,
                         });
                     }
-                    Some("custom_tool_call") => {
-                        // A freeform call carries a raw `input` string; it rides through the IR
-                        // as the single `input` argument of a function-style call.
-                        if !pending_tool_outputs.is_empty() {
-                            flush_responses_tool_block(
-                                &mut messages,
-                                &mut pending_tool_calls,
-                                &mut pending_tool_outputs,
-                                &mut deferred_messages,
-                                &mut pending_reasoning,
-                            );
-                        }
-                        let id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty())
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| match &policy.deterministic_ids {
-                                DeterministicIdPolicy::GenerateStable { prefix } => {
-                                    stable_id(prefix, index + 1)
-                                }
-                                DeterministicIdPolicy::Preserve => String::new(),
-                            });
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let input = item
-                            .get("input")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        pending_tool_calls.push(ToolCall {
-                            id,
-                            name,
-                            arguments: json!({crate::codex_custom_tools::INPUT_ARGUMENT: input}),
-                        });
-                    }
                     None => {
                         return Err(TranslationError::InvalidValue {
                             path: format!("$.input[{index}].type"),
@@ -754,9 +664,13 @@ fn decode_responses_input(
                                 .to_string(),
                         });
                     }
-                    // Tool definitions, not conversation; decoded separately by the request
-                    // decoder and re-emitted in place by the request encoder.
-                    Some("additional_tools") => {}
+                    Some("additional_tools") => {
+                        if let Some(definitions) = item.get("tools").and_then(Value::as_array) {
+                            tools.decode(definitions, format_args!("$.input[{index}].tools"))?;
+                            // Responses-lite expects the original definitions in the input.
+                            tools.additional.extend_from_slice(definitions);
+                        }
+                    }
                     _ => {
                         let message = Message::new(
                             match item_type {
@@ -1046,159 +960,141 @@ fn request_role_from_responses(role: Option<&str>, path: &str) -> Result<Role> {
     }
 }
 
-// Decodes Responses tool shapes, including Codex-style tool entries.
-// Decodes Responses tool shapes, including Codex-style tool entries.
-//
-// Codex groups tools into non-standard ``namespace`` containers that
-// OpenAI-compatible upstreams do not accept. Each child is exposed under a
-// `<namespace>__<tool>` name, and `namespaces` records the mapping so the
-// response can split it back apart.
-fn decode_responses_tools(
-    value: Option<&Value>,
-    namespaces: &mut Map<String, Value>,
-    custom_tools: &mut Map<String, Value>,
-) -> Vec<ToolDefinition> {
-    let Some(tools) = value.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for tool in tools {
-        let Some(tool) = tool.as_object() else {
+// Top-level tools and Responses-lite input items share one set of tool names.
+#[derive(Default)]
+struct ResponsesTools<'a> {
+    definitions: Vec<Tool>,
+    namespaces: Map<String, Value>,
+    custom: Map<String, Value>,
+    additional: Vec<Value>,
+    unqualified: HashSet<&'a str>,
+}
+
+struct ResponsesTool<'a> {
+    name: &'a str,
+    namespace: Option<(&'a str, Option<&'a str>)>,
+    definition: &'a Map<String, Value>,
+    custom: Option<&'a Value>,
+    by_id: bool,
+}
+
+// Decoding and replay must agree on which definitions an additional_tools item contains.
+fn visit_responses_tools<'a>(
+    tools: &'a [Value],
+    namespace: Option<(&'a str, Option<&'a str>)>,
+    visit: &mut impl FnMut(ResponsesTool<'a>) -> Result<()>,
+) -> Result<()> {
+    for value in tools {
+        let Some(tool) = value.as_object() else {
             continue;
         };
-        if tool.get("type").and_then(Value::as_str) == Some("namespace") {
-            // An unnamed container carries nothing to dispatch on, so its
-            // children stay bare rather than gaining an empty prefix.
-            let container = tool
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty());
-            let description = tool.get("description").and_then(Value::as_str);
-            for mut child in decode_responses_tools(tool.get("tools"), namespaces, custom_tools) {
-                // A nested container already qualified its own children, and the
-                // innermost name is the one that identifies the tool.
-                let already_qualified = namespaces.contains_key(&child.name);
-                if let Some(container) = container
-                    && !already_qualified
+        let kind = tool.get("type").and_then(Value::as_str);
+        if kind == Some("namespace") {
+            if let Some(children) = tool.get("tools").and_then(Value::as_array) {
+                // The innermost named container identifies the tool.
+                let container = tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| (name, tool.get("description").and_then(Value::as_str)));
+                visit_responses_tools(children, container.or(namespace), visit)?;
+            }
+            continue;
+        }
+
+        // Responses accepts flat and nested functions. Codex also uses id/inputSchema.
+        let (definition, key) = match kind {
+            Some("function") => match tool.get("function").and_then(Value::as_object) {
+                Some(function) => (function, "name"),
+                None if tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty()) =>
                 {
-                    let qualified =
-                        crate::codex_namespaces::qualified_tool_name(container, &child.name);
-                    crate::codex_namespaces::record_tool_namespace(
-                        namespaces,
-                        &qualified,
-                        container,
-                        description,
-                    );
-                    child.name = qualified;
+                    (tool, "name")
                 }
-                out.push(child);
-            }
-        } else if tool.get("type").and_then(Value::as_str) == Some("custom") {
-            // A freeform tool takes a raw string, not JSON arguments. The IR sees it as a
-            // function with a single `input` argument; the verbatim definition is kept so a
-            // Responses upstream still receives the freeform tool. The definition is keyed by
-            // the tool's own name: Codex defines its freeform tools at the top level, so a
-            // custom tool nested in a namespace container (which would be renamed above) is
-            // not restored verbatim and goes upstream as the equivalent function tool.
-            if let Some(name) = tool
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-            {
-                custom_tools.insert(name.to_string(), Value::Object(tool.clone()));
-                out.push(ToolDefinition {
-                    name: name.to_string(),
-                    description: tool
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    parameters: crate::codex_custom_tools::input_schema(),
-                    strict: None,
-                });
-            }
-        } else if tool.get("type").and_then(Value::as_str) == Some("function") {
-            if let Some(function) = tool.get("function").and_then(Value::as_object) {
-                if let Some(name) = function.get("name").and_then(Value::as_str)
-                    && !name.is_empty()
-                {
-                    out.push(ToolDefinition {
-                        name: name.to_string(),
-                        description: function
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        parameters: function
-                            .get("parameters")
-                            .cloned()
-                            .unwrap_or_else(|| json!({})),
-                        strict: function.get("strict").and_then(Value::as_bool),
-                    });
-                }
-            } else {
-                if !push_responses_function_tool(&mut out, tool) {
-                    push_responses_id_tool(&mut out, tool);
-                }
-            }
-        } else if tool.get("type").is_none() && tool.contains_key("name") {
-            push_responses_function_tool(&mut out, tool);
-        } else {
-            push_responses_id_tool(&mut out, tool);
+                None => (tool, "id"),
+            },
+            Some("custom") => (tool, "name"),
+            None if tool.contains_key("name") => (tool, "name"),
+            _ => (tool, "id"),
+        };
+        if let Some(name) = definition
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            visit(ResponsesTool {
+                name,
+                namespace,
+                definition,
+                custom: (kind == Some("custom")).then_some(value),
+                by_id: key == "id",
+            })?;
         }
     }
-    out
+    Ok(())
 }
 
-// Adds an OpenAI-style function tool to the normalized tool list.
-fn push_responses_function_tool(
-    out: &mut Vec<ToolDefinition>,
-    tool: &serde_json::Map<String, Value>,
-) -> bool {
-    let Some(name) = tool.get("name").and_then(Value::as_str) else {
-        return false;
-    };
-    if name.is_empty() {
-        return false;
+impl<'a> ResponsesTools<'a> {
+    fn decode(&mut self, tools: &'a [Value], path: std::fmt::Arguments<'_>) -> Result<()> {
+        visit_responses_tools(tools, None, &mut |tool| {
+            let name = self.register_name(tool.name, tool.namespace, path)?;
+            let definition = tool.definition;
+            let (parameters, strict) = if let Some(custom) = tool.custom {
+                // Chat accepts a single input argument. Responses needs the original definition.
+                self.custom.insert(name.clone(), custom.clone());
+                (crate::codex_custom_tools::input_schema(), None)
+            } else if tool.by_id {
+                let schema = definition
+                    .get("inputSchema")
+                    .and_then(|schema| schema.get("jsonSchema"));
+                (schema.cloned().unwrap_or_else(|| json!({})), None)
+            } else {
+                (
+                    definition
+                        .get("parameters")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    definition.get("strict").and_then(Value::as_bool),
+                )
+            };
+            self.definitions.push(Tool::Function(ToolDefinition {
+                name,
+                description: definition
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                parameters,
+                strict,
+            }));
+            Ok(())
+        })
     }
 
-    out.push(ToolDefinition {
-        name: name.to_string(),
-        description: tool
-            .get("description")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        parameters: tool.get("parameters").cloned().unwrap_or_else(|| json!({})),
-        strict: tool.get("strict").and_then(Value::as_bool),
-    });
-    true
-}
-
-// Adds a Codex-style ID tool to the normalized tool list.
-fn push_responses_id_tool(
-    out: &mut Vec<ToolDefinition>,
-    tool: &serde_json::Map<String, Value>,
-) -> bool {
-    let Some(id) = tool.get("id").and_then(Value::as_str) else {
-        return false;
-    };
-    if id.is_empty() {
-        return false;
+    fn register_name(
+        &mut self,
+        name: &'a str,
+        namespace: Option<(&str, Option<&str>)>,
+        path: std::fmt::Arguments<'_>,
+    ) -> Result<String> {
+        let flat =
+            namespace.map_or_else(|| name.to_owned(), |(ns, _)| qualified_tool_name(ns, name));
+        if self.namespaces.contains_key(&flat)
+            || (namespace.is_some() && self.unqualified.contains(flat.as_str()))
+        {
+            return Err(TranslationError::InvalidValue {
+                path: path.to_string(),
+                message: format!("duplicate tool name: {flat:?}"),
+            });
+        }
+        if let Some((ns, description)) = namespace {
+            record_tool_namespace(&mut self.namespaces, &flat, ns, description);
+        } else if name.contains(NAMESPACE_SEPARATOR) {
+            self.unqualified.insert(name);
+        }
+        Ok(flat)
     }
-
-    out.push(ToolDefinition {
-        name: id.to_string(),
-        description: tool
-            .get("description")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        parameters: tool
-            .get("inputSchema")
-            .and_then(Value::as_object)
-            .and_then(|schema| schema.get("jsonSchema"))
-            .cloned()
-            .unwrap_or_else(|| json!({})),
-        strict: None,
-    });
-    true
 }
 
 // Decodes Responses tool-choice values into normalized policy.
@@ -1207,38 +1103,14 @@ fn decode_responses_tool_choice(value: &Value) -> Option<ToolChoice> {
         Value::String(text) if text == "auto" => Some(ToolChoice::Auto),
         Value::String(text) if text == "required" => Some(ToolChoice::Required),
         Value::String(text) if text == "none" => Some(ToolChoice::None),
-        Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("custom") => {
-            object
-                .get("name")
-                .and_then(Value::as_str)
-                .map(|name| ToolChoice::Tool {
-                    name: name.to_string(),
-                })
-        }
-        Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("function") => {
-            // A forced tool has to name the same thing its definition does, or
-            // the upstream rejects a choice naming a tool it was never offered.
-            object.get("name").and_then(Value::as_str).map(|name| {
-                match object
-                    .get("namespace")
-                    .and_then(Value::as_str)
-                    .filter(|namespace| !namespace.is_empty())
-                {
-                    Some(namespace) => ToolChoice::Tool {
-                        name: crate::codex_namespaces::qualified_tool_name(namespace, name),
-                    },
-                    None => ToolChoice::Tool {
-                        name: name.to_string(),
-                    },
-                }
-            })
-        }
         Value::Object(object)
-            if object.get("type").and_then(Value::as_str) == Some("allowed_tools") =>
+            if matches!(
+                object.get("type").and_then(Value::as_str),
+                Some("custom" | "function")
+            ) =>
         {
-            Some(ToolChoice::Raw(value.clone()))
+            wire_tool_name(object).map(|name| ToolChoice::Tool { name })
         }
-        Value::Object(_) => None,
         _ => Some(ToolChoice::Raw(value.clone())),
     }
 }
@@ -1319,8 +1191,9 @@ fn encode_responses_input(
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
     namespaces: Option<&Map<String, Value>>,
-    custom_tools: &std::collections::HashSet<String>,
-    mut custom_call_ids: std::collections::HashSet<String>,
+    custom_tools: Option<&Map<String, Value>>,
+    mut custom_call_ids: HashSet<String>,
+    additional: Option<&[Value]>,
 ) -> Result<Value> {
     // Call ids of freeform tool calls emitted by this pass, seeded with the ids of stored-state
     // custom outputs. A tool result is typed by the call it answers, and Responses history
@@ -1329,6 +1202,9 @@ fn encode_responses_input(
     //
     // A lone user text is still sent as an item list: the Codex backend rejects a string `input`.
     let mut encoded = Vec::new();
+    if let Some(tools) = additional {
+        encoded.push(json!({"type": "additional_tools", "role": "developer", "tools": tools}));
+    }
     // Some upstream translators (Kimi K3) resolve a tool output by an explicit
     // `name`, so pair every output with the name of the call it answers.
     let mut call_names: HashMap<&str, &str> = HashMap::new();
@@ -1494,8 +1370,8 @@ fn encode_responses_special_input(
     block: &ContentBlock,
     namespaces: Option<&Map<String, Value>>,
     call_names: &HashMap<&str, &str>,
-    custom_tools: &std::collections::HashSet<String>,
-    custom_call_ids: &mut std::collections::HashSet<String>,
+    custom_tools: Option<&Map<String, Value>>,
+    custom_call_ids: &mut HashSet<String>,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<Option<Value>> {
@@ -1505,16 +1381,6 @@ fn encode_responses_special_input(
             signature: None,
             details,
         } => encode_responses_reasoning_input(text, details),
-        ContentBlock::ToolCall(call) if custom_tools.contains(&call.name) => {
-            // A freeform tool call replays as `custom_tool_call` with its raw input.
-            custom_call_ids.insert(call.id.clone());
-            Some(json!({
-                "type": "custom_tool_call",
-                "call_id": call.id,
-                "name": call.name,
-                "input": crate::codex_custom_tools::input_from_arguments(&call.arguments),
-            }))
-        }
         ContentBlock::ToolCall(call) => {
             // A Responses client dispatches on name plus namespace, so undo the
             // qualification this request applied for a flat upstream.
@@ -1525,12 +1391,22 @@ fn encode_responses_special_input(
                 .map_or((call.name.as_str(), None), |(name, namespace)| {
                     (name, Some(namespace))
                 });
-            let mut item = json!({
-                "type": "function_call",
-                "call_id": call.id,
-                "name": name,
-                "arguments": json_string(&call.arguments),
-            });
+            let mut item = if custom_tools.is_some_and(|tools| tools.contains_key(&call.name)) {
+                custom_call_ids.insert(call.id.clone());
+                json!({
+                    "type": "custom_tool_call",
+                    "call_id": call.id,
+                    "name": name,
+                    "input": crate::codex_custom_tools::input_from_arguments(&call.arguments),
+                })
+            } else {
+                json!({
+                    "type": "function_call",
+                    "call_id": call.id,
+                    "name": name,
+                    "arguments": json_string(&call.arguments),
+                })
+            };
             if let Some(namespace) = namespace {
                 item["namespace"] = Value::String(namespace.to_string());
             }
@@ -1723,16 +1599,21 @@ fn responses_file_part(source: &FileSource) -> Option<Value> {
     Some(Value::Object(part))
 }
 
-// Encodes normalized tool definitions into Responses tool JSON.
-// Encodes normalized tools as Responses entries.
-//
-// A Responses client understands Codex containers, so a tool whose name this
-// request qualified is regrouped under the container it came from.
+// Responses clients expect each tool in its original namespace.
 fn encode_responses_tools(
     tools: &[Tool],
     namespaces: Option<&Map<String, Value>>,
     custom_tools: Option<&Map<String, Value>>,
-) -> Result<Value> {
+    additional: Option<&[Value]>,
+) -> Result<Vec<Value>> {
+    // The input already carries these tools. Only other definitions belong at the top level.
+    let mut in_input = HashSet::new();
+    if let Some(additional) = additional {
+        visit_responses_tools(additional, None, &mut |tool| {
+            in_input.insert((tool.name, tool.namespace.map_or("", |(name, _)| name)));
+            Ok(())
+        })?;
+    }
     let mut out: Vec<Value> = Vec::new();
     let mut containers: Vec<(String, Vec<Value>)> = Vec::new();
     for tool in tools {
@@ -1741,35 +1622,36 @@ fn encode_responses_tools(
                 "MCP and provider tool encoding is not implemented".into(),
             )
         })?;
-        // A freeform tool goes back out exactly as the client defined it.
-        if let Some(custom) = custom_tools.and_then(|custom| custom.get(&tool.name)) {
-            out.push(custom.clone());
-            continue;
-        }
-        let mut item = json!({
-            "type": "function",
-            "name": tool.name,
-            "description": tool.description.clone().unwrap_or_default(),
-            "parameters": tool.parameters,
-        });
-        if let Some(strict) = tool.strict {
-            item["strict"] = Value::Bool(strict);
-        }
         let split = namespaces.and_then(|namespaces| {
             crate::codex_namespaces::split_qualified_name(namespaces, &tool.name)
         });
-        match split {
-            None => out.push(item),
-            Some((name, namespace)) => {
-                item["name"] = Value::String(name.to_string());
-                match containers
-                    .iter_mut()
-                    .find(|(existing, _)| *existing == namespace)
-                {
-                    Some((_, children)) => children.push(item),
-                    None => containers.push((namespace.to_string(), vec![item])),
-                }
+        if !in_input.is_empty() && in_input.contains(&split.unwrap_or((&tool.name, ""))) {
+            continue;
+        }
+        let item = if let Some(custom) = custom_tools.and_then(|custom| custom.get(&tool.name)) {
+            custom.clone()
+        } else {
+            let mut item = json!({
+                "type": "function",
+                "name": split.map_or(tool.name.as_str(), |(name, _)| name),
+                "description": tool.description.as_deref().unwrap_or_default(),
+                "parameters": tool.parameters,
+            });
+            if let Some(strict) = tool.strict {
+                item["strict"] = Value::Bool(strict);
             }
+            item
+        };
+        if let Some((_, namespace)) = split {
+            match containers
+                .iter_mut()
+                .find(|(existing, _)| *existing == namespace)
+            {
+                Some((_, children)) => children.push(item),
+                None => containers.push((namespace.to_string(), vec![item])),
+            }
+        } else {
+            out.push(item);
         }
     }
     for (namespace, children) in containers {
@@ -1785,7 +1667,7 @@ fn encode_responses_tools(
             "tools": children,
         }));
     }
-    Ok(Value::Array(out))
+    Ok(out)
 }
 
 // Encodes normalized tool choice into Responses JSON.
@@ -1795,20 +1677,22 @@ fn encode_responses_tool_choice(choice: &ToolChoice, request: &LlmRequest) -> Re
         ToolChoice::Required => json!("required"),
         ToolChoice::None => json!("none"),
         ToolChoice::Tool { name } => {
-            if crate::codex_custom_tools::custom_tools(&request.extensions)
+            let kind = if crate::codex_custom_tools::custom_tools(&request.extensions)
                 .is_some_and(|tools| tools.contains_key(name))
             {
-                return Ok(json!({"type": "custom", "name": name}));
-            }
+                "custom"
+            } else {
+                "function"
+            };
             let namespaces = crate::codex_namespaces::tool_namespaces(&request.extensions);
             let split = namespaces.and_then(|namespaces| {
                 crate::codex_namespaces::split_qualified_name(namespaces, name)
             });
             match split {
                 Some((tool, namespace)) => {
-                    json!({"type": "function", "name": tool, "namespace": namespace})
+                    json!({"type": kind, "name": tool, "namespace": namespace})
                 }
-                None => json!({"type": "function", "name": name}),
+                None => json!({"type": kind, "name": name}),
             }
         }
         ToolChoice::Raw(value) => {
@@ -1860,7 +1744,7 @@ fn decode_responses_output_item(
                 stop_reason: Some(stop_reason),
             }))
         }
-        Some("function_call") => Ok(Some(ResponseOutput {
+        Some("function_call" | "custom_tool_call") => Ok(Some(ResponseOutput {
             url_citations: Vec::new(),
             role: Role::Assistant,
             content: vec![ContentBlock::ToolCall(ToolCall {
@@ -1869,33 +1753,8 @@ fn decode_responses_output_item(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                name: item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                name: wire_tool_name(item).unwrap_or_default(),
                 arguments: decode_tool_arguments(item),
-            })],
-            stop_reason: Some(StopReason::ToolUse),
-        })),
-        Some("custom_tool_call") => Ok(Some(ResponseOutput {
-            url_citations: Vec::new(),
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolCall(ToolCall {
-                id: item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                name: item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                arguments: json!({
-                    crate::codex_custom_tools::INPUT_ARGUMENT:
-                        item.get("input").and_then(Value::as_str).unwrap_or_default()
-                }),
             })],
             stop_reason: Some(StopReason::ToolUse),
         })),
@@ -2168,6 +2027,13 @@ fn encode_responses_reasoning_output(
 }
 
 fn decode_tool_arguments(item: &Map<String, Value>) -> Value {
+    if item.get("type").and_then(Value::as_str) == Some("custom_tool_call") {
+        let input = item
+            .get("input")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return json!({crate::codex_custom_tools::INPUT_ARGUMENT: input});
+    }
     item.get("arguments")
         .map(|value| {
             value
@@ -2207,69 +2073,64 @@ fn json_string_python_style(value: &Value) -> String {
     }
 }
 
-// Normalizes Responses usage fields.
-fn decode_responses_usage(value: Option<&Value>) -> Usage {
-    let Some(value) = value.and_then(Value::as_object) else {
-        return Usage::default();
-    };
-    let aggregate_input_tokens = value
-        .get("input_tokens")
-        .or_else(|| value.get("prompt_tokens"))
-        .and_then(Value::as_u64);
-    let cached_input_tokens = value
-        .get("input_tokens_details")
-        .or_else(|| value.get("prompt_tokens_details"))
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_creation_input_tokens = value
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            value.get("prompt_tokens_details").and_then(|details| {
-                details
-                    .get("cache_write_tokens")
-                    .and_then(Value::as_u64)
-                    .or_else(|| details.get("cache_creation_tokens").and_then(Value::as_u64))
+impl OpenAiResponsesCodec {
+    pub(crate) fn decode_usage_snapshot(raw: &Value) -> crate::usage::DecodedUsage {
+        let Some(value) = raw.as_object() else {
+            return crate::usage::DecodedUsage::default();
+        };
+        let u64_at = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| value.get(*k).and_then(Value::as_u64))
+        };
+        let nested_u64 = |parents: &[&str], keys: &[&str]| {
+            parents.iter().find_map(|p| {
+                let d = value.get(*p)?;
+                keys.iter().find_map(|k| d.get(*k).and_then(Value::as_u64))
             })
-        });
-    let input_tokens = aggregate_input_tokens.map(|tokens| {
-        tokens
-            .saturating_sub(cached_input_tokens.unwrap_or(0))
-            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
-    });
-    let output_tokens = value
-        .get("output_tokens")
-        .or_else(|| value.get("completion_tokens"))
-        .and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(value),
-        cost_details: crate::codecs::common::cost_details(value),
-        input_tokens,
-        cache: crate::codecs::common::cache_usage_details(
-            value,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens,
-        total_tokens: value
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .or_else(|| {
+        };
+        let aggregate_input_tokens = u64_at(&["input_tokens", "prompt_tokens"]);
+        let explicit_total_tokens = u64_at(&["total_tokens"]);
+        let cached = nested_u64(
+            &["input_tokens_details", "prompt_tokens_details"],
+            &["cached_tokens"],
+        );
+        let created =
+            nested_u64(&["input_tokens_details"], &["cache_write_tokens"]).or_else(|| {
+                nested_u64(
+                    &["prompt_tokens_details"],
+                    &["cache_write_tokens", "cache_creation_tokens"],
+                )
+            });
+        let output_tokens = u64_at(&["output_tokens", "completion_tokens"]);
+        let usage = Usage {
+            provider_cost: crate::codecs::common::provider_cost(value),
+            cost_details: crate::codecs::common::cost_details(value),
+            input_tokens: aggregate_input_tokens
+                .map(|t| crate::uncached_input_tokens(t, cached, created)),
+            cache: crate::codecs::common::cache_usage_details(value, cached, created),
+            output_tokens,
+            total_tokens: explicit_total_tokens.or_else(|| {
                 aggregate_input_tokens
                     .zip(output_tokens)
-                    .map(|(input, output)| input + output)
+                    .and_then(|(i, o)| i.checked_add(o))
             }),
-        reasoning_tokens: value
-            .get("output_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| {
-                value
-                    .get("completion_tokens_details")
-                    .and_then(|details| details.get("reasoning_tokens"))
-            })
-            .and_then(Value::as_u64),
+            reasoning_tokens: nested_u64(
+                &["output_tokens_details", "completion_tokens_details"],
+                &["reasoning_tokens"],
+            ),
+        };
+        crate::usage::DecodedUsage {
+            usage,
+            aggregate_input_tokens,
+            explicit_total_tokens,
+        }
     }
+}
+
+pub(crate) fn decode_responses_usage(value: Option<&Value>) -> Usage {
+    value.map_or_else(Usage::default, |v| {
+        OpenAiResponsesCodec::decode_usage_snapshot(v).usage
+    })
 }
 
 // Encodes normalized usage into Responses usage JSON.

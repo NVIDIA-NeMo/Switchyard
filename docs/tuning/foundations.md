@@ -89,7 +89,7 @@ Collect these for every run:
 | Measure | Source |
 |---|---|
 | Routing split and decision reasons | `GET /v1/stats`: `.models` call counts and `routing_decisions`. `POST /v1/stats/reset` clears them between runs. |
-| Cost | The routing log (`--routing-log-file routing.jsonl`): the selected model and token usage per request, including `cached_tokens`. |
+| Cost | Enable `--routing-log-file routing.jsonl` and read `cost` from `GET /v1/routing/session-stats?session_id=...`. It counts each provider attempt once, including retries. |
 | Served model per response | The `x-model-router-selected-model` response header. |
 | Metrics in your own host | [OpenTelemetry](../reference/opentelemetry.md#metrics) routing and client metrics. |
 | Task success | Your agent harness. For Terminal-Bench and DeepSWE, the [benchmark setup](../../benchmark/README.md#run-with-switchyard-routing) runs a profile and [inspects the result](../../benchmark/README.md#inspect-a-run). |

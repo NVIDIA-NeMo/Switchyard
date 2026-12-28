@@ -17,10 +17,9 @@ use crate::codecs::stream::{
     target_message_id_or_source_message_id, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
-use crate::llm::Usage;
 use crate::{ContentBlockKind, LlmResponseChunk};
 
-use super::buffered::encode_responses_usage;
+use super::buffered::{decode_responses_usage, encode_responses_usage};
 
 /// Stream codec for OpenAI Responses API events.
 pub struct OpenAiResponsesStreamCodec;
@@ -36,7 +35,7 @@ impl StreamCodec for OpenAiResponsesStreamCodec {
                 .get("type")
                 .or_else(|| event.get("event"))
                 .and_then(Value::as_str),
-            Some("response.completed" | "response.incomplete" | "response.failed")
+            Some("response.completed" | "response.failed" | "response.incomplete")
         )
     }
 
@@ -349,6 +348,28 @@ fn decode_responses_stream(
         }
         Some("response.completed" | "response.incomplete") => {
             let mut out = Vec::new();
+            // Reject unrecognized incomplete reasons before forwarding tool calls.
+            let incomplete = match (
+                event_type,
+                event
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str),
+            ) {
+                (Some("response.incomplete"), Some("max_output_tokens")) => {
+                    Some("max_tokens".to_string())
+                }
+                (Some("response.incomplete"), Some("content_filter")) => {
+                    Some("content_filter".to_string())
+                }
+                (Some("response.incomplete"), _) => {
+                    decode_terminal_usage(state, event, &mut out);
+                    out.push(LlmResponseChunk::StreamError {
+                        message: "incomplete response without a recognized reason".to_string(),
+                    });
+                    return out;
+                }
+                _ => None,
+            };
             // Some providers send output only in the final snapshot. Reconcile it with
             // decoded deltas before emitting the stop, without repeating streamed content.
             if let Some(items) = event
@@ -376,21 +397,9 @@ fn decode_responses_stream(
             // use for such output; the stream must too, or stop-reason-driven tool loops
             // (Anthropic `tool_use`, Chat `tool_calls`) stop without running the tool.
             // Carries the Anthropic spelling because every encoder already maps it.
-            let reason = if event_type == Some("response.incomplete") {
-                let reason = match event
-                    .pointer("/response/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                {
-                    Some("content_filter") => "content_filter",
-                    _ => "max_tokens",
-                };
-                Some(reason.to_string())
-            } else {
-                state
-                    .stop_reason
-                    .clone()
-                    .or_else(|| state.decoded_tool_call.then(|| "tool_use".to_string()))
-            };
+            let reason = incomplete
+                .or_else(|| state.stop_reason.clone())
+                .or_else(|| state.decoded_tool_call.then(|| "tool_use".to_string()));
             out.push(LlmResponseChunk::MessageStop { reason });
             out
         }
@@ -941,10 +950,10 @@ fn decode_responses_output_item_added(
         .get("call_id")
         .or_else(|| item.get("id"))
         .and_then(Value::as_str);
-    let name = item.get("name").and_then(Value::as_str);
+    let name = crate::codex_namespaces::wire_tool_name(item);
     let tool = state.tool_states.entry(index).or_default();
     tool.has_decoded_identity |=
-        id.is_some_and(|id| !id.is_empty()) && name.is_some_and(|name| !name.is_empty());
+        id.is_some_and(|id| !id.is_empty()) && name.as_ref().is_some_and(|name| !name.is_empty());
     let custom = item_type == Some("custom_tool_call");
     tool.decoded_custom_call |= custom;
     // A freeform call's `input` becomes the single `input` argument; it is only complete on
@@ -963,7 +972,7 @@ fn decode_responses_output_item_added(
     vec![LlmResponseChunk::ToolCallDelta {
         index,
         id: id.map(ToOwned::to_owned),
-        name: name.map(ToOwned::to_owned),
+        name,
         arguments_delta,
     }]
 }
@@ -1036,15 +1045,15 @@ fn decode_responses_completed_item(
         .get("call_id")
         .or_else(|| item.get("id"))
         .and_then(Value::as_str);
-    let name = item.get("name").and_then(Value::as_str);
+    let name = crate::codex_namespaces::wire_tool_name(item);
     let needs_identity = !tool.has_decoded_identity;
     tool.has_decoded_identity |=
-        id.is_some_and(|id| !id.is_empty()) && name.is_some_and(|name| !name.is_empty());
+        id.is_some_and(|id| !id.is_empty()) && name.as_ref().is_some_and(|name| !name.is_empty());
     if needs_identity || arguments_delta.is_some() {
         return vec![LlmResponseChunk::ToolCallDelta {
             index,
             id: id.filter(|_| needs_identity).map(ToOwned::to_owned),
-            name: name.filter(|_| needs_identity).map(ToOwned::to_owned),
+            name: name.filter(|_| needs_identity),
             arguments_delta,
         }];
     }
@@ -1475,59 +1484,11 @@ fn decode_terminal_usage(
     event: &Value,
     out: &mut Vec<LlmResponseChunk>,
 ) {
-    if let Some(usage) = event
-        .get("response")
-        .and_then(Value::as_object)
-        .and_then(|response| response.get("usage"))
-        .and_then(Value::as_object)
-    {
-        let usage = responses_usage(usage);
+    if let Some(usage) = event.pointer("/response/usage").filter(|v| v.is_object()) {
+        let usage = decode_responses_usage(Some(usage));
         state.usage = usage.clone();
         state.saw_backend_usage = true;
         out.push(LlmResponseChunk::Usage(usage));
-    }
-}
-
-// Normalizes OpenAI Responses token usage fields.
-fn responses_usage(usage: &serde_json::Map<String, Value>) -> Usage {
-    let aggregate_input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
-    let cached_input_tokens = usage
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_creation_input_tokens = usage
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64);
-    let input_tokens = aggregate_input_tokens.map(|tokens| {
-        tokens
-            .saturating_sub(cached_input_tokens.unwrap_or(0))
-            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
-    });
-    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(usage),
-        cost_details: crate::codecs::common::cost_details(usage),
-        input_tokens,
-        cache: crate::codecs::common::cache_usage_details(
-            usage,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens,
-        total_tokens: usage
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .or_else(|| Some(aggregate_input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0))),
-        reasoning_tokens: usage
-            .get("output_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| {
-                usage
-                    .get("completion_tokens_details")
-                    .and_then(|details| details.get("reasoning_tokens"))
-            })
-            .and_then(Value::as_u64),
     }
 }
 

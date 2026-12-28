@@ -1462,6 +1462,7 @@ seed = 17
             &mut events,
             vec![
                 RunObservation::LlmCall(ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: ModelId::from("routing-model"),
                     is_success: false,
                     duration: std::time::Duration::from_millis(12),
@@ -1554,6 +1555,7 @@ seed = 17
     #[test]
     fn token_usage_metrics_distinguish_routing_and_answer_targets() {
         let call = ModelCallObservation {
+            logical_call_id: None,
             selected_model: ModelId::from("judge-model"),
             is_success: true,
             duration: std::time::Duration::from_millis(1),
@@ -1618,12 +1620,14 @@ seed = 17
             &mut events,
             vec![
                 RunObservation::AnswerCall(ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: ModelId::from("weak-target"),
                     is_success: false,
                     duration: std::time::Duration::from_millis(2),
                     usage: None,
                 }),
                 RunObservation::AnswerCall(ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: ModelId::from("strong-target"),
                     is_success: true,
                     duration: std::time::Duration::from_millis(3),

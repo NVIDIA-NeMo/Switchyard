@@ -24,8 +24,8 @@ use super::llm_class::{
 use super::util::affinity::{ClassifyTrigger, has_new_user_turn};
 use super::util::cache_aware::CacheAware;
 use super::util::stage::{
-    DecisionSource, HandoffNoteConfig, PickerMode, StageClassifier, Tier, fall_open_tier,
-    record_routing_decision, score_signal,
+    DecisionSource, HandoffClassifier, HandoffCondition, HandoffNoteConfig, Hold, PickerMode,
+    StageClassifier, Tier, fall_open_tier, record_routing_decision, score_signal,
 };
 use super::util::target_pool::TargetPool;
 use super::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignalProcessor};
@@ -220,6 +220,8 @@ pub struct StageRouterConfig {
     pub recent_window: Option<usize>,
     /// Exact tool-name semantics added to the built-in coding vocabulary.
     pub tool_semantics: ToolSemantics,
+    /// Switches a capable-first route to efficient when a named tool returns the exact text.
+    pub handoff_on: Option<HandoffCondition>,
     /// Escalate on context compaction. Enabled by default.
     pub compaction_override: bool,
     /// Requests to keep on the selected tier after switching to it. `0`
@@ -228,8 +230,8 @@ pub struct StageRouterConfig {
     /// Pin the capable tier after switching to it until the session resets.
     pub capable_sticky: bool,
     /// Pin the efficient tier after switching to it until the session resets.
-    /// `None` defaults to `true` under composite's capable-first profile,
-    /// otherwise `false`.
+    /// Defaults to `true` with `handoff_on` or a composite capable-first profile,
+    /// and `false` otherwise.
     pub efficient_sticky: Option<bool>,
     /// Note handed to the model on a signal-driven escalation, and on a
     /// hand-back to the efficient tier when a de-escalation note is configured.
@@ -263,6 +265,7 @@ impl StageRouterConfig {
             capable_first_threshold: 0.0,
             recent_window: None,
             tool_semantics: ToolSemantics::default(),
+            handoff_on: None,
             compaction_override: true,
             hold_turns: 2,
             capable_sticky: false,
@@ -281,6 +284,7 @@ impl StageRouterConfig {
 /// the picker's default tier closes the cascade so a turn is never left unrouted.
 pub struct StageRouter {
     route: FallThrough,
+    explicit_handoff: bool,
 }
 
 impl StageRouter {
@@ -293,6 +297,7 @@ impl StageRouter {
     /// turn, so `classify_trigger` and `message_hash_fallback` would do nothing.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
         Ok(Self {
+            explicit_handoff: config.handoff_on.is_some(),
             route: build_stage_route(config, false)?,
         })
     }
@@ -322,7 +327,12 @@ impl Algorithm for StageRouter {
         driver: Driver,
         request: Request,
     ) -> Result<crate::RoutingOutcome> {
-        self.route.execute(driver, request).await
+        let mut outcome = self.route.execute(driver, request).await?;
+        if self.explicit_handoff {
+            // Keep only the chosen tier so a fallback retry cannot bypass the handoff gate.
+            outcome.selected_model_ids.truncate(1);
+        }
+        Ok(outcome)
     }
 }
 
@@ -341,78 +351,53 @@ fn reject_fallback_retention(
     Ok(())
 }
 
-/// Wires the cascade the wrapper drives. Exposed so a composition above can
-/// stack a prelude onto it.
-pub(crate) fn build_stage_route(
-    config: StageRouterConfig,
-    reset_on_user_turn: bool,
-) -> Result<FallThrough> {
+fn validate_stage_config(config: &StageRouterConfig) -> Result<()> {
+    let err = |message: String| LibsyError::AlgorithmError { message };
+    let pool_len = config.pool.as_ref().map_or(0, TargetPool::target_count);
     if config.pool.is_some() && config.tier_targets.is_some() {
-        return Err(LibsyError::AlgorithmError {
-            message: "tier target overrides cannot be combined with a target pool".to_string(),
-        });
+        return Err(err(
+            "tier target overrides cannot be combined with a target pool".into(),
+        ));
     }
     if config.llm_fallback.is_some() && config.categorical_fallback.is_some() {
-        return Err(LibsyError::AlgorithmError {
-            message: "configure only one stage fallback judge".to_string(),
-        });
+        return Err(err("configure only one stage fallback judge".into()));
     }
-    if config.categorical_fallback.is_some()
-        && !config
-            .pool
-            .as_ref()
-            .is_some_and(|pool| pool.target_count() > 2)
-    {
-        return Err(LibsyError::AlgorithmError {
-            message: "categorical stage fallback requires a target pool with more than 2 targets"
-                .to_string(),
-        });
+    if config.categorical_fallback.is_some() && pool_len <= 2 {
+        return Err(err(
+            "categorical stage fallback requires a target pool with more than 2 targets".into(),
+        ));
     }
-    if let Some(pool) = &config.pool
-        && pool.target_count() > 2
-        && config.llm_fallback.is_some()
-    {
-        return Err(LibsyError::AlgorithmError {
-            message: format!(
-                "binary stage fallback supports at most 2 pool targets, but {} are configured; use a categorical fallback",
-                pool.target_count()
-            ),
-        });
+    if pool_len > 2 && config.llm_fallback.is_some() {
+        return Err(err(format!(
+            "binary stage fallback supports at most 2 pool targets, but {pool_len} are configured; use a categorical fallback"
+        )));
     }
-    if let Some(fallback) = &config.llm_fallback {
-        reject_fallback_retention(
-            fallback.config.classify_trigger,
-            fallback.config.message_hash_fallback,
-        )?;
+    if let Some(fb) = &config.llm_fallback {
+        reject_fallback_retention(fb.config.classify_trigger, fb.config.message_hash_fallback)?;
     }
-    if let Some(fallback) = &config.categorical_fallback {
-        reject_fallback_retention(
-            fallback.config.classify_trigger,
-            fallback.config.message_hash_fallback,
-        )?;
+    if let Some(fb) = &config.categorical_fallback {
+        reject_fallback_retention(fb.config.classify_trigger, fb.config.message_hash_fallback)?;
     }
     for (name, threshold) in [
         ("confidence_threshold", config.confidence_threshold),
         ("capable_first_threshold", config.capable_first_threshold),
     ] {
         if !(0.0..=1.0).contains(&threshold) {
-            return Err(LibsyError::AlgorithmError {
-                message: format!("{name} must be between 0 and 1, got {threshold}"),
-            });
+            return Err(err(format!(
+                "{name} must be between 0 and 1, got {threshold}"
+            )));
         }
     }
     if !config.max_cache_penalty.is_finite() || config.max_cache_penalty < 1.0 {
-        return Err(LibsyError::AlgorithmError {
-            message: format!(
-                "max_cache_penalty must be a finite number, 1 or greater, got {}",
-                config.max_cache_penalty
-            ),
-        });
+        return Err(err(format!(
+            "max_cache_penalty must be a finite number, 1 or greater, got {}",
+            config.max_cache_penalty
+        )));
     }
     config.tool_semantics.validate()?;
     if !(0..=i64::from(u32::MAX)).contains(&config.hold_turns) {
         let message = if config.hold_turns == -1 {
-            "hold_turns = -1 is rejected; use capable_sticky or efficient_sticky, or use the pinned model directly instead".to_string()
+            "hold_turns = -1 is rejected; use capable_sticky or efficient_sticky, or use the pinned model directly instead".into()
         } else {
             format!(
                 "hold_turns must be between 0 and {}, got {}",
@@ -420,14 +405,55 @@ pub(crate) fn build_stage_route(
                 config.hold_turns
             )
         };
-        return Err(LibsyError::AlgorithmError { message });
+        return Err(err(message));
     }
-    let default_tier = config.mode.default_tier();
+    Ok(())
+}
+
+/// Builds the stage cascade so composite routers can prepend a classifier.
+pub(crate) fn build_stage_route(
+    config: StageRouterConfig,
+    reset_on_user_turn: bool,
+) -> Result<FallThrough> {
+    validate_stage_config(&config)?;
+    if let Some(condition) = config.handoff_on {
+        if config.mode != PickerMode::CapableFirst
+            || config.pool.is_some()
+            || config.llm_fallback.is_some()
+            || config.categorical_fallback.is_some()
+        {
+            return Err(LibsyError::AlgorithmError {
+                message: "handoff_on requires a standalone capable_first route without a pool or classifier".into(),
+            });
+        }
+        if config.cache_aware {
+            return Err(LibsyError::AlgorithmError {
+                message: "handoff_on cannot be combined with cache_aware".into(),
+            });
+        }
+        if condition.tool.trim().is_empty() || condition.output.trim().is_empty() {
+            return Err(LibsyError::AlgorithmError {
+                message: "handoff_on requires nonempty tool and output values".into(),
+            });
+        }
+        let handoff = Arc::new(HandoffClassifier {
+            condition,
+            capable_hold: Hold::new(config.hold_turns, config.capable_sticky),
+            efficient_hold: Hold::new(config.hold_turns, config.efficient_sticky.unwrap_or(true)),
+            tier_targets: config.tier_targets,
+            handoff_notes: config.handoff_notes,
+            capable_system_prompt: config.capable_system_prompt,
+            efficient_system_prompt: config.efficient_system_prompt,
+        });
+        return Ok(FallThrough::new_with_state()
+            .with_name(STAGE_ROUTER)
+            .with_processor(handoff.clone())
+            .with_classifier(handoff));
+    }
     let fall_open = FallOpen {
-        default_tier,
+        default_tier: config.mode.default_tier(),
         pool: config.pool.clone(),
     };
-
     let mut classifier = StageClassifier::new(config.mode, config.confidence_threshold)
         .with_capable_first_threshold(config.capable_first_threshold)
         .with_compaction_override(config.compaction_override)
@@ -435,10 +461,10 @@ pub(crate) fn build_stage_route(
         .with_capable_sticky(config.capable_sticky)
         .with_efficient_sticky(config.efficient_sticky.unwrap_or(false));
     classifier.reset_on_user_turn = reset_on_user_turn;
+    classifier.tier_targets = config.tier_targets;
     if config.cache_aware {
         classifier.cache_aware = Some(CacheAware::new(config.max_cache_penalty)?);
     }
-    classifier.tier_targets = config.tier_targets;
     if let Some(pool) = config.pool.clone() {
         tracing::debug!(pool = ?pool, "Stage target pool configured");
         classifier = classifier.with_pool(pool);
@@ -455,30 +481,31 @@ pub(crate) fn build_stage_route(
         .with_name(STAGE_ROUTER)
         .with_processor(classifier.clone())
         .with_classifier(classifier);
-    if let Some(fallback) = config.llm_fallback {
+    let fallback: Option<(Arc<dyn Classifier>, Option<switchyard_protocol::ModelId>)> =
+        if let Some(fb) = config.llm_fallback {
+            Some((
+                Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                    config: fb.config,
+                })?),
+                fb.target,
+            ))
+        } else if let Some(fb) = config.categorical_fallback {
+            Some((
+                LlmTaskClassifier::custom_classifier(&fb.config, fb.fail_open, !fb.fail_open)?,
+                fb.target,
+            ))
+        } else {
+            None
+        };
+    if let Some((inner, judge)) = fallback {
         router = router.with_classifier(Arc::new(SourceStamp {
-            inner: Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-                config: fallback.config,
-            })?),
+            inner,
             source: DecisionSource::LlmClassifier,
-            judge: fallback.target,
-            skip_user_turn: reset_on_user_turn,
-            pool: config.pool,
-        }));
-    } else if let Some(fallback) = config.categorical_fallback {
-        router = router.with_classifier(Arc::new(SourceStamp {
-            inner: LlmTaskClassifier::custom_classifier(
-                &fallback.config,
-                fallback.fail_open,
-                !fallback.fail_open,
-            )?,
-            source: DecisionSource::LlmClassifier,
-            judge: fallback.target,
+            judge,
             skip_user_turn: reset_on_user_turn,
             pool: config.pool,
         }));
     }
-    // Nothing behind this, so no turn is left unrouted.
     router = router.with_classifier(Arc::new(SourceStamp {
         inner: Arc::new(fall_open),
         source: DecisionSource::FallOpen,
@@ -619,6 +646,7 @@ mod tests {
         let mut call =
             switchyard_costs::session::SessionCall::new(switchyard_observability::ObservedCall {
                 outcome: switchyard_observability::ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: model.into(),
                     is_success: true,
                     duration: std::time::Duration::ZERO,

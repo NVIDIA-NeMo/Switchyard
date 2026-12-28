@@ -1866,6 +1866,17 @@ seed = 17
     ))
 }
 
+fn read_routing_log(path: &std::path::Path) -> TestResult<Vec<Value>> {
+    let mut records = Vec::new();
+    for line in std::fs::read_to_string(path)?.lines() {
+        let record: Value = serde_json::from_str(line)?;
+        if record["record_type"] != "provider_attempt" {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
 async fn send(app: &Router, method: &str, path: &str, body: Option<Value>) -> TestResult<Response> {
     send_with_headers(app, method, path, body, &[]).await
 }
@@ -2759,10 +2770,7 @@ classify_trigger = "new_session"
                 );
                 assert_eq!(session[field]["unknown_calls"], 0);
             }
-            let records: Vec<Value> = std::fs::read_to_string(&log_path)?
-                .lines()
-                .map(serde_json::from_str)
-                .collect::<Result<_, _>>()?;
+            let records = read_routing_log(&log_path)?;
             let calls: Vec<_> = records
                 .iter()
                 .filter(|record| record.get("outcome").is_none())
@@ -2945,10 +2953,7 @@ escalation = {{ confirmations = 1 }}
     assert_eq!(stats["total_requests"], 1);
     assert_eq!(stats["models"]["model/weak"]["calls"], 1);
     assert_eq!(stats["total_tokens"]["prompt"], 10);
-    let records: Vec<Value> = std::fs::read_to_string(&log_path)?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
+    let records = read_routing_log(&log_path)?;
     let calls: Vec<_> = records
         .iter()
         .filter(|record| record.get("outcome").is_none())
@@ -3398,8 +3403,7 @@ seed = 17
             stats["targets"][target]["prompt_tokens"]
         );
     }
-    for line in std::fs::read_to_string(log_path)?.lines() {
-        let record: Value = serde_json::from_str(line)?;
+    for record in read_routing_log(&log_path)? {
         assert_eq!(record["model"], "model/shared");
         let target = record["target"].as_str().unwrap();
         assert_eq!(
@@ -5980,16 +5984,15 @@ async fn routing_log_prefers_canonical_and_preserves_legacy_fallback() -> TestRe
     assert_eq!(legacy_stats.status, StatusCode::OK);
     assert_eq!(legacy_stats.json()?["total_calls"], 1);
 
-    let records = std::fs::read_to_string(log_path)?;
-    let first: Value =
-        serde_json::from_str(records.lines().next().ok_or("routing log was empty")?)?;
+    let mut records = read_routing_log(&log_path)?.into_iter();
+    let first = records.next().ok_or("routing log was empty")?;
     assert_eq!(first["session_id"], "canonical-session");
     assert_eq!(first["model"], "anthropic/claude-haiku-4.5");
     assert_eq!(first["cost"]["source"], "estimated");
     assert!((first["cost"]["usd"].as_f64().ok_or("missing cost")? - 0.0000137).abs() < 1e-12);
     assert_eq!(first["turn_id"], "canonical-turn");
     assert_eq!(first["origin"], r#"custom-agent/"quoted"\path"#);
-    let second: Value = serde_json::from_str(records.lines().nth(1).ok_or("missing record")?)?;
+    let second = records.next().ok_or("missing record")?;
     assert_eq!(second["turn_id"], Value::Null);
     assert_eq!(second.get("origin"), Some(&Value::Null));
     assert!(
@@ -6079,10 +6082,7 @@ confidence_threshold = 1.0
         }
     }
 
-    let records = std::fs::read_to_string(&log_path)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let records = read_routing_log(&log_path)?;
     assert_eq!(records.len(), 6);
     for (index, record) in records.iter().enumerate() {
         let (route, algorithm) = if index < 2 {
@@ -6245,7 +6245,10 @@ async fn routing_log_keeps_the_canonical_session_id_until_a_stream_drains() -> T
     assert_eq!(stats["total_cache_creation_tokens"], 2);
     assert_eq!(stats["total_completion_tokens"], 5);
 
-    let record: Value = serde_json::from_str(&std::fs::read_to_string(log_path)?)?;
+    let records = read_routing_log(&log_path)?;
+    let [record] = records.as_slice() else {
+        return Err("expected one routing log record".into());
+    };
     assert_eq!(record["route_id"], ROUTE_MODEL);
     assert_eq!(record["model"], "anthropic/claude-haiku-4.5");
     assert_eq!(record["cost"]["source"], "estimated");
@@ -6378,11 +6381,7 @@ async fn unavailable_target_fails_over_across_endpoints_and_stops_when_exhausted
     assert_eq!(stats["models"]["model/strong"]["calls"], 3);
     assert_eq!(stats["models"]["model/weak"]["errors"], 3);
 
-    let records = std::fs::read_to_string(&log_path)?;
-    let records = records
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let records = read_routing_log(&log_path)?;
     assert_eq!(records.len(), 6);
     assert_eq!(
         records
@@ -6993,10 +6992,7 @@ async fn advisor_route_routing_log_records_classifier_tier() -> TestResult {
     .await?;
     assert_eq!(response.status, StatusCode::OK);
 
-    let records: Vec<Value> = std::fs::read_to_string(&log_path)?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
+    let records = read_routing_log(&log_path)?;
     // The consult is appended under the shared judge tier; the served turn is
     // the terminal answer row. The discarded-turn row does not exist in v1 —
     // its tokens live in the advisor_gate stats block instead.

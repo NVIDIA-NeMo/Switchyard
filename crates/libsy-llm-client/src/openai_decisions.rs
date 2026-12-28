@@ -7,94 +7,46 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::{Url, header::HeaderValue};
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
-    BooleanEstimate, DecisionAnswer, DecisionKind, DecisionRequest, DecisionResponse,
-    DecisionValue, ModelId, Probability, ProviderConfidence, RoutedDecisionClient, ScoreValue,
-    Usage,
+    BooleanEstimate, CallUsageContext, DecisionAnswer, DecisionKind, DecisionQuestion,
+    DecisionRequest, DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
+    RoutedDecisionClient, ScoreValue, Usage,
 };
+use switchyard_translation::{WireFormat, uncached_input_tokens};
 
-use crate::client::convert_reqwest_error;
-use crate::{LlmClientError, Result, metrics};
+use crate::attempt_usage::UsageFormat;
+use crate::decision_endpoint::DecisionEndpoint;
+use crate::{LlmClientError, Result, UsageStats};
 
 /// Serves typed questions through OpenAI's Decisions API.
-pub struct OpenAiDecisionClient {
-    client: reqwest::Client,
-    endpoint: Url,
-    /// Sent as a bearer token. `None` sends no `Authorization` header.
-    api_key: Option<String>,
-}
+pub struct OpenAiDecisionClient(DecisionEndpoint);
 
 impl OpenAiDecisionClient {
     /// `endpoint` includes `/v1/decisions`. Each call makes one attempt, with
     /// `timeout` covering both the request and response body.
     pub fn new(endpoint: Url, api_key: Option<String>, timeout: Duration) -> Result<Self> {
-        if let Some(api_key) = &api_key
-            && HeaderValue::try_from(format!("Bearer {api_key}")).is_err()
-        {
-            return Err(LlmClientError::Configuration {
-                message: "OpenAI Decisions API key cannot be encoded as an HTTP header".into(),
-            });
-        }
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(convert_reqwest_error)?;
-        Ok(Self {
-            client,
+        DecisionEndpoint::new(
             endpoint,
             api_key,
-        })
+            timeout,
+            UsageFormat::Model(WireFormat::OpenAiResponses),
+            "OpenAI Decisions",
+        )
+        .map(Self)
     }
-}
 
-#[async_trait]
-impl RoutedDecisionClient for OpenAiDecisionClient {
-    async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
-        let mut builder = self.client.post(self.endpoint.clone());
-        if let Some(api_key) = &self.api_key {
-            builder = builder.bearer_auth(api_key);
-        }
-        let builder = builder.json(&encode(&request)?);
-        let mut response = async {
-            let request = builder.build()?;
-            if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
-                crate::payload_capture::record("request", || String::from_utf8_lossy(body));
-            }
-            self.client.execute(request).await
-        }
-        .await
-        .inspect_err(|_| metrics::record_upstream_attempt(None))
-        .map_err(convert_reqwest_error)?;
-        let status = response.status();
-        let headers = std::mem::take(response.headers_mut());
-        let body = response
-            .bytes()
-            .await
-            .inspect_err(|_| metrics::record_upstream_attempt(None))
-            .map_err(convert_reqwest_error)?;
-        metrics::record_upstream_attempt(Some(status.as_u16()));
-        if !status.is_success() {
-            let body = String::from_utf8_lossy(&body);
-            return Err(LlmClientError::UpstreamHttp {
-                status,
-                body: match &self.api_key {
-                    Some(api_key) => body.replace(api_key, "[REDACTED]"),
-                    None => body.into_owned(),
-                },
-                headers: Box::new(headers),
-            });
-        }
-        crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
-        tracing::trace!(body = %String::from_utf8_lossy(&body), "OpenAI Decisions decision response");
-        let response: WireResponse =
-            serde_json::from_slice(&body).map_err(|source| LlmClientError::InvalidResponse {
-                source: Box::new(source),
-            })?;
-        let mut questions = request.questions;
+    /// Counts direct decisions that do not already have a host observer.
+    pub fn usage_stats(&self) -> &UsageStats {
+        &self.0.usage
+    }
+
+    fn decode(
+        mut questions: BTreeMap<String, DecisionQuestion>,
+        response: WireResponse,
+    ) -> Result<DecisionResponse> {
         let mut answers = BTreeMap::new();
         for answer in response.answers {
             let invalid = || {
@@ -184,12 +136,15 @@ impl RoutedDecisionClient for OpenAiDecisionClient {
             model: Some(response.model),
             answers,
             usage: Usage {
-                input_tokens: Some(
-                    usage
-                        .input_tokens
-                        .saturating_sub(cached)
-                        .saturating_sub(created),
-                ),
+                provider_cost: usage
+                    .cost
+                    .as_f64()
+                    .filter(|cost| cost.is_finite() && *cost >= 0.0),
+                input_tokens: Some(uncached_input_tokens(
+                    usage.input_tokens,
+                    Some(cached),
+                    Some(created),
+                )),
                 cache: Usage::cache_details(Some(cached), Some(created)),
                 output_tokens: Some(usage.output_tokens),
                 total_tokens: Some(usage.total_tokens),
@@ -200,13 +155,22 @@ impl RoutedDecisionClient for OpenAiDecisionClient {
     }
 }
 
+#[async_trait]
+impl RoutedDecisionClient for OpenAiDecisionClient {
+    async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        self.call_with_usage_observer(request, None).await
+    }
+
+    async fn call_with_usage_observer(
+        &self,
+        request: DecisionRequest,
+        context: Option<CallUsageContext>,
+    ) -> Result<DecisionResponse> {
+        self.0.call(request, context, encode, Self::decode).await
+    }
+}
+
 fn encode(request: &DecisionRequest) -> Result<Value> {
-    let model = request
-        .model
-        .as_ref()
-        .ok_or_else(|| LlmClientError::InvalidRequest {
-            message: "OpenAI Decisions requires a selected model".into(),
-        })?;
     let questions: Vec<_> = request
         .questions
         .iter()
@@ -258,7 +222,7 @@ fn encode(request: &DecisionRequest) -> Result<Value> {
         .collect();
     // OpenAI Decisions accepts a string or its own message items. Sending the
     // input as text avoids translating each message and tool block.
-    Ok(json!({"model": model, "input": text(&request.input), "questions": questions}))
+    Ok(json!({"model": request.model, "input": text(&request.input), "questions": questions}))
 }
 
 // OpenAI requires text; retain structured IR content as JSON rather than dropping it.
@@ -309,6 +273,8 @@ struct WireProbability<T> {
 
 #[derive(Deserialize)]
 struct WireUsage {
+    #[serde(default)]
+    cost: serde_json::Value,
     input_tokens: u64,
     output_tokens: u64,
     total_tokens: u64,

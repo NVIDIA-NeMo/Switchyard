@@ -454,6 +454,168 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
 | `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
 
+### `delegation`
+
+Switchyard offers `switchyard_delegate(target, assignment)` to the lead.
+Your application must run the specialist and return its result. The server
+does not execute tools or hide images. Pass a short goal and supply the history.
+The specialist can call approved tools across turns and returns control with
+`switchyard_handback(status, summary)`.
+
+By default, the lead receives the specialist's visible turns. Pass
+`inherit_trajectory=false` to return only `status` and `summary` (holding the
+full result or blocker); the specialist still sees the same history and tools,
+and `review` is unchanged.
+
+```toml
+[routes.team]
+id = "team"
+type = "delegation"
+orchestrator_target = "strong"
+
+[[routes.team.delegates]]
+target = "weak"
+description = "English to Spanish translation"
+when = "The source text is self-contained."
+reason = "Reduce translation cost."
+review = "material"
+```
+
+Set `orchestrator_target` to a local target name. Add one or more unique delegates.
+
+| Delegate field | Meaning |
+|---|---|
+| `target` | Local LLM target name, distinct from `orchestrator_target`. |
+| `description` | What the specialist does well. |
+| `when` | When to delegate to this specialist. |
+| `reason` | Why to delegate (defaults to lower inference cost). |
+| `review` | `material` (default) checks for major errors; `verify` requests a full check; `preserve` asks the lead to keep the output verbatim and note issues separately. |
+
+`review` guides the lead; enforce exact output in the caller if needed.
+
+#### Run a specialist
+
+1. Resolve clients with `AlgorithmFactory.build_configured()` and
+   `target_models()`. Save full history before routing, check `target` against
+   this turn's tool enum, and verify it may see the prompt and tool history.
+2. Fork the saved history and append the assignment. Siblings share one snapshot
+   without pending calls, private reasoning, or the lead's routing prompt. Pass
+   only approved work tools.
+3. Call the specialist through your metered client, appending messages and tool
+   results and recording usage on every turn. Plain text does not end the fork.
+4. Stop on a lone `switchyard_handback` call with a nonempty `summary` and
+   `status` in `completed`, `blocked`, or `needs_review`.
+5. Pair pending lead tool calls with their results first. With
+   `inherit_trajectory=false`, return status and summary and drop the fork;
+   otherwise append the specialist's new visible turns in delegation order plus
+   a handback acknowledgement naming the target and delegation ID, then resume
+   the lead.
+
+The [Python example](../../examples/delegation/harness.py) runs this Chat
+Completions loop with `(schema, async_handler)` `work_tools`. Specialists get
+`switchyard_handback` instead of `switchyard_delegate`; completed text from
+inherited forks prints to stdout and is marked visible to the lead.
+The example stops after four lead turns by default. Set `lead_turn_limit` to
+change that limit. Specialists can keep working until they return control unless
+you set `specialist_turn_limit`. The example raises an error when either limit
+runs out. Its local HTTP client allows 120 seconds per blocking operation.
+
+`specialist_request` builds the initial Chat or Responses request. Pass full
+history; `previous_response_id` cannot move the conversation to another model.
+
+```python
+from switchyard.libsy.delegation import specialist_request
+
+original = {
+    "instructions": "Preserve proper names.",
+    "input": [{"role": "user", "content": "Translate 'Hello, Sam' into Spanish."}],
+}
+body = specialist_request(original, assignment="Translate the greeting.")
+```
+
+Switchyard skips injection on compaction, restricted tool choices, and requests
+already defining the reserved function.
+
+Install the Python bindings from this checkout and set the provider URL and
+model IDs in [`routes.toml`](../../examples/delegation/routes.toml) (unauthenticated
+OpenAI-compatible provider):
+
+```bash
+python3 examples/delegation/harness.py "Translate Hello into Spanish using the specialist." 2>calls.jsonl
+```
+
+Stderr receives one JSON record per model response (including specialist turns)
+with the target, model, token counts and any cost the provider reported.
+Missing prompt, completion and cache-read counts stay `null` (unknown).
+The quote tool treats omitted cache writes as zero and explicit `null` as
+unknown. From the repo root, use a rate file matching the model IDs in `routes.toml`:
+
+```bash
+jq -s '{calls: .}' calls.jsonl | cargo run -q -p switchyard-costs --bin switchyard-quote -- --pricing-file prices.toml
+```
+
+#### Defer user images
+
+`image_target` names the vision specialist in the routing result. **The setting
+alone does not hide images from the lead.** The Python example replaces images
+with placeholders before routing. Without `image_target`, it sends the original
+images to the lead.
+
+```toml
+[routes.team]
+id = "team"
+type = "delegation"
+orchestrator_target = "lead"
+image_target = "vision"
+
+[[routes.team.delegates]]
+target = "translator"
+description = "English to Spanish translation"
+when = "Translate everyday text."
+```
+
+`switchyard_delegate` offers only `translator`, while `forward_image()` routes
+to `vision`. Both `lead` and `vision` need image and tool-call support, and
+`vision` must be allowed to see the conversation and selected images. With model
+IDs set in the [example route](../../examples/delegation/routes.toml) and two
+PNGs in the repo root:
+
+```python
+import asyncio
+import base64
+from pathlib import Path
+
+from examples.delegation.harness import run
+
+parts = [{"type": "text", "text": "Translate both signs into Spanish. Check unclear words."}]
+for path in ("first.png", "second.png"):
+    data = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+    parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}})
+
+history = [{"role": "user", "content": parts}]
+print(asyncio.run(run(history)))
+```
+
+In the example, the lead first sees text and placeholders (`img_1`, `img_2`) and can call
+either or both tools:
+
+- `forward_image()` sends selected images and the user's request (plus optional
+  `assignment` and `image_ids`) to the image specialist and returns a
+  self-contained handback (`inherit_trajectory=false`).
+- `attach_image(image_ids=["img_2"])` restores the selected images on later lead
+  turns in this run while keeping them hidden from ordinary delegates.
+
+Omitting `image_ids` selects all images in the latest user message; pass IDs for
+earlier images. IDs are local to one run and keep their original order.
+
+The example's [`DeferredImages`](../../examples/delegation/deferred_images.py) masks Chat
+`image_url` and Responses `input_image` parts. Construct
+`DeferredImages(history)` before the first call, append turns to its masked
+`history`, and build recipient copies with `lead_view` or `forward` (passing
+`outcome.metadata.evidence["image_target"]`, and `tools(chat=False)` for
+Responses). Tool-output media is handled by the host; `DeferredImages` never
+fetches URLs or filters handback text.
+
 ### `random`
 
 Splits traffic across targets. See
@@ -622,7 +784,8 @@ the signals work and for tuning.
 | `compaction_override` | No | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
 | `hold_turns` | No | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after a switch. Signal-driven capable decisions also start finite holds. Active endpoint holds skip signal processing and classification; intermediate pool holds allow hard overrides to escalate. `0` disables. |
 | `capable_sticky` | No | `false` | When `true`, pins to capable after a switch until the session resets. |
-| `efficient_sticky` | No | `false` | When `true`, pins to efficient after a switch until the session resets. |
+| `efficient_sticky` | No | `true` with `handoff_on`, otherwise `false` | When `true`, pins to efficient after a switch until the session resets. |
+| `handoff_on` | No | unset | Switch to efficient when `tool` returns exactly `output`. Requires standalone `capable_first` without a pool, judge, or `cache_aware`. Disables cross-tier retries. |
 | `tool_semantics.observe` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as read-only investigation. |
 | `tool_semantics.mutate` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as state-changing production. |
 | `tool_semantics.plan` | No | `[]` | Exact ASCII case-insensitive domain tool names that count as planning or task decomposition. |

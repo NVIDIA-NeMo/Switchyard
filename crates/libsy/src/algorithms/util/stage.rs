@@ -17,13 +17,15 @@
 //! `(-1, +1)`; `confidence` is the magnitude. The `confidence_threshold` dials
 //! how much corroboration a decisive escalation needs (see [`score_signal`]).
 
+use std::borrow::Cow;
+
 use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use serde::Deserialize;
 
 use super::affinity::has_new_user_turn;
 use super::cache_aware::CacheAware;
-use super::prompts::append_note;
+use super::prompts::{append_note, prepend_system_prompt};
 use super::target_pool::TargetPool;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::core::algorithm::Driver;
@@ -32,7 +34,7 @@ use crate::core::processor::{Event, Processor};
 use crate::core::state::{State, StateValue};
 use crate::observability::meter;
 use crate::{LibsyError, Result};
-use switchyard_protocol::{Category, Request};
+use switchyard_protocol::{Category, ContentBlock, ModelId, Request, Role};
 
 /// Turn depth below which stall signals stay quiet — early no-write turns are
 /// normal exploration, not a stall.
@@ -109,6 +111,37 @@ impl Tier {
             _ => None,
         }
     }
+
+    fn from_category(category: &Category) -> Option<Self> {
+        match category {
+            Category::Capable => Some(Self::Capable),
+            Category::Efficient => Some(Self::Efficient),
+            _ => None,
+        }
+    }
+}
+
+/// Explains why the host discarded a complete answer before running any tools.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RejectedOutput {
+    /// The provider explicitly reported an output token limit.
+    OutputLimit,
+    /// The answer had no text or tool calls, or contained a malformed call.
+    Unusable,
+}
+
+/// Picks the retry tier after `rejected` consecutive discarded answers (`1`-based).
+///
+/// Allows at most one retry on the same tier. The efficient tier escalates to
+/// capable on an output limit or a second unusable answer. Returns `None` to stop.
+pub fn retry_tier(tier: Tier, reason: RejectedOutput, rejected: usize) -> Option<Tier> {
+    match (tier, reason, rejected) {
+        (Tier::Efficient, RejectedOutput::OutputLimit, 1 | 2)
+        | (Tier::Efficient, RejectedOutput::Unusable, 2) => Some(Tier::Capable),
+        (Tier::Efficient, RejectedOutput::Unusable, 1) => Some(Tier::Efficient),
+        (Tier::Capable, _, 1) => Some(Tier::Capable),
+        _ => None,
+    }
 }
 
 /// Which tier to default to when the scorer is not confident.
@@ -175,6 +208,10 @@ pub enum DecisionSource {
     EfficientHold,
     /// A recent switch is being held on an intermediate target in a pool.
     PoolHold,
+    /// The route is waiting for the configured tool result.
+    AwaitingHandoff,
+    /// The configured tool returned the handoff signal.
+    Handoff,
     /// Scorer crossed `confidence_threshold`.
     Dimensions,
     /// Scorer was not confident, so the signals did not decide this turn.
@@ -193,6 +230,8 @@ impl DecisionSource {
             Self::CapableHold => "capable_hold",
             Self::EfficientHold => "efficient_hold",
             Self::PoolHold => "pool_hold",
+            Self::AwaitingHandoff => "awaiting_handoff",
+            Self::Handoff => "handoff",
             Self::Dimensions => "dimensions",
             Self::Ambiguous => "ambiguous",
             Self::LlmClassifier => "llm-classifier",
@@ -515,6 +554,249 @@ fn ratio(numerator: u32, denominator: u32) -> f64 {
     }
 }
 
+/// Defines the tool result that switches an explicit `handoff_on` route from capable to efficient.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffCondition {
+    /// Names the tool as it appears in the request.
+    pub tool: String,
+    /// Specifies the exact text the tool returns on success.
+    pub output: String,
+}
+
+impl HandoffCondition {
+    fn matches(&self, request: &Request) -> bool {
+        let request = &request.llm_request;
+        let [.., invocation, reply] = request.messages_before_checkpoint() else {
+            return false;
+        };
+        if invocation.role != Role::Assistant || !matches!(reply.role, Role::Tool | Role::User) {
+            return false;
+        }
+        let [ContentBlock::ToolResult(result)] = reply.content.as_slice() else {
+            return false;
+        };
+        let mut calls = invocation.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolCall(call) => Some(call),
+            _ => None,
+        });
+        // A parallel call may still be running when this result arrives.
+        let (Some(call), None) = (calls.next(), calls.next()) else {
+            return false;
+        };
+        call.name == self.tool
+            && !call.id.trim().is_empty()
+            && call.id == result.tool_call_id
+            && result.is_error != Some(true)
+            && result.matches_output(&call.name, &self.output, &request.extensions)
+    }
+}
+
+/// Classifies turns for explicit `handoff_on` stage routes.
+///
+/// Routes to capable until the latest tool reply matches `condition`, then switches
+/// to efficient and applies `hold_turns` or sticky pins.
+pub(crate) struct HandoffClassifier {
+    pub(crate) condition: HandoffCondition,
+    pub(crate) capable_hold: Hold,
+    pub(crate) efficient_hold: Hold,
+    pub(crate) tier_targets: Option<[ModelId; 2]>,
+    pub(crate) handoff_notes: Option<HandoffNoteConfig>,
+    pub(crate) capable_system_prompt: Option<String>,
+    pub(crate) efficient_system_prompt: Option<String>,
+}
+
+#[async_trait]
+impl Processor for HandoffClassifier {
+    async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
+        match event {
+            Event::Request { driver, .. } => {
+                if let Some(pair) = &self.tier_targets {
+                    driver.select_tier_targets(pair)?;
+                }
+            }
+            Event::Decision {
+                request, category, ..
+            } => {
+                let (tier, hold) = match category {
+                    Some(Category::Capable) => (Tier::Capable, self.capable_hold),
+                    Some(Category::Efficient) => (Tier::Efficient, self.efficient_hold),
+                    _ => return Ok(()),
+                };
+                // A successful tool reply can switch the route on its first request.
+                let agent = AgentHold::new(request);
+                if agent.record_choice(state, tier.label().into(), Some(Tier::Capable)) {
+                    agent.start(state, hold);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Classifier for HandoffClassifier {
+    async fn score(
+        &self,
+        state: &mut State,
+        request: &mut Request,
+        driver: &Driver,
+    ) -> Result<(Classification, Option<switchyard_protocol::Response>)> {
+        let agent = AgentHold::new(request);
+        let (tier, source) = if agent.consume(state) {
+            agent.held_tier(state)
+        } else {
+            let (tier, source) = if self.condition.matches(request) {
+                (Tier::Efficient, DecisionSource::Handoff)
+            } else {
+                (Tier::Capable, DecisionSource::AwaitingHandoff)
+            };
+            if let Some(note) = self
+                .handoff_notes
+                .as_ref()
+                .and_then(|n| n.note_for(tier, source))
+            {
+                append_note(&mut request.llm_request, note);
+            }
+            (tier, source)
+        };
+        let (category, prompt) = match tier {
+            Tier::Capable => (Category::Capable, self.capable_system_prompt.as_deref()),
+            Tier::Efficient => (Category::Efficient, self.efficient_system_prompt.as_deref()),
+        };
+        if let Some(prompt) = prompt {
+            prepend_system_prompt(&mut request.llm_request, prompt);
+        }
+        let target = driver.first_model_for(&category)?.clone();
+        Ok((locked_pick(driver, target, Some(category), source), None))
+    }
+}
+
+fn locked_pick(
+    driver: &Driver,
+    target: ModelId,
+    category: Option<Category>,
+    source: DecisionSource,
+) -> Classification {
+    record_routing_decision(source, driver.provider_model(&target));
+    driver.set_evidence(serde_json::json!({"source": source.as_str()}));
+    Classification::Scores(vec![Score {
+        target,
+        confidence: 1.0,
+        category,
+        target_locked: true,
+    }])
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Hold {
+    Turns(u32),
+    Sticky,
+}
+
+impl Hold {
+    pub(crate) fn new(turns: i64, sticky: bool) -> Self {
+        if sticky {
+            Self::Sticky
+        } else {
+            // StageRouter rejects invalid counts. Standalone classifiers treat them as zero.
+            Self::Turns(u32::try_from(turns).unwrap_or(0))
+        }
+    }
+}
+
+// State.extra also travels between requests without a session ID. Keep the
+// existing per-agent keys and the Count/Bool encoding for those callers.
+struct AgentHold {
+    turns: Cow<'static, str>,
+    previous: Cow<'static, str>,
+}
+
+impl AgentHold {
+    fn new(request: &Request) -> Self {
+        let agent = request
+            .metadata
+            .as_ref()
+            .and_then(|m| m.agent_id.as_deref());
+        let key = |name: &'static str| match agent {
+            Some(id) => Cow::Owned(format!("{name}:{id}")),
+            None => Cow::Borrowed(name),
+        };
+        Self {
+            turns: key(HOLD_TURNS_KEY),
+            previous: key(PREVIOUS_TIER_KEY),
+        }
+    }
+
+    // Signal routes have no initial tier. Only a switch starts a new hold.
+    fn record_choice(&self, state: &mut State, label: Cow<'_, str>, initial: Option<Tier>) -> bool {
+        let switched = match state.extra.get(self.previous.as_ref()) {
+            Some(StateValue::String(previous)) if previous == label.as_ref() => return false,
+            Some(StateValue::String(_)) => true,
+            None => initial.is_some_and(|tier| tier.label() != label.as_ref()),
+            _ => false,
+        };
+        state.extra.insert(
+            self.previous.to_string(),
+            StateValue::String(label.into_owned()),
+        );
+        switched
+    }
+
+    fn held_tier(&self, state: &State) -> (Tier, DecisionSource) {
+        // A signal can start a capable hold before the first decision is recorded.
+        match state.extra.get(self.previous.as_ref()) {
+            Some(StateValue::String(label)) if label == Tier::Efficient.label() => {
+                (Tier::Efficient, DecisionSource::EfficientHold)
+            }
+            _ => (Tier::Capable, DecisionSource::CapableHold),
+        }
+    }
+
+    fn pool_target<'a>(&self, state: &'a State) -> Option<&'a str> {
+        match state.extra.get(self.previous.as_ref()) {
+            Some(StateValue::String(label)) => label.strip_prefix("pool:"),
+            _ => None,
+        }
+    }
+
+    fn active(&self, state: &State) -> bool {
+        matches!(
+            state.extra.get(self.turns.as_ref()),
+            Some(StateValue::Bool(true) | StateValue::Count(1..))
+        )
+    }
+
+    fn consume(&self, state: &mut State) -> bool {
+        match state.extra.get_mut(self.turns.as_ref()) {
+            Some(StateValue::Bool(true)) => true,
+            Some(StateValue::Count(remaining)) if *remaining > 1 => {
+                *remaining -= 1;
+                true
+            }
+            Some(StateValue::Count(remaining)) => {
+                let held = *remaining == 1;
+                state.extra.remove(self.turns.as_ref());
+                held
+            }
+            _ => false,
+        }
+    }
+
+    fn start(self, state: &mut State, hold: Hold) {
+        let value = match hold {
+            Hold::Sticky => StateValue::Bool(true),
+            Hold::Turns(0) => {
+                state.extra.remove(self.turns.as_ref());
+                return;
+            }
+            Hold::Turns(count) => StateValue::Count(count),
+        };
+        state.extra.insert(self.turns.into_owned(), value);
+    }
+}
+
 /// The notes a stage router hands the model it routed to, and the gate deciding
 /// which one a turn earns.
 ///
@@ -670,27 +952,19 @@ impl StageClassifier {
         self
     }
 
-    /// The signals could not decide, so this turn belongs to whatever the cascade
-    /// has behind this classifier.
-    fn abstain() -> Classification {
-        Classification::Ambiguous(Vec::new())
-    }
-
-    /// Returns the configured note for the model of `tier` when `source` sent the
-    /// turn there.
-    fn handoff_note(&self, tier: Tier, source: DecisionSource) -> Option<&str> {
-        self.handoff_notes.as_ref()?.note_for(tier, source)
-    }
-
     fn record_handoff_note(
         &self,
         state: &mut State,
         request: &mut Request,
-        target: &switchyard_protocol::ModelId,
+        target: &ModelId,
         tier: Tier,
         source: DecisionSource,
     ) {
-        let Some(note) = self.handoff_note(tier, source) else {
+        let Some(note) = self
+            .handoff_notes
+            .as_ref()
+            .and_then(|n| n.note_for(tier, source))
+        else {
             return;
         };
         if self.cache_aware.is_some() {
@@ -701,60 +975,43 @@ impl StageClassifier {
         }
     }
 
-    fn agent_key(request: &Request, key: &str) -> String {
-        request
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.agent_id.as_deref())
-            .map_or_else(|| key.to_string(), |agent_id| format!("{key}:{agent_id}"))
-    }
-
-    fn is_hold_active(state: &State, key: &str) -> bool {
-        match state.extra.get(key) {
-            Some(StateValue::Bool(true)) => true,
-            Some(StateValue::Count(remaining)) => *remaining > 0,
-            _ => false,
+    fn resolve_hold(
+        &self,
+        state: &mut State,
+        agent: &AgentHold,
+        driver: &Driver,
+    ) -> Result<Option<Classification>> {
+        if !agent.consume(state) {
+            return Ok(None);
         }
-    }
-
-    fn consume_hold(state: &mut State, key: &str) -> bool {
-        // Reuse the existing state values: a true flag is an unbounded hold.
-        if matches!(state.extra.get(key), Some(StateValue::Bool(true))) {
-            return true;
+        if let Some(name) = agent.pool_target(state) {
+            if let Some(mut signal) = state.tool_signals.clone() {
+                signal.compacted &= self.compaction_override;
+                if override_reason(&signal).is_some() {
+                    state.extra.remove(agent.turns.as_ref());
+                    return Ok(None);
+                }
+            }
+            let Some(pool) = &self.pool else {
+                return Ok(None);
+            };
+            let Some(target) = pool.targets().iter().find(|target| target.as_str() == name) else {
+                return Ok(None);
+            };
+            return Ok(Some(locked_pick(
+                driver,
+                target.clone(),
+                pool.category_for(target),
+                DecisionSource::PoolHold,
+            )));
         }
-        let Some(StateValue::Count(remaining)) = state.extra.get_mut(key) else {
-            return false;
+        let (tier, source) = agent.held_tier(state);
+        let category = match tier {
+            Tier::Capable => Category::Capable,
+            Tier::Efficient => Category::Efficient,
         };
-        if *remaining == 0 {
-            state.extra.remove(key);
-            return false;
-        }
-        *remaining -= 1;
-        if *remaining == 0 {
-            state.extra.remove(key);
-        }
-        true
-    }
-
-    fn set_hold(state: &mut State, key: &str, sticky: bool, turns: i64) {
-        if sticky {
-            state.extra.insert(key.to_string(), StateValue::Bool(true));
-        } else if let Ok(count) = u32::try_from(turns)
-            && count > 0
-        {
-            state
-                .extra
-                .insert(key.to_string(), StateValue::Count(count));
-        } else {
-            state.extra.remove(key);
-        }
-    }
-
-    fn held_pool_target<'a>(state: &'a State, previous_key: &str) -> Option<&'a str> {
-        match state.extra.get(previous_key) {
-            Some(StateValue::String(label)) => label.strip_prefix("pool:"),
-            _ => None,
-        }
+        let target = driver.first_model_for(&category)?.clone();
+        Ok(Some(locked_pick(driver, target, Some(category), source)))
     }
 }
 
@@ -772,80 +1029,71 @@ impl Processor for StageClassifier {
     }
 
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
-        if let Event::Request { request, driver } = event {
-            if let Some(pair) = &self.tier_targets {
-                driver.select_tier_targets(pair)?;
-            }
-            if let Some(pool) = &self.pool {
-                pool.validate_targets(driver.models_for(&Category::Any))?;
-                let efficient = driver.first_model_for(&Category::Efficient)?;
-                let capable = driver.first_model_for(&Category::Capable)?;
-                if pool.targets().first() != Some(efficient)
-                    || pool.targets().last() != Some(capable)
-                {
-                    return Err(LibsyError::AlgorithmError {
-                        message: format!(
-                            "pool endpoints must match runtime efficient ({efficient}) and capable ({capable}) targets"
-                        ),
-                    });
+        match event {
+            Event::Request { request, driver } => {
+                if let Some(pair) = &self.tier_targets {
+                    driver.select_tier_targets(pair)?;
                 }
-            }
-            if self.reset_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
-                for key in [HOLD_TURNS_KEY, PREVIOUS_TIER_KEY] {
-                    state.extra.remove(&Self::agent_key(request, key));
+                if let Some(pool) = &self.pool {
+                    pool.validate_targets(driver.models_for(&Category::Any))?;
+                    let efficient = driver.first_model_for(&Category::Efficient)?;
+                    let capable = driver.first_model_for(&Category::Capable)?;
+                    if pool.targets().first() != Some(efficient)
+                        || pool.targets().last() != Some(capable)
+                    {
+                        return Err(LibsyError::AlgorithmError {
+                            message: format!(
+                                "pool endpoints must match runtime efficient ({efficient}) and capable ({capable}) targets"
+                            ),
+                        });
+                    }
                 }
-                state.tool_signals = None;
-                return Ok(());
+                let agent = AgentHold::new(request);
+                if self.reset_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
+                    state.extra.remove(agent.turns.as_ref());
+                    state.extra.remove(agent.previous.as_ref());
+                    state.tool_signals = None;
+                    return Ok(());
+                }
+                // Endpoint holds skip signal extraction; pool holds still extract signals so
+                // override rules can end the hold early.
+                if agent.active(state) && agent.pool_target(state).is_none() {
+                    state.tool_signals = None;
+                    return Ok(());
+                }
+                if self.reset_on_user_turn {
+                    state.tool_signals = Some(self.signals.for_user_turn(request));
+                    return Ok(());
+                }
+                self.signals
+                    .process(state, Event::Request { request, driver })
+                    .await
             }
-            // Only endpoint holds skip signal extraction; pool holds still
-            // extract signals so hard overrides can escalate immediately.
-            let hold_key = Self::agent_key(request, HOLD_TURNS_KEY);
-            let previous_key = Self::agent_key(request, PREVIOUS_TIER_KEY);
-            if Self::is_hold_active(state, &hold_key)
-                && Self::held_pool_target(state, &previous_key).is_none()
-            {
-                state.tool_signals = None;
-                return Ok(());
+            Event::Decision {
+                request,
+                category,
+                selected_model_id,
+                ..
+            } => {
+                let (label, sticky) = match category {
+                    Some(Category::Capable) => (Tier::Capable.label().into(), self.capable_sticky),
+                    Some(Category::Efficient) => {
+                        (Tier::Efficient.label().into(), self.efficient_sticky)
+                    }
+                    _ if self.pool.is_some() => (format!("pool:{selected_model_id}").into(), false),
+                    _ => return Ok(()),
+                };
+                let agent = AgentHold::new(request);
+                if agent.record_choice(state, label, None) {
+                    agent.start(state, Hold::new(self.hold_turns, sticky));
+                } else if state.tool_signals.is_some() && category != Some(Category::Capable) {
+                    // A cost veto can cancel a capable hold even when the final tier did not change.
+                    state.extra.remove(agent.turns.as_ref());
+                }
+                Ok(())
             }
-            if self.reset_on_user_turn {
-                state.tool_signals = Some(self.signals.for_user_turn(request));
-                return Ok(());
-            }
-            return self
-                .signals
-                .process(state, Event::Request { request, driver })
-                .await;
+            _ => Ok(()),
         }
-        if let Event::Decision {
-            request,
-            category,
-            selected_model_id,
-            ..
-        } = event
-        {
-            let (label, sticky) = match category {
-                Some(Category::Capable) => (Tier::Capable.label().to_string(), self.capable_sticky),
-                Some(Category::Efficient) => {
-                    (Tier::Efficient.label().to_string(), self.efficient_sticky)
-                }
-                _ if self.pool.is_some() => (format!("pool:{selected_model_id}"), false),
-                _ => return Ok(()),
-            };
-            let hold_key = Self::agent_key(request, HOLD_TURNS_KEY);
-            let previous_key = Self::agent_key(request, PREVIOUS_TIER_KEY);
-            let previous = state
-                .extra
-                .insert(previous_key, StateValue::String(label.clone()));
-            // The initial choice is not a switch. Held turns must not rearm themselves.
-            if matches!(previous, Some(StateValue::String(ref prev)) if prev != &label) {
-                Self::set_hold(state, &hold_key, sticky, self.hold_turns);
-            } else if state.tool_signals.is_some() && category != Some(Category::Capable) {
-                // A cost veto can cancel a capable hold armed during scoring even
-                // when the final tier matches the previous turn.
-                state.extra.remove(&hold_key);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -857,65 +1105,14 @@ impl Classifier for StageClassifier {
         request: &mut Request,
         driver: &Driver,
     ) -> Result<(Classification, Option<switchyard_protocol::Response>)> {
-        let hold_key = Self::agent_key(request, HOLD_TURNS_KEY);
-        if Self::is_hold_active(state, &hold_key) {
-            let previous_key = Self::agent_key(request, PREVIOUS_TIER_KEY);
-            let held = if let Some(name) =
-                Self::held_pool_target(state, &previous_key).map(str::to_owned)
-            {
-                let has_override = state.tool_signals.as_ref().is_some_and(|signal| {
-                    let mut signal = signal.clone();
-                    signal.compacted &= self.compaction_override;
-                    override_reason(&signal).is_some()
-                });
-                if has_override {
-                    state.extra.remove(&hold_key);
-                    None
-                } else if Self::consume_hold(state, &hold_key) {
-                    let target = switchyard_protocol::ModelId::from(name.as_str());
-                    self.pool
-                        .as_ref()
-                        .filter(|pool| pool.contains(&target))
-                        .map(|pool| {
-                            let category = pool.category_for(&target);
-                            (target, category, DecisionSource::PoolHold)
-                        })
-                } else {
-                    None
-                }
-            } else if Self::consume_hold(state, &hold_key) {
-                let (category, source) = match state.extra.get(&previous_key) {
-                    Some(StateValue::String(label)) if label == Tier::Efficient.label() => {
-                        (Category::Efficient, DecisionSource::EfficientHold)
-                    }
-                    _ => (Category::Capable, DecisionSource::CapableHold),
-                };
-                let target = driver.first_model_for(&category)?.clone();
-                Some((target, Some(category), source))
-            } else {
-                None
-            };
-            if let Some((target, category, source)) = held {
-                // Pool holds extract signals only to check hard overrides; clear
-                // them once held so Event::Decision keeps the remaining hold.
-                state.tool_signals = None;
-                record_routing_decision(source, driver.provider_model(&target));
-                driver.set_evidence(serde_json::json!({"source": source.as_str()}));
-                return Ok((
-                    Classification::Scores(vec![Score {
-                        target,
-                        confidence: 1.0,
-                        category,
-                        target_locked: true,
-                    }]),
-                    None,
-                ));
-            }
+        let agent = AgentHold::new(request);
+        if let Some(pick) = self.resolve_hold(state, &agent, driver)? {
+            // Clear pool signals so the decision preserves the remaining hold.
+            state.tool_signals = None;
+            return Ok((pick, None));
         }
         let Some(mut signal) = state.tool_signals.clone() else {
-            // No tool activity yet — nothing to score, so the signals have no
-            // opinion, same as a below-threshold turn.
-            return Ok((Self::abstain(), None));
+            return Ok((Classification::Ambiguous(Vec::new()), None));
         };
         signal.compacted &= self.compaction_override;
         let (mode, threshold) = match fall_open_tier(state) {
@@ -923,7 +1120,7 @@ impl Classifier for StageClassifier {
             Some(Tier::Efficient) => (PickerMode::EfficientFirst, self.confidence_threshold),
             None => (self.mode, self.confidence_threshold),
         };
-        if let Some(pool) = &self.pool
+        let (target, category, source, confidence, evidence) = if let Some(pool) = &self.pool
             && override_reason(&signal).is_none()
         {
             let value = score_signal(&signal).probability();
@@ -950,15 +1147,14 @@ impl Classifier for StageClassifier {
                         confidence,
                     },
                 );
-                return Ok((Self::abstain(), None));
+                return Ok((Classification::Ambiguous(Vec::new()), None));
             }
             let target = pool.resolve(value)?.clone();
             let category = pool.category_for(&target);
-            let tier = match category {
-                Some(Category::Capable) => Some(Tier::Capable.label()),
-                Some(Category::Efficient) => Some(Tier::Efficient.label()),
-                _ => Some(INTERMEDIATE_TIER_LABEL),
-            };
+            let tier = category
+                .as_ref()
+                .and_then(Tier::from_category)
+                .map_or(INTERMEDIATE_TIER_LABEL, Tier::label);
             log_score(
                 request,
                 &signal,
@@ -966,141 +1162,113 @@ impl Classifier for StageClassifier {
                     mode,
                     threshold,
                     source: DecisionSource::Dimensions,
-                    tier,
+                    tier: Some(tier),
                     probability: value,
                     confidence,
                 },
             );
-            record_routing_decision(DecisionSource::Dimensions, driver.provider_model(&target));
-            driver.set_evidence(serde_json::json!({
-                "source": DecisionSource::Dimensions.as_str(),
-                "score": value,
-                "confidence": confidence,
-                "threshold": threshold,
-            }));
-            if category == Some(Category::Capable) {
-                if self.hold_turns > 0 {
-                    Self::set_hold(state, &hold_key, false, self.hold_turns);
-                }
-                self.record_handoff_note(
-                    state,
-                    request,
-                    &target,
-                    Tier::Capable,
-                    DecisionSource::Dimensions,
-                );
-            } else if category == Some(Category::Efficient) {
-                self.record_handoff_note(
-                    state,
-                    request,
-                    &target,
-                    Tier::Efficient,
-                    DecisionSource::Dimensions,
-                );
-            }
-            return Ok((
-                Classification::Scores(vec![Score {
-                    target,
+            (
+                target,
+                category,
+                DecisionSource::Dimensions,
+                confidence,
+                serde_json::json!({
+                    "source": DecisionSource::Dimensions.as_str(),
+                    "score": value,
+                    "confidence": confidence,
+                    "threshold": threshold,
+                }),
+            )
+        } else {
+            let outcome = pick_tier(&signal, mode, threshold);
+            let (source, tier, probability, confidence) = match &outcome {
+                PickOutcome::Resolved {
+                    tier,
+                    source,
+                    probability,
                     confidence,
-                    category,
-                    target_locked: false,
-                }]),
-                None,
-            ));
-        }
-        let outcome = pick_tier(&signal, mode, threshold);
-        let (source, tier, probability, confidence) = match &outcome {
-            PickOutcome::Resolved {
+                } => (
+                    *source,
+                    Some(tier.label()),
+                    *probability,
+                    confidence.unwrap_or_else(|| 2.0 * (probability - 0.5).abs()),
+                ),
+                PickOutcome::ConsultClassifier {
+                    probability,
+                    confidence,
+                    ..
+                } => (DecisionSource::Ambiguous, None, *probability, *confidence),
+            };
+            record_score_metrics(&signal, probability, confidence);
+            log_score(
+                request,
+                &signal,
+                ScoreLog {
+                    mode,
+                    threshold,
+                    source,
+                    tier,
+                    probability,
+                    confidence,
+                },
+            );
+            let PickOutcome::Resolved {
                 tier,
                 source,
-                probability,
-                confidence,
-            } => (
-                *source,
-                Some(tier.label()),
-                *probability,
-                // Distance from 0.5, doubled onto [0, 1] — probability's `score.abs()`.
-                confidence.unwrap_or_else(|| 2.0 * (probability - 0.5).abs()),
-            ),
-            PickOutcome::ConsultClassifier {
-                probability,
-                confidence,
+                confidence: raw_conf,
                 ..
-            } => (DecisionSource::Ambiguous, None, *probability, *confidence),
-        };
-        record_score_metrics(&signal, probability, confidence);
-        log_score(
-            request,
-            &signal,
-            ScoreLog {
-                mode,
-                threshold,
-                source,
-                tier,
-                probability,
-                confidence,
-            },
-        );
-        match outcome {
-            PickOutcome::Resolved {
-                tier,
-                source,
-                probability,
-                confidence,
-            } => {
-                let category = match tier {
-                    Tier::Capable => Category::Capable,
-                    Tier::Efficient => Category::Efficient,
-                };
-                let target = driver.first_model_for(&category)?;
-                if tier == Tier::Capable
-                    && self.hold_turns > 0
-                    && matches!(
-                        source,
-                        DecisionSource::Override | DecisionSource::Dimensions
-                    )
-                {
-                    Self::set_hold(state, &hold_key, false, self.hold_turns);
-                }
-                record_routing_decision(source, driver.provider_model(target));
-                if source == DecisionSource::Override
-                    && let Some(reason) = override_reason(&signal)
-                {
-                    tracing::info!(
-                        decision_source = source.as_str(),
-                        override_reason = reason.as_str(),
-                        target = %target,
-                        "stage router override"
-                    );
-                }
-                // Only a resolved turn routes on this classifier's target, so it
-                // is the only branch whose tier the signals actually chose — an
-                // ambiguous turn is decided further down the cascade.
-                self.record_handoff_note(state, request, target, tier, source);
-                let evidence = match (source, confidence) {
-                    (DecisionSource::Dimensions, Some(confidence)) => serde_json::json!({
-                        "source": source.as_str(),
-                        "confidence": confidence,
-                        "threshold": threshold,
-                    }),
-                    _ => serde_json::json!({"source": source.as_str()}),
-                };
-                driver.set_evidence(evidence);
-                // Prefer pick_tier's own confidence (e.g. 1.0 for an Override)
-                // over re-deriving it from the neutral 0.5 placeholder.
-                let conf = confidence.unwrap_or_else(|| 2.0 * (probability - 0.5).abs());
-                Ok((
-                    Classification::Scores(vec![Score {
-                        target: target.clone(),
-                        confidence: conf,
-                        category: Some(category),
-                        target_locked: source == DecisionSource::Override,
-                    }]),
-                    None,
-                ))
+            } = outcome
+            else {
+                return Ok((Classification::Ambiguous(Vec::new()), None));
+            };
+            let category = match tier {
+                Tier::Capable => Category::Capable,
+                Tier::Efficient => Category::Efficient,
+            };
+            let target = driver.first_model_for(&category)?.clone();
+            if source == DecisionSource::Override
+                && let Some(reason) = override_reason(&signal)
+            {
+                tracing::info!(
+                    decision_source = source.as_str(),
+                    override_reason = reason.as_str(),
+                    target = %target,
+                    "stage router override"
+                );
             }
-            PickOutcome::ConsultClassifier { .. } => Ok((Self::abstain(), None)),
+            let evidence = match (source, raw_conf) {
+                (DecisionSource::Dimensions, Some(conf)) => serde_json::json!({
+                    "source": source.as_str(),
+                    "confidence": conf,
+                    "threshold": threshold,
+                }),
+                _ => serde_json::json!({"source": source.as_str()}),
+            };
+            (target, Some(category), source, confidence, evidence)
+        };
+        if category == Some(Category::Capable)
+            && self.hold_turns > 0
+            && matches!(
+                source,
+                DecisionSource::Override | DecisionSource::Dimensions
+            )
+        {
+            agent.start(state, Hold::new(self.hold_turns, false));
         }
+        record_routing_decision(source, driver.provider_model(&target));
+        if let Some(tier) = category.as_ref().and_then(Tier::from_category) {
+            self.record_handoff_note(state, request, &target, tier, source);
+        }
+        driver.set_evidence(evidence);
+        Ok((
+            Classification::Scores(vec![Score {
+                target,
+                confidence,
+                category,
+                target_locked: source == DecisionSource::Override,
+            }]),
+            None,
+        ))
     }
 }
 

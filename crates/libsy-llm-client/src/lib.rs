@@ -20,8 +20,10 @@
 //! answer call from the routing outcome when needed. A host that just wants the answer does not
 //! have to drive the step stream itself.
 
+mod attempt_usage;
 pub mod backend;
 pub mod client;
+mod decision_endpoint;
 pub mod error;
 #[cfg(feature = "media")]
 mod media;
@@ -33,6 +35,7 @@ mod payload_capture;
 mod responses_reasoning;
 pub mod run;
 mod system_one;
+mod usage_stats;
 
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
@@ -40,12 +43,16 @@ pub use error::{LlmClientError, Result};
 pub use openai_decisions::OpenAiDecisionClient;
 pub use payload_capture::with_payload_capture;
 pub use run::{
-    ClientRouter, SessionCallObserver, decide, decide_with_observer, run, run_with_session_observer,
+    ClientRouter, DecisionBinding, SessionCallObserver, decide, decide_with_accounting,
+    decide_with_observer, run, run_with_accounting, run_with_session_observer,
 };
-pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
+pub use switchyard_observability::{
+    ModelCallObservation, RequestAccounting, RunObservation, RunObserver,
+};
 pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};
 pub use switchyard_translation::RawEventStream;
 pub use system_one::SystemOneClient;
+pub use usage_stats::{AttemptTotals, Counter, UsageSnapshot, UsageStats};
 
 /// Registers process-wide compatibility gauges with the global meter provider.
 pub fn initialize_metrics() {

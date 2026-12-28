@@ -149,7 +149,7 @@ After exactly these two successful completions, expect one call per model:
 
 The decision counters show one `fall_open` choice and one `override`. Here, `fall_open` means the request had no usable signals and used the efficient-first default. `override` means a hard error forced the capable tier. Additional requests change the totals. Counters reset on server restart or `POST /v1/stats/reset`.
 
-For per-request records, restart with `--routing-log-file routing.jsonl`. Each record includes the selected model and token usage. Decision reasons are reported by the stats endpoint. These checks confirm routing behavior, not task quality or savings.
+Restart with `--routing-log-file routing.jsonl` to record routing decisions, model calls and provider attempts. A retry adds another attempt. Use session stats for costs so you don't charge both the call and its attempts. These checks confirm routing behavior, not task quality or savings.
 
 With an unreleased build from main, `GET /v1/routing/session-stats?session_id=...` includes judge selections under `outcomes[].judgments`, with their targets, categories and available score evidence. Later Stage decisions leave these selections intact.
 

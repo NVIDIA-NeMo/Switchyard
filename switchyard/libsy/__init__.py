@@ -24,6 +24,7 @@ from switchyard_rust.libsy import (
 )
 
 from . import algorithms as algorithms
+from . import delegation as delegation
 
 __all__ = [
     "Algorithm",
@@ -44,4 +45,5 @@ __all__ = [
     "Step",
     "TaskClassifierConfig",
     "algorithms",
+    "delegation",
 ]

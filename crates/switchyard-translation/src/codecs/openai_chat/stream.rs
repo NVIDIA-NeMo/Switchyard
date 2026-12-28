@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::buffered::{decode_openai_usage, encode_openai_usage};
+use super::buffered::{OpenAiChatCodec, encode_openai_usage};
 use crate::LlmResponseChunk;
 use crate::codecs::common::{first_nonempty_string, reasoning_text_from_details};
 use crate::codecs::stream::{
@@ -155,10 +155,12 @@ fn decode_openai_chat_stream(
     }
 
     if let Some(usage) = object.get("usage").filter(|usage| usage.is_object()) {
-        let usage = decode_openai_usage(Some(usage));
-        state.usage = usage.clone();
+        let snapshot = OpenAiChatCodec::decode_usage_snapshot(usage);
+        state
+            .chat_totals
+            .merge(&mut state.usage, snapshot, WireFormat::OpenAiChat);
         state.saw_backend_usage = true;
-        out.push(LlmResponseChunk::Usage(usage));
+        out.push(LlmResponseChunk::Usage(state.usage.clone()));
     }
 
     for choice in object

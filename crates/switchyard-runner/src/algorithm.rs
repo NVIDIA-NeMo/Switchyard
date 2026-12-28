@@ -14,7 +14,7 @@ use libsy::{
     CategoricalFallback, ClassifierContractConfig, ClassifierResponseFormat, ClassifyTrigger,
     CompositeJudgeConfig, CompositeRouter, CustomClassifierConfig, CustomClassifierPolicy,
     DEFAULT_UNMATCHED_STEPS, DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig,
-    EscalationJudgeConfig, GateTrigger, HandoffNoteConfig, LlmCapabilityConfig,
+    EscalationJudgeConfig, GateTrigger, HandoffCondition, HandoffNoteConfig, LlmCapabilityConfig,
     LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, Passthrough, PickerMode, Random,
     RuntimeModels, StageRouter, StageRouterConfig, SubagentRouter, SubagentRouterConfig,
     TargetPool, TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
@@ -412,6 +412,15 @@ pub enum AlgorithmSpec {
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
     },
+    /// Adds a delegation tool that the host executes for specialist targets.
+    Delegation {
+        /// Names the target that answers each orchestrator turn.
+        orchestrator_target: String,
+        /// Names the target that handles `forward_image` calls, separate from `delegates`.
+        image_target: Option<String>,
+        /// Lists the specialist targets that the host can call.
+        delegates: Vec<libsy::Delegate>,
+    },
     /// Asks a judge model which target should serve the request.
     LlmClassifier {
         /// Judge and tier settings, written directly in the route table.
@@ -424,6 +433,9 @@ pub enum AlgorithmSpec {
         efficient_target: String,
         #[serde(default)]
         capable_first_threshold: f64,
+        /// Switches to the efficient tier when a named tool returns the configured text.
+        #[serde(default)]
+        handoff_on: Option<HandoffCondition>,
         /// Enables the switch-cost check on this standalone Stage route.
         #[serde(default)]
         cache_aware: bool,
@@ -1201,6 +1213,10 @@ impl AlgorithmSpec {
     pub fn routing_target_names(&self) -> Vec<&str> {
         match self {
             Self::Noop { .. } => Vec::new(),
+            Self::Delegation {
+                orchestrator_target,
+                ..
+            } => vec![orchestrator_target],
             Self::Random { targets, .. } => targets.iter().map(String::as_str).collect(),
             Self::Passthrough {
                 target, subagents, ..
@@ -1287,6 +1303,17 @@ impl AlgorithmSpec {
     /// a classifier also calls its judge, and that call needs a client too.
     pub fn callable_target_names(&self) -> Vec<&str> {
         let mut names = self.routing_target_names();
+        // Expose specialist targets for client lookup while keeping only the orchestrator
+        // in `routing_target_names`.
+        if let Self::Delegation {
+            delegates,
+            image_target,
+            ..
+        } = self
+        {
+            names.extend(image_target.as_deref());
+            names.extend(delegates.iter().map(|d| d.target.as_str()));
+        }
         names.extend(self.judge_target_names());
         names
     }
@@ -1352,7 +1379,11 @@ impl AlgorithmSpec {
             Self::Random { targets, .. } | Self::PrefillRouter { targets, .. } => {
                 category_models([(Category::Any, targets.clone())])
             }
-            Self::Passthrough { target, .. } => {
+            Self::Delegation {
+                orchestrator_target: target,
+                ..
+            }
+            | Self::Passthrough { target, .. } => {
                 category_models([(Category::Any, vec![target.clone()])])
             }
             Self::LlmClassifier { config } => {
@@ -1488,6 +1519,7 @@ impl AlgorithmSpec {
             )),
             Self::Noop { .. }
             | Self::Random { .. }
+            | Self::Delegation { .. }
             | Self::Passthrough { .. }
             | Self::LlmClassifier { .. }
             | Self::StageRouter { .. }
@@ -2015,6 +2047,39 @@ fn build_algorithm(
 ) -> AlgorithmResult<Arc<dyn Algorithm>> {
     match config {
         AlgorithmSpec::Noop { .. } => Ok(Arc::new(Noop {})),
+        AlgorithmSpec::Delegation {
+            orchestrator_target,
+            image_target,
+            delegates,
+        } => {
+            let lead = resolve_target_model_id(route_name, orchestrator_target, targets)?;
+            let specialist = |name: &str| {
+                let target = resolve_target_model_id(route_name, name, targets)?;
+                (target != lead).then_some(target).ok_or_else(|| {
+                    AlgorithmConfigError::new(format!(
+                        "delegation route {route_name} cannot delegate to its orchestrator"
+                    ))
+                })
+            };
+            let image_target = image_target.as_deref().map(specialist).transpose()?;
+            let delegates = delegates
+                .iter()
+                .map(|d| {
+                    Ok(libsy::Delegate {
+                        target: specialist(&d.target)?.to_string(),
+                        ..d.clone()
+                    })
+                })
+                .collect::<AlgorithmResult<Vec<_>>>()?;
+            libsy::Delegation::new(&delegates, image_target)
+                .map(|algorithm| Arc::new(algorithm) as Arc<dyn Algorithm>)
+                .map_err(|error| {
+                    AlgorithmConfigError::with_source(
+                        format!("delegation route {route_name}: {error}"),
+                        error,
+                    )
+                })
+        }
         AlgorithmSpec::Random {
             targets: names,
             weights,
@@ -2120,6 +2185,7 @@ fn build_algorithm(
             capable_target,
             efficient_target,
             capable_first_threshold,
+            handoff_on,
             cache_aware,
             max_cache_penalty,
             settings,
@@ -2152,6 +2218,7 @@ fn build_algorithm(
             if let Some(limit) = max_cache_penalty {
                 config.max_cache_penalty = *limit;
             }
+            config.handoff_on = handoff_on.clone();
             config.capable_first_threshold = *capable_first_threshold;
             config.pool = resolved_pool;
             // The judge is called through its own target, so it is not a routing

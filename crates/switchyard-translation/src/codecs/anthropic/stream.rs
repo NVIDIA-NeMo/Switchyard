@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::buffered::decode_anthropic_refusal;
+use super::buffered::{AnthropicMessagesCodec, decode_anthropic_refusal};
 use crate::codecs::stream::{
     StreamCodec, StreamTranslationState, record_source_identity, state_source_is,
     target_message_id_or_source_message_id, target_model_or_source_model,
@@ -112,7 +112,8 @@ fn decode_anthropic_stream(
             if let Some(message) = message
                 && let Some(usage) = message.get("usage")
             {
-                capture_anthropic_usage(state, usage);
+                let decoded = AnthropicMessagesCodec::decode_usage_snapshot(usage);
+                crate::usage::merge_usage(&mut state.usage, decoded.usage);
             }
             vec![LlmResponseChunk::MessageStart {
                 id: state.message_id.clone(),
@@ -140,7 +141,11 @@ fn decode_anthropic_stream(
         Some("message_delta") => {
             let mut out = Vec::new();
             if let Some(usage) = object.get("usage") {
-                capture_anthropic_usage(state, usage);
+                let decoded = AnthropicMessagesCodec::decode_usage_snapshot(usage);
+                crate::usage::merge_usage(&mut state.usage, decoded.usage);
+                if decoded.explicit_total_tokens.is_none() {
+                    state.usage.total_tokens = crate::usage::anthropic_total(&state.usage);
+                }
                 out.push(LlmResponseChunk::Usage(state.usage.clone()));
             }
             if let Some(stop_reason) = object
@@ -729,55 +734,6 @@ fn encode_anthropic_tool_delta(
         tool.pending_arguments.clear();
     }
     out
-}
-
-// Preserves Anthropic usage fields and updates normalized token counts.
-fn capture_anthropic_usage(state: &mut StreamTranslationState, usage: &Value) {
-    let Some(usage) = usage.as_object() else {
-        return;
-    };
-    if let Some(value) = usage.get("input_tokens").and_then(Value::as_u64) {
-        state.usage.input_tokens = Some(value);
-    }
-    if let Some(cost) = crate::codecs::common::provider_cost(usage) {
-        state.usage.provider_cost = Some(cost);
-    }
-    if let Some(cost) = crate::codecs::common::cost_details(usage)
-        .and_then(|details| details.upstream_inference_cost)
-    {
-        state.usage.set_upstream_inference_cost(cost);
-    }
-    if let Some(tokens) = usage
-        .get("cache_creation")
-        .and_then(|details| details.get("ephemeral_1h_input_tokens"))
-        .and_then(Value::as_u64)
-    {
-        state
-            .usage
-            .cache
-            .get_or_insert_with(Default::default)
-            .cache_creation_1h_input_tokens = Some(tokens);
-    }
-    if let Some(value) = usage.get("output_tokens").and_then(Value::as_u64) {
-        state.usage.output_tokens = Some(value);
-    }
-    if let Some(value) = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-    {
-        state.usage.set_cache_creation_input_tokens(value);
-    }
-    if let Some(value) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-        state.usage.set_cached_input_tokens(value);
-    }
-    if let Some(value) = usage.get("output_tokens_details").and_then(|details| {
-        details
-            .get("thinking_tokens")
-            .and_then(Value::as_u64)
-            .or_else(|| details.get("reasoning_tokens").and_then(Value::as_u64))
-    }) {
-        state.usage.reasoning_tokens = Some(value);
-    }
 }
 
 // Builds Anthropic usage payloads from normalized and provider-extra state.

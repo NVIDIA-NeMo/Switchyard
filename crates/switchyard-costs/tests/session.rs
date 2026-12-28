@@ -16,6 +16,7 @@ fn observed(model: &str) -> ObservedCall {
         request: Arc::new(Default::default()),
         response: None,
         outcome: ModelCallObservation {
+            logical_call_id: None,
             selected_model: model.into(),
             is_success: true,
             duration: Duration::from_millis(12),
@@ -197,6 +198,7 @@ fn strip_payload_and_without_payload_drop_traffic_and_headers() {
     let headers = slice_to_header_map(&[("authorization", "Bearer secret")]);
     let mut call = SessionCall::new(ObservedCall {
         outcome: ModelCallObservation {
+            logical_call_id: None,
             selected_model: "provider-strong".into(),
             is_success: true,
             duration: Duration::from_millis(20),
@@ -316,6 +318,7 @@ fn strip_payload_preserves_usage_and_cost_from_response_fallback() {
     // Usage present only on response.
     let mut response_only = SessionCall::new(ObservedCall {
         outcome: ModelCallObservation {
+            logical_call_id: None,
             selected_model: "a".into(),
             is_success: true,
             duration: Duration::from_millis(5),
@@ -335,6 +338,7 @@ fn strip_payload_preserves_usage_and_cost_from_response_fallback() {
     // Complete outcome token counts stay intact while provider_cost falls back to response.
     let mut split_cost = SessionCall::new(ObservedCall {
         outcome: ModelCallObservation {
+            logical_call_id: None,
             selected_model: "a".into(),
             is_success: true,
             duration: Duration::from_millis(5),

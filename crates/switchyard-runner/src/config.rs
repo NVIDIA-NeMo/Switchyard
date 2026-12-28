@@ -16,8 +16,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 #[cfg(not(target_os = "wasi"))]
 use switchyard_llm_client::{
-    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
-    OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient,
+    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, DecisionBinding,
+    HttpBackendConfig, ModelConfig, OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient,
 };
 use switchyard_protocol::{LlmClientError, MediaConfig, ModelId, ResponsesReasoningPolicy};
 #[cfg(not(target_os = "wasi"))]
@@ -40,8 +40,7 @@ const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 #[cfg(not(target_os = "wasi"))]
 const MAX_CONFIGURED_RETRIES: u32 = 10;
 
-/// This function returns a deployment's declared credential variable names without reading their values.
-/// It parses the deployment and checks its schema version before returning names from LLM and decision clients.
+/// Returns every credential environment variable name declared in `source` without reading its value.
 pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> {
     let config = DeploymentConfig::parse(source).map_err(|_| {
         RunnerError::configuration(
@@ -75,41 +74,37 @@ pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> 
     Ok(variables)
 }
 
-/// RouteTargets lists the targets one route calls, as the runner reads them from the server config.
+/// Lists the targets one route calls, as parsed from the server config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteTargets {
-    /// This field names the route's table under `[routes]`.
+    /// Holds the table name under `[routes]`.
     pub name: String,
-    /// This field holds the public model ID that callers send.
+    /// Holds the public model ID that callers send.
     pub id: ModelId,
-    /// This field holds the route's `type`, such as `stage_router`.
+    /// Holds the route `type`, such as `stage_router`.
     pub kind: &'static str,
-    /// This field lists the targets that answer requests, in algorithm order. It includes
-    /// targets that only delegated sub-agent work uses.
+    /// Lists the targets that answer requests, in algorithm order, including sub-agent targets.
     pub answer_targets: Vec<ConfiguredTarget>,
-    /// This field lists the targets the route calls only to decide, such as a judge or an advisor.
+    /// Lists the targets called only to decide, such as a judge or an advisor.
     pub judge_targets: Vec<ConfiguredTarget>,
 }
 
-/// ConfiguredTarget names one target that a route uses.
+/// Represents one target referenced by a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfiguredTarget {
     pub name: String,
-    /// This field holds the client and model from the `[targets]` or `[decision_targets]`
-    /// entry with this name. It is `None` when no entry has the name; the server refuses to
-    /// start with such a config.
+    /// Holds the client and model from `[targets]` or `[decision_targets]`, or `None` if missing.
     pub model: Option<TargetModel>,
 }
 
-/// TargetModel identifies the model a target sends requests to and the client that serves it.
+/// Holds the upstream client and model ID for a configured target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetModel {
     pub client: String,
     pub id: ModelId,
 }
 
-/// This function lists each route's targets without building clients or reading credentials.
-/// It returns the same parse error the server reports for a config that does not match the schema.
+/// Lists each route's targets without building clients or reading credentials.
 pub fn route_targets(source: &str) -> Result<Vec<RouteTargets>, RunnerError> {
     let config = DeploymentConfig::parse(source)?;
     config.check_schema_version()?;
@@ -370,6 +365,7 @@ struct DecisionTargetMapping<'a> {
 #[derive(Clone, Copy)]
 #[cfg(not(target_os = "wasi"))]
 struct ResolvedDecisionTarget<'a> {
+    name: &'a str,
     model: &'a ModelId,
     client: &'a Arc<dyn RoutedDecisionClient>,
 }
@@ -845,6 +841,11 @@ impl DeploymentConfig {
                     )));
                 }
             }
+            if matches!(config.algorithm, AlgorithmSpec::Delegation { .. }) && config.tool_calling == Some(false) {
+                return Err(RunnerError::configuration(format!(
+                    "delegation route {route_name} requires tool calling"
+                )));
+            }
             if config.context_window == Some(0) {
                 return Err(RunnerError::configuration(format!(
                     "route {route_name} context_window must be greater than zero"
@@ -1117,11 +1118,12 @@ impl DeploymentConfig {
             .into_iter()
             .map(|name| {
                 let bound = bound_target(name, overrides);
-                let target = self.decision_targets.get(bound).ok_or_else(|| {
-                    RunnerError::configuration(format!(
-                        "route {route_name} requires unknown decision target {bound}"
-                    ))
-                })?;
+                let (resolved_name, target) =
+                    self.decision_targets.get_key_value(bound).ok_or_else(|| {
+                        RunnerError::configuration(format!(
+                            "route {route_name} requires unknown decision target {bound}"
+                        ))
+                    })?;
                 let client = clients.get(&target.decision_client).ok_or_else(|| {
                     RunnerError::configuration(format!(
                         "decision target {bound} references unknown decision client {}",
@@ -1131,6 +1133,7 @@ impl DeploymentConfig {
                 Ok((
                     name,
                     ResolvedDecisionTarget {
+                        name: resolved_name.as_str(),
                         model: &target.id,
                         client,
                     },
@@ -1381,14 +1384,20 @@ impl DeploymentConfig {
         let mut decisions_by_model = HashMap::new();
         for name in route.callable_target_names() {
             if let Some(target) = decisions.get(name) {
-                if let Some(previous) =
-                    decisions_by_model.insert(target.model.clone(), Arc::clone(target.client))
-                    && !Arc::ptr_eq(&previous, target.client)
-                {
+                let binding = decisions_by_model
+                    .entry(target.model.clone())
+                    .or_insert_with(|| DecisionBinding {
+                        client: Arc::clone(target.client),
+                        target: Some(ModelId::from(target.name)),
+                    });
+                if !Arc::ptr_eq(&binding.client, target.client) {
                     return Err(RunnerError::configuration(format!(
                         "route {route_name} maps decision model {} to different clients",
                         target.model
                     )));
+                }
+                if binding.target.as_deref() != Some(target.name) {
+                    binding.target = None;
                 }
                 continue;
             }
@@ -1435,7 +1444,7 @@ impl DeploymentConfig {
             .into_iter()
             .map(|name| ModelId::from(targets[name].name))
             .collect::<Vec<_>>();
-        let router = ClientRouter::new_with_decision_clients(
+        let router = ClientRouter::new_with_decision_targets(
             by_model,
             decisions_by_model,
             prompts,

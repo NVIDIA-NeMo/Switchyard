@@ -1401,40 +1401,45 @@ fn encode_anthropic_tool_choice(choice: &ToolChoice) -> Value {
     }
 }
 
-// Normalizes Anthropic usage fields.
-fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
-    let Some(value) = value.and_then(Value::as_object) else {
-        return Usage::default();
-    };
-    let input_tokens = value.get("input_tokens").and_then(Value::as_u64);
-    let cached_input_tokens = value.get("cache_read_input_tokens").and_then(Value::as_u64);
-    let cache_creation_input_tokens = value
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64);
-    let output_tokens = value.get("output_tokens").and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(value),
-        cost_details: crate::codecs::common::cost_details(value),
-        input_tokens,
-        cache: crate::codecs::common::cache_usage_details(
-            value,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens,
-        total_tokens: input_tokens.zip(output_tokens).map(|(input, output)| {
-            input
-                + cached_input_tokens.unwrap_or(0)
-                + cache_creation_input_tokens.unwrap_or(0)
-                + output
-        }),
-        reasoning_tokens: value.get("output_tokens_details").and_then(|details| {
-            details
-                .get("thinking_tokens")
-                .and_then(Value::as_u64)
-                .or_else(|| details.get("reasoning_tokens").and_then(Value::as_u64))
-        }),
+impl AnthropicMessagesCodec {
+    pub(crate) fn decode_usage_snapshot(raw: &Value) -> crate::usage::DecodedUsage {
+        let Some(value) = raw.as_object() else {
+            return crate::usage::DecodedUsage::default();
+        };
+        let u64_field = |k| value.get(k).and_then(Value::as_u64);
+        let explicit_total_tokens = u64_field("total_tokens");
+        let mut usage = Usage {
+            provider_cost: crate::codecs::common::provider_cost(value),
+            cost_details: crate::codecs::common::cost_details(value),
+            input_tokens: u64_field("input_tokens"),
+            output_tokens: u64_field("output_tokens"),
+            cache: crate::codecs::common::cache_usage_details(
+                value,
+                u64_field("cache_read_input_tokens"),
+                u64_field("cache_creation_input_tokens"),
+            ),
+            total_tokens: explicit_total_tokens,
+            reasoning_tokens: value.get("output_tokens_details").and_then(|d| {
+                d.get("thinking_tokens")
+                    .and_then(Value::as_u64)
+                    .or_else(|| d.get("reasoning_tokens").and_then(Value::as_u64))
+            }),
+        };
+        usage.total_tokens = usage
+            .total_tokens
+            .or_else(|| crate::usage::anthropic_total(&usage));
+        crate::usage::DecodedUsage {
+            usage,
+            aggregate_input_tokens: None,
+            explicit_total_tokens,
+        }
     }
+}
+
+pub(crate) fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
+    value.map_or_else(Usage::default, |v| {
+        AnthropicMessagesCodec::decode_usage_snapshot(v).usage
+    })
 }
 
 // Encodes normalized usage into Anthropic usage JSON.

@@ -1070,6 +1070,7 @@ mod tests {
         let mut call =
             switchyard_costs::session::SessionCall::new(switchyard_observability::ObservedCall {
                 outcome: switchyard_observability::ModelCallObservation {
+                    logical_call_id: None,
                     selected_model: "provider-strong".into(),
                     is_success: true,
                     duration: Duration::from_millis(25),

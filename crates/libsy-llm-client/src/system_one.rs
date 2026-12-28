@@ -7,94 +7,46 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::{Url, header::HeaderValue};
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
-    BooleanEstimate, DecisionAnswer, DecisionKind, DecisionRequest, DecisionResponse,
-    DecisionValue, ModelId, Probability, ProviderConfidence, RoutedDecisionClient, ScoreValue,
-    Usage,
+    BooleanEstimate, CallUsageContext, DecisionAnswer, DecisionKind, DecisionQuestion,
+    DecisionRequest, DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
+    RoutedDecisionClient, ScoreValue, Usage,
 };
 
-use crate::client::convert_reqwest_error;
-use crate::{LlmClientError, Result, metrics};
+use crate::attempt_usage::UsageFormat;
+use crate::decision_endpoint::DecisionEndpoint;
+use crate::{LlmClientError, Result, UsageStats};
 
 /// Serves decision requests through a System One endpoint, such as TypeSafe's Jev API.
-pub struct SystemOneClient {
-    client: reqwest::Client,
-    endpoint: Url,
-    /// Sent as a bearer token. `None` sends no `Authorization` header.
-    api_key: Option<String>,
-}
+pub struct SystemOneClient(DecisionEndpoint);
 
 impl SystemOneClient {
     /// `endpoint` is the full URL, including `/v1/systemone`. Each call makes one
     /// attempt; `timeout` covers sending the request and reading the response body.
     pub fn new(endpoint: Url, api_key: Option<String>, timeout: Duration) -> Result<Self> {
-        if let Some(api_key) = &api_key
-            && HeaderValue::try_from(format!("Bearer {api_key}")).is_err()
-        {
-            return Err(LlmClientError::Configuration {
-                message: "System One API key cannot be encoded as an HTTP header".into(),
-            });
-        }
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(convert_reqwest_error)?;
-        Ok(Self {
-            client,
+        DecisionEndpoint::new(
             endpoint,
             api_key,
-        })
+            timeout,
+            UsageFormat::SystemOne,
+            "System One",
+        )
+        .map(Self)
     }
-}
 
-#[async_trait]
-impl RoutedDecisionClient for SystemOneClient {
-    async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
-        let mut builder = self.client.post(self.endpoint.clone());
-        if let Some(api_key) = &self.api_key {
-            builder = builder.bearer_auth(api_key);
-        }
-        let builder = builder.json(&encode(&request)?);
-        let mut response = async {
-            let request = builder.build()?;
-            if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
-                crate::payload_capture::record("request", || String::from_utf8_lossy(body));
-            }
-            self.client.execute(request).await
-        }
-        .await
-        .inspect_err(|_| metrics::record_upstream_attempt(None))
-        .map_err(convert_reqwest_error)?;
-        let status = response.status();
-        let headers = std::mem::take(response.headers_mut());
-        let body = response
-            .bytes()
-            .await
-            .inspect_err(|_| metrics::record_upstream_attempt(None))
-            .map_err(convert_reqwest_error)?;
-        metrics::record_upstream_attempt(Some(status.as_u16()));
-        if !status.is_success() {
-            let body = String::from_utf8_lossy(&body);
-            return Err(LlmClientError::UpstreamHttp {
-                status,
-                body: match &self.api_key {
-                    Some(api_key) => body.replace(api_key, "[REDACTED]"),
-                    None => body.into_owned(),
-                },
-                headers: Box::new(headers),
-            });
-        }
-        crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
-        tracing::trace!(body = %String::from_utf8_lossy(&body), "System One decision response");
-        let response: WireResponse =
-            serde_json::from_slice(&body).map_err(|source| LlmClientError::InvalidResponse {
-                source: Box::new(source),
-            })?;
-        if !response.answers.keys().eq(request.questions.keys()) {
+    /// Counts direct decisions that do not already have a host observer.
+    pub fn usage_stats(&self) -> &UsageStats {
+        &self.0.usage
+    }
+
+    fn decode(
+        questions: BTreeMap<String, DecisionQuestion>,
+        response: WireResponse,
+    ) -> Result<DecisionResponse> {
+        if !response.answers.keys().eq(questions.keys()) {
             return Err(LlmClientError::ResponseTranslation(
                 "System One answer keys do not match the requested question keys".into(),
             ));
@@ -103,7 +55,7 @@ impl RoutedDecisionClient for SystemOneClient {
             .answers
             .into_iter()
             .map(|(id, answer)| {
-                let value = match (request.questions.get(&id).map(|q| &q.kind), answer.value) {
+                let value = match (questions.get(&id).map(|q| &q.kind), answer.value) {
                     (Some(_), WireValue::Refusal) => DecisionValue::Refusal,
                     (Some(DecisionKind::Boolean { .. }), WireValue::Noul { noul }) => {
                         DecisionValue::Boolean(BooleanEstimate::ProbabilityTrue(noul))
@@ -178,13 +130,22 @@ impl RoutedDecisionClient for SystemOneClient {
     }
 }
 
+#[async_trait]
+impl RoutedDecisionClient for SystemOneClient {
+    async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        self.call_with_usage_observer(request, None).await
+    }
+
+    async fn call_with_usage_observer(
+        &self,
+        request: DecisionRequest,
+        context: Option<CallUsageContext>,
+    ) -> Result<DecisionResponse> {
+        self.0.call(request, context, encode, Self::decode).await
+    }
+}
+
 fn encode(request: &DecisionRequest) -> Result<Value> {
-    let model = request
-        .model
-        .as_ref()
-        .ok_or_else(|| LlmClientError::InvalidRequest {
-            message: "System One requires a selected model".into(),
-        })?;
     let mut questions = serde_json::Map::new();
     for (id, question) in &request.questions {
         let (kind, criteria) = match &question.kind {
@@ -225,7 +186,7 @@ fn encode(request: &DecisionRequest) -> Result<Value> {
             }),
         );
     }
-    Ok(json!({"model": model, "state": request.input, "questions": questions}))
+    Ok(json!({"model": request.model, "state": request.input, "questions": questions}))
 }
 
 #[derive(Deserialize)]

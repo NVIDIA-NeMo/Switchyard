@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     class Runner:
         @staticmethod
-        def load(path: str | PathLike[str], *, model: str | None = None) -> "Runner":
+        def load(path: str | PathLike[str], model: str | None = None) -> "Runner":
             """Load a route from TOML; model selects its public ID."""
             ...
 
@@ -33,10 +33,13 @@ if TYPE_CHECKING:
             """Return the resolved classifier mode, or None for other algorithms."""
             ...
 
+        def usage_stats(self) -> dict[str, object] | None:
+            """Return local provider totals, or None when local accounting is disabled."""
+            ...
+
         def decide(
             self,
             request: Mapping[str, object],
-            *,
             headers: Mapping[str, str] | None = None,
             timeout: float = 60.0,
         ) -> RoutingOutcome:

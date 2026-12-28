@@ -40,6 +40,57 @@ or the [LiteLLM compatibility notes](../../examples/litellm/README.md#supported-
 The experimental LiteLLM plugin supports decision-only routing and cannot serve
 intermediate model calls.
 
+## Measure a local workload in Python
+
+The [cgroup example](../../examples/cgroup_resources.py) measures a workload in
+a dedicated Linux cgroup v2 leaf directory. Run this snippet from the repository
+root. The Python package does not include the example.
+
+```python
+from examples.cgroup_resources import CgroupResources
+
+usage = CgroupResources("/sys/fs/cgroup/my-workload")
+usage.start()
+# Repeat this call while the workload runs.
+point = usage.sample(usage.read_gpu())
+report = usage.stop()
+```
+
+Your host schedules the samples. The example starts no threads and writes no
+files. Reuse the collector across `start()` and `stop()` pairs to sum work
+periods without counting the time between them. For CPU and memory only, call
+`usage.sample()` without an argument.
+
+`point["cgroup_cpu_core_sec"]` is the cgroup's cumulative CPU time in seconds
+across cores. `report["cpu"]["cpu_core_sec"]` sums only the differences between
+`start()` and `stop()`. A missing or decreasing counter makes its total unknown
+(`None`). `peak_memory_mb` includes page cache. `peak_rss_mb` estimates resident
+memory from anonymous and mapped file pages. Both peaks use MiB and can miss
+spikes between readings.
+
+`read_gpu()` runs `nvidia-smi pmon` once. Run it in the host PID namespace so
+the process IDs match `cgroup.procs`. The example counts only processes listed
+before and after the probe. The GPU probe also works with a cgroup v1 process
+list. It measures local GPU activity, not reservations, energy or remote inference.
+
+`interval_sec` is the expected time between samples. It defaults to one second,
+the standard `pmon` sampling interval. The probe blocks the caller, so include
+its runtime when scheduling the next call. The example allows one missed sample:
+a gap of up to twice `interval_sec` still counts. A longer gap would apply one
+reading to more than two intervals. The probe timeout uses the same limit
+(two seconds by default), capped at five seconds so a stalled command cannot
+block the caller for a long sampling interval.
+
+`report["gpu"]["gpu_sec"]` estimates GPU time from the measured SM utilization
+and elapsed seconds. Each reading covers the preceding interval. `stop()` uses
+the last reading for the final interval. Two fully busy GPUs add two GPU-seconds
+per second. If two active processes in the cgroup share a GPU, their work may
+overlap, so the example leaves utilization unknown. A missing tool, timeout,
+unsupported utilization counter, unmatched process list or long gap also makes
+`gpu_sec` unknown. `missing_intervals` counts these gaps. `observed_gpu_sec`
+and `covered_sec` report GPU time and elapsed time for the intervals with usable
+readings.
+
 ## Serve routing-time calls
 
 Use your existing client as shown in the [Step loop](../mechanics_of_libsy.md#read-the-next-step).

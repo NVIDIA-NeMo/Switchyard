@@ -39,11 +39,12 @@ pub fn attach_additional_tools(extensions: &mut ProviderExtensions, tools: Vec<V
 }
 
 /// Reads the verbatim `additional_tools` array back off a request's extensions.
-pub fn additional_tools(extensions: &ProviderExtensions) -> Option<&Vec<Value>> {
+pub fn additional_tools(extensions: &ProviderExtensions) -> Option<&[Value]> {
     extensions
         .fields
         .get(ADDITIONAL_TOOLS_KEY)
         .and_then(Value::as_array)
+        .map(Vec::as_slice)
 }
 
 /// Request-extension key holding the `call_id`s of `custom_tool_call_output` items whose
@@ -141,10 +142,10 @@ fn rewrite_item(item: &mut Value, custom: &HashSet<String>) -> bool {
     if object.get("type").and_then(Value::as_str) != Some("function_call") {
         return false;
     }
-    let Some(name) = object.get("name").and_then(Value::as_str) else {
+    let Some(name) = crate::codex_namespaces::wire_tool_name(object) else {
         return false;
     };
-    if !custom.contains(name) {
+    if !custom.contains(&name) {
         return false;
     }
     let input = object

@@ -15,6 +15,28 @@ Model-call fallback happens after the routing decision. Eligible context-window
 or availability failures can try the route's other completion target. See
 [Context-Window Handling](../operations/context_window.md).
 
+## Retrying a discarded answer in an embedded client
+
+A discarded answer adds no tool results, so re-running Stage on the same history
+can pick the same model. Rust clients using two-tier Stage or Composite can call
+`switchyard_libsy::retry_tier` with the serving tier, rejection reason, and
+consecutive rejection count (including this one):
+
+- `RejectedOutput::OutputLimit`: escalates efficient to capable on the first
+  confirmed token limit and allows one same-tier retry on capable (keep the
+  caller's token limit).
+- `RejectedOutput::Unusable`: allows one same-tier retry for an empty answer or
+  malformed tool call, then escalates efficient to capable on the second
+  rejection.
+- Capable stops on the second rejection and efficient stops on the third, even
+  if the reason changes.
+
+Retry only within deadline and budget. Drop the rejected answer before running
+tools, keep the original task and accepted history, stay on capable until the
+next user turn without re-judging, and track rejection counts per agent
+(resetting on acceptance). The server never replays sent responses; do not
+report network errors, missing usage, or tool errors as `OutputLimit`.
+
 ## How it works
 
 A tool-using agent's run moves through stages that call for different amounts of
@@ -619,7 +641,8 @@ required columns.
 | `compaction_override` | `true` | Context compaction forces capable. Set `false` to use the other signals and picker normally. |
 | `hold_turns` | `2` | Requests kept on a tier (capable, efficient, or an intermediate pool target) after switching to it; signal-driven capable decisions also start finite holds. `0` disables. |
 | `capable_sticky` | `false` | When `true`, pins to capable after switching to it until the session resets. |
-| `efficient_sticky` | `false` | When `true`, pins to efficient after switching to it until the session resets. |
+| `efficient_sticky` | `true` with `handoff_on`, otherwise `false` | When `true`, pins to efficient after switching to it until the session resets. |
+| `handoff_on` | unset | Switch to efficient when `tool` returns exactly `output`. Requires standalone `capable_first` without a pool, judge, or `cache_aware`. Disables cross-tier retries. |
 | `tool_semantics.observe` | `[]` | Domain tool names that count as investigation. |
 | `tool_semantics.mutate` | `[]` | Domain tool names that count as production. |
 | `tool_semantics.plan` | `[]` | Domain tool names that count as planning. |
@@ -723,6 +746,28 @@ When migrating from the removed `plan_execute` type, use this recipe and replace
 `planning_prompt` with `capable_system_prompt`. Stage has no exact equivalent
 for the old judged handoff or reasoning-to-text conversion; keep the plan in
 ordinary conversation text so the executor receives it.
+
+#### Hand off on a tool result
+
+Add `handoff_on` to the Plan and execute route for an exact handoff point:
+
+```toml
+handoff_on = { tool = "validate_plan", output = "READY" }
+```
+
+Stage stays on capable until `validate_plan` returns `READY`, replacing scoring
+and overrides. The tool call and result must be the last two messages with no
+sibling calls; Stage requires exact tool name, matching call ID, exact output
+text, and no error flag. Trust only verified tool results.
+
+A plain text result can match directly. For a Codex `exec_command` result
+with a process header, the exit code must be `0` and the text after `Output:`
+must match. A separate timing block and a trailing compaction checkpoint
+do not count as tool output.
+
+`handoff_on` requires standalone `capable_first` without a pool, judge, or
+`cache_aware`, and disables cross-tier retries. Efficient stays pinned by
+default; set `efficient_sticky = false` to use `hold_turns`.
 
 ### Optional: more than two targets
 
@@ -893,6 +938,8 @@ the `stage router override` log line carries it for overrides. With
 |---|---|
 | `override` | A repeated failure, critical-error severity, or context-compaction marker forced the capable tier. Structured logs set `override_reason` to `repeated_failure`, `critical_error`, or `compaction`. |
 | `capable_hold` | A hold or pin kept this turn on capable. Any switch to capable can start it; signal-driven capable decisions also start finite holds. |
+| `awaiting_handoff` | Stage is waiting for the configured tool result on capable. |
+| `handoff` | The tool result selected efficient. |
 | `efficient_hold` | A configured hold or pin kept this turn on the efficient tier. |
 | `pool_hold` | A configured hold kept this turn on an intermediate pool target. Hard overrides still escalate to capable. |
 | `dimensions` | The signed score fell outside the ambiguous band and selected a tier. |

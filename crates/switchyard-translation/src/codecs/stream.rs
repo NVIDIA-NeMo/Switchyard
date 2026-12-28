@@ -38,6 +38,8 @@ pub struct StreamTranslationState {
     /// Set once an in-band error event was emitted; the encoder then emits nothing further.
     pub errored: bool,
     pub usage: Usage,
+    #[serde(default)]
+    pub(crate) chat_totals: crate::usage::UsageTotals,
 
     #[serde(default)]
     pub(crate) converse: ConverseStreamState,
@@ -309,6 +311,12 @@ impl StreamCodecRegistry {
     /// Registers or replaces a stream codec for its declared format.
     pub fn register(&mut self, codec: impl StreamCodec + 'static) {
         self.codecs.insert(codec.format(), Arc::new(codec));
+    }
+
+    pub(crate) fn stops_at(&self, frame: &crate::ProviderStreamEvent) -> bool {
+        self.codecs.get(frame.source()).is_some_and(|codec| {
+            codec.stops_at_terminal_event() && codec.is_terminal_event(frame.raw())
+        })
     }
 
     /// Looks up a stream codec by format identifier.

@@ -38,25 +38,27 @@ pub struct Entry {
     pub cost: Option<switchyard_costs::RecordedCost>,
 }
 
-/// Outcome-only records describe routing, not additional model calls or usage.
+/// The desktop counts completed calls. Attempts and routing outcomes are separate records.
 pub(crate) fn parse_entry(line: &[u8]) -> serde_json::Result<Option<Entry>> {
-    match serde_json::from_slice(line) {
-        Ok(entry) => Ok(Some(entry)),
-        Err(error) => {
-            let is_outcome =
-                serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| {
-                    record.as_object().is_some_and(|record| {
-                        record
-                            .get("outcome")
-                            .is_some_and(serde_json::Value::is_object)
-                            && record
-                                .keys()
-                                .all(|key| matches!(key.as_str(), "session_id" | "outcome"))
-                    })
-                });
-            if is_outcome { Ok(None) } else { Err(error) }
+    let record: serde_json::Value = serde_json::from_slice(line)?;
+    if let Some(kind) = record.get("record_type") {
+        if kind != "provider_attempt" {
+            return Err(serde::de::Error::custom("unknown routing record type"));
         }
+        serde_json::from_value::<switchyard_protocol::AttemptUsage>(record)?;
+        return Ok(None);
     }
+    if let Some(fields) = record.as_object()
+        && fields
+            .get("outcome")
+            .is_some_and(serde_json::Value::is_object)
+        && fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "session_id" | "request_id" | "outcome"))
+    {
+        return Ok(None);
+    }
+    serde_json::from_value(record).map(Some)
 }
 
 #[derive(Default)]

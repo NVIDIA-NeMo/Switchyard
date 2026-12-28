@@ -478,8 +478,9 @@ Usage remains readable when the route config is missing or malformed.
 
 ## How costs and savings are computed
 
-The server writes one JSONL record per call, with the model that answered, its
-token counts, and its cost. The server and app use the same
+The server writes completed-call, provider-attempt, and outcome records.
+Completed-call records hold the answering model, token counts, and cost. The
+server and app use the same
 [bundled rates](../../crates/switchyard-costs/prices.toml) by default. To replace the table,
 pass `--pricing-file PATH` to the server and set `pricing_file` to the same TOML or JSON
 file in app settings. The [Pi cost guide](../../docs/integrations/pi.md#estimate-the-cost)
@@ -489,12 +490,16 @@ the server and app report an error instead of using bundled rates.
 For each answer, the server records the charge that the provider reports, from
 `usage.cost` in the response or, for a buffered LiteLLM response, from the
 `x-litellm-response-cost` header. Otherwise it records an estimate from those
-rates. The server cannot see the headers of classifier and judge calls, so
-those calls use `usage.cost` or the estimate. The app adds up these recorded
-costs and does not price calls itself. The log covers the calls that the server
-observed; a request cancelled before its answer finished may have no record.
+rates. The app sums costs from completed-call records and does not price calls
+itself, so its totals exclude failed, retried, cancelled, or auxiliary attempts
+without a completed-call record. Use
+`GET /v1/routing/session-stats?session_id=...` to include those attempts.
 
-- **Cost** is every recorded call, including Switchyard's own classifier calls.
+Older desktop versions can stop reading the log at the first provider attempt
+or linked outcome. If you downgrade, save the existing log and start the older
+server and app with a fresh log. Use the updated app to read the saved history.
+
+- **Cost** is every recorded completed call, including Switchyard's own classifier calls.
 - **Baseline** is the caller-facing calls only, with their tokens priced at the
   `baseline_model` rates from the selected price table. Classifier calls have no
   baseline counterpart, because without Switchyard they would not happen.

@@ -7,113 +7,106 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use opentelemetry::{KeyValue, global};
-use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
+use switchyard_protocol::{LlmResponse, LlmResponseChunk, ModelId, Response, Usage};
+use switchyard_translation::stops_stream_at_event;
 
-use crate::SharedRoutingLog;
-use crate::routing_log::RoutingLogContext;
-use crate::stats::{StatsAccumulator, TokenUsage};
+use crate::RequestLog;
+use crate::stats::{RequestCompletion, StatsAccumulator, TokenUsage};
 
 /// Observes a routed response without changing its aggregate or streaming contents.
 /// `model` is the served target; stats retain both target and provider aggregates.
 pub(crate) fn observe(
-    response: Response,
-    model: &str,
-    provider_model: &str,
+    mut response: Response,
+    model: &ModelId,
     started: Instant,
     stats: StatsAccumulator,
+    completion: &mut RequestCompletion,
     cache_eligible: f64,
-    routing_log: Option<(SharedRoutingLog, RoutingLogContext)>,
+    mut routing_log: Option<RequestLog>,
 ) -> Response {
-    let Response {
-        llm_response,
-        metadata,
-        upstream_headers,
-    } = response;
-    let model = model.to_string();
-    let provider_model = provider_model.to_string();
-
-    let llm_response = match llm_response {
+    response.llm_response = match response.llm_response {
         LlmResponse::Agg(agg) => {
-            record_terminal(&stats, &agg.usage, &model, started, cache_eligible);
+            record_terminal(&stats, &agg.usage, model, started, cache_eligible);
             if let Some((log, context)) = routing_log {
-                log.append(context, &model, &provider_model, None, &agg.usage);
+                let duration = context.answer_duration(false);
+                log.append(
+                    context,
+                    model,
+                    stats.provider_model(model),
+                    None,
+                    &agg.usage,
+                    duration,
+                );
             }
             LlmResponse::Agg(agg)
         }
         LlmResponse::Stream(mut stream) => {
-            let wrapped = async_stream::stream! {
-                let mut latest_usage = None;
-                let mut terminal_seen = false;
-                let mut recorded = false;
+            let model = model.clone();
+            // Take ownership before the first poll: the client can drop an unread body.
+            let mut completion = std::mem::take(completion);
+            LlmResponse::Stream(Box::pin(async_stream::stream! {
+                let mut record = |usage: Option<&Usage>, success: bool| {
+                    if let Some(usage) = usage {
+                        record_terminal(&stats, usage, &model, started, cache_eligible);
+                    }
+                    if let Some((log, context)) = routing_log.take() {
+                        let duration = context.answer_duration(true);
+                        log.append(
+                            context.with_success(success),
+                            &model,
+                            stats.provider_model(&model),
+                            None,
+                            usage.unwrap_or(&Usage::default()),
+                            duration,
+                        );
+                    }
+                };
+                let mut latest_usage = Usage::default();
                 while let Some(item) = stream.next().await {
-                    let failed = match &item {
-                        Err(_) => true,
-                        Ok(event) => event.normalized().iter().any(|chunk| {
-                            matches!(
-                                chunk,
-                                LlmResponseChunk::StreamError { .. }
-                                    | LlmResponseChunk::DecodeError { .. }
-                            )
-                        }),
-                    };
+                    let mut failed = item.is_err();
+                    let mut terminal = false;
+                    let mut event_usage = None;
                     if let Ok(event) = &item {
                         for chunk in event.normalized() {
                             match chunk {
-                                LlmResponseChunk::Usage(usage) => {
-                                    latest_usage = Some(usage.clone());
-                                }
-                                LlmResponseChunk::MessageStop { .. } => {
-                                    terminal_seen = true;
-                                }
+                                LlmResponseChunk::Usage(usage) => event_usage = Some(usage),
+                                LlmResponseChunk::MessageStop { .. } => terminal = true,
+                                LlmResponseChunk::StreamError { .. }
+                                | LlmResponseChunk::DecodeError { .. } => failed = true,
                                 _ => {}
                             }
                         }
-                    }
-                    if failed && !recorded
-                        && let Some((log, context)) = routing_log.as_ref() {
-                        log.append(context.clone(), &model, &provider_model, None, &Usage::default());
-                    }
-                    if failed {
-                        record_stream_error(&stats, &model);
-                    }
-                    // Responses clients may stop polling immediately after the terminal event.
-                    // Commit first when that event already carries the final usage.
-                    if !failed && !recorded && terminal_seen
-                        && let Some(usage) = latest_usage.as_ref()
-                    {
-                        record_terminal(&stats, usage, &model, started, cache_eligible);
-                        if let Some((log, context)) = routing_log.as_ref() {
-                            log.append(context.clone(), &model, &provider_model, None, usage);
+                        // Chat and Converse can send final usage after MessageStop.
+                        if let Some(frame) = event.preservation() {
+                            terminal = stops_stream_at_event(frame);
                         }
-                        recorded = true;
                     }
-                    yield item;
                     if failed {
+                        // Only the error event can supply final usage for a failed stream.
+                        if completion.pending() {
+                            record(event_usage, false);
+                        }
+                        stats.record_response_error(&model, &mut completion);
+                        yield item;
                         return;
                     }
-                }
-                if !recorded {
-                    let usage = latest_usage.unwrap_or_default();
-                    record_terminal(&stats, &usage, &model, started, cache_eligible);
-                    if let Some((log, context)) = routing_log {
-                        log.append(context, &model, &provider_model, None, &usage);
+                    if terminal && completion.pending() {
+                        // A client can stop polling as soon as it receives this event.
+                        record(Some(event_usage.unwrap_or(&latest_usage)), true);
+                        completion.finish();
+                    } else if let Some(usage) = event_usage {
+                        latest_usage.clone_from(usage);
                     }
+                    yield item;
                 }
-            };
-            LlmResponse::Stream(Box::pin(wrapped))
+                if completion.pending() {
+                    record(Some(&latest_usage), true);
+                    completion.finish();
+                }
+            }))
         }
     };
-
-    Response {
-        llm_response,
-        metadata,
-        upstream_headers,
-    }
-}
-
-// Records a terminal stream failure after the routed call was already counted.
-fn record_stream_error(stats: &StatsAccumulator, model: &str) {
-    stats.record_response_error(model);
+    response
 }
 
 pub(crate) fn token_usage(usage: &Usage) -> TokenUsage {
@@ -137,14 +130,14 @@ pub(crate) fn token_usage(usage: &Usage) -> TokenUsage {
 fn record_terminal(
     stats: &StatsAccumulator,
     usage: &Usage,
-    model: &str,
+    model: &ModelId,
     started: Instant,
     cache_eligible: f64,
 ) {
     let total_latency = started.elapsed();
-    let provider_model = stats.provider_model(&model.into());
-    record_usage(usage, &provider_model);
-    record_latency(&provider_model, total_latency);
+    let provider_model = stats.provider_model(model);
+    record_usage(usage, provider_model);
+    record_latency(provider_model, total_latency);
     let mut token_usage = token_usage(usage);
     token_usage.cacheable_prompt_tokens =
         (token_usage.prompt_tokens as f64 * cache_eligible).round() as u64;
@@ -194,17 +187,16 @@ mod tests {
     use switchyard_protocol::{LlmResponseChunk, LlmResponseStreamEvent, Metadata, Response};
 
     use super::*;
+    use crate::SharedRoutingLog;
+    use crate::routing_log::RoutingLogContext;
 
-    /// An OpenAI Responses client may stop polling immediately after receiving the
-    /// terminal `response.completed` event. Switchyard must record usage and routing
-    /// data before returning that event because the stream wrapper will not resume
-    /// after the client drops it.
     #[tokio::test]
-    async fn terminal_event_is_recorded_before_the_client_drops_the_stream() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let log = SharedRoutingLog::new(dir.path().join("routing.jsonl")).expect("routing log");
+    async fn terminal_event_is_recorded_before_the_client_drops_the_stream()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let log = SharedRoutingLog::new(dir.path().join("routing.jsonl"))?;
         let context = RoutingLogContext::from_metadata(&Metadata {
-            session_id: Some("streaming-session".to_string()),
+            session_id: Some("streaming-session".into()),
             ..Metadata::default()
         });
         let usage = Usage {
@@ -224,25 +216,23 @@ mod tests {
         let stats = StatsAccumulator::default();
         let observed = observe(
             response,
-            "model/worker",
-            "model/worker",
+            &"model/worker".into(),
             Instant::now(),
             stats.clone(),
+            &mut stats.completion(),
             0.0,
             Some((log.clone(), context)),
         );
-
         let LlmResponse::Stream(mut observed) = observed.llm_response else {
-            panic!("expected stream");
+            return Err("expected stream".into());
         };
         assert!(observed.next().await.is_some());
         drop(observed);
 
-        let routing = log
-            .snapshot_session("streaming-session")
-            .expect("read routing log")
-            .expect("terminal event was recorded");
-        let routing = serde_json::to_value(routing).expect("serialize routing stats");
+        let session = log
+            .snapshot_session("streaming-session")?
+            .ok_or("missing stream")?;
+        let routing = serde_json::to_value(session)?;
         assert_eq!(routing["models"]["model/worker"]["calls"], 1);
         assert_eq!(routing["models"]["model/worker"]["prompt_tokens"], 10);
         assert_eq!(routing["models"]["model/worker"]["completion_tokens"], 3);
@@ -250,5 +240,6 @@ mod tests {
         let process = stats.snapshot();
         assert_eq!(process.models["model/worker"].prompt_tokens, 10);
         assert_eq!(process.models["model/worker"].completion_tokens, 3);
+        Ok(())
     }
 }

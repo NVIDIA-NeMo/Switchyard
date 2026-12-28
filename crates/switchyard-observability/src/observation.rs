@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use switchyard_protocol::{AggLlmResponse, LlmRequest, ModelId, Usage};
+use switchyard_protocol::{AggLlmResponse, LlmRequest, ModelId, RequestUsageContext, Usage};
 
 use crate::OutcomeMetadata;
 
@@ -14,6 +14,8 @@ use crate::OutcomeMetadata;
 /// For a live stream, the client can report a successful dispatch before the stream ends.
 #[derive(Clone, Debug)]
 pub struct ModelCallObservation {
+    /// This ID links the call to its provider attempts when usage tracking is enabled.
+    pub logical_call_id: Option<String>,
     /// Model selected for the completed call.
     pub selected_model: ModelId,
     /// Whether the call succeeded at the observation point.
@@ -60,3 +62,21 @@ pub enum RunObservation {
 /// runs may invoke the same observer concurrently, so implementations must be
 /// thread-safe, fast, and non-blocking.
 pub type RunObserver = Arc<dyn Fn(RunObservation) + Send + Sync>;
+
+/// A host can track routing events and provider attempts for the same request.
+#[derive(Default)]
+pub struct RequestAccounting {
+    /// The runner sends routing events and model call outcomes to this observer.
+    pub run: Option<RunObserver>,
+    /// This observer replaces the router's counters and receives each attempt, including retries.
+    pub attempts: Option<RequestUsageContext>,
+}
+
+impl From<Option<RunObserver>> for RequestAccounting {
+    fn from(run: Option<RunObserver>) -> Self {
+        Self {
+            run,
+            attempts: None,
+        }
+    }
+}

@@ -19,8 +19,9 @@ use reqwest::RequestBuilder;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::{Map, Value, json};
 use switchyard_protocol::{
-    LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, Metadata,
-    ModelId, Request, Response, RoutedLlmClient,
+    AttemptOutcome, CallPurpose, CallUsageContext, LlmRequest, LlmResponse, LlmResponseChunk,
+    LlmResponseStream, LlmResponseStreamEvent, Metadata, ModelId, Request, Response,
+    RoutedLlmClient,
 };
 use switchyard_translation::{TranslationError, WireFormat, decode_stream, remap_reasoning_effort};
 #[cfg(feature = "media")]
@@ -29,6 +30,8 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::MediaConfig;
+use crate::UsageStats;
+use crate::attempt_usage::{AttemptUsageGuard, UsageFormat, header_cost, read_response_body};
 use crate::backend::{Backend, openai_url};
 use crate::error::{LlmClientError, Result};
 #[cfg(feature = "media")]
@@ -135,6 +138,11 @@ pub enum AuxiliaryOperation {
 }
 
 impl AuxiliaryOperation {
+    /// Returns true for operations that run the model; token counting returns false.
+    pub const fn is_billable(self) -> bool {
+        matches!(self, Self::ResponsesCompact)
+    }
+
     const fn wire_format(self) -> WireFormat {
         match self {
             Self::AnthropicCountTokens => WireFormat::AnthropicMessages,
@@ -166,6 +174,7 @@ impl AuxiliaryOperation {
 /// [`reqwest::Client`], and decodes the response back to the neutral IR (buffered
 /// or streamed).
 pub struct TranslatingLlmClient {
+    usage: UsageStats,
     configs_by_target: HashMap<ModelId, ModelConfig>,
     client: reqwest::Client,
     forward_auth_client: reqwest::Client,
@@ -236,6 +245,7 @@ impl TranslatingLlmClient {
         Ok(Self {
             #[cfg(feature = "media")]
             media_processors,
+            usage: Default::default(),
             configs_by_target,
             client,
             forward_auth_client,
@@ -243,6 +253,11 @@ impl TranslatingLlmClient {
             cooldown_epoch: Instant::now(),
             unavailable_until,
         })
+    }
+
+    /// Returns usage counters for direct calls that have no host observer.
+    pub fn usage_stats(&self) -> &UsageStats {
+        &self.usage
     }
 
     /// Disable HTTP 429 cooldown so subsequent calls can receive the upstream error.
@@ -339,6 +354,18 @@ impl TranslatingLlmClient {
         request: Request,
         operation: AuxiliaryOperation,
     ) -> Result<Value> {
+        self.call_auxiliary_with_usage_observer(target_name, request, operation, None)
+            .await
+    }
+
+    /// Reports each compaction attempt. Token counting does not run the model.
+    pub async fn call_auxiliary_with_usage_observer(
+        &self,
+        target_name: &ModelId,
+        request: Request,
+        operation: AuxiliaryOperation,
+        usage_context: Option<CallUsageContext>,
+    ) -> Result<Value> {
         let wire_format = operation.wire_format();
         let backend = self.backend_for(target_name, wire_format).ok_or_else(|| {
             LlmClientError::Configuration {
@@ -354,24 +381,33 @@ impl TranslatingLlmClient {
         let http_response = self
             .send_encoded(
                 backend,
-                wire_format,
                 llm_request,
                 metadata.as_ref(),
                 target_name,
                 UpstreamEndpoint::Auxiliary(operation),
+                usage_context,
             )
             .await?;
-        let EncodedResponse::Buffered { body, .. } = http_response else {
+        let EncodedResponse::Buffered {
+            body,
+            mut usage_guard,
+            ..
+        } = http_response
+        else {
             return Err(LlmClientError::InvalidRequest {
                 message: "auxiliary endpoints do not support streaming".to_string(),
             });
         };
-        serde_json::from_slice(&body).map_err(|error| LlmClientError::InvalidResponse {
+        let result = body.map_err(|error| LlmClientError::InvalidResponse {
             source: Box::new(error),
-        })
+        });
+        if let Some(guard) = &mut usage_guard {
+            guard.finish_ok(result.is_ok());
+        }
+        result
     }
 
-    /// Encode `llm_request` for `wire_format`, POST it to `url` with the request's
+    /// Encode `llm_request` for the backend, POST it to its URL with the request's
     /// forwarded headers plus the backend's static headers and auth, and return the
     /// successful upstream response. A
     /// buffered response is fully collected within the retry boundary; a streamed
@@ -385,12 +421,13 @@ impl TranslatingLlmClient {
     async fn send_encoded(
         &self,
         backend: &Backend,
-        wire_format: WireFormat,
         llm_request: LlmRequest,
         metadata: Option<&Metadata>,
         target_name: &ModelId,
         endpoint: UpstreamEndpoint,
+        usage_context: Option<CallUsageContext>,
     ) -> Result<EncodedResponse> {
+        let wire_format = backend.wire_format();
         let cooldown = backend.failure_cooldown();
         let unavailable_until =
             if matches!(endpoint, UpstreamEndpoint::Completion) && !cooldown.is_zero() {
@@ -515,9 +552,34 @@ impl TranslatingLlmClient {
         };
         let url = endpoint.url(backend, provider_model_id, streaming)?;
         record_gen_ai_request(&url, provider_model_id, streaming);
+        let purpose = match endpoint {
+            UpstreamEndpoint::Completion => Some(CallPurpose::Answer),
+            UpstreamEndpoint::Auxiliary(op) if op.is_billable() => Some(CallPurpose::Auxiliary),
+            UpstreamEndpoint::Auxiliary(_) => None,
+        };
+        let mut usage_context = purpose.and_then(|purpose| {
+            usage_context.or_else(|| self.usage.call(provider_model_id, purpose))
+        });
+        // Body overrides can change the provider model. Converse selects it in the URL.
+        if let Some(context) = &mut usage_context
+            && let Some(model) = body["model"].as_str()
+            && model != context.provider_model.as_str()
+        {
+            context.provider_model = model.into();
+        }
 
         let result = self
-            .send_with_retries(&url, backend, &body, metadata, target_name, streaming)
+            .send_with_retries(
+                PreparedCall {
+                    url: &url,
+                    backend,
+                    metadata,
+                    target_name,
+                    streaming,
+                    usage_context: usage_context.as_ref(),
+                },
+                &body,
+            )
             .await;
         // Keep quota failures request-local when forwarding auth or returning 429 to callers.
         if let Some(until) = unavailable_until
@@ -536,13 +598,14 @@ impl TranslatingLlmClient {
     // Sends the encoded body, retrying retryable failures within the backend's retry budget.
     async fn send_with_retries(
         &self,
-        url: &str,
-        backend: &Backend,
+        call: PreparedCall<'_>,
         body: &Value,
-        metadata: Option<&Metadata>,
-        target_name: &ModelId,
-        streaming: bool,
     ) -> Result<EncodedResponse> {
+        let PreparedCall {
+            backend,
+            target_name,
+            ..
+        } = call;
         let max_retries = u64::from(backend.max_retries());
         let max_attempts = max_retries
             + 1
@@ -572,6 +635,7 @@ impl TranslatingLlmClient {
             {
                 return Err(deadline_error(timeout));
             }
+            let retry = attempt > 0 || template_retry;
             let span = tracing::debug_span!(
                 target: "libsy",
                 "libsy.upstream_attempt",
@@ -579,7 +643,7 @@ impl TranslatingLlmClient {
                 wire_format = %backend.wire_format(),
                 attempt = attempt + 1 + u64::from(template_retry),
                 max_attempts,
-                retry = attempt > 0 || template_retry,
+                retry,
                 openinference.span.kind = "CHAIN",
                 outcome = tracing::field::Empty,
                 status_code = tracing::field::Empty,
@@ -587,6 +651,9 @@ impl TranslatingLlmClient {
                 retry_delay_ms = tracing::field::Empty,
             );
             let mut attempt_started = false;
+            // Keep `usage_guard` outside `select!` so deadlines report `Error` and caller drops
+            // report `Cancelled`.
+            let mut usage_guard = None;
             let result = tokio::select! {
                 biased;
                 timeout = &mut deadline => {
@@ -595,11 +662,14 @@ impl TranslatingLlmClient {
                     }
                     span.record("outcome", "error");
                     span.record("will_retry", false);
+                    if let Some(guard) = &mut usage_guard {
+                        guard.finish(AttemptOutcome::Error);
+                    }
                     return Err(deadline_error(timeout));
                 }
                 result = async {
                     attempt_started = true;
-                    self.send_once(url, backend, body.as_ref(), metadata, target_name, streaming).await
+                    self.send_once(call, body.as_ref(), &mut usage_guard, retry, expires_at).await
                 }.instrument(span.clone()) => result,
             };
             // The retained handle updates this same attempt span with its outcome.
@@ -608,23 +678,15 @@ impl TranslatingLlmClient {
                     span.record("outcome", "ok");
                     span.record("status_code", response.status());
                     span.record("will_retry", false);
-                    if attempt > 0 || template_retry {
+                    if retry {
                         metrics::record_retry_recovered();
                     }
-                    return Ok(match response {
-                        EncodedResponse::Streaming {
-                            status,
-                            chunks,
-                            upstream_headers,
-                        } => EncodedResponse::Streaming {
-                            status,
-                            chunks: stream_with_deadline(chunks, expires_at),
-                            upstream_headers,
-                        },
-                        buffered => buffered,
-                    });
+                    return Ok(response);
                 }
                 Err(failure) => {
+                    if let Some(guard) = &mut usage_guard {
+                        guard.finish(AttemptOutcome::Error);
+                    }
                     let retry_without_template = matches!(backend, Backend::OpenAiChat(_))
                         && body.get("chat_template_kwargs")
                             == Some(&json!({"enable_thinking": false}))
@@ -666,13 +728,20 @@ impl TranslatingLlmClient {
     // Performs one HTTP attempt and retains the retry metadata alongside any error.
     async fn send_once(
         &self,
-        url: &str,
-        backend: &Backend,
+        call: PreparedCall<'_>,
         body: &Value,
-        metadata: Option<&Metadata>,
-        target_name: &ModelId,
-        streaming: bool,
+        usage_guard: &mut Option<AttemptUsageGuard>,
+        retry: bool,
+        expires_at: Option<(Instant, Duration)>,
     ) -> std::result::Result<EncodedResponse, AttemptFailure> {
+        let PreparedCall {
+            url,
+            backend,
+            metadata,
+            target_name,
+            streaming,
+            usage_context,
+        } = call;
         let client = if backend.is_forwarding_auth() {
             &self.forward_auth_client
         } else {
@@ -684,11 +753,18 @@ impl TranslatingLlmClient {
         let builder = apply_extra_headers(builder, backend);
         let builder = backend.apply_auth(builder);
 
-        let response = match async {
+        let mut response = match async {
             let request = builder.build()?;
             if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
                 crate::payload_capture::record("request", || String::from_utf8_lossy(body));
             }
+            *usage_guard = usage_context.cloned().map(|context| {
+                AttemptUsageGuard::dispatched(
+                    context,
+                    retry,
+                    UsageFormat::Model(backend.wire_format()),
+                )
+            });
             client.execute(request).await
         }
         .await
@@ -704,63 +780,56 @@ impl TranslatingLlmClient {
             }
         };
         let status = response.status();
-        if status.is_success() {
-            if streaming {
-                let upstream_headers = response.headers().clone();
-                let chunks = match prepare_response_stream(response, backend, target_name).await {
-                    Ok(chunks) => chunks,
-                    Err(error) => {
-                        metrics::record_upstream_attempt(None);
-                        return Err(AttemptFailure {
-                            error,
-                            status: Some(status),
-                            retry_after: None,
-                        });
-                    }
-                };
-                metrics::record_upstream_attempt(Some(status.as_u16()));
-                return Ok(EncodedResponse::Streaming {
-                    status: status.as_u16(),
-                    chunks,
-                    upstream_headers,
-                });
+        if let Some(guard) = usage_guard {
+            guard.capture_response(&response);
+        }
+        let upstream_headers = std::mem::take(response.headers_mut());
+        let retry_after = (!status.is_success())
+            .then(|| retry_after_delay(&upstream_headers))
+            .flatten();
+        let failure = |error| {
+            metrics::record_upstream_attempt(None);
+            AttemptFailure {
+                error,
+                status: Some(status),
+                retry_after,
             }
-            let upstream_headers = response.headers().clone();
-            let body = match response.bytes().await {
-                Ok(body) => body,
-                Err(error) => {
-                    metrics::record_upstream_attempt(None);
-                    return Err(AttemptFailure {
-                        error: convert_reqwest_error(error),
-                        status: Some(status),
-                        retry_after: None,
-                    });
-                }
-            };
+        };
+        if status.is_success() && streaming {
+            let chunks =
+                prepare_response_stream(response, backend, target_name, usage_guard.as_mut())
+                    .await
+                    .map_err(failure)?;
+            let mut chunks = stream_with_deadline(chunks, expires_at);
+            if let Some(guard) = usage_guard.take() {
+                chunks = guard.observe_stream(chunks);
+            }
             metrics::record_upstream_attempt(Some(status.as_u16()));
-            crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
-            return Ok(EncodedResponse::Buffered {
+            return Ok(EncodedResponse::Streaming {
                 status: status.as_u16(),
-                body: body.to_vec(),
+                chunks,
                 upstream_headers,
             });
         }
 
-        let retry_after = retry_after_delay(response.headers());
-        let headers = Box::new(response.headers().clone());
-        let body = match response.text().await {
-            Ok(body) => body,
-            Err(error) => {
-                metrics::record_upstream_attempt(None);
-                return Err(AttemptFailure {
-                    error: convert_reqwest_error(error),
-                    status: Some(status),
-                    retry_after,
-                });
-            }
-        };
-        let body = redact_forwarded_headers(body, metadata, backend.is_forwarding_auth());
+        let (bytes, json) = read_response_body(response, usage_guard.as_mut())
+            .await
+            .map_err(|error| failure(convert_reqwest_error(error)))?;
         metrics::record_upstream_attempt(Some(status.as_u16()));
+        if status.is_success() {
+            crate::payload_capture::record("response", || String::from_utf8_lossy(&bytes));
+            let body = json.unwrap_or_else(|| serde_json::from_slice(&bytes));
+            return Ok(EncodedResponse::Buffered {
+                status: status.as_u16(),
+                body,
+                upstream_headers,
+                usage_guard: usage_guard.take().map(Box::new),
+            });
+        }
+
+        let body = String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        let body = redact_forwarded_headers(body, metadata, backend.is_forwarding_auth());
         let error =
             if status == reqwest::StatusCode::BAD_REQUEST && backend.is_context_overflow(&body) {
                 LlmClientError::ContextWindowExceeded {
@@ -771,7 +840,7 @@ impl TranslatingLlmClient {
                 LlmClientError::UpstreamHttp {
                     status,
                     body,
-                    headers,
+                    headers: Box::new(upstream_headers),
                 }
             };
         Err(AttemptFailure {
@@ -788,6 +857,17 @@ impl TranslatingLlmClient {
         &self,
         request: Request,
         target_name: Option<&ModelId>,
+    ) -> Result<Response> {
+        self.call_rewrite_model_with_usage_observer(request, target_name, None)
+            .await
+    }
+
+    /// Calls the selected target and reports each dispatched attempt.
+    async fn call_rewrite_model_with_usage_observer(
+        &self,
+        request: Request,
+        target_name: Option<&ModelId>,
+        usage_context: Option<CallUsageContext>,
     ) -> Result<Response> {
         let Request {
             mut llm_request,
@@ -823,11 +903,11 @@ impl TranslatingLlmClient {
         let http_response = self
             .send_encoded(
                 backend,
-                wire_format,
                 llm_request,
                 metadata.as_ref(),
                 &selected_target,
                 UpstreamEndpoint::Completion,
+                usage_context,
             )
             .await?;
 
@@ -840,16 +920,19 @@ impl TranslatingLlmClient {
             EncodedResponse::Buffered {
                 body,
                 upstream_headers,
+                mut usage_guard,
                 ..
             } => {
-                let body = serde_json::from_slice::<Value>(&body).map_err(|error| {
-                    LlmClientError::ResponseTranslation(format!("invalid upstream JSON: {error}"))
-                })?;
-                // Map a provider's failed generation to 502, even under HTTP 200.
-                // Redact forwarded credentials before returning the provider error.
-                let mut agg =
-                    observed_translation::decode_response(&body, wire_format).map_err(|error| {
-                        match error {
+                let decoded = (|| {
+                    let body = body.map_err(|error| {
+                        LlmClientError::ResponseTranslation(format!(
+                            "invalid upstream JSON: {error}"
+                        ))
+                    })?;
+                    // Map a provider's failed generation to 502, even under HTTP 200.
+                    // Redact forwarded credentials before returning the provider error.
+                    let mut agg = observed_translation::decode_response(&body, wire_format)
+                        .map_err(|error| match error {
                             TranslationError::UpstreamFailure { error } => {
                                 LlmClientError::UpstreamHttp {
                                     status: StatusCode::BAD_GATEWAY,
@@ -862,17 +945,20 @@ impl TranslatingLlmClient {
                                 }
                             }
                             error => LlmClientError::ResponseTranslation(error.to_string()),
-                        }
-                    })?;
-                // The gateway may report a buffered charge only in its response header.
-                if agg.usage.provider_cost.is_none() {
-                    agg.usage.provider_cost = upstream_headers
-                        .get("x-litellm-response-cost")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.trim().parse::<f64>().ok())
-                        .filter(|usd| usd.is_finite() && *usd >= 0.0);
+                        })?;
+                    // The gateway may report a buffered charge only in its response header.
+                    if agg.usage.provider_cost.is_none() {
+                        agg.usage.provider_cost = match &usage_guard {
+                            Some(guard) => guard.provider_cost(),
+                            None => header_cost(&upstream_headers),
+                        };
+                    }
+                    Ok::<_, LlmClientError>(agg)
+                })();
+                if let Some(guard) = &mut usage_guard {
+                    guard.finish_ok(decoded.is_ok());
                 }
-                (LlmResponse::Agg(agg), upstream_headers)
+                (LlmResponse::Agg(decoded?), upstream_headers)
             }
         };
 
@@ -892,6 +978,15 @@ impl RoutedLlmClient for TranslatingLlmClient {
 
     async fn call(&self, request: Request) -> Result<Response> {
         self.call_rewrite_model(request, None).await
+    }
+
+    async fn call_with_usage_observer(
+        &self,
+        request: Request,
+        context: Option<CallUsageContext>,
+    ) -> Result<Response> {
+        self.call_rewrite_model_with_usage_observer(request, None, context)
+            .await
     }
 }
 
@@ -914,11 +1009,23 @@ impl UpstreamEndpoint {
     }
 }
 
+/// Holds the immutable request inputs shared across every retry of one encoded call.
+#[derive(Clone, Copy)]
+struct PreparedCall<'a> {
+    url: &'a str,
+    backend: &'a Backend,
+    metadata: Option<&'a Metadata>,
+    target_name: &'a ModelId,
+    streaming: bool,
+    usage_context: Option<&'a CallUsageContext>,
+}
+
 enum EncodedResponse {
     Buffered {
         status: u16,
-        body: Vec<u8>,
+        body: serde_json::Result<Value>,
         upstream_headers: HeaderMap,
+        usage_guard: Option<Box<AttemptUsageGuard>>,
     },
     Streaming {
         status: u16,
@@ -999,6 +1106,7 @@ async fn prepare_response_stream(
     response: reqwest::Response,
     backend: &Backend,
     target_name: &ModelId,
+    usage_guard: Option<&mut AttemptUsageGuard>,
 ) -> Result<LlmResponseStream> {
     let bytes = response.bytes_stream().map(|chunk| {
         chunk
@@ -1007,12 +1115,23 @@ async fn prepare_response_stream(
     });
     let mut chunks = decode_stream(bytes, backend.wire_format())?;
     match chunks.next().await {
-        None => Ok(stream::empty().boxed()),
+        None => {
+            if let Some(guard) = usage_guard {
+                guard.finish(AttemptOutcome::Success);
+            }
+            Ok(stream::empty().boxed())
+        }
         // Nothing has reached the caller, so transport failures can still be retried.
         Some(Err(error @ (LlmClientError::Transport { .. } | LlmClientError::Timeout { .. }))) => {
             Err(error)
         }
         Some(first) => {
+            if let Some(guard) = usage_guard {
+                match &first {
+                    Ok(event) => guard.observe_event(event),
+                    Err(_) => guard.finish(AttemptOutcome::Error),
+                }
+            }
             // An in-band context overflow skips retries and advances to another candidate.
             if let Some(message) = first_event_overflow(&first, backend) {
                 return Err(LlmClientError::ContextWindowExceeded {
