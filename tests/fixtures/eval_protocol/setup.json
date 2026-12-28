@@ -1,0 +1,10 @@
+{
+  "benchmarks": {"example": ["red", "blue"]},
+  "arms": {"A": "model", "B": "model", "router": "strategy"},
+  "repeats": [1, 2],
+  "scoring_rule": "Exact match scores 1; other answers and completed failures score 0.",
+  "pricing_basis": "Fixture USD per call: A costs 1 and B costs 3; one call per attempt.",
+  "reference": "A",
+  "frontier_model": "B",
+  "efficient_model": "A"
+}

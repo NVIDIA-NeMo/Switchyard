@@ -1,0 +1,12 @@
+{"benchmark":"example","task_id":"red","arm":"A","kind":"model","run":1,"score":1,"cost_usd":1}
+{"benchmark":"example","task_id":"red","arm":"A","kind":"model","run":2,"score":1,"cost_usd":1}
+{"benchmark":"example","task_id":"blue","arm":"A","kind":"model","run":1,"score":0,"cost_usd":1}
+{"benchmark":"example","task_id":"blue","arm":"A","kind":"model","run":2,"score":0,"cost_usd":1}
+{"benchmark":"example","task_id":"red","arm":"B","kind":"model","run":1,"score":0,"cost_usd":3}
+{"benchmark":"example","task_id":"red","arm":"B","kind":"model","run":2,"score":0,"cost_usd":3}
+{"benchmark":"example","task_id":"blue","arm":"B","kind":"model","run":1,"score":1,"cost_usd":3}
+{"benchmark":"example","task_id":"blue","arm":"B","kind":"model","run":2,"score":1,"cost_usd":3}
+{"benchmark":"example","task_id":"red","arm":"router","kind":"strategy","run":1,"score":1,"cost_usd":1,"cost_by_model":{"A":1}}
+{"benchmark":"example","task_id":"red","arm":"router","kind":"strategy","run":2,"score":1,"cost_usd":1,"cost_by_model":{"A":1}}
+{"benchmark":"example","task_id":"blue","arm":"router","kind":"strategy","run":1,"score":1,"cost_usd":3,"cost_by_model":{"B":3}}
+{"benchmark":"example","task_id":"blue","arm":"router","kind":"strategy","run":2,"score":0,"cost_usd":3,"cost_by_model":{"B":3}}
