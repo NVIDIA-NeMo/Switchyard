@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
     Category, ChoiceOption, DecisionKind, DecisionQuestion, DecisionRequest, DecisionResponse,
-    DecisionValue, Message, ModelId, Request, Response,
+    DecisionValue, Message, ModelId, Request, Response, Role,
 };
 
 use crate::algorithms::llm_class::TaskInput;
@@ -65,7 +65,14 @@ fn choice_question(instructions: String, choices: Vec<DecisionChoice>) -> Decisi
 }
 
 /// Builds a request that asks `question` about the selected conversation messages.
-fn route_request(messages: &[Message], question: &DecisionQuestion) -> Result<DecisionRequest> {
+fn route_request(
+    driver: &Driver,
+    mut messages: Vec<Message>,
+    question: &DecisionQuestion,
+) -> Result<DecisionRequest> {
+    if let Some(context) = driver.decision_context() {
+        messages.insert(0, Message::text(Role::Developer, context));
+    }
     Ok(DecisionRequest {
         model: None,
         input: serde_json::to_value(messages)
@@ -239,8 +246,7 @@ impl Classifier for DecisionClassifier {
         let judge = driver.first_model_for(&Category::Judge)?;
         let capable = driver.first_model_for(&Category::Capable)?;
         let efficient = driver.first_model_for(&Category::Efficient)?;
-        let messages = self.input.messages(request);
-        let decision = route_request(&messages, &self.question)?;
+        let decision = route_request(driver, self.input.messages(request), &self.question)?;
         let score = match self.try_score(decision, driver, judge).await {
             Ok(score) => score,
             Err(error) if self.fail_open => {
@@ -365,7 +371,7 @@ impl Classifier for DirectClassifier {
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
         let judge = driver.first_model_for(&Category::Judge)?;
-        let decision = route_request(&self.input.messages(request), &self.question)?;
+        let decision = route_request(driver, self.input.messages(request), &self.question)?;
         let category = match self.try_select(decision, driver, judge).await {
             Ok(category) => category,
             Err(error) if self.config.fail_open => {
