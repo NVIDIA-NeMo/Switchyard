@@ -374,6 +374,25 @@ fn text_document_bytes_are_decoded_only_when_citations_are_enabled() -> Result<(
             rebuilt.body["messages"][0]["content"][1]["document"]["source"],
             expected
         );
+
+        for (bytes, expected_error) in [
+            ("!!!", "invalid base64 text document"),
+            ("/w==", "text document must be UTF-8"),
+        ] {
+            doc["source"]["bytes"] = bytes.into();
+            let body = user(json!([{"text":"Read the report."}, {"document":doc}]));
+            let request = decode_request(&body, &strict())?.request;
+            let result = encode_request(&request, &strict());
+            if enabled == Some(true) {
+                assert!(matches!(
+                    result,
+                    Err(switchyard_translation::TranslationError::InvalidValue { message, .. })
+                        if message == expected_error
+                ));
+            } else {
+                assert_eq!(result?.body, body);
+            }
+        }
     }
     Ok(())
 }
