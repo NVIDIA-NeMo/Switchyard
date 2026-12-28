@@ -414,7 +414,7 @@ pub(super) fn openai_file_part(
             }
             payload.insert("file_data".into(), data.clone().into());
             // OpenAI uses the filename extension to identify inline PDFs.
-            if data.starts_with("data:application/pdf;base64,") {
+            if matches!(split_base64_data_uri(data), Some(("application/pdf", _))) {
                 let name = match filename.as_deref().filter(|name| !name.trim().is_empty()) {
                     Some(name) if name.to_ascii_lowercase().ends_with(".pdf") => name.to_owned(),
                     Some(name) => format!("{name}.pdf"),

@@ -479,6 +479,7 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
         json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}});
     let file = json!({"type": "input_file", "file_url": "https://example.com/report.pdf"});
     let link = "Filename: report.pdf\nURL: https://example.com/report.pdf";
+    let pdf = "data:application/pdf;name=invoice.pdf;base64,JVBERi0xLjQK";
     let document = json!({"type": "document", "source": {"type": "url", "url": "https://example.com/report.pdf"}, "title": "report.pdf"});
     let text_file = json!({"type": "input_file", "file_data": "aGVsbG8=", "filename": "notes.txt"});
     let text_document = json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "hello"}, "title": "notes.txt"});
@@ -552,6 +553,18 @@ fn request_media_survives_reencoding_or_is_rejected() -> TestResult {
             Some(json!({"type":"text","text":link})),
         ),
         (Anthropic, Responses, document, Some(file)),
+        (
+            Responses,
+            Chat,
+            json!({"type":"input_file","file_data":pdf,"filename":"Invoice"}),
+            Some(json!({"type":"file","file":{"file_data":pdf,"filename":"Invoice.pdf"}})),
+        ),
+        (
+            Chat,
+            Responses,
+            json!({"type":"file","file":{"file_data":pdf}}),
+            Some(json!({"type":"input_file","file_data":pdf,"filename":"document.pdf"})),
+        ),
         (
             Responses,
             Anthropic,
