@@ -6073,3 +6073,32 @@ fn stop_sequences_follow_target_limits_and_loss_policy() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn openai_chat_preserves_assistant_refusal_in_request_history() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let refusal = "I cannot help with that request.";
+    let body = json!({
+        "model": "test",
+        "messages": [
+            {"role": "user", "content": "Help me with this."},
+            {"role": "assistant", "content": null, "refusal": refusal},
+            {"role": "user", "content": "What are my alternatives?"}
+        ]
+    });
+    let request = engine
+        .decode_request(WireFormat::OpenAiChat, &body, &policy)?
+        .request;
+    assert_eq!(
+        request.messages[1].content,
+        [ContentBlock::Refusal {
+            text: refusal.into()
+        }]
+    );
+    let anthropic = engine.encode_request(WireFormat::AnthropicMessages, &request, &policy)?;
+    assert_eq!(anthropic.body["messages"][1]["content"], refusal);
+    let replay = engine.encode_request(WireFormat::OpenAiChat, &request, &policy)?;
+    assert_eq!(replay.body, body);
+    Ok(())
+}
