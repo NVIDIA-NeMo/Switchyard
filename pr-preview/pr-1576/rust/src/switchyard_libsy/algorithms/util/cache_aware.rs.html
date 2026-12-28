@@ -234,8 +234,8 @@
 <a href=#234 id=234 data-nosnippet>234</a>                <span class="kw">let </span>written: u64 = <span class="kw">if </span><span class="kw-2">*</span>target == <span class="string">"weak" </span>{ hour } <span class="kw">else </span>{ <span class="number">0 </span>};
 <a href=#235 id=235 data-nosnippet>235</a>                <span class="kw">let </span><span class="kw-2">mut </span>cache = Usage::cache_details(<span class="prelude-val">Some</span>(<span class="kw-2">*</span>read), <span class="prelude-val">Some</span>(written));
 <a href=#236 id=236 data-nosnippet>236</a>                cache.as_mut().unwrap().cache_creation_1h_input_tokens = <span class="prelude-val">Some</span>(written);
-<a href=#237 id=237 data-nosnippet>237</a>                <span class="kw">let </span><span class="kw-2">mut </span>call = SessionCall::new(switchyard_protocol::ObservedCall {
-<a href=#238 id=238 data-nosnippet>238</a>                    outcome: switchyard_protocol::ModelCallObservation {
+<a href=#237 id=237 data-nosnippet>237</a>                <span class="kw">let </span><span class="kw-2">mut </span>call = SessionCall::new(switchyard_observability::ObservedCall {
+<a href=#238 id=238 data-nosnippet>238</a>                    outcome: switchyard_observability::ModelCallObservation {
 <a href=#239 id=239 data-nosnippet>239</a>                        logical_call_id: <span class="prelude-val">None</span>,
 <a href=#240 id=240 data-nosnippet>240</a>                        selected_model: <span class="macro">format!</span>(<span class="string">"provider/{target}"</span>).into(),
 <a href=#241 id=241 data-nosnippet>241</a>                        is_success: <span class="bool-val">true</span>,

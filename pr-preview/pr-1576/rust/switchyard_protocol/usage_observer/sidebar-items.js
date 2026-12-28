@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["AttemptOutcome","CallPurpose"],"struct":["AttemptUsage","CallUsageContext","ModelCallObservation","ObservedCall","RequestUsageContext"],"type":["UsageObserver"]};
+window.SIDEBAR_ITEMS = {"enum":["AttemptOutcome","CallPurpose"],"struct":["AttemptUsage","CallUsageContext","RequestUsageContext"],"type":["UsageObserver"]};

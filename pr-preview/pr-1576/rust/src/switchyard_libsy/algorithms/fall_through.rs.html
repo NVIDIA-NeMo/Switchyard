@@ -1068,8 +1068,8 @@
 <a href=#1068 id=1068 data-nosnippet>1068</a>        <span class="kw">let </span><span class="kw-2">mut </span>llm_request = text_request(<span class="prelude-val">Some</span>(<span class="string">"strong"</span>.to_string()), <span class="string">"private user prompt"</span>);
 <a href=#1069 id=1069 data-nosnippet>1069</a>        prepend_system_prompt(<span class="kw-2">&amp;mut </span>llm_request, <span class="string">"system secret"</span>);
 <a href=#1070 id=1070 data-nosnippet>1070</a>        <span class="kw">let </span><span class="kw-2">mut </span>call =
-<a href=#1071 id=1071 data-nosnippet>1071</a>            switchyard_costs::session::SessionCall::new(switchyard_protocol::ObservedCall {
-<a href=#1072 id=1072 data-nosnippet>1072</a>                outcome: switchyard_protocol::ModelCallObservation {
+<a href=#1071 id=1071 data-nosnippet>1071</a>            switchyard_costs::session::SessionCall::new(switchyard_observability::ObservedCall {
+<a href=#1072 id=1072 data-nosnippet>1072</a>                outcome: switchyard_observability::ModelCallObservation {
 <a href=#1073 id=1073 data-nosnippet>1073</a>                    logical_call_id: <span class="prelude-val">None</span>,
 <a href=#1074 id=1074 data-nosnippet>1074</a>                    selected_model: <span class="string">"provider-strong"</span>.into(),
 <a href=#1075 id=1075 data-nosnippet>1075</a>                    is_success: <span class="bool-val">true</span>,

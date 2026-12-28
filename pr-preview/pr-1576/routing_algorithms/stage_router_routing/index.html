@@ -3414,7 +3414,7 @@ These are the ones that matter when you choose a threshold:</p>
 the capable side stays below 0.46. An error in the window removes the
 clean-production bonus, so with a hard error the efficient side reaches at most
 0.24. The unit test <code>scorer_ceilings_match_the_documented_values</code> in
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/48b6c4e2ec76da04328d041e8174eb09e903d6c3/crates/libsy/src/algorithms/util/stage.rs"><code>crates/libsy/src/algorithms/util/stage.rs</code></a>
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/44ec6563c64d566fb968c26aa6af7ca56f0a2d55/crates/libsy/src/algorithms/util/stage.rs"><code>crates/libsy/src/algorithms/util/stage.rs</code></a>
 pins these values, so a change to the scorer fails CI until this table is
 updated.</p>
 <h3 id="reachable-scores-per-picker">Reachable scores per picker<a class="headerlink" href="#reachable-scores-per-picker" title="Permanent link">&para;</a></h3>
@@ -4176,9 +4176,10 @@ ordinary conversation text so the executor receives it.</p>
 and overrides. The tool call and result must be the last two messages with no
 sibling calls; Stage requires exact tool name, matching call ID, exact output
 text, and no error flag. Trust only verified tool results.</p>
-<p>For Codex, Stage accepts a timing header, requires exit code <code>0</code> on
-<code>exec_command</code> (matching output after the header), and allows a trailing
-checkpoint prompt on compaction.</p>
+<p>A plain text result can match directly. For a Codex <code>exec_command</code> result
+with a process header, the exit code must be <code>0</code> and the text after <code>Output:</code>
+must match. A separate timing block and a trailing compaction checkpoint
+do not count as tool output.</p>
 <p><code>handoff_on</code> requires standalone <code>capable_first</code> without a pool, judge, or
 <code>cache_aware</code>, and disables cross-tier retries. Efficient stays pinned by
 default; set <code>efficient_sticky = false</code> to use <code>hold_turns</code>.</p>
