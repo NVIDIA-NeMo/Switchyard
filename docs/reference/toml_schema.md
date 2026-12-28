@@ -357,8 +357,16 @@ nemotron = ["nemotron"]
 
 On the first request, the judge receives the role alias, `description`, `when`,
 task messages and candidate groups. Switchyard adds role guidance only to the
-decision input. To reuse the choice across tool calls, send a stable session ID
-and a distinct agent ID for each [worker](../routing_algorithms/subagent_routing.md).
+decision input.
+
+With `new_session`, Switchyard uses the agent ID only for
+[subagents](../routing_algorithms/subagent_routing.md). Other requests to
+`coding.review` in the same session reuse the first model choice.
+
+In a custom harness, send the same `x-switchyard-session-id` throughout the
+session and a distinct, stable `x-switchyard-agent-id` for each worker. If
+Switchyard doesn't already recognize the worker as a subagent, also send
+`x-switchyard-is-subagent: true` on every worker request, including tool follow-ups.
 
 To route the lead too, use `lead = { route = "select" }`. The lead's judge
 receives `coding.lead` and the lead's own task.
