@@ -397,6 +397,45 @@ Token counting selects an Anthropic-format completion target, preferring target 
 containing `opus`, `sonnet`, then `haiku`. Other ties preserve the route's target order. Target
 system prompts are applied to answer calls, not token-count requests.
 
+## Provider-attempt traces
+
+The standalone server exports `switchyard.provider_attempt` spans through its existing
+OpenTelemetry trace exporter. Routing logging is optional:
+
+```bash
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces \
+  switchyard-server --config routes.toml
+```
+
+Each native provider dispatch produces one terminal accounting span, including classifier calls,
+retries, failures, cancellations, and provider-side Responses compaction. Token-count requests
+are excluded. A returned stream retains the original request trace context until it ends or is
+dropped. Span intervals use the measured attempt duration and terminal report time.
+
+These are `INTERNAL` accounting spans, separate from ordinary model-call spans. Their attributes are:
+
+| Attributes | Meaning |
+|---|---|
+| `switchyard.request_id`, `switchyard.logical_call_id`, `switchyard.attempt_id` | Request, logical call, and unique dispatch identities; retries share the logical-call ID |
+| `switchyard.route_id`, `switchyard.algorithm`, `switchyard.provider_model`, `switchyard.target` | Route and serving identities; target is omitted when unknown |
+| `switchyard.session_id`, `switchyard.turn_id` | Request metadata, when supplied |
+| `switchyard.call_purpose`, `switchyard.attempt_outcome`, `http.response.status_code` | Purpose, terminal outcome, and available HTTP status |
+| `switchyard.usage_final`, `switchyard.attempt_duration_ms` | Usage completeness and measured dispatch duration |
+| `switchyard.usage.*` | Available normalized input, output, cache-read/write, reasoning, and total token counts; input tokens exclude cache reads and writes |
+| `switchyard.cost.usd`, `switchyard.cost.source` | Known USD amount and `provider_reported` or `estimated` source |
+
+One-hour cache writes are included in the cache-creation total. Missing usage and cost
+attributes stay absent; reported zeroes remain zero. Partial usage is
+priced only when the provider reports a charge. Traces and the routing log use the same cost
+calculation and request-scoped rates.
+
+Sum these accounting spans by unique `switchyard.attempt_id`; ordinary model-call spans describe
+a different boundary. When combining traces with routing JSONL, the same attempt ID identifies
+the same dispatch. Trace sampling and exporter delivery can omit records, so use the durable
+routing log and session API when you need persisted spending totals. Attempt traces follow the
+existing request-trace filter (`RUST_LOG`, `info` by default). Embedded library hosts continue
+to choose their own `UsageObserver` integration.
+
 ## Metrics
 
 `GET /metrics` exposes Prometheus text from the server's process-wide OpenTelemetry provider.

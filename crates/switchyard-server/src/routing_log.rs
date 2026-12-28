@@ -101,29 +101,9 @@ impl RoutingLog {
         self.append_record(&record)
     }
 
-    /// Writes one provider dispatch with the pricing captured when its request began.
-    pub(crate) fn append_attempt(
-        &mut self,
-        context: RoutingLogContext,
-        attempt: AttemptUsage,
-        pricing: &Pricing,
-    ) -> std::io::Result<()> {
-        // Partial usage can still include a final provider charge. Token estimates require
-        // final usage so interrupted streams never turn partial counters into full prices.
-        let cost = attempt.usage.as_ref().and_then(|usage| {
-            if attempt.usage_final {
-                pricing.cost(&attempt.provider_model, usage)
-            } else {
-                RecordedCost::from_provider(usage)
-            }
-        });
-        self.append_record(&ProviderAttemptRecord {
-            record_type: ProviderAttemptRecordType::ProviderAttempt,
-            ts: format_rfc3339_millis(SystemTime::now()).to_string(),
-            context,
-            attempt,
-            cost,
-        })
+    /// Writes the same priced provider dispatch that telemetry observes.
+    pub(crate) fn append_attempt(&mut self, record: &ProviderAttemptRecord) -> std::io::Result<()> {
+        self.append_record(record)
     }
 
     pub(crate) fn append_outcome(
@@ -268,13 +248,13 @@ impl AgentIdentity {
 pub(crate) struct RoutingLogContext {
     #[serde(skip)]
     request_id: Option<String>,
-    route_id: String,
-    algorithm: String,
+    pub(crate) route_id: String,
+    pub(crate) algorithm: String,
     origin: Option<String>,
     task: Option<String>,
     trial_id: Option<String>,
-    session_id: Option<String>,
-    turn_id: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) turn_id: Option<String>,
     agent: AgentIdentity,
     reasoning_effort: Option<String>,
 }
@@ -336,14 +316,38 @@ enum ProviderAttemptRecordType {
 
 /// A terminal provider attempt and the immutable cost recorded at observation time.
 #[derive(Deserialize, Serialize)]
-struct ProviderAttemptRecord {
+pub(crate) struct ProviderAttemptRecord {
     record_type: ProviderAttemptRecordType,
     ts: String,
     #[serde(flatten)]
-    context: RoutingLogContext,
+    pub(crate) context: RoutingLogContext,
     #[serde(flatten)]
-    attempt: AttemptUsage,
-    cost: Option<RecordedCost>,
+    pub(crate) attempt: AttemptUsage,
+    pub(crate) cost: Option<RecordedCost>,
+}
+
+impl ProviderAttemptRecord {
+    /// Prices once using the request's snapshot, retaining partial charges and unknown usage.
+    pub(crate) fn new(
+        context: RoutingLogContext,
+        attempt: AttemptUsage,
+        pricing: &Pricing,
+    ) -> Self {
+        let cost = attempt.usage.as_ref().and_then(|usage| {
+            if attempt.usage_final {
+                pricing.cost(&attempt.provider_model, usage)
+            } else {
+                RecordedCost::from_provider(usage)
+            }
+        });
+        Self {
+            record_type: ProviderAttemptRecordType::ProviderAttempt,
+            ts: format_rfc3339_millis(SystemTime::now()).to_string(),
+            context,
+            attempt,
+            cost,
+        }
+    }
 }
 
 /// One appended routing record, and the read schema [`snapshot`] parses back,
@@ -793,8 +797,12 @@ mod tests {
         let mut answer = attempt("answer", "answer", Some(0.3));
         answer.logical_call_id = "answer-call".to_string();
         for record in [failed, retry, answer.clone()] {
-            log.append_attempt(context.clone(), record, &Pricing::default())
-                .expect("provider attempt");
+            log.append_attempt(&ProviderAttemptRecord::new(
+                context.clone(),
+                record,
+                &Pricing::default(),
+            ))
+            .expect("provider attempt");
         }
         log.append(
             observed,
@@ -819,7 +827,11 @@ mod tests {
         // Reopening the log must preserve recorded costs and deduplicate persisted IDs.
         let mut reopened = RoutingLog::new(&path).expect("reopened routing log");
         reopened
-            .append_attempt(context, answer, &Pricing::default())
+            .append_attempt(&ProviderAttemptRecord::new(
+                context,
+                answer,
+                &Pricing::default(),
+            ))
             .expect("duplicate delivered after restart");
         let stats = snapshot(&path, "session")
             .expect("snapshot")
@@ -864,8 +876,12 @@ mod tests {
                 CallPurpose::Decision
             };
             let purpose = native.purpose;
-            log.append_attempt(context.clone(), native, &Pricing::default())
-                .expect("native attempt");
+            log.append_attempt(&ProviderAttemptRecord::new(
+                context.clone(),
+                native,
+                &Pricing::default(),
+            ))
+            .expect("native attempt");
             // A conflicting legacy charge proves that the canonical attempt replaces it.
             for (target, cost) in [
                 (target.unwrap_or("shared-provider"), 9.0),
@@ -923,8 +939,12 @@ mod tests {
         absent.purpose = CallPurpose::Auxiliary;
         absent.usage_final = false;
         for record in [complete, partial, zero, absent] {
-            log.append_attempt(context.clone(), record, &pricing)
-                .expect("provider attempt");
+            log.append_attempt(&ProviderAttemptRecord::new(
+                context.clone(),
+                record,
+                &pricing,
+            ))
+            .expect("provider attempt");
         }
         let stats = snapshot(&path, "session")
             .expect("snapshot")
