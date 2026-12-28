@@ -864,6 +864,16 @@ impl TranslatingLlmClient {
                             error => LlmClientError::ResponseTranslation(error.to_string()),
                         }
                     })?;
+                // Converse has no response ID in the body. Prefer Bedrock's request ID.
+                if wire_format == WireFormat::AmazonConverse
+                    && let Some(id) = upstream_headers
+                        .get("x-amzn-requestid")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                {
+                    agg.id = Some(id.to_owned());
+                }
                 // The gateway may report a buffered charge only in its response header.
                 if agg.usage.provider_cost.is_none() {
                     agg.usage.provider_cost = upstream_headers
@@ -1754,6 +1764,37 @@ mod tests {
                     &Default::default(),
                 )?;
                 assert_eq!(encoded, response);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_converse_prefers_the_bedrock_request_id()
+    -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+        for request_id in [None, Some("bedrock-request-123")] {
+            let server = MockServer::start().await;
+            let mut response = ResponseTemplate::new(200).set_body_json(json!({
+                "output":{"message":{"role":"assistant","content":[{"text":"Hi"}]}},
+                "stopReason":"end_turn",
+                "usage":{"inputTokens":2,"outputTokens":1,"totalTokens":3}
+            }));
+            if let Some(id) = request_id {
+                response = response.insert_header("x-amzn-requestid", id);
+            }
+            Mock::given(method("POST"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let backend = Backend::AmazonConverse(config(&server.uri()));
+            let client = TranslatingLlmClient::new(&[ModelConfig::new("route", backend, None)])?;
+            let result = client
+                .call_rewrite_model(request_for(Some("route"), false), None)
+                .await?;
+            let agg = result.llm_response.into_agg().await?;
+            match request_id {
+                Some(id) => assert_eq!(agg.id.as_deref(), Some(id)),
+                None => assert!(agg.id.as_deref().is_some_and(|id| id.starts_with("sw_"))),
             }
         }
         Ok(())
