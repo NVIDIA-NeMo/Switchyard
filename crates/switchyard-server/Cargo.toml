@@ -52,7 +52,9 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 http-body-util = "0.1"
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+prost = "0.14"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

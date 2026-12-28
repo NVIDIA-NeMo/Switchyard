@@ -28,6 +28,17 @@ struct Observability {
 
 static OBSERVABILITY: OnceLock<Result<Observability, String>> = OnceLock::new();
 
+/// Uses only the standalone server's configured trace exporter.
+pub(crate) fn attempt_tracer() -> Option<opentelemetry_sdk::trace::Tracer> {
+    OBSERVABILITY
+        .get()?
+        .as_ref()
+        .ok()?
+        .tracer_provider
+        .as_ref()
+        .map(|provider| provider.tracer("switchyard"))
+}
+
 /// Installs metrics and tracing once for either the binary or an embedded host.
 pub fn initialize_observability() -> ServerResult<()> {
     match OBSERVABILITY.get_or_init(initialize) {

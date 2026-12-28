@@ -3,6 +3,7 @@
 
 //! Rust HTTP server for libsy algorithms.
 
+mod attempt_telemetry;
 mod capabilities;
 pub mod config;
 mod converse;
@@ -224,6 +225,7 @@ pub struct ServerState {
     deployment: Arc<parking_lot::RwLock<ActiveDeployment>>,
     config_path: Option<PathBuf>,
     pricing_path: Option<PathBuf>,
+    bundled_pricing: Arc<switchyard_costs::Pricing>,
     fallback_http: reqwest::Client,
     metrics: prometheus::Registry,
     stats: StatsAccumulator,
@@ -263,31 +265,6 @@ impl SharedRoutingLog {
         }
     }
 
-    /// Retains the log and request pricing until every provider attempt has terminated.
-    fn usage_context(
-        &self,
-        context: routing_log::RoutingLogContext,
-        route: Route,
-        pricing: Option<Arc<switchyard_costs::Pricing>>,
-    ) -> (routing_log::RoutingLogContext, RequestUsageContext) {
-        let log = self.clone();
-        let attempt_context = context.clone();
-        let pricing = pricing.unwrap_or_else(|| Arc::clone(&self.writer.lock().pricing));
-        let usage = RequestUsageContext::new(Arc::new(move |attempt| {
-            let context = attempt_context.clone().with_reasoning_effort(
-                attempt
-                    .target
-                    .as_ref()
-                    .and_then(|target| route.target(target))
-                    .and_then(|target| target.reasoning_effort.as_deref()),
-            );
-            if let Err(error) = log.writer.lock().append_attempt(context, attempt, &pricing) {
-                tracing::warn!(path = %log.path.display(), %error, "provider attempt append failed");
-            }
-        }));
-        (context.with_request_id(usage.request_id.clone()), usage)
-    }
-
     fn snapshot_session(
         &self,
         session_id: &str,
@@ -310,6 +287,62 @@ impl SharedRoutingLog {
 }
 
 impl ServerState {
+    /// Captures request pricing and trace context for reports that can outlive the handler.
+    fn usage_context(
+        &self,
+        request: &Request,
+        route: &Route,
+        pricing: Option<Arc<switchyard_costs::Pricing>>,
+    ) -> (
+        Option<routing_log::RoutingLogContext>,
+        Option<RequestUsageContext>,
+    ) {
+        let telemetry = attempt_telemetry::AttemptTelemetry::current();
+        if self.routing_log.is_none() && telemetry.is_none() {
+            return (None, None);
+        }
+        let route = route.clone();
+        let context = routing_log::RoutingLogContext::from_metadata(
+            request.metadata.as_ref().unwrap_or(&Metadata::default()),
+        )
+        .with_route(
+            request.llm_request.model.as_deref().unwrap_or_default(),
+            route.algorithm_name(),
+        );
+        let log = self.routing_log.clone();
+        let attempt_context = context.clone();
+        let pricing = pricing.unwrap_or_else(|| {
+            log.as_ref().map_or_else(
+                || Arc::clone(&self.bundled_pricing),
+                |log| Arc::clone(&log.writer.lock().pricing),
+            )
+        });
+        let usage = RequestUsageContext::new(Arc::new(move |attempt| {
+            let context = attempt_context.clone().with_reasoning_effort(
+                attempt
+                    .target
+                    .as_ref()
+                    .and_then(|target| route.target(target))
+                    .and_then(|target| target.reasoning_effort.as_deref()),
+            );
+            let record = routing_log::ProviderAttemptRecord::new(context, attempt, &pricing);
+            if let Some(telemetry) = &telemetry {
+                telemetry.report(&record);
+            }
+            if let Some(log) = &log
+                && let Err(error) = log.writer.lock().append_attempt(&record)
+            {
+                tracing::warn!(path = %log.path.display(), %error, "provider attempt append failed");
+            }
+        }));
+        (
+            self.routing_log
+                .as_ref()
+                .map(|_| context.with_request_id(usage.request_id.clone())),
+            Some(usage),
+        )
+    }
+
     /// Creates HTTP-server state around an already configured runner.
     pub fn from_runner(runner: Runner) -> ServerResult<Self> {
         let metrics = metrics::registry().map_err(ServerError::new)?;
@@ -325,6 +358,9 @@ impl ServerState {
             deployment: Arc::new(parking_lot::RwLock::new(ActiveDeployment::new(runner))),
             config_path: None,
             pricing_path: None,
+            bundled_pricing: Arc::new(
+                switchyard_costs::Pricing::bundled().map_err(ServerError::new)?,
+            ),
             fallback_http,
             metrics,
             stats,
@@ -1030,18 +1066,8 @@ async fn decision_inner(
         .as_deref()
         .map(ModelId::from)
         .unwrap_or_default();
-
-    let (routing_log, usage_context) = match state.routing_log.as_ref() {
-        Some(log) => {
-            let context = routing_log::RoutingLogContext::from_metadata(
-                request.metadata.as_ref().unwrap_or(&Metadata::default()),
-            )
-            .with_route(route_model.to_string(), route.algorithm_name());
-            let (context, usage) = log.usage_context(context, route.clone(), pricing);
-            (Some((log.clone(), context)), Some(usage))
-        }
-        None => (None, None),
-    };
+    let (context, usage_context) = state.usage_context(&request, route, pricing);
+    let routing_log = state.routing_log.clone().zip(context);
     let stats = state.stats.for_route(route.clone());
     let observer = stats_observer(stats.clone(), routing_log.clone(), route.clone());
     let result = match usage_context {
@@ -1174,13 +1200,15 @@ async fn openai_responses_compact(
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    let span = observability::request_span(&headers);
     openai_responses_auxiliary(
         deployment,
-        state.routing_log,
+        Some(state),
         headers,
         body,
         AuxiliaryOperation::ResponsesCompact,
     )
+    .instrument(span)
     .await
 }
 
@@ -1189,7 +1217,7 @@ async fn openai_responses_auxiliary(
     ActiveDeployment {
         runner, pricing, ..
     }: ActiveDeployment,
-    routing_log: Option<SharedRoutingLog>,
+    state: Option<ServerState>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
     operation: AuxiliaryOperation,
@@ -1212,16 +1240,7 @@ async fn openai_responses_auxiliary(
         Ok(resolved) => resolved,
         Err(response) => return render_error_response(response, WireFormat::OpenAiResponses),
     };
-    let usage_context = routing_log.map(|log| {
-        let context = routing_log::RoutingLogContext::from_metadata(
-            request.metadata.as_ref().unwrap_or(&Metadata::default()),
-        )
-        .with_route(
-            request.llm_request.model.as_deref().unwrap_or_default(),
-            route.algorithm_name(),
-        );
-        log.usage_context(context, route.clone(), pricing).1
-    });
+    let usage_context = state.and_then(|state| state.usage_context(&request, route, pricing).1);
     let result = match usage_context {
         Some(context) => {
             route
@@ -1283,10 +1302,6 @@ async fn handle_endpoint_inner(
     endpoint: InferenceEndpoint,
 ) -> Response {
     let metadata = metadata_from_headers(headers);
-    let routing_log_context = state
-        .routing_log
-        .as_ref()
-        .map(|_| routing_log::RoutingLogContext::from_metadata(&metadata));
     let wire_format = endpoint.wire_format();
     let body_fields = body.as_ref().ok().map(|json| &json.0);
     let (requested_model, streaming) = match &endpoint {
@@ -1316,18 +1331,7 @@ async fn handle_endpoint_inner(
     let mut request_log = RequestLogGuard(Some(request_log));
 
     let response = match llm_json_body(body) {
-        Ok(body) => {
-            handle_llm_request(
-                state,
-                deployment,
-                started,
-                metadata,
-                body,
-                endpoint,
-                routing_log_context,
-            )
-            .await
-        }
+        Ok(body) => handle_llm_request(state, deployment, started, metadata, body, endpoint).await,
         Err((status, message)) => invalid_body_error(status, message),
     };
     let response = render_error_response(response, wire_format);
@@ -1462,7 +1466,6 @@ async fn handle_llm_request(
     metadata: Metadata,
     body: Value,
     endpoint: InferenceEndpoint,
-    routing_log_context: Option<routing_log::RoutingLogContext>,
 ) -> Response {
     let cache_probe = state.track_cache_eligibility.then(|| prefix_probe(&body));
     let wire_format = endpoint.wire_format();
@@ -1470,20 +1473,7 @@ async fn handle_llm_request(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let routing_log_context = routing_log_context.map(|context| {
-        context.with_route(
-            request.llm_request.model.as_deref().unwrap_or_default(),
-            route.algorithm_name(),
-        )
-    });
-    let (routing_log_context, usage_context) =
-        match state.routing_log.as_ref().zip(routing_log_context) {
-            Some((log, context)) => {
-                let (context, usage) = log.usage_context(context, route.clone(), pricing);
-                (Some(context), Some(usage))
-            }
-            None => (None, None),
-        };
+    let (routing_log_context, usage_context) = state.usage_context(&request, route, pricing);
     // Only the Codex namespace mapping is needed downstream, not the whole request.
     let request_extensions = request.llm_request.extensions.clone();
     let stats = state.stats.for_request(route.clone());
@@ -2362,16 +2352,19 @@ type = "passthrough"
 target = "worker"
 "#,
         )?;
-        let context = routing_log::RoutingLogContext::from_metadata(&Metadata {
-            session_id: Some("pending-session".to_string()),
-            ..Metadata::default()
-        })
-        .with_route("route", "passthrough");
-        let (logical_context, usage) = log.usage_context(
-            context,
-            runner.route("route").expect("configured route").clone(),
-            None,
-        );
+        let request = Request {
+            llm_request: switchyard_protocol::text_request(Some("route".into()), "hello"),
+            metadata: Some(Metadata {
+                session_id: Some("pending-session".to_string()),
+                ..Metadata::default()
+            }),
+            ..Default::default()
+        };
+        let route = runner.route("route").expect("configured route").clone();
+        let mut state = ServerState::from_runner(runner)?;
+        state.routing_log = Some(log.clone());
+        let (logical_context, usage) = state.usage_context(&request, &route, None);
+        let usage = usage.expect("log observer");
         let call = usage.call(
             "worker".into(),
             "provider-model".into(),
@@ -2386,7 +2379,7 @@ target = "worker"
         attempt.usage_final = true;
         attempt.outcome = switchyard_protocol::AttemptOutcome::Success;
         log.append(
-            logical_context,
+            logical_context.expect("log context"),
             "worker",
             "provider-model",
             None,
@@ -2397,7 +2390,7 @@ target = "worker"
         )?);
         drop(log);
         drop(usage);
-        drop(runner);
+        drop(state);
         call.report(attempt);
         drop(call);
 
