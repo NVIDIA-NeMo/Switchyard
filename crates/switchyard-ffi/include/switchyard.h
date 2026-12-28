@@ -42,6 +42,24 @@ char *sy_run_next_async(const SyRun *run, SyNextCallback callback, uintptr_t use
 // or {"abort": "..."} to fail the run.
 char *sy_run_respond(const SyRun *run, uint64_t call_id, const char *reply_json);
 
+typedef uint32_t SyRespondStatus;
+enum {
+    SY_RESPOND_OK = 0,
+    SY_RESPOND_INVALID_ARGUMENT = 1,
+    SY_RESPOND_INVALID_REPLY = 2,
+    SY_RESPOND_UNKNOWN_CALL_ID = 3,
+    SY_RESPOND_RUN_COMPLETED = 4,
+    SY_RESPOND_RUN_CANCELLED = 5,
+    SY_RESPOND_RUN_FAILED = 6,
+    SY_RESPOND_CALL_FAILED = 7,
+    SY_RESPOND_PANICKED = 8
+};
+// Same reply, error ownership, and concurrency rules as sy_run_respond.
+// out_status may be NULL; otherwise it must be writable and not alias the inputs.
+// OK means accepted, not necessarily a successful routing outcome. Handle unknown future codes.
+char *sy_run_respond_with_status(const SyRun *run, uint64_t call_id,
+                               const char *reply_json, SyRespondStatus *out_status);
+
 char *sy_decode_request(const char *input_json, char **out_json);
 char *sy_encode_request(const char *input_json, char **out_json);
 char *sy_decode_response(const char *input_json, char **out_json);

@@ -52,6 +52,75 @@ fn abi_version_identifies_v1_contract() {
     assert_eq!(sy_abi_version(), 1);
 }
 
+// These values are part of the C contract, not derived from Rust enum ordering.
+#[test]
+fn respond_status_values_match_c_contract() {
+    let header = include_str!("../include/switchyard.h");
+    assert!(header.contains("typedef uint32_t SyRespondStatus;"));
+    assert_eq!(std::mem::size_of::<SyRespondStatus>(), 4);
+    for (name, status, expected) in [
+        ("SY_RESPOND_OK", SyRespondStatus::Ok, 0),
+        (
+            "SY_RESPOND_INVALID_ARGUMENT",
+            SyRespondStatus::InvalidArgument,
+            1,
+        ),
+        ("SY_RESPOND_INVALID_REPLY", SyRespondStatus::InvalidReply, 2),
+        (
+            "SY_RESPOND_UNKNOWN_CALL_ID",
+            SyRespondStatus::UnknownCallId,
+            3,
+        ),
+        ("SY_RESPOND_RUN_COMPLETED", SyRespondStatus::RunCompleted, 4),
+        ("SY_RESPOND_RUN_CANCELLED", SyRespondStatus::RunCancelled, 5),
+        ("SY_RESPOND_RUN_FAILED", SyRespondStatus::RunFailed, 6),
+        ("SY_RESPOND_CALL_FAILED", SyRespondStatus::CallFailed, 7),
+        ("SY_RESPOND_PANICKED", SyRespondStatus::Panicked, 8),
+    ] {
+        assert_eq!(status as u32, expected, "{name}");
+        let declared = header.lines().find_map(|line| {
+            let (constant, value) = line.trim().trim_end_matches(',').split_once('=')?;
+            if constant.trim() != name {
+                return None;
+            }
+            value.trim().parse::<u32>().ok()
+        });
+        assert_eq!(declared, Some(expected), "{name}");
+    }
+}
+
+// A caught reply panic keeps its status and diagnostic ownership at the boundary.
+#[test]
+fn respond_panics_return_status_and_owned_error() {
+    struct PanickingDrop;
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
+            panic!("test reply cleanup panic");
+        }
+    }
+    let (run, id) = pending_advisor();
+    {
+        let mut reader = run.state.reader.try_lock().unwrap();
+        let stream = reader.stream.take().unwrap();
+        let guard = PanickingDrop;
+        // Aborting must drop this guard inside the exported reply's panic boundary.
+        reader.stream = Some(Box::pin(stream.inspect(move |_| {
+            let _ = &guard;
+        })));
+    }
+    let (status, error) = respond_status(&run, id, c"{\"abort\":\"stop routing\"}");
+    assert_eq!(status, 8);
+    assert!(!error.is_null());
+    assert_eq!(
+        unsafe { CStr::from_ptr(error) }.to_str().unwrap(),
+        "Switchyard binding panicked"
+    );
+    unsafe { sy_string_free(error) };
+}
+
 // Success is NULL; errors and panics produce strings owned by the caller.
 #[test]
 fn ffi_call_contains_errors_and_panics() {
@@ -79,6 +148,12 @@ fn check(error: *mut c_char) {
 fn error_message(error: *mut c_char) -> String {
     assert!(!error.is_null(), "expected an error");
     unsafe { CString::from_raw(error) }.into_string().unwrap()
+}
+
+fn respond_status(run: &SyRun, id: u64, reply: &CStr) -> (u32, *mut c_char) {
+    let mut status = u32::MAX;
+    let error = unsafe { sy_run_respond_with_status(run, id, reply.as_ptr(), &mut status) };
+    (status, error)
 }
 
 fn router(algorithm: Value) -> Box<SyRouter> {
@@ -381,16 +456,14 @@ fn cancellation_completes_pending_read_and_rejects_replies() {
 #[test]
 fn invalid_model_replies_preserve_pending_calls() {
     let (run, id) = pending_advisor();
-    let error = unsafe {
-        sy_run_respond(
-            &*run,
-            id,
-            c"{\"response\":{\"outputs\":\"wrong\"}}".as_ptr(),
-        )
-    };
+    let (status, error) = respond_status(&run, id, c"{\"response\":{\"outputs\":\"wrong\"}}");
+    assert_eq!(status, SyRespondStatus::InvalidReply as u32);
     assert!(!error_message(error).is_empty());
-    check(unsafe { sy_run_respond(&*run, id, c"{\"response\":{}}".as_ptr()) });
-    let error = unsafe { sy_run_respond(&*run, id, c"{\"response\":{}}".as_ptr()) };
+    let (status, error) = respond_status(&run, id, c"{\"response\":{}}");
+    assert_eq!(status, SyRespondStatus::Ok as u32);
+    check(error);
+    let (status, error) = respond_status(&run, id, c"{\"response\":{}}");
+    assert_eq!(status, SyRespondStatus::UnknownCallId as u32);
     assert_eq!(error_message(error), "unknown call ID");
     assert_eq!(next(&run)["type"], "done");
 }
@@ -417,12 +490,15 @@ fn invalid_decision_replies_preserve_pending_calls() {
     assert_eq!(call["type"], "call_decision");
     assert_eq!(call["model"], "judge");
     let id = call["id"].as_u64().unwrap();
-    let error = unsafe { sy_run_respond(&*run, id, c"{\"response\":{}}".as_ptr()) };
+    let (status, error) = respond_status(&run, id, c"{\"response\":{}}");
+    assert_eq!(status, SyRespondStatus::InvalidReply as u32);
     assert!(!error_message(error).is_empty());
     let reply = CString::new(json!({"response": {"answers": {"route": {"value": {
         "type": "choice", "data": {"selected": "capable", "probabilities": {"capable": 0.8, "efficient": 0.2}},
     }}}}}).to_string()).unwrap();
-    check(unsafe { sy_run_respond(&*run, id, reply.as_ptr()) });
+    let (status, error) = respond_status(&run, id, &reply);
+    assert_eq!(status, SyRespondStatus::Ok as u32);
+    check(error);
     let done = next(&run);
     assert_eq!(done["type"], "done");
     assert_eq!(done["selected_model_ids"], json!(["capable", "efficient"]));
@@ -449,6 +525,75 @@ fn judge_input() -> Value {
             "efficient": ["efficient"], "judge": ["judge"],
         },
     })
+}
+
+// Codes classify bridge failures without parsing diagnostics or consuming invalid replies.
+#[test]
+fn respond_status_classifies_validation_and_terminal_runs() {
+    let (run, id) = pending_advisor();
+    let handle = &*run as *const SyRun;
+    for (handle, reply, expected) in [
+        (
+            std::ptr::null(),
+            c"{}".as_ptr(),
+            SyRespondStatus::InvalidArgument,
+        ),
+        (handle, std::ptr::null(), SyRespondStatus::InvalidArgument),
+        (handle, c"{".as_ptr(), SyRespondStatus::InvalidReply),
+        (handle, c"{}".as_ptr(), SyRespondStatus::InvalidReply),
+    ] {
+        let mut status = u32::MAX;
+        let error = unsafe { sy_run_respond_with_status(handle, id, reply, &mut status) };
+        assert_eq!(status, expected as u32);
+        assert!(!error_message(error).is_empty());
+    }
+    let (status, error) = respond_status(&run, id + 1, c"{\"response\":{}}");
+    assert_eq!(status, SyRespondStatus::UnknownCallId as u32);
+    assert!(!error_message(error).is_empty());
+    let (status, error) = respond_status(&run, id, c"{\"response\":{}}");
+    assert_eq!(status, SyRespondStatus::Ok as u32);
+    check(error);
+    assert_eq!(next(&run)["type"], "done");
+    let (status, error) = respond_status(&run, id, c"{\"response\":{}}");
+    assert_eq!(status, SyRespondStatus::RunCompleted as u32);
+    let legacy = unsafe { sy_run_respond(&*run, id, c"{\"response\":{}}".as_ptr()) };
+    assert_eq!(error_message(error), error_message(legacy));
+
+    let (run, id) = pending_advisor();
+    unsafe { sy_run_cancel(&*run) };
+    let (status, error) = respond_status(&run, id, c"{\"response\":{}}");
+    assert_eq!(status, SyRespondStatus::RunCancelled as u32);
+    assert!(!error_message(error).is_empty());
+    let (status, error) = respond_status(&run, id, c"{");
+    assert_eq!(status, SyRespondStatus::InvalidReply as u32);
+    assert!(!error_message(error).is_empty());
+}
+
+// Acceptance remains separate from whether the algorithm recovers from a host failure.
+#[test]
+fn respond_status_preserves_error_and_abort_policy() {
+    for decision in [false, true] {
+        let router = fail_open_judge_router(decision);
+        let recovered = run(&router, judge_input());
+        let id = next(&recovered)["id"].as_u64().unwrap();
+        let (status, error) = respond_status(&recovered, id, c"{\"error\":\"judge unavailable\"}");
+        assert_eq!(status, SyRespondStatus::Ok as u32);
+        check(error);
+        assert_eq!(next(&recovered)["type"], "done");
+
+        let aborted = run(&router, judge_input());
+        let id = next(&aborted)["id"].as_u64().unwrap();
+        let (status, error) = respond_status(&aborted, id, c"{\"abort\":\"budget exhausted\"}");
+        assert_eq!(status, SyRespondStatus::CallFailed as u32);
+        assert!(!error_message(error).is_empty());
+        let (status, error) = respond_status(&aborted, id, c"{\"response\":{}}");
+        assert_eq!(status, SyRespondStatus::RunFailed as u32);
+        assert!(!error_message(error).is_empty());
+    }
+    let (run, id) = pending_advisor();
+    let (status, error) = respond_status(&run, id, c"{\"error\":\"executor unavailable\"}");
+    assert_eq!(status, SyRespondStatus::CallFailed as u32);
+    assert!(!error_message(error).is_empty());
 }
 
 // An abort reply stops the run even when the algorithm recovers from an error reply.
