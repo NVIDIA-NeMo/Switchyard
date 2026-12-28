@@ -3,6 +3,7 @@
 
 //! Media source parsing and content blocks shared by codecs and outgoing request preparation.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
 use crate::codecs::converse::{s3_document, supported_document_extension};
@@ -127,6 +128,19 @@ pub(super) fn image_source_text(source: &ImageSource) -> String {
         })),
         ImageSource::Raw(raw) => json_string(raw),
     }
+}
+
+pub(super) fn decode_base64_text_document(data: &str) -> Result<String> {
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| TranslationError::InvalidValue {
+            path: "file_data".into(),
+            message: "invalid base64 text document".into(),
+        })?;
+    String::from_utf8(bytes).map_err(|_| TranslationError::InvalidValue {
+        path: "file_data".into(),
+        message: "text document must be UTF-8".into(),
+    })
 }
 
 // Anthropic and Converse use the same JSON representation for document citations and context.

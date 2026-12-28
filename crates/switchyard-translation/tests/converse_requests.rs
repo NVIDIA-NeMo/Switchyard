@@ -71,7 +71,7 @@ fn tools_and_explicit_history_translate_in_both_directions() -> Result<()> {
     }
 
     let report = tool_history(json!({"document":{
-        "name":"report","format":"txt","source":{"bytes":"aGVsbG8="},
+        "name":"report","format":"txt","source":{"text":"検査完了"},
         "citations":{"enabled":true},"context":"Quarterly results"
     }}));
     let messages = engine.translate_request(
@@ -351,6 +351,30 @@ fn rebuilding_closes_nested_output_schemas_and_preserves_literal_data() -> Resul
         serde_json::from_str::<Value>(wire.as_str().unwrap())?,
         schema
     );
+    Ok(())
+}
+
+#[test]
+fn text_document_bytes_are_decoded_only_when_citations_are_enabled() -> Result<()> {
+    let replay = TranslationPolicy::default();
+    for (enabled, expected) in [
+        (None, json!({"bytes":"SGVsbG8="})),
+        (Some(false), json!({"bytes":"SGVsbG8="})),
+        (Some(true), json!({"text":"Hello"})),
+    ] {
+        let mut doc = json!({"name":"report","format":"txt","source":{"bytes":"SGVsbG8="}});
+        if let Some(enabled) = enabled {
+            doc["citations"] = json!({"enabled":enabled});
+        }
+        let body = user(json!([{"text":"Read the report."}, {"document":doc}]));
+        let request = decode_request(&body, &replay)?.request;
+        assert_eq!(encode_request(&request, &replay)?.body, body);
+        let rebuilt = encode_request(&request, &strict())?;
+        assert_eq!(
+            rebuilt.body["messages"][0]["content"][1]["document"]["source"],
+            expected
+        );
+    }
     Ok(())
 }
 

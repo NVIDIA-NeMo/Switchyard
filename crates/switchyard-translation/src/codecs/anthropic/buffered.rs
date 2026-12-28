@@ -12,8 +12,8 @@ use crate::codecs::common::{
     is_known_role_name, provider_extensions, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{
-    encode_document_options, encode_file_url, file_extensions, image_part,
-    openai_file_detail_for_target, split_base64_data_uri, url_filename,
+    decode_base64_text_document, encode_document_options, encode_file_url, file_extensions,
+    image_part, openai_file_detail_for_target, split_base64_data_uri, url_filename,
 };
 use crate::codecs::openai_chat::decode_image_source;
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
@@ -1149,18 +1149,7 @@ fn encode_anthropic_file(
                 .unwrap_or_else(|| (document_media_type(filename.as_deref()), data.as_str()));
             let source = match media_type {
                 "text/plain" => {
-                    let bytes =
-                        STANDARD
-                            .decode(data)
-                            .map_err(|_| TranslationError::InvalidValue {
-                                path: "file_data".into(),
-                                message: "invalid base64 text document".into(),
-                            })?;
-                    let text =
-                        String::from_utf8(bytes).map_err(|_| TranslationError::InvalidValue {
-                            path: "file_data".into(),
-                            message: "text document must be UTF-8".into(),
-                        })?;
+                    let text = decode_base64_text_document(data)?;
                     json!({"type": "text", "media_type": media_type, "data": text})
                 }
                 "application/pdf" => {

@@ -16,8 +16,8 @@ use crate::codecs::common::{
     limited_stop_sequences, provider_extensions, scale_temperature,
 };
 use crate::codecs::media::{
-    encode_document_options, encode_file_url, file_extensions, image_payload,
-    openai_file_detail_for_target, split_base64_data_uri, url_filename,
+    decode_base64_text_document, encode_document_options, encode_file_url, file_extensions,
+    image_payload, openai_file_detail_for_target, split_base64_data_uri, url_filename,
 };
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
@@ -1479,9 +1479,15 @@ fn encode_media(
             let mut block = json!({"document": {
                 "name": document_name(filename, format),
                 "format": format,
-                "source": {"bytes": bytes},
             }});
-            encode_document_options(&mut block["document"], *citations, context.as_deref());
+            let document = &mut block["document"];
+            // With citations enabled, Bedrock can interpret TXT bytes as a PDF.
+            if format == "txt" && *citations == Some(true) {
+                document["source"]["text"] = decode_base64_text_document(bytes)?.into();
+            } else {
+                document["source"]["bytes"] = bytes.into();
+            }
+            encode_document_options(document, *citations, context.as_deref());
             Ok(block)
         }
         ContentBlock::File { .. } => Err(unsupported_media_source("document")),

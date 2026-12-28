@@ -6043,7 +6043,7 @@ fn inline_text_documents_preserve_citation_settings() -> TestResult {
         {"text": "Summarize the report with citations."},
         {"document": {
             "name": "report", "format": "txt", "citations": {"enabled": true},
-            "source": {"bytes": "VGhlIHJlcG9ydCBsaXN0cyA0MiBjb21wbGV0ZWQgY2hlY2tzLg=="}
+            "source": {"text": "The report lists 42 completed checks."}
         }}
     ]}]});
     let mut cached = body.clone();
