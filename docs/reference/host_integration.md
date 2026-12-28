@@ -42,36 +42,54 @@ intermediate model calls.
 
 ## Measure a local workload in Python
 
-`switchyard.resources` reads a dedicated Linux cgroup v2 leaf directory on the
-host. `CgroupResources` starts no threads and writes no files: call `start()`
-and `stop()` around each work period, reusing the collector to sum periods
-without counting gaps.
+The [cgroup example](../../examples/cgroup_resources.py) measures a workload in
+a dedicated Linux cgroup v2 leaf directory. Run this snippet from the repository
+root. The Python package does not include the example.
 
 ```python
-from switchyard.resources import CgroupResources
+from examples.cgroup_resources import CgroupResources
 
-usage = CgroupResources("/sys/fs/cgroup/my-workload", interval_sec=1.0)
+usage = CgroupResources("/sys/fs/cgroup/my-workload")
 usage.start()
-# Call once per second while the workload runs.
+# Repeat this call while the workload runs.
 point = usage.sample(usage.read_gpu())
 report = usage.stop()
 ```
 
-Call `usage.sample()` for CPU and memory only. `cpu.cpu_core_sec` sums CPU time
-across cores, including work between samples; missing or decreasing counters
-leave it unknown. `peak_memory_mb` (including page cache) and `peak_rss_mb`
-(anonymous plus mapped file pages) are sampled MiB peaks across start, sample,
-and stop, so short spikes can fall between readings.
+Your host schedules the samples. The example starts no threads and writes no
+files. Reuse the collector across `start()` and `stop()` pairs to sum work
+periods without counting the time between them. For CPU and memory only, call
+`usage.sample()` without an argument.
 
-`read_gpu()` runs `nvidia-smi pmon` once in the host PID namespace and keeps
-only PIDs present in `cgroup.procs` before and after the probe (works on cgroup
-v1 process lists too; CPU and memory require cgroup v2). `gpu.gpu_sec`
-integrates SM utilization across intervals through `stop()`, so two busy GPUs
-add two seconds per second. Shared GPUs with multiple active processes, missing
-tools, unsupported counters, unmatched PIDs, or gaps over `2 * interval_sec`
-leave `gpu_sec` unknown; `observed_gpu_sec` and `covered_sec` report the
-succeeded intervals. Reservations, energy, and remote inference are not
-measured.
+`point["cgroup_cpu_core_sec"]` is the cgroup's cumulative CPU time in seconds
+across cores. `report["cpu"]["cpu_core_sec"]` sums only the differences between
+`start()` and `stop()`. A missing or decreasing counter makes its total unknown
+(`None`). `peak_memory_mb` includes page cache. `peak_rss_mb` estimates resident
+memory from anonymous and mapped file pages. Both peaks use MiB and can miss
+spikes between readings.
+
+`read_gpu()` runs `nvidia-smi pmon` once. Run it in the host PID namespace so
+the process IDs match `cgroup.procs`. The example counts only processes listed
+before and after the probe. The GPU probe also works with a cgroup v1 process
+list. It measures local GPU activity, not reservations, energy or remote inference.
+
+`interval_sec` is the expected time between samples. It defaults to one second,
+the standard `pmon` sampling interval. The probe blocks the caller, so include
+its runtime when scheduling the next call. The example allows one missed sample:
+a gap of up to twice `interval_sec` still counts. A longer gap would apply one
+reading to more than two intervals. The probe timeout uses the same limit
+(two seconds by default), capped at five seconds so a stalled command cannot
+block the caller for a long sampling interval.
+
+`report["gpu"]["gpu_sec"]` estimates GPU time from the measured SM utilization
+and elapsed seconds. Each reading covers the preceding interval. `stop()` uses
+the last reading for the final interval. Two fully busy GPUs add two GPU-seconds
+per second. If two active processes in the cgroup share a GPU, their work may
+overlap, so the example leaves utilization unknown. A missing tool, timeout,
+unsupported utilization counter, unmatched process list or long gap also makes
+`gpu_sec` unknown. `missing_intervals` counts these gaps. `observed_gpu_sec`
+and `covered_sec` report GPU time and elapsed time for the intervals with usable
+readings.
 
 ## Serve routing-time calls
 

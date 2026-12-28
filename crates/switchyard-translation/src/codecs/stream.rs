@@ -38,6 +38,8 @@ pub struct StreamTranslationState {
     /// Set once an in-band error event was emitted; the encoder then emits nothing further.
     pub errored: bool,
     pub usage: Usage,
+    #[serde(default)]
+    pub(crate) chat_totals: crate::usage::UsageTotals,
 
     #[serde(default)]
     pub(crate) converse: ConverseStreamState,

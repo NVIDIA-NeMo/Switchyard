@@ -760,9 +760,10 @@ and overrides. The tool call and result must be the last two messages with no
 sibling calls; Stage requires exact tool name, matching call ID, exact output
 text, and no error flag. Trust only verified tool results.
 
-For Codex, Stage accepts a timing header, requires exit code `0` on
-`exec_command` (matching output after the header), and allows a trailing
-checkpoint prompt on compaction.
+A plain text result can match directly. For a Codex `exec_command` result
+with a process header, the exit code must be `0` and the text after `Output:`
+must match. A separate timing block and a trailing compaction checkpoint
+do not count as tool output.
 
 `handoff_on` requires standalone `capable_first` without a pool, judge, or
 `cache_aware`, and disables cross-tier retries. Efficient stays pinned by

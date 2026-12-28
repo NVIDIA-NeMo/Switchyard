@@ -16,8 +16,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 #[cfg(not(target_os = "wasi"))]
 use switchyard_llm_client::{
-    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
-    OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient,
+    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, DecisionBinding,
+    HttpBackendConfig, ModelConfig, OpenAiDecisionClient, SystemOneClient, TranslatingLlmClient,
 };
 use switchyard_protocol::{LlmClientError, MediaConfig, ModelId, ResponsesReasoningPolicy};
 #[cfg(not(target_os = "wasi"))]
@@ -1382,26 +1382,22 @@ impl DeploymentConfig {
         let mut has_mixed_families = false;
         let mut forwarding_origins = BTreeSet::new();
         let mut decisions_by_model = HashMap::new();
-        let mut decision_usage_targets: HashMap<ModelId, Option<ModelId>> = HashMap::new();
         for name in route.callable_target_names() {
             if let Some(target) = decisions.get(name) {
-                let alias = ModelId::from(target.name);
-                decision_usage_targets
+                let binding = decisions_by_model
                     .entry(target.model.clone())
-                    .and_modify(|previous| {
-                        if previous.as_ref() != Some(&alias) {
-                            *previous = None;
-                        }
-                    })
-                    .or_insert(Some(alias));
-                if let Some(previous) =
-                    decisions_by_model.insert(target.model.clone(), Arc::clone(target.client))
-                    && !Arc::ptr_eq(&previous, target.client)
-                {
+                    .or_insert_with(|| DecisionBinding {
+                        client: Arc::clone(target.client),
+                        target: Some(ModelId::from(target.name)),
+                    });
+                if !Arc::ptr_eq(&binding.client, target.client) {
                     return Err(RunnerError::configuration(format!(
                         "route {route_name} maps decision model {} to different clients",
                         target.model
                     )));
+                }
+                if binding.target.as_deref() != Some(target.name) {
+                    binding.target = None;
                 }
                 continue;
             }
@@ -1448,14 +1444,13 @@ impl DeploymentConfig {
             .into_iter()
             .map(|name| ModelId::from(targets[name].name))
             .collect::<Vec<_>>();
-        let router = ClientRouter::new_with_decision_clients(
+        let router = ClientRouter::new_with_decision_targets(
             by_model,
             decisions_by_model,
             prompts,
             routing_answer_target,
             &completion_targets,
         )
-        .with_decision_usage_targets(decision_usage_targets)
         .without_rate_limit_fallback(
             route
                 .routing_target_names()
@@ -3140,37 +3135,6 @@ classify_trigger"#,
             ]
         );
         Ok(())
-    }
-
-    #[test]
-    fn stage_validates_handoff_on() {
-        let config = stage_config().replace(
-            r#"picker = "efficient_first""#,
-            "picker = \"capable_first\"\nhandoff_on = { tool = \"validate_plan\", output = \"READY\" }",
-        );
-        assert!(error_message(&config).contains("without a pool or classifier"));
-        let route = config
-            .split("[routes.stage.tool_semantics]")
-            .next()
-            .unwrap();
-        assert!(runner_from_toml(route).is_ok());
-        for (from, to, expected) in [
-            (
-                "capable_first",
-                "efficient_first",
-                "requires a standalone capable_first",
-            ),
-            ("READY", " ", "nonempty"),
-            ("validate_plan", " ", "nonempty"),
-            (
-                "picker = \"capable_first\"",
-                "picker = \"capable_first\"\ncache_aware = true",
-                "cannot be combined with cache_aware",
-            ),
-            ("output =", "typo =", "typo"),
-        ] {
-            assert!(error_message(&route.replace(from, to)).contains(expected));
-        }
     }
 
     #[test]

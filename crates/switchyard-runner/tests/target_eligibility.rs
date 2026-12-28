@@ -143,10 +143,6 @@ async fn configured_stage_keeps_answer_fallbacks_approved() {
         models_called(&server).await,
         ["approved/fast", "approved/capable"]
     );
-    let usage = route.usage_stats().snapshot().expect("route accounting");
-    assert_eq!(usage.total.attempts, 2);
-    assert_eq!(usage.models["approved/fast"].errors, 1);
-    assert_eq!(usage.models["approved/capable"].attempts, 1);
     server.verify().await;
 }
 

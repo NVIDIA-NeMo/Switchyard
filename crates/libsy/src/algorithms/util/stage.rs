@@ -17,10 +17,11 @@
 //! `(-1, +1)`; `confidence` is the magnitude. The `confidence_threshold` dials
 //! how much corroboration a decisive escalation needs (see [`score_signal`]).
 
+use std::borrow::Cow;
+
 use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use serde::Deserialize;
-use switchyard_protocol::codex_namespaces::{split_qualified_name, tool_namespaces};
 
 use super::affinity::has_new_user_turn;
 use super::cache_aware::CacheAware;
@@ -554,10 +555,6 @@ fn ratio(numerator: u32, denominator: u32) -> f64 {
 }
 
 /// Defines the tool result that switches an explicit `handoff_on` route from capable to efficient.
-///
-/// Matches an exact single-block text result, a Codex `exec_command` reply with
-/// exit code 0, a Codex split timing-header block, and an optional trailing
-/// compaction checkpoint message.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffCondition {
@@ -567,54 +564,10 @@ pub struct HandoffCondition {
     pub output: String,
 }
 
-fn is_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_decimal(s: &str) -> bool {
-    match s.split_once('.') {
-        Some((int, frac)) => is_digits(int) && is_digits(frac),
-        None => is_digits(s),
-    }
-}
-
-fn strip_opt_line<'a>(s: &'a str, prefix: &str, valid: fn(&str) -> bool) -> Option<&'a str> {
-    match s.strip_prefix(prefix) {
-        Some(rest) => rest
-            .split_once('\n')
-            .filter(|(v, _)| valid(v))
-            .map(|(_, next)| next),
-        None => Some(s),
-    }
-}
-
 impl HandoffCondition {
-    fn matches_shell(&self, text: &str) -> bool {
-        let check = || -> Option<bool> {
-            let s = strip_opt_line(text, "Chunk ID: ", |id| !id.is_empty())?;
-            let (wt, rest) = s.strip_prefix("Wall time: ")?.split_once(" seconds\n")?;
-            let rest = is_decimal(wt)
-                .then(|| rest.strip_prefix("Process exited with code 0\n"))
-                .flatten()?;
-            let rest = strip_opt_line(rest, "Original token count: ", is_digits)?;
-            let output = rest.strip_prefix("Output:\n")?;
-            Some(output == self.output || output.strip_suffix('\n') == Some(self.output.as_str()))
-        };
-        check().unwrap_or(false)
-    }
-
     fn matches(&self, request: &Request) -> bool {
-        let mut messages = request.llm_request.messages.as_slice();
-        // Strip a trailing Codex compaction prompt so the preceding tool reply can still match.
-        if request.llm_request.is_compaction
-            && let [prior @ .., last] = messages
-            && last.role == Role::User
-            && let [ContentBlock::Text { text }] = last.content.as_slice()
-            && text.starts_with("You are performing a CONTEXT CHECKPOINT")
-        {
-            messages = prior;
-        }
-        let [.., invocation, reply] = messages else {
+        let request = &request.llm_request;
+        let [.., invocation, reply] = request.messages_before_checkpoint() else {
             return false;
         };
         if invocation.role != Role::Assistant || !matches!(reply.role, Role::Tool | Role::User) {
@@ -623,43 +576,19 @@ impl HandoffCondition {
         let [ContentBlock::ToolResult(result)] = reply.content.as_slice() else {
             return false;
         };
-        let mut calls = invocation.content.iter().filter_map(|b| match b {
+        let mut calls = invocation.content.iter().filter_map(|block| match block {
             ContentBlock::ToolCall(call) => Some(call),
             _ => None,
         });
-        // Require a single tool call on the assistant turn so parallel tool calls
-        // cannot trigger a handoff.
+        // A parallel call may still be running when this result arrives.
         let (Some(call), None) = (calls.next(), calls.next()) else {
             return false;
         };
-        if call.name != self.tool
-            || call.id.trim().is_empty()
-            || call.id != result.tool_call_id
-            || result.is_error == Some(true)
-        {
-            return false;
-        }
-        let is_exec_command = self.tool == "exec_command"
-            || tool_namespaces(&request.llm_request.extensions)
-                .and_then(|ns| split_qualified_name(ns, &self.tool))
-                .is_some_and(|(tool, _)| tool == "exec_command");
-        match result.content.as_slice() {
-            [ContentBlock::Text { text }] => {
-                text == &self.output || (is_exec_command && self.matches_shell(text))
-            }
-            [
-                ContentBlock::Text { text: header },
-                ContentBlock::Text { text },
-            ] => {
-                text == &self.output
-                    && header
-                        .strip_prefix("Wall time: ")
-                        .and_then(|s| s.strip_suffix(" seconds\nOutput:"))
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .is_some_and(|s| s.is_finite() && s >= 0.0)
-            }
-            _ => false,
-        }
+        call.name == self.tool
+            && !call.id.trim().is_empty()
+            && call.id == result.tool_call_id
+            && result.is_error != Some(true)
+            && result.matches_output(&call.name, &self.output, &request.extensions)
     }
 }
 
@@ -669,9 +598,8 @@ impl HandoffCondition {
 /// to efficient and applies `hold_turns` or sticky pins.
 pub(crate) struct HandoffClassifier {
     pub(crate) condition: HandoffCondition,
-    pub(crate) hold_turns: i64,
-    pub(crate) capable_sticky: bool,
-    pub(crate) efficient_sticky: bool,
+    pub(crate) capable_hold: Hold,
+    pub(crate) efficient_hold: Hold,
     pub(crate) tier_targets: Option<[ModelId; 2]>,
     pub(crate) handoff_notes: Option<HandoffNoteConfig>,
     pub(crate) capable_system_prompt: Option<String>,
@@ -690,28 +618,15 @@ impl Processor for HandoffClassifier {
             Event::Decision {
                 request, category, ..
             } => {
-                let (tier, sticky) = match category {
-                    Some(Category::Capable) => (Tier::Capable, self.capable_sticky),
-                    Some(Category::Efficient) => (Tier::Efficient, self.efficient_sticky),
+                let (tier, hold) = match category {
+                    Some(Category::Capable) => (Tier::Capable, self.capable_hold),
+                    Some(Category::Efficient) => (Tier::Efficient, self.efficient_hold),
                     _ => return Ok(()),
                 };
-                let label = tier.label().to_string();
-                let prev = state.extra.insert(
-                    agent_key(request, PREVIOUS_TIER_KEY),
-                    StateValue::String(label.clone()),
-                );
-                let switched = match prev {
-                    None => tier == Tier::Efficient,
-                    Some(StateValue::String(p)) => p != label,
-                    _ => false,
-                };
-                if switched {
-                    set_hold(
-                        state,
-                        &agent_key(request, HOLD_TURNS_KEY),
-                        sticky,
-                        self.hold_turns,
-                    );
+                // A successful tool reply can switch the route on its first request.
+                let agent = AgentHold::new(request);
+                if agent.record_choice(state, tier.label().into(), Some(Tier::Capable)) {
+                    agent.start(state, hold);
                 }
             }
             _ => {}
@@ -728,14 +643,9 @@ impl Classifier for HandoffClassifier {
         request: &mut Request,
         driver: &Driver,
     ) -> Result<(Classification, Option<switchyard_protocol::Response>)> {
-        let hold_key = agent_key(request, HOLD_TURNS_KEY);
-        let (tier, source) = if consume_hold(state, &hold_key) {
-            match state.extra.get(&agent_key(request, PREVIOUS_TIER_KEY)) {
-                Some(StateValue::String(l)) if l == Tier::Efficient.label() => {
-                    (Tier::Efficient, DecisionSource::EfficientHold)
-                }
-                _ => (Tier::Capable, DecisionSource::CapableHold),
-            }
+        let agent = AgentHold::new(request);
+        let (tier, source) = if agent.consume(state) {
+            agent.held_tier(state)
         } else {
             let (tier, source) = if self.condition.matches(request) {
                 (Tier::Efficient, DecisionSource::Handoff)
@@ -759,66 +669,131 @@ impl Classifier for HandoffClassifier {
             prepend_system_prompt(&mut request.llm_request, prompt);
         }
         let target = driver.first_model_for(&category)?.clone();
-        record_routing_decision(source, driver.provider_model(&target));
-        driver.set_evidence(serde_json::json!({"source": source.as_str()}));
-        Ok((
-            Classification::Scores(vec![Score {
-                target,
-                confidence: 1.0,
-                category: Some(category),
-                target_locked: true,
-            }]),
-            None,
-        ))
+        Ok((locked_pick(driver, target, Some(category), source), None))
     }
 }
 
-fn agent_key(request: &Request, key: &str) -> String {
-    request
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.agent_id.as_deref())
-        .map_or_else(|| key.to_string(), |agent_id| format!("{key}:{agent_id}"))
+fn locked_pick(
+    driver: &Driver,
+    target: ModelId,
+    category: Option<Category>,
+    source: DecisionSource,
+) -> Classification {
+    record_routing_decision(source, driver.provider_model(&target));
+    driver.set_evidence(serde_json::json!({"source": source.as_str()}));
+    Classification::Scores(vec![Score {
+        target,
+        confidence: 1.0,
+        category,
+        target_locked: true,
+    }])
 }
 
-fn is_hold_active(state: &State, key: &str) -> bool {
-    match state.extra.get(key) {
-        Some(StateValue::Bool(true)) => true,
-        Some(StateValue::Count(remaining)) => *remaining > 0,
-        _ => false,
+#[derive(Clone, Copy)]
+pub(crate) enum Hold {
+    Turns(u32),
+    Sticky,
+}
+
+impl Hold {
+    pub(crate) fn new(turns: i64, sticky: bool) -> Self {
+        if sticky {
+            Self::Sticky
+        } else {
+            // StageRouter rejects invalid counts. Standalone classifiers treat them as zero.
+            Self::Turns(u32::try_from(turns).unwrap_or(0))
+        }
     }
 }
 
-fn consume_hold(state: &mut State, key: &str) -> bool {
-    // Reuse the existing state values: a true flag is an unbounded hold.
-    if matches!(state.extra.get(key), Some(StateValue::Bool(true))) {
-        return true;
-    }
-    let Some(StateValue::Count(remaining)) = state.extra.get_mut(key) else {
-        return false;
-    };
-    if *remaining == 0 {
-        state.extra.remove(key);
-        return false;
-    }
-    *remaining -= 1;
-    if *remaining == 0 {
-        state.extra.remove(key);
-    }
-    true
+// State.extra also travels between requests without a session ID. Keep the
+// existing per-agent keys and the Count/Bool encoding for those callers.
+struct AgentHold {
+    turns: Cow<'static, str>,
+    previous: Cow<'static, str>,
 }
 
-fn set_hold(state: &mut State, key: &str, sticky: bool, turns: i64) {
-    if sticky {
-        state.extra.insert(key.to_string(), StateValue::Bool(true));
-    } else if let Ok(count) = u32::try_from(turns)
-        && count > 0
-    {
-        state
-            .extra
-            .insert(key.to_string(), StateValue::Count(count));
-    } else {
-        state.extra.remove(key);
+impl AgentHold {
+    fn new(request: &Request) -> Self {
+        let agent = request
+            .metadata
+            .as_ref()
+            .and_then(|m| m.agent_id.as_deref());
+        let key = |name: &'static str| match agent {
+            Some(id) => Cow::Owned(format!("{name}:{id}")),
+            None => Cow::Borrowed(name),
+        };
+        Self {
+            turns: key(HOLD_TURNS_KEY),
+            previous: key(PREVIOUS_TIER_KEY),
+        }
+    }
+
+    // Signal routes have no initial tier. Only a switch starts a new hold.
+    fn record_choice(&self, state: &mut State, label: Cow<'_, str>, initial: Option<Tier>) -> bool {
+        let switched = match state.extra.get(self.previous.as_ref()) {
+            Some(StateValue::String(previous)) if previous == label.as_ref() => return false,
+            Some(StateValue::String(_)) => true,
+            None => initial.is_some_and(|tier| tier.label() != label.as_ref()),
+            _ => false,
+        };
+        state.extra.insert(
+            self.previous.to_string(),
+            StateValue::String(label.into_owned()),
+        );
+        switched
+    }
+
+    fn held_tier(&self, state: &State) -> (Tier, DecisionSource) {
+        // A signal can start a capable hold before the first decision is recorded.
+        match state.extra.get(self.previous.as_ref()) {
+            Some(StateValue::String(label)) if label == Tier::Efficient.label() => {
+                (Tier::Efficient, DecisionSource::EfficientHold)
+            }
+            _ => (Tier::Capable, DecisionSource::CapableHold),
+        }
+    }
+
+    fn pool_target<'a>(&self, state: &'a State) -> Option<&'a str> {
+        match state.extra.get(self.previous.as_ref()) {
+            Some(StateValue::String(label)) => label.strip_prefix("pool:"),
+            _ => None,
+        }
+    }
+
+    fn active(&self, state: &State) -> bool {
+        matches!(
+            state.extra.get(self.turns.as_ref()),
+            Some(StateValue::Bool(true) | StateValue::Count(1..))
+        )
+    }
+
+    fn consume(&self, state: &mut State) -> bool {
+        match state.extra.get_mut(self.turns.as_ref()) {
+            Some(StateValue::Bool(true)) => true,
+            Some(StateValue::Count(remaining)) if *remaining > 1 => {
+                *remaining -= 1;
+                true
+            }
+            Some(StateValue::Count(remaining)) => {
+                let held = *remaining == 1;
+                state.extra.remove(self.turns.as_ref());
+                held
+            }
+            _ => false,
+        }
+    }
+
+    fn start(self, state: &mut State, hold: Hold) {
+        let value = match hold {
+            Hold::Sticky => StateValue::Bool(true),
+            Hold::Turns(0) => {
+                state.extra.remove(self.turns.as_ref());
+                return;
+            }
+            Hold::Turns(count) => StateValue::Count(count),
+        };
+        state.extra.insert(self.turns.into_owned(), value);
     }
 }
 
@@ -1000,53 +975,43 @@ impl StageClassifier {
         }
     }
 
-    fn held_pool_target<'a>(state: &'a State, previous_key: &str) -> Option<&'a str> {
-        match state.extra.get(previous_key) {
-            Some(StateValue::String(label)) => label.strip_prefix("pool:"),
-            _ => None,
-        }
-    }
-
     fn resolve_hold(
         &self,
         state: &mut State,
-        request: &Request,
+        agent: &AgentHold,
         driver: &Driver,
-    ) -> Result<Option<(ModelId, Option<Category>, DecisionSource)>> {
-        let hold_key = agent_key(request, HOLD_TURNS_KEY);
-        let previous_key = agent_key(request, PREVIOUS_TIER_KEY);
-        let pool_target = Self::held_pool_target(state, &previous_key).map(str::to_owned);
-        if pool_target.is_some()
-            && state.tool_signals.as_ref().is_some_and(|s| {
-                let mut s = s.clone();
-                s.compacted &= self.compaction_override;
-                override_reason(&s).is_some()
-            })
-        {
-            state.extra.remove(&hold_key);
+    ) -> Result<Option<Classification>> {
+        if !agent.consume(state) {
             return Ok(None);
         }
-        if !consume_hold(state, &hold_key) {
-            return Ok(None);
-        }
-        if let Some(name) = pool_target {
-            let target = ModelId::from(name.as_str());
-            return Ok(self.pool.as_ref().filter(|p| p.contains(&target)).map(|p| {
-                let category = p.category_for(&target);
-                (target, category, DecisionSource::PoolHold)
-            }));
-        }
-        let (category, source) = match state.extra.get(&previous_key) {
-            Some(StateValue::String(label)) if label == Tier::Efficient.label() => {
-                (Category::Efficient, DecisionSource::EfficientHold)
+        if let Some(name) = agent.pool_target(state) {
+            if let Some(mut signal) = state.tool_signals.clone() {
+                signal.compacted &= self.compaction_override;
+                if override_reason(&signal).is_some() {
+                    state.extra.remove(agent.turns.as_ref());
+                    return Ok(None);
+                }
             }
-            _ => (Category::Capable, DecisionSource::CapableHold),
+            let Some(pool) = &self.pool else {
+                return Ok(None);
+            };
+            let Some(target) = pool.targets().iter().find(|target| target.as_str() == name) else {
+                return Ok(None);
+            };
+            return Ok(Some(locked_pick(
+                driver,
+                target.clone(),
+                pool.category_for(target),
+                DecisionSource::PoolHold,
+            )));
+        }
+        let (tier, source) = agent.held_tier(state);
+        let category = match tier {
+            Tier::Capable => Category::Capable,
+            Tier::Efficient => Category::Efficient,
         };
-        Ok(Some((
-            driver.first_model_for(&category)?.clone(),
-            Some(category),
-            source,
-        )))
+        let target = driver.first_model_for(&category)?.clone();
+        Ok(Some(locked_pick(driver, target, Some(category), source)))
     }
 }
 
@@ -1083,20 +1048,16 @@ impl Processor for StageClassifier {
                         });
                     }
                 }
+                let agent = AgentHold::new(request);
                 if self.reset_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
-                    for key in [HOLD_TURNS_KEY, PREVIOUS_TIER_KEY] {
-                        state.extra.remove(&agent_key(request, key));
-                    }
+                    state.extra.remove(agent.turns.as_ref());
+                    state.extra.remove(agent.previous.as_ref());
                     state.tool_signals = None;
                     return Ok(());
                 }
                 // Endpoint holds skip signal extraction; pool holds still extract signals so
                 // override rules can end the hold early.
-                let hold_key = agent_key(request, HOLD_TURNS_KEY);
-                let previous_key = agent_key(request, PREVIOUS_TIER_KEY);
-                if is_hold_active(state, &hold_key)
-                    && Self::held_pool_target(state, &previous_key).is_none()
-                {
+                if agent.active(state) && agent.pool_target(state).is_none() {
                     state.tool_signals = None;
                     return Ok(());
                 }
@@ -1115,25 +1076,19 @@ impl Processor for StageClassifier {
                 ..
             } => {
                 let (label, sticky) = match category {
-                    Some(Category::Capable) => {
-                        (Tier::Capable.label().to_string(), self.capable_sticky)
-                    }
+                    Some(Category::Capable) => (Tier::Capable.label().into(), self.capable_sticky),
                     Some(Category::Efficient) => {
-                        (Tier::Efficient.label().to_string(), self.efficient_sticky)
+                        (Tier::Efficient.label().into(), self.efficient_sticky)
                     }
-                    _ if self.pool.is_some() => (format!("pool:{selected_model_id}"), false),
+                    _ if self.pool.is_some() => (format!("pool:{selected_model_id}").into(), false),
                     _ => return Ok(()),
                 };
-                let hold_key = agent_key(request, HOLD_TURNS_KEY);
-                let previous_key = agent_key(request, PREVIOUS_TIER_KEY);
-                let previous = state
-                    .extra
-                    .insert(previous_key, StateValue::String(label.clone()));
-                if matches!(&previous, Some(StateValue::String(prev)) if prev != &label) {
-                    set_hold(state, &hold_key, sticky, self.hold_turns);
+                let agent = AgentHold::new(request);
+                if agent.record_choice(state, label, None) {
+                    agent.start(state, Hold::new(self.hold_turns, sticky));
                 } else if state.tool_signals.is_some() && category != Some(Category::Capable) {
-                    // A cost veto can cancel a capable hold armed during scoring even when the tier matches.
-                    state.extra.remove(&hold_key);
+                    // A cost veto can cancel a capable hold even when the final tier did not change.
+                    state.extra.remove(agent.turns.as_ref());
                 }
                 Ok(())
             }
@@ -1150,21 +1105,11 @@ impl Classifier for StageClassifier {
         request: &mut Request,
         driver: &Driver,
     ) -> Result<(Classification, Option<switchyard_protocol::Response>)> {
-        let hold_key = agent_key(request, HOLD_TURNS_KEY);
-        if let Some((target, category, source)) = self.resolve_hold(state, request, driver)? {
+        let agent = AgentHold::new(request);
+        if let Some(pick) = self.resolve_hold(state, &agent, driver)? {
             // Clear pool signals so the decision preserves the remaining hold.
             state.tool_signals = None;
-            record_routing_decision(source, driver.provider_model(&target));
-            driver.set_evidence(serde_json::json!({"source": source.as_str()}));
-            return Ok((
-                Classification::Scores(vec![Score {
-                    target,
-                    confidence: 1.0,
-                    category,
-                    target_locked: true,
-                }]),
-                None,
-            ));
+            return Ok((pick, None));
         }
         let Some(mut signal) = state.tool_signals.clone() else {
             return Ok((Classification::Ambiguous(Vec::new()), None));
@@ -1308,7 +1253,7 @@ impl Classifier for StageClassifier {
                 DecisionSource::Override | DecisionSource::Dimensions
             )
         {
-            set_hold(state, &hold_key, false, self.hold_turns);
+            agent.start(state, Hold::new(self.hold_turns, false));
         }
         record_routing_decision(source, driver.provider_model(&target));
         if let Some(tier) = category.as_ref().and_then(Tier::from_category) {
@@ -1331,11 +1276,9 @@ impl Classifier for StageClassifier {
 mod tests {
     use super::*;
     use crate::core::algorithm::RuntimeModels;
+    use serde_json::json;
     use std::sync::Arc;
-    use switchyard_protocol::{Metadata, ModelId, Request, text_request};
-
-    const ESCALATION: &str = "recovering from an error";
-    const DEESCALATION: &str = "settled — carry on";
+    use switchyard_protocol::{Metadata, ModelId, Request, WireFormat, text_request};
 
     fn driver() -> Driver {
         Driver::new(
@@ -1351,6 +1294,314 @@ mod tests {
         .0
     }
 
+    fn signal_from(messages: serde_json::Value) -> ToolSignals {
+        let raw_request = Some(json!({"model": "m", "messages": messages}));
+        let request = Request {
+            raw_request,
+            metadata: Some(Metadata {
+                wire_format: Some(WireFormat::OpenAiChat),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        ToolSignals::from_request(&request, None)
+    }
+
+    #[test]
+    fn critical_severity_overrides_to_capable() {
+        let mut signal = signal_from(json!([{"role": "user", "content": "hi"}]));
+        signal.severity = SEVERITY_CRITICAL;
+        match pick_tier(&signal, PickerMode::EfficientFirst, 0.5) {
+            PickOutcome::Resolved { tier, source, .. } => {
+                assert_eq!(tier, Tier::Capable);
+                assert_eq!(source, DecisionSource::Override);
+            }
+            other => panic!("expected override, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compaction_overrides_to_capable() {
+        let mut signal = signal_from(json!([{"role": "user", "content": "hi"}]));
+        signal.compacted = true;
+        assert!(matches!(
+            pick_tier(&signal, PickerMode::EfficientFirst, 0.5),
+            PickOutcome::Resolved {
+                tier: Tier::Capable,
+                source: DecisionSource::Override,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn repeated_failure_overrides_to_capable() {
+        let signal = ToolSignals {
+            severity: HARD_SEVERITY as f32,
+            repeated_failure: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            pick_tier(&signal, PickerMode::EfficientFirst, 0.5),
+            PickOutcome::Resolved {
+                tier: Tier::Capable,
+                source: DecisionSource::Override,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn override_reasons_are_specific() {
+        assert_eq!(
+            override_reason(&ToolSignals {
+                repeated_failure: true,
+                ..Default::default()
+            }),
+            Some(OverrideReason::RepeatedFailure)
+        );
+        assert_eq!(
+            override_reason(&ToolSignals {
+                severity: SEVERITY_CRITICAL,
+                ..Default::default()
+            }),
+            Some(OverrideReason::CriticalError)
+        );
+        assert_eq!(
+            override_reason(&ToolSignals {
+                compacted: true,
+                ..Default::default()
+            }),
+            Some(OverrideReason::Compaction)
+        );
+    }
+
+    #[test]
+    fn one_signal_scores_below_half() {
+        // A single full wrong signal ≈ 0.46 confidence — just under 0.5.
+        let mut signal = signal_from(json!([{"role": "user", "content": "hi"}]));
+        signal.severity = HARD_SEVERITY as f32;
+        let scored = score_signal(&signal);
+        assert!(scored.score > 0.0);
+        assert!(
+            scored.confidence < 0.5,
+            "one signal should not clear 0.5: {scored:?}"
+        );
+    }
+
+    #[test]
+    fn scorer_ceilings_match_the_documented_values() {
+        // The stage-router guide's "How the score is built" quotes these four
+        // scores. A constant change that moves them must update the guide too.
+        let base = signal_from(json!([{"role": "user", "content": "hi"}]));
+        let cases = [
+            (
+                "hard error alone",
+                ToolSignals {
+                    severity: HARD_SEVERITY as f32,
+                    turn_depth: 1,
+                    ..base.clone()
+                },
+                0.4621,
+            ),
+            (
+                "hard error plus stall",
+                ToolSignals {
+                    severity: HARD_SEVERITY as f32,
+                    turn_depth: STALL_MIN_TURN_DEPTH,
+                    ..base.clone()
+                },
+                0.7616,
+            ),
+            (
+                "one write among three operations, no error",
+                ToolSignals {
+                    recent_write_count: 1,
+                    recent_read_count: 2,
+                    turn_depth: 1,
+                    ..base.clone()
+                },
+                -0.6911,
+            ),
+            (
+                "full clean production",
+                ToolSignals {
+                    recent_write_count: 3,
+                    turn_depth: 1,
+                    ..base.clone()
+                },
+                -0.8741,
+            ),
+        ];
+        for (name, signal, expected) in cases {
+            let scored = score_signal(&signal);
+            assert!(
+                (scored.score - expected).abs() < 0.0005,
+                "{name}: {scored:?}, documented {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn pick_tier_treats_the_exact_threshold_score_as_ambiguous() {
+        // score == threshold maps to p == 0.5 + t/2 exactly, the closed
+        // ambiguous-band endpoint — a deliberate boundary reclassification
+        // from the old `confidence >= threshold` framing.
+        let mut signal = signal_from(json!([{"role": "user", "content": "hi"}]));
+        signal.severity = HARD_SEVERITY as f32;
+        let threshold = score_signal(&signal).confidence;
+        assert!(matches!(
+            pick_tier(&signal, PickerMode::EfficientFirst, threshold),
+            PickOutcome::ConsultClassifier { .. }
+        ));
+    }
+
+    #[test]
+    fn the_picker_mode_names_the_tier_an_undecided_turn_falls_back_to() {
+        assert_eq!(PickerMode::CapableFirst.default_tier(), Tier::Capable);
+        assert_eq!(PickerMode::EfficientFirst.default_tier(), Tier::Efficient);
+    }
+
+    #[test]
+    fn quiet_signal_falls_open_to_default() {
+        let signal = signal_from(json!([{"role": "user", "content": "hi"}]));
+        match pick_tier(&signal, PickerMode::EfficientFirst, 0.5) {
+            PickOutcome::ConsultClassifier { default_tier, .. } => {
+                assert_eq!(default_tier, Tier::Efficient);
+            }
+            other => panic!("expected consult-classifier, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_activity_suppresses_stall_dimensions_without_biasing_the_score() {
+        let signal = ToolSignals {
+            turn_depth: STALL_MIN_TURN_DEPTH,
+            recent_new_count: 1,
+            ..Default::default()
+        };
+
+        let dimensions = dimensions_from_signal(&signal);
+
+        assert_eq!(dimensions.spinning, 0.0);
+        assert_eq!(dimensions.exploring, 0.0);
+        assert_eq!(score_signal(&signal).score, 0.0);
+    }
+
+    #[test]
+    fn old_new_activity_does_not_suppress_a_current_stall() {
+        let signal = ToolSignals {
+            turn_depth: STALL_MIN_TURN_DEPTH,
+            new_count: 1,
+            recent_new_count: 0,
+            ..Default::default()
+        };
+
+        let dimensions = dimensions_from_signal(&signal);
+
+        assert_eq!(dimensions.spinning, 1.0);
+        assert_eq!(dimensions.exploring, 0.0);
+        assert!(score_signal(&signal).score > 0.0);
+    }
+
+    #[test]
+    fn new_activity_does_not_dilute_existing_production() {
+        let baseline = ToolSignals {
+            turn_depth: STALL_MIN_TURN_DEPTH,
+            recent_write_count: 1,
+            ..Default::default()
+        };
+        let with_new = ToolSignals {
+            recent_new_count: 2,
+            new_count: 2,
+            ..baseline.clone()
+        };
+
+        assert_eq!(
+            dimensions_from_signal(&with_new).production_intensity,
+            dimensions_from_signal(&baseline).production_intensity
+        );
+        assert_eq!(score_signal(&with_new), score_signal(&baseline));
+    }
+
+    #[test]
+    fn clean_production_resolves_to_efficient() {
+        let signal = ToolSignals {
+            turn_depth: STALL_MIN_TURN_DEPTH,
+            recent_write_count: 2,
+            recent_read_count: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            pick_tier(&signal, PickerMode::CapableFirst, 0.5),
+            PickOutcome::Resolved {
+                tier: Tier::Efficient,
+                source: DecisionSource::Dimensions,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn one_clean_write_among_many_reads_resolves_to_efficient() {
+        let signal = ToolSignals {
+            turn_depth: STALL_MIN_TURN_DEPTH,
+            recent_write_count: 1,
+            recent_read_count: 15,
+            ..Default::default()
+        };
+        assert!(matches!(
+            pick_tier(&signal, PickerMode::CapableFirst, 0.5),
+            PickOutcome::Resolved {
+                tier: Tier::Efficient,
+                source: DecisionSource::Dimensions,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn production_after_a_recent_error_stays_undecided() {
+        let signal = ToolSignals {
+            turn_depth: STALL_MIN_TURN_DEPTH,
+            severity: 0.3,
+            recent_write_count: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            pick_tier(&signal, PickerMode::CapableFirst, 0.5),
+            PickOutcome::ConsultClassifier {
+                default_tier: Tier::Capable,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn production_never_escalates() {
+        for severity in [0.0, 0.3, HARD_SEVERITY as f32] {
+            for writes in 1..=3 {
+                for reads in 0..=3 {
+                    let signal = ToolSignals {
+                        turn_depth: STALL_MIN_TURN_DEPTH,
+                        severity,
+                        recent_write_count: writes,
+                        recent_read_count: reads,
+                        ..Default::default()
+                    };
+                    let scored = score_signal(&signal);
+                    assert!(
+                        scored.score < 0.5,
+                        "severity {severity}, {writes} writes, {reads} reads: {scored:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // ─── StageClassifier ─────────────────────────────────────────────────
+
+    /// A `State` carrying `signal` as its tool signals.
     fn state_with(signal: ToolSignals) -> State {
         State {
             tool_signals: Some(signal),
@@ -1358,276 +1609,8 @@ mod tests {
         }
     }
 
-    fn critical() -> ToolSignals {
-        ToolSignals {
-            severity: SEVERITY_CRITICAL,
-            ..Default::default()
-        }
-    }
-
-    fn text_req() -> Request {
-        Request {
-            llm_request: text_request(Some("auto".into()), "hi"),
-            ..Default::default()
-        }
-    }
-
-    fn trailing_text(request: &Request) -> Option<String> {
-        request
-            .llm_request
-            .messages
-            .last()
-            .and_then(|m| m.text_content("|"))
-    }
-
-    #[test]
-    fn shell_handoff_needs_complete_successful_command() {
-        let gate = HandoffCondition {
-            tool: "exec_command".into(),
-            output: "READY".into(),
-        };
-        let valid = "Chunk ID: 37ab\nWall time: 0.002 seconds\nProcess exited with code 0\nOriginal token count: 1\nOutput:\nREADY\n";
-        assert!(gate.matches_shell(valid) && !gate.matches_shell("READY"));
-        for (from, to) in [
-            ("code 0", "code 1"),
-            ("code 0", "code 00"),
-            (
-                "Process exited with code 0",
-                "Process running with session ID 1",
-            ),
-            ("READY", "not READY"),
-            ("READY", "READY\nextra"),
-            ("READY", "READY\n"),
-            ("0.002", "NaN"),
-        ] {
-            assert!(!gate.matches_shell(&valid.replace(from, to)));
-        }
-        let exec_reply = |output: &str| {
-            let mut req = Request::default();
-            req.llm_request.messages = vec![
-                switchyard_protocol::Message {
-                    role: Role::Assistant,
-                    content: vec![ContentBlock::ToolCall(switchyard_protocol::ToolCall {
-                        id: "call_1".into(),
-                        name: "exec_command".into(),
-                        arguments: "{}".into(),
-                    })],
-                    phase: None,
-                },
-                switchyard_protocol::Message {
-                    role: Role::Tool,
-                    content: vec![ContentBlock::ToolResult(switchyard_protocol::ToolResult {
-                        tool_call_id: "call_1".into(),
-                        content: vec![ContentBlock::Text {
-                            text: output.into(),
-                        }],
-                        is_error: Some(false),
-                    })],
-                    phase: None,
-                },
-            ];
-            req
-        };
-        assert!(gate.matches(&exec_reply("READY")) && gate.matches(&exec_reply(valid)));
-        assert!(!gate.matches(&exec_reply(&valid.replace("code 0", "code 1"))));
-    }
-
-    #[test]
-    fn retry_tier_bounds_retries_and_escalates_efficient() {
-        use RejectedOutput::{OutputLimit, Unusable};
-        use Tier::{Capable, Efficient};
-        for (tier, reason, n, expected) in [
-            (Efficient, Unusable, 0, None),
-            (Efficient, OutputLimit, 1, Some(Capable)),
-            (Capable, OutputLimit, 1, Some(Capable)),
-            (Capable, OutputLimit, 2, None),
-            (Efficient, Unusable, 1, Some(Efficient)),
-            (Efficient, Unusable, 2, Some(Capable)),
-            (Capable, Unusable, 1, Some(Capable)),
-            (Capable, Unusable, 3, None),
-        ] {
-            assert_eq!(retry_tier(tier, reason, n), expected);
-        }
-    }
-
-    #[test]
-    fn overrides_and_scorer_boundaries() {
-        for (signal, expected_reason) in [
-            (critical(), OverrideReason::CriticalError),
-            (
-                ToolSignals {
-                    compacted: true,
-                    ..Default::default()
-                },
-                OverrideReason::Compaction,
-            ),
-            (
-                ToolSignals {
-                    severity: HARD_SEVERITY as f32,
-                    repeated_failure: true,
-                    ..Default::default()
-                },
-                OverrideReason::RepeatedFailure,
-            ),
-        ] {
-            assert_eq!(override_reason(&signal), Some(expected_reason));
-            assert!(matches!(
-                pick_tier(&signal, PickerMode::EfficientFirst, 0.5),
-                PickOutcome::Resolved {
-                    tier: Tier::Capable,
-                    source: DecisionSource::Override,
-                    ..
-                }
-            ));
-        }
-
-        for (signal, expected) in [
-            (
-                ToolSignals {
-                    severity: HARD_SEVERITY as f32,
-                    turn_depth: 1,
-                    ..Default::default()
-                },
-                0.4621,
-            ),
-            (
-                ToolSignals {
-                    severity: HARD_SEVERITY as f32,
-                    turn_depth: STALL_MIN_TURN_DEPTH,
-                    ..Default::default()
-                },
-                0.7616,
-            ),
-            (
-                ToolSignals {
-                    recent_write_count: 1,
-                    recent_read_count: 2,
-                    turn_depth: 1,
-                    ..Default::default()
-                },
-                -0.6911,
-            ),
-            (
-                ToolSignals {
-                    recent_write_count: 3,
-                    turn_depth: 1,
-                    ..Default::default()
-                },
-                -0.8741,
-            ),
-        ] {
-            assert!((score_signal(&signal).score - expected).abs() < 0.0005);
-        }
-
-        // Treat a score equal to the threshold as ambiguous rather than decisive.
-        let hard = ToolSignals {
-            severity: HARD_SEVERITY as f32,
-            ..Default::default()
-        };
-        assert!(matches!(
-            pick_tier(
-                &hard,
-                PickerMode::EfficientFirst,
-                score_signal(&hard).confidence
-            ),
-            PickOutcome::ConsultClassifier {
-                default_tier: Tier::Efficient,
-                ..
-            }
-        ));
-        assert!(matches!(
-            pick_tier(&ToolSignals::default(), PickerMode::CapableFirst, 0.5),
-            PickOutcome::ConsultClassifier {
-                default_tier: Tier::Capable,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn stall_new_activity_and_production_invariants() {
-        let fresh_new = ToolSignals {
-            turn_depth: STALL_MIN_TURN_DEPTH,
-            recent_new_count: 1,
-            ..Default::default()
-        };
-        let old_new = ToolSignals {
-            turn_depth: STALL_MIN_TURN_DEPTH,
-            new_count: 1,
-            ..Default::default()
-        };
-        assert_eq!(
-            (
-                dimensions_from_signal(&fresh_new).spinning,
-                score_signal(&fresh_new).score
-            ),
-            (0.0, 0.0)
-        );
-        assert_eq!(dimensions_from_signal(&old_new).spinning, 1.0);
-
-        let write = ToolSignals {
-            turn_depth: STALL_MIN_TURN_DEPTH,
-            recent_write_count: 1,
-            ..Default::default()
-        };
-        let write_with_new = ToolSignals {
-            recent_new_count: 2,
-            new_count: 2,
-            ..write.clone()
-        };
-        assert_eq!(score_signal(&write), score_signal(&write_with_new));
-
-        assert!(matches!(
-            pick_tier(
-                &ToolSignals {
-                    turn_depth: STALL_MIN_TURN_DEPTH,
-                    recent_write_count: 1,
-                    recent_read_count: 15,
-                    ..Default::default()
-                },
-                PickerMode::CapableFirst,
-                0.5
-            ),
-            PickOutcome::Resolved {
-                tier: Tier::Efficient,
-                source: DecisionSource::Dimensions,
-                ..
-            }
-        ));
-        assert!(matches!(
-            pick_tier(
-                &ToolSignals {
-                    turn_depth: STALL_MIN_TURN_DEPTH,
-                    severity: 0.3,
-                    recent_write_count: 1,
-                    ..Default::default()
-                },
-                PickerMode::CapableFirst,
-                0.5
-            ),
-            PickOutcome::ConsultClassifier {
-                default_tier: Tier::Capable,
-                ..
-            }
-        ));
-        for severity in [0.0, 0.3, HARD_SEVERITY as f32] {
-            for writes in 1..=3 {
-                for reads in 0..=3 {
-                    let s = ToolSignals {
-                        turn_depth: STALL_MIN_TURN_DEPTH,
-                        severity,
-                        recent_write_count: writes,
-                        recent_read_count: reads,
-                        ..Default::default()
-                    };
-                    assert!(score_signal(&s).score < 0.5);
-                }
-            }
-        }
-    }
-
     #[tokio::test]
-    async fn classifier_threshold_overrides_and_abstains() -> Result<()> {
+    async fn classified_tier_controls_the_stage_threshold() -> Result<()> {
         let mut state = state_with(ToolSignals {
             severity: 0.3,
             recent_edit_count: 1,
@@ -1640,221 +1623,402 @@ mod tests {
             (Tier::Capable, 0.5, None),
         ] {
             set_fall_open(&mut state, tier);
-            let (c, _) = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
+            let (classification, _) = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
                 .with_capable_first_threshold(threshold)
                 .score(&mut state, &mut Request::default(), &driver())
                 .await?;
-            assert_eq!(c.argmax(false)?.map(|s| s.target), expected);
+            assert_eq!(
+                classification.argmax(false)?.map(|score| score.target),
+                expected
+            );
         }
-
-        for mut empty in [State::default(), state_with(ToolSignals::default())] {
-            let (c, _) = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
-                .score(&mut empty, &mut Request::default(), &driver())
-                .await?;
-            assert!(c.argmax(false)?.is_none());
-        }
-
-        let (c, _) = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
-            .score(
-                &mut state_with(critical()),
-                &mut Request::default(),
-                &driver(),
-            )
-            .await?;
-        let win = c.argmax(false)?.unwrap();
-        assert_eq!(
-            (win.target.as_str(), win.confidence, win.target_locked),
-            ("strong", 1.0, true)
-        );
-
-        let (c, _) = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
-            .score(
-                &mut state_with(ToolSignals {
-                    tests_passed: true,
-                    no_error_streak: 1,
-                    recent_write_count: 1,
-                    ..Default::default()
-                }),
-                &mut Request::default(),
-                &driver(),
-            )
-            .await?;
-        let win = c.argmax(false)?.unwrap();
-        assert_eq!((win.target.as_str(), win.target_locked), ("weak", false));
         Ok(())
     }
 
     #[tokio::test]
-    async fn capable_hold_counts_down_isolates_agents_and_skips_signals() -> Result<()> {
-        let classifier = StageClassifier::new(PickerMode::EfficientFirst, 0.5);
+    async fn classifier_defaults_without_tool_signals() -> Result<()> {
+        // No tool activity yet — nothing to score, so the signals have no opinion
+        // and the turn belongs to whatever the cascade has behind them.
+        let mut state = State::default();
+        let classification = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
+            .score(&mut state, &mut Request::default(), &driver())
+            .await?;
+        assert!(classification.0.argmax(false)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn classifier_escalates_critical_severity_to_strong() -> Result<()> {
+        // Critical severity is a hard override → a definite score for the capable tier.
+        let signal = ToolSignals {
+            severity: SEVERITY_CRITICAL,
+            ..Default::default()
+        };
+        let mut state = state_with(signal);
         let driver = driver();
+        let classification = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
+            .score(&mut state, &mut Request::default(), &driver)
+            .await?;
+        match classification.0 {
+            Classification::Scores(scores) => {
+                assert_eq!(scores.len(), 1);
+                assert_eq!(scores[0].target, "strong");
+                // An override is maximally certain, not `score.abs() == 0.0`.
+                assert_eq!(scores[0].confidence, 1.0);
+                assert!(scores[0].target_locked);
+            }
+            _ => panic!("expected a definite classification"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clean_production_resolves_to_the_efficient_tier() -> Result<()> {
+        let signal = ToolSignals {
+            tests_passed: true,
+            no_error_streak: 1,
+            recent_write_count: 1,
+            severity: 0.0,
+            ..Default::default()
+        };
+        let mut state = state_with(signal);
+        let driver = driver();
+        let classification = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
+            .score(&mut state, &mut Request::default(), &driver)
+            .await?;
+        match classification.0 {
+            Classification::Scores(scores) => {
+                assert_eq!(scores[0].target, "weak");
+                assert!(!scores[0].target_locked);
+            }
+            _ => panic!("expected a definite classification"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn escalation_holds_capable_for_two_more_turns() -> Result<()> {
+        let classifier = StageClassifier::new(PickerMode::EfficientFirst, 0.5);
         let mut state = state_with(critical());
+        let driver = driver();
+
         for _ in 0..3 {
-            let (c, _) = classifier
+            let classification = classifier
                 .score(&mut state, &mut Request::default(), &driver)
                 .await?;
-            assert_eq!(c.argmax(false)?.unwrap().target, "strong");
-            state.tool_signals = Some(ToolSignals {
-                tests_passed: true,
-                no_error_streak: 1,
-                severity: HARD_SEVERITY as f32,
-                ..Default::default()
-            });
+            assert_eq!(classification.0.argmax(false)?.unwrap().target, "strong");
+            state.tool_signals = Some(ToolSignals::default());
         }
-        state.tool_signals = Some(ToolSignals::default());
-        assert!(
-            classifier
-                .score(&mut state, &mut Request::default(), &driver)
-                .await?
-                .0
-                .argmax(false)?
-                .is_none()
-        );
 
-        // Zero hold_turns disables the hold.
-        let mut no_hold = state_with(critical());
-        let zero = StageClassifier::new(PickerMode::EfficientFirst, 0.5).with_hold_turns(0);
-        zero.score(&mut no_hold, &mut Request::default(), &driver)
+        let classification = classifier
+            .score(&mut state, &mut Request::default(), &driver)
             .await?;
-        no_hold.tool_signals = Some(ToolSignals::default());
-        assert!(
-            zero.score(&mut no_hold, &mut Request::default(), &driver)
-                .await?
-                .0
-                .argmax(false)?
-                .is_none()
-        );
+        assert!(classification.0.argmax(false)?.is_none());
+        Ok(())
+    }
 
-        // Track each hold per `agent_id` so parallel subagents do not overwrite each other.
-        let mut scoped = state_with(critical());
-        let req_for = |id: &str| Request {
+    #[tokio::test]
+    async fn passing_tests_do_not_interrupt_the_capable_hold() -> Result<()> {
+        let classifier = StageClassifier::new(PickerMode::EfficientFirst, 0.5);
+        let mut state = state_with(critical());
+        let driver = driver();
+        classifier
+            .score(&mut state, &mut Request::default(), &driver)
+            .await?;
+        state.tool_signals = Some(ToolSignals {
+            tests_passed: true,
+            no_error_streak: 1,
+            severity: HARD_SEVERITY as f32,
+            ..Default::default()
+        });
+
+        let classification = classifier
+            .score(&mut state, &mut Request::default(), &driver)
+            .await?;
+        assert_eq!(classification.0.argmax(false)?.unwrap().target, "strong");
+        assert_eq!(state.extra.get(HOLD_TURNS_KEY), Some(&StateValue::Count(1)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capable_hold_is_isolated_per_agent() -> Result<()> {
+        let classifier = StageClassifier::new(PickerMode::EfficientFirst, 0.5);
+        let mut state = state_with(critical());
+        let driver = driver();
+        let mut parent = Request {
             metadata: Some(Metadata {
-                agent_id: Some(id.into()),
+                agent_id: Some("parent".to_string()),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        classifier
-            .score(&mut scoped, &mut req_for("parent"), &driver)
-            .await?;
-        scoped.tool_signals = Some(ToolSignals::default());
-        assert!(
-            classifier
-                .score(&mut scoped, &mut req_for("child"), &driver)
-                .await?
-                .0
-                .argmax(false)?
-                .is_none()
-        );
-        assert_eq!(
-            scoped.extra.get("hold_turns:parent"),
-            Some(&StateValue::Count(2))
-        );
+        classifier.score(&mut state, &mut parent, &driver).await?;
 
-        // Held turns skip signal extraction and notes, and resolve at confidence 1.0.
-        for (label, target, category) in [
+        state.tool_signals = Some(ToolSignals::default());
+        let mut child = Request {
+            metadata: Some(Metadata {
+                agent_id: Some("child".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let classification = classifier.score(&mut state, &mut child, &driver).await?;
+
+        assert!(classification.0.argmax(false)?.is_none());
+        assert!(matches!(
+            state.extra.get("hold_turns:parent"),
+            Some(StateValue::Count(2))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_disables_the_capable_hold() -> Result<()> {
+        let classifier = StageClassifier::new(PickerMode::EfficientFirst, 0.5).with_hold_turns(0);
+        let mut state = state_with(critical());
+        let driver = driver();
+        classifier
+            .score(&mut state, &mut Request::default(), &driver)
+            .await?;
+        state.tool_signals = Some(ToolSignals::default());
+
+        let classification = classifier
+            .score(&mut state, &mut Request::default(), &driver)
+            .await?;
+        assert!(classification.0.argmax(false)?.is_none());
+        Ok(())
+    }
+
+    /// Holds skip signal extraction and notes, then resolve at full confidence.
+    #[tokio::test]
+    async fn held_decisions_have_full_confidence_without_tool_signals() -> Result<()> {
+        for (tier_label, target, category) in [
             (Tier::Capable.label(), "strong", Category::Capable),
             (Tier::Efficient.label(), "weak", Category::Efficient),
         ] {
             for value in [StateValue::Count(1), StateValue::Bool(true)] {
-                let mut st = State::default();
-                st.extra.insert(HOLD_TURNS_KEY.into(), value);
-                st.extra
-                    .insert(PREVIOUS_TIER_KEY.into(), StateValue::String(label.into()));
-                let c = StageClassifier::new(PickerMode::EfficientFirst, 0.5).with_handoff_notes(
-                    HandoffNoteConfig::new(ESCALATION, Some(DEESCALATION.into()), false),
+                let mut state = State::default();
+                state.extra.insert(HOLD_TURNS_KEY.to_string(), value);
+                state.extra.insert(
+                    PREVIOUS_TIER_KEY.to_string(),
+                    StateValue::String(tier_label.to_string()),
                 );
-                let mut req = crate::algorithms::util::tier_fixtures::turn_request(true);
-                let orig = req.llm_request.clone();
-                c.process(
-                    &mut st,
-                    Event::Request {
-                        request: &mut req,
-                        driver: &driver,
-                    },
-                )
-                .await?;
-                assert!(st.tool_signals.is_none());
-                let win = c
-                    .score(&mut st, &mut req, &driver)
-                    .await?
-                    .0
-                    .argmax(false)?
-                    .unwrap();
+                let classifier = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
+                    .with_handoff_notes(config(false));
+                let mut request = crate::algorithms::util::tier_fixtures::turn_request(true);
+                let original = request.llm_request.clone();
+                let driver = driver();
+                classifier
+                    .process(
+                        &mut state,
+                        Event::Request {
+                            request: &mut request,
+                            driver: &driver,
+                        },
+                    )
+                    .await?;
+                assert!(
+                    state.tool_signals.is_none(),
+                    "held turns must not extract signals"
+                );
+                let (classification, _) =
+                    classifier.score(&mut state, &mut request, &driver).await?;
+                let winner = classification.argmax(false)?.expect("a hold must resolve");
+                assert_eq!(winner.target, target);
+                assert_eq!(winner.category, Some(category.clone()));
+                assert_eq!(winner.confidence, 1.0);
+                assert!(winner.target_locked);
                 assert_eq!(
-                    (
-                        win.target.as_str(),
-                        win.category,
-                        win.confidence,
-                        win.target_locked
-                    ),
-                    (target, Some(category.clone()), 1.0, true)
+                    request.llm_request, original,
+                    "held turns must not add handoff notes"
                 );
-                assert_eq!(req.llm_request, orig);
             }
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn handoff_notes_gate_and_attach_only_on_signal_decisions() -> Result<()> {
-        let gated = HandoffNoteConfig::new(ESCALATION, Some(DEESCALATION.into()), true);
-        let ungated = HandoffNoteConfig::new(ESCALATION, None, false);
+    async fn classifier_falls_open_to_default_and_records_it() -> Result<()> {
+        // A quiet signal corroborates neither axis, so the scorer abstains.
+        let mut state = state_with(ToolSignals::default());
+        let classification = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
+            .score(&mut state, &mut Request::default(), &driver())
+            .await?;
+        assert!(classification.0.argmax(false)?.is_none());
+        Ok(())
+    }
+
+    const ESCALATION: &str = "recovering from an error";
+    const DEESCALATION: &str = "settled — carry on";
+
+    fn config(only_on_wrong_signal_escalation: bool) -> HandoffNoteConfig {
+        HandoffNoteConfig::new(
+            ESCALATION,
+            Some(DEESCALATION.to_string()),
+            only_on_wrong_signal_escalation,
+        )
+    }
+
+    #[test]
+    fn escalation_note_applies_to_signal_driven_capable() {
+        for source in [DecisionSource::Override, DecisionSource::Dimensions] {
+            assert_eq!(
+                config(true).note_for(Tier::Capable, source),
+                Some(ESCALATION)
+            );
+        }
+    }
+
+    #[test]
+    fn no_escalation_note_on_an_ambiguous_turn_when_gated() {
         assert_eq!(
-            gated.note_for(Tier::Capable, DecisionSource::Override),
-            Some(ESCALATION)
-        );
-        assert_eq!(
-            gated.note_for(Tier::Capable, DecisionSource::Ambiguous),
+            config(true).note_for(Tier::Capable, DecisionSource::Ambiguous),
             None
         );
+    }
+
+    #[test]
+    fn escalation_note_on_an_ambiguous_turn_when_not_gated() {
         assert_eq!(
-            ungated.note_for(Tier::Capable, DecisionSource::Ambiguous),
+            config(false).note_for(Tier::Capable, DecisionSource::Ambiguous),
             Some(ESCALATION)
         );
+    }
+
+    #[test]
+    fn deescalation_note_applies_to_efficient_when_configured() {
         assert_eq!(
-            gated.note_for(Tier::Efficient, DecisionSource::Dimensions),
+            config(true).note_for(Tier::Efficient, DecisionSource::Dimensions),
             Some(DEESCALATION)
         );
+    }
+
+    #[test]
+    fn no_deescalation_note_when_unconfigured() {
+        let config = HandoffNoteConfig::new(ESCALATION, None, true);
         assert_eq!(
-            ungated.note_for(Tier::Efficient, DecisionSource::Dimensions),
+            config.note_for(Tier::Efficient, DecisionSource::Dimensions),
             None
         );
+    }
 
-        let driver = driver();
-        let classifier =
-            StageClassifier::new(PickerMode::EfficientFirst, 0.5).with_handoff_notes(gated);
+    // ─── handoff notes ───────────────────────────────────────────────────
+
+    /// A classifier that hands the capable tier an escalation note, gated to
+    /// signal-driven escalations.
+    fn noting_classifier(mode: PickerMode) -> StageClassifier {
+        StageClassifier::new(mode, 0.5).with_handoff_notes(HandoffNoteConfig::new(
+            ESCALATION,
+            Some(DEESCALATION.to_string()),
+            true,
+        ))
+    }
+
+    /// A one-user-turn request, the thing a note gets spliced into.
+    fn request() -> Request {
+        Request {
+            llm_request: text_request(Some("auto".to_string()), "hi"),
+            raw_request: None,
+            metadata: None,
+        }
+    }
+
+    /// The trailing user turn's text, note included.
+    fn trailing_text(request: &Request) -> Option<String> {
+        request
+            .llm_request
+            .messages
+            .last()
+            .and_then(|message| message.text_content("|"))
+    }
+
+    /// The signal that forces an escalation on the override path.
+    fn critical() -> ToolSignals {
+        ToolSignals {
+            severity: SEVERITY_CRITICAL,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signal_driven_escalation_carries_the_note() -> Result<()> {
         let mut state = state_with(critical());
-        let mut first = text_req();
+        let mut request = request();
+        let driver = driver();
+
+        noting_classifier(PickerMode::EfficientFirst)
+            .score(&mut state, &mut request, &driver)
+            .await?;
+
+        assert_eq!(trailing_text(&request), Some(ESCALATION.to_string()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn held_turns_do_not_repeat_the_escalation_note() -> Result<()> {
+        let classifier = noting_classifier(PickerMode::EfficientFirst);
+        let mut state = state_with(critical());
+        let driver = driver();
+
+        let mut first = request();
         classifier.score(&mut state, &mut first, &driver).await?;
-        assert_eq!(trailing_text(&first).as_deref(), Some(ESCALATION));
-        let mut held = text_req();
-        classifier.score(&mut state, &mut held, &driver).await?;
-        assert_eq!(trailing_text(&held).as_deref(), Some("hi"));
+        assert_eq!(trailing_text(&first), Some(ESCALATION.to_string()));
 
-        let mut clean = text_req();
-        classifier
-            .score(
-                &mut state_with(ToolSignals {
-                    tests_passed: true,
-                    no_error_streak: 1,
-                    recent_write_count: 1,
-                    ..Default::default()
-                }),
-                &mut clean,
-                &driver,
-            )
-            .await?;
-        assert_eq!(trailing_text(&clean).as_deref(), Some(DEESCALATION));
+        for _ in 0..2 {
+            let mut held = request();
+            classifier.score(&mut state, &mut held, &driver).await?;
+            assert_eq!(trailing_text(&held), Some("hi".to_string()));
+        }
+        Ok(())
+    }
 
-        let mut ambig = text_req();
-        let (c, _) = classifier
-            .score(&mut state_with(ToolSignals::default()), &mut ambig, &driver)
+    #[tokio::test]
+    async fn clean_production_hands_back_with_the_deescalation_note() -> Result<()> {
+        let signal = ToolSignals {
+            tests_passed: true,
+            no_error_streak: 1,
+            recent_write_count: 1,
+            ..Default::default()
+        };
+        let mut state = state_with(signal);
+        let mut request = request();
+        let driver = driver();
+
+        noting_classifier(PickerMode::EfficientFirst)
+            .score(&mut state, &mut request, &driver)
             .await?;
-        assert!(
-            matches!(c, Classification::Ambiguous(_))
-                && trailing_text(&ambig).as_deref() == Some("hi")
-        );
+
+        assert_eq!(trailing_text(&request), Some(DEESCALATION.to_string()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_note_on_an_ambiguous_turn() -> Result<()> {
+        // A quiet signal falls open: the cascade, not these signals, picks the
+        // tier, so there is no signal-driven handover to narrate.
+        let mut state = state_with(ToolSignals::default());
+        let mut request = request();
+
+        let classification = noting_classifier(PickerMode::CapableFirst)
+            .score(&mut state, &mut request, &driver())
+            .await?;
+
+        assert!(matches!(classification.0, Classification::Ambiguous(_)));
+        assert_eq!(trailing_text(&request), Some("hi".to_string()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_note_when_notes_are_unconfigured() -> Result<()> {
+        let mut state = state_with(critical());
+        let mut request = request();
+        let driver = driver();
+
+        StageClassifier::new(PickerMode::EfficientFirst, 0.5)
+            .score(&mut state, &mut request, &driver)
+            .await?;
+
+        assert_eq!(trailing_text(&request), Some("hi".to_string()));
         Ok(())
     }
 }

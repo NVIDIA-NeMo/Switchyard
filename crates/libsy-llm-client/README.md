@@ -30,14 +30,16 @@ consuming or dropping the response. In Python, `switchyard.runner.Runner.usage_s
 returns the same totals for calls the runner makes. External answer clients track their
 own usage. A custom observer replaces the default counter.
 
-Each owner tracks totals and up to 128 provider model IDs (256 bytes max each); extra
-IDs increment `ungrouped_attempts` and still add to totals. Call `reset()` to clear
-counters. Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before creating clients to turn off
+Each counter set stores up to 128 model IDs of at most 256 bytes each. This limits
+the ID text to 32 KiB. Attempts for longer IDs or new models beyond the limit still
+count toward `total` and `purposes` and increment `ungrouped_attempts`. They never
+replace an existing model. Call `reset()` to clear the counters.
+Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before creating clients to turn off
 automatic counters; explicit observers still run. Local counters write no files and send
 no telemetry.
 
-Pass `switchyard_observability::RequestAccounting` to `Route::execute` or
-`Route::decide_with_observer` to receive logical calls (`run`) and provider calls
+Pass `switchyard_llm_client::RequestAccounting` to `Route::execute_with_accounting` or
+`Route::decide_with_accounting` to receive logical calls (`run`) and provider calls
 (`attempts`) together with the same `logical_call_id`. Direct clients accept an optional
 `CallUsageContext` through `call_with_usage_observer`.
 

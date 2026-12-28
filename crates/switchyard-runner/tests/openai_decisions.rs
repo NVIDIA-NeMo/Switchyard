@@ -96,7 +96,7 @@ choices = [
             },
             Some(Arc::new(move |event| {
                 sender.send(event).unwrap();
-            }) as switchyard_llm_client::RunObserver),
+            })),
         )
         .await?;
     assert_eq!(output.selected_model, "weak");

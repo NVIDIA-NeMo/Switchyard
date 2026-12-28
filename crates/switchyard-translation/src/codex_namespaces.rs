@@ -94,7 +94,8 @@ pub fn qualified_tool_origins(
 ///
 /// Walks the whole value, covering tool calls in buffered responses
 /// and streaming events, plus the top-level name in
-/// `response.function_call_arguments.done`. Preserves an existing `namespace`.
+/// `response.function_call_arguments.done`. A call with a namespace already
+/// has its native name, even when it matches another tool's flattened name.
 pub fn restore_qualified_tool_names(body: &mut Value, origins: &HashMap<String, (String, String)>) {
     if origins.is_empty() {
         return;
@@ -111,17 +112,15 @@ pub fn restore_qualified_tool_names(body: &mut Value, origins: &HashMap<String, 
                 Some(
                     "function_call" | "custom_tool_call" | "response.function_call_arguments.done"
                 )
-            ) && let Some(name) = object.get("name").and_then(Value::as_str)
+            ) && object
+                .get("namespace")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                && let Some(name) = object.get("name").and_then(Value::as_str)
                 && let Some((tool, namespace)) = origins.get(name)
             {
                 object.insert("name".to_string(), Value::String(tool.clone()));
-                if object
-                    .get("namespace")
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-                {
-                    object.insert("namespace".to_string(), Value::String(namespace.clone()));
-                }
+                object.insert("namespace".to_string(), Value::String(namespace.clone()));
             }
             for value in object.values_mut() {
                 restore_qualified_tool_names(value, origins);
@@ -132,42 +131,35 @@ pub fn restore_qualified_tool_names(body: &mut Value, origins: &HashMap<String, 
 }
 
 /// Flattens top-level tool namespaces and their references for Responses providers.
-/// Leaves `additional_tools` custom tools in their native namespace.
+/// Tools declared in `additional_tools` and their references keep their native namespace.
 pub fn flatten_codex_namespaces_for_provider(body: &mut Value) {
     let Value::Object(object) = body else {
         return;
     };
-    let (mut custom, mut top_level_custom) = (HashSet::new(), HashSet::new());
-    if let Some(Value::Array(tools)) = object.get_mut("tools") {
-        let mut flat = Vec::with_capacity(tools.len());
-        for tool in std::mem::take(tools) {
-            if tool.get("type").and_then(Value::as_str) == Some("custom")
-                && let Some(name) = tool.get("name").and_then(Value::as_str)
-            {
-                top_level_custom.insert(name.to_owned());
-            }
-            push_flat_tool(&mut flat, tool, &mut custom);
-        }
-        *tools = flat;
+    let Some(Value::Array(tools)) = object.get_mut("tools") else {
+        return;
+    };
+    let mut flattened = HashSet::new();
+    let mut flat = Vec::with_capacity(tools.len());
+    for tool in std::mem::take(tools) {
+        push_flat_tool(&mut flat, tool, &mut flattened);
     }
-    // Leave namespaced custom tool calls untouched when their flattened name collides with
-    // an existing top-level custom tool.
-    custom.retain(|name| !top_level_custom.contains(name));
-    let flatten = |item: &mut Map<String, Value>| match item.get("type").and_then(Value::as_str) {
-        Some("function" | "function_call") => {
-            if let Some(Value::String(ns)) = item.remove("namespace") {
-                qualify_name(item, &ns);
-            }
+    *tools = flat;
+    if flattened.is_empty() {
+        return;
+    }
+    let flatten = |item: &mut Map<String, Value>| {
+        if item.contains_key("namespace")
+            && matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("function" | "function_call" | "custom" | "custom_tool_call")
+            )
+            && let Some(qualified) = wire_tool_name(item)
+            && flattened.contains(&qualified)
+        {
+            item.remove("namespace");
+            item.insert("name".to_string(), Value::String(qualified));
         }
-        Some("custom" | "custom_tool_call") => {
-            if let Some(qualified) = wire_tool_name(item)
-                && custom.contains(&qualified)
-                && item.remove("namespace").is_some()
-            {
-                item.insert("name".to_string(), Value::String(qualified));
-            }
-        }
-        _ => {}
     };
     if let Some(Value::Array(items)) = object.get_mut("input") {
         for item in items.iter_mut().filter_map(Value::as_object_mut) {
@@ -186,7 +178,7 @@ pub fn flatten_codex_namespaces_for_provider(body: &mut Value) {
     }
 }
 
-fn push_flat_tool(out: &mut Vec<Value>, tool: Value, custom: &mut HashSet<String>) {
+fn push_flat_tool(out: &mut Vec<Value>, tool: Value, flattened: &mut HashSet<String>) {
     let Value::Object(mut object) = tool else {
         out.push(tool);
         return;
@@ -203,22 +195,18 @@ fn push_flat_tool(out: &mut Vec<Value>, tool: Value, custom: &mut HashSet<String
     let namespace = object
         .get("name")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+        .unwrap_or_default();
     for mut child in children {
-        if let Value::Object(obj) = &mut child {
-            match obj.get("type").and_then(Value::as_str) {
-                Some("function") => {
-                    qualify_name(obj, &namespace);
-                    ensure_function_description(obj);
-                }
-                Some("custom") => {
-                    qualify_name(obj, &namespace);
-                    if let Some(name) = obj.get("name").and_then(Value::as_str) {
-                        custom.insert(name.to_owned());
-                    }
-                }
-                _ => {}
+        if let Value::Object(obj) = &mut child
+            && matches!(
+                obj.get("type").and_then(Value::as_str),
+                Some("function" | "custom")
+            )
+        {
+            qualify_name(obj, namespace);
+            ensure_function_description(obj);
+            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                flattened.insert(name.to_owned());
             }
         }
         out.push(child);
@@ -291,54 +279,97 @@ mod tests {
     }
 
     #[test]
-    fn restores_qualified_names_and_preserves_existing_namespaces() {
-        let origins = qualified_tool_origins(&extensions(&[
-            ("mcp__docs", "search"),
-            ("multi_agent_v1", "spawn_agent"),
-            ("alpha", "lookup"),
-        ]));
-        let mut body = json!([
-            {"type": "function_call", "name": "search"},
-            {"type": "response.function_call_arguments.done", "name": "docs__search"},
-            {"type": "function_call", "name": "multi_agent_v1__spawn_agent"},
-            {"type": "function_call", "name": "alpha__lookup", "namespace": null},
-            {"type": "function_call", "name": "alpha__lookup", "namespace": "kept"}
+    fn leaves_unqualified_names_alone() {
+        let origins = qualified_tool_origins(&extensions(&[("mcp__docs", "search")]));
+        let mut response = json!([
+            {"output": [{"type": "function_call", "name": "search"}]},
+            {"type": "response.output_item.done", "item": {
+                "type": "function_call", "name": "docs__search"
+            }},
+            {"type": "response.function_call_arguments.done", "name": "docs__search"}
         ]);
-        restore_qualified_tool_names(&mut body, &origins);
-        assert_eq!(
-            body,
-            json!([
-                {"type": "function_call", "name": "search"},
-                {"type": "response.function_call_arguments.done", "name": "docs__search"},
-                {"type": "function_call", "name": "spawn_agent", "namespace": "multi_agent_v1"},
-                {"type": "function_call", "name": "lookup", "namespace": "alpha"},
-                {"type": "function_call", "name": "lookup", "namespace": "kept"}
-            ])
-        );
+        let before = response.clone();
+
+        restore_qualified_tool_names(&mut response, &origins);
+
+        assert_eq!(response, before);
+    }
+
+    // Codex namespaces builtin groups too, so nothing may key on `mcp__`.
+    #[test]
+    fn resolves_namespaces_that_are_not_mcp_servers() {
+        let origins = qualified_tool_origins(&extensions(&[("multi_agent_v1", "spawn_agent")]));
+        let mut response = json!({
+            "output": [{"type": "function_call", "name": "multi_agent_v1__spawn_agent"}]
+        });
+
+        restore_qualified_tool_names(&mut response, &origins);
+
+        assert_eq!(response["output"][0]["name"], "spawn_agent");
+        assert_eq!(response["output"][0]["namespace"], "multi_agent_v1");
+    }
+
+    #[test]
+    fn restores_namespace_when_upstream_sends_null_namespace() {
+        let origins = qualified_tool_origins(&extensions(&[("alpha", "lookup")]));
+        let mut response = json!({
+            "output": [
+                {"type": "function_call", "name": "alpha__lookup", "namespace": null},
+                {"type": "function_call", "name": "alpha__lookup", "namespace": "kept"}
+            ]
+        });
+
+        restore_qualified_tool_names(&mut response, &origins);
+
+        assert_eq!(response["output"][0]["name"], "lookup");
+        assert_eq!(response["output"][0]["namespace"], "alpha");
+        assert_eq!(response["output"][1]["name"], "alpha__lookup");
+        assert_eq!(response["output"][1]["namespace"], "kept");
     }
 
     #[test]
     fn flattens_allowed_tools_function_namespaces_for_provider() {
         let mut body = json!({
-            "tools": [
-                {"type": "namespace", "name": "alpha", "tools": [{"type": "function", "name": "lookup", "parameters": {}}]},
-                {"type": "function", "name": "plain", "parameters": {}}
-            ],
-            "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": [
-                {"type": "function", "name": "lookup", "namespace": "alpha"},
-                {"type": "function", "name": "plain"},
-                {"type": "image_generation"}
-            ]}
+            "tools": [{
+                "type": "namespace",
+                "name": "alpha",
+                "tools": [{
+                    "type": "function",
+                    "name": "lookup",
+                    "description": "Read one record.",
+                    "parameters": {"type": "object"}
+                }]
+            }, {
+                "type": "function",
+                "name": "plain",
+                "description": "Plain tool.",
+                "parameters": {"type": "object"}
+            }],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "lookup", "namespace": "alpha"},
+                    {"type": "function", "name": "plain"},
+                    {"type": "image_generation"}
+                ]
+            }
         });
+
         flatten_codex_namespaces_for_provider(&mut body);
+
         assert_eq!(body["tools"][0]["name"], "alpha__lookup");
         assert_eq!(
-            body["tool_choice"]["tools"],
-            json!([
-                {"type": "function", "name": "alpha__lookup"},
-                {"type": "function", "name": "plain"},
-                {"type": "image_generation"}
-            ])
+            body["tool_choice"],
+            json!({
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "alpha__lookup"},
+                    {"type": "function", "name": "plain"},
+                    {"type": "image_generation"}
+                ]
+            })
         );
     }
 }

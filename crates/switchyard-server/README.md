@@ -142,7 +142,12 @@ once without double-counting the logical call; calls with no attempts keep their
 and older logical-only logs remain readable. Partial usage keeps a provider-reported charge
 (including zero) and leaves cost unknown otherwise. `attempts` groups counts and spend by
 model, purpose, and outcome; `answer_cost`, `routing_cost`, and `auxiliary_cost` split spend
-by role. Each attempt uses the pricing active when its request started.
+by role. Each call and its attempts use the rates in effect when the request started.
+
+Before downgrading, stop the server, keep the existing log, and use a new
+`--routing-log-file` path. Older servers skip provider attempts, so they can
+understate costs or return `404` for a session with only attempts. Use a server
+that reads attempt records to inspect the saved log.
 
 Process counters count each accepted inference request once across fallbacks; backend
 counters track per-candidate failures and latency. A recovered fallback is not a failure.
@@ -426,9 +431,13 @@ can exceed wall time on overlap. Token metrics report `known` and `observations`
 provider charges and rate-table estimates separately (missing charges or rates leave totals
 unknown).
 
-Counters store no per-request history, group up to 128 models (256-byte IDs max) with
-overflow in `ungrouped_attempts`, and clear on `POST /v1/stats/reset` (in-flight calls count
-on completion). Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before startup to disable
+The server keeps no request history in these counters. It groups up to 128 model IDs
+of at most 256 bytes each. Attempts for other IDs still count toward `total` and
+`purposes` and increment `ungrouped_attempts`. `POST /v1/stats/reset` clears the
+counters. Provider attempts count when they finish. The server counts inference
+requests when they start and errors when they occur. If you reset during a
+request, its error can appear after the reset without its request count.
+Set `SWITCHYARD_ACCOUNTING_OPT_OUT=1` before startup to disable
 `provider_usage` without affecting request stats or routing logs.
 
 For `stage_router`, `algorithm_stats.stage_router` groups routing decisions by source and semantic

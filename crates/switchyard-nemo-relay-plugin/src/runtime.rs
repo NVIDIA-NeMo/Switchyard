@@ -11,10 +11,10 @@ use nemo_relay_plugin::{
     MetricValueType, PluginRuntime,
 };
 use serde_json::{Map, json};
-use switchyard_llm_client::{RunObservation, RunObserver};
+use switchyard_llm_client::{ModelCallObservation, RunObservation, RunObserver};
 use switchyard_protocol::{
-    LlmClientError, LlmResponse, LlmResponseChunk, LlmStreamError, Metadata, ModelCallObservation,
-    ProviderExtensions, Request, Response, Usage, WireFormat,
+    LlmClientError, LlmResponse, LlmResponseChunk, LlmStreamError, Metadata, ProviderExtensions,
+    Request, Response, Usage, WireFormat,
 };
 use switchyard_runner::{
     ProviderKeyRedactor, Route, RouteErrorSummary, Runner, stream_error_summary,

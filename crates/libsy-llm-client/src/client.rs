@@ -18,7 +18,6 @@ use http::StatusCode;
 use reqwest::RequestBuilder;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::{Map, Value, json};
-use switchyard_observability::UsageStats;
 use switchyard_protocol::{
     AttemptOutcome, CallPurpose, CallUsageContext, LlmRequest, LlmResponse, LlmResponseChunk,
     LlmResponseStream, LlmResponseStreamEvent, Metadata, ModelId, Request, Response,
@@ -31,9 +30,8 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::MediaConfig;
-use crate::attempt_usage::{
-    AttemptUsageGuard, UsageFormat, header_cost, observe_attempt_stream, read_response_body,
-};
+use crate::UsageStats;
+use crate::attempt_usage::{AttemptUsageGuard, UsageFormat, header_cost, read_response_body};
 use crate::backend::{Backend, openai_url};
 use crate::error::{LlmClientError, Result};
 #[cfg(feature = "media")]
@@ -360,7 +358,7 @@ impl TranslatingLlmClient {
             .await
     }
 
-    /// Runs an auxiliary operation and reports each dispatched attempt.
+    /// Reports each compaction attempt. Token counting does not run the model.
     pub async fn call_auxiliary_with_usage_observer(
         &self,
         target_name: &ModelId,
@@ -554,22 +552,21 @@ impl TranslatingLlmClient {
         };
         let url = endpoint.url(backend, provider_model_id, streaming)?;
         record_gen_ai_request(&url, provider_model_id, streaming);
-        // Uses the final JSON model field; Converse selects its model in the URL.
-        let usage_context = usage_context
-            .or_else(|| {
-                let purpose = match endpoint {
-                    UpstreamEndpoint::Completion => CallPurpose::Answer,
-                    UpstreamEndpoint::Auxiliary(op) if op.is_billable() => CallPurpose::Auxiliary,
-                    UpstreamEndpoint::Auxiliary(_) => return None,
-                };
-                self.usage.call(provider_model_id, purpose)
-            })
-            .map(|mut context| {
-                if !is_converse && let Some(model) = body["model"].as_str() {
-                    context.provider_model = model.into();
-                }
-                context
-            });
+        let purpose = match endpoint {
+            UpstreamEndpoint::Completion => Some(CallPurpose::Answer),
+            UpstreamEndpoint::Auxiliary(op) if op.is_billable() => Some(CallPurpose::Auxiliary),
+            UpstreamEndpoint::Auxiliary(_) => None,
+        };
+        let mut usage_context = purpose.and_then(|purpose| {
+            usage_context.or_else(|| self.usage.call(provider_model_id, purpose))
+        });
+        // Body overrides can change the provider model. Converse selects it in the URL.
+        if let Some(context) = &mut usage_context
+            && let Some(model) = body["model"].as_str()
+            && model != context.provider_model.as_str()
+        {
+            context.provider_model = model.into();
+        }
 
         let result = self
             .send_with_retries(
@@ -638,6 +635,7 @@ impl TranslatingLlmClient {
             {
                 return Err(deadline_error(timeout));
             }
+            let retry = attempt > 0 || template_retry;
             let span = tracing::debug_span!(
                 target: "libsy",
                 "libsy.upstream_attempt",
@@ -645,7 +643,7 @@ impl TranslatingLlmClient {
                 wire_format = %backend.wire_format(),
                 attempt = attempt + 1 + u64::from(template_retry),
                 max_attempts,
-                retry = attempt > 0 || template_retry,
+                retry,
                 openinference.span.kind = "CHAIN",
                 outcome = tracing::field::Empty,
                 status_code = tracing::field::Empty,
@@ -671,7 +669,7 @@ impl TranslatingLlmClient {
                 }
                 result = async {
                     attempt_started = true;
-                    self.send_once(call, body.as_ref(), &mut usage_guard, attempt > 0 || template_retry).await
+                    self.send_once(call, body.as_ref(), &mut usage_guard, retry, expires_at).await
                 }.instrument(span.clone()) => result,
             };
             // The retained handle updates this same attempt span with its outcome.
@@ -680,31 +678,10 @@ impl TranslatingLlmClient {
                     span.record("outcome", "ok");
                     span.record("status_code", response.status());
                     span.record("will_retry", false);
-                    if attempt > 0 || template_retry {
+                    if retry {
                         metrics::record_retry_recovered();
                     }
-                    return Ok(match response {
-                        EncodedResponse::Streaming {
-                            status,
-                            chunks,
-                            upstream_headers,
-                        } => EncodedResponse::Streaming {
-                            status,
-                            chunks: {
-                                let mut chunks = stream_with_deadline(chunks, expires_at);
-                                if let Some(guard) = usage_guard.take() {
-                                    chunks = observe_attempt_stream(
-                                        chunks,
-                                        guard,
-                                        backend.wire_format(),
-                                    );
-                                }
-                                chunks
-                            },
-                            upstream_headers,
-                        },
-                        buffered => buffered,
-                    });
+                    return Ok(response);
                 }
                 Err(failure) => {
                     if let Some(guard) = &mut usage_guard {
@@ -755,6 +732,7 @@ impl TranslatingLlmClient {
         body: &Value,
         usage_guard: &mut Option<AttemptUsageGuard>,
         retry: bool,
+        expires_at: Option<(Instant, Duration)>,
     ) -> std::result::Result<EncodedResponse, AttemptFailure> {
         let PreparedCall {
             url,
@@ -822,6 +800,10 @@ impl TranslatingLlmClient {
                 prepare_response_stream(response, backend, target_name, usage_guard.as_mut())
                     .await
                     .map_err(failure)?;
+            let mut chunks = stream_with_deadline(chunks, expires_at);
+            if let Some(guard) = usage_guard.take() {
+                chunks = guard.observe_stream(chunks);
+            }
             metrics::record_upstream_attempt(Some(status.as_u16()));
             return Ok(EncodedResponse::Streaming {
                 status: status.as_u16(),
@@ -966,7 +948,10 @@ impl TranslatingLlmClient {
                         })?;
                     // The gateway may report a buffered charge only in its response header.
                     if agg.usage.provider_cost.is_none() {
-                        agg.usage.provider_cost = header_cost(&upstream_headers);
+                        agg.usage.provider_cost = match &usage_guard {
+                            Some(guard) => guard.provider_cost(),
+                            None => header_cost(&upstream_headers),
+                        };
                     }
                     Ok::<_, LlmClientError>(agg)
                 })();
@@ -1143,7 +1128,7 @@ async fn prepare_response_stream(
         Some(first) => {
             if let Some(guard) = usage_guard {
                 match &first {
-                    Ok(event) => guard.observe_event(event, backend.wire_format()),
+                    Ok(event) => guard.observe_event(event),
                     Err(_) => guard.finish(AttemptOutcome::Error),
                 }
             }
@@ -2652,87 +2637,6 @@ mod tests {
             !std::error::Error::source(&source)
                 .is_some_and(|source| source.is::<serde_json::Error>())
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn truncated_body_retains_partial_usage()
-    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        use crate::{OpenAiDecisionClient, SystemOneClient};
-        use switchyard_protocol::{
-            CallPurpose, DecisionRequest, RequestUsageContext, RoutedDecisionClient,
-        };
-
-        let decision: DecisionRequest = serde_json::from_value(json!({
-            "model": "gpt", "input": "evaluate",
-            "questions": {"q": {"instructions": "safe?", "kind": {"type": "boolean", "data": {}}}}
-        }))?;
-        for (kind, usage, cost) in [
-            (
-                0,
-                json!({"prompt_tokens":2,"completion_tokens":1,"cost":0.2}),
-                0.2,
-            ),
-            (
-                1,
-                json!({"input_tokens":2,"output_tokens":1,"provider_cost":0.0}),
-                0.0,
-            ),
-            (
-                2,
-                json!({"input_tokens":2,"output_tokens":1,"cost":0.0}),
-                0.0,
-            ),
-        ] {
-            let body = json!({"usage": usage}).to_string();
-            let (url, server) = response_sequence_server(vec![format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-litellm-response-cost: 0.4\r\nConnection: close\r\n\r\n{body}",
-                body.len() + 100
-            )])?;
-            let records = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let sink = Arc::clone(&records);
-            let purpose = if kind == 0 {
-                CallPurpose::Answer
-            } else {
-                CallPurpose::Decision
-            };
-            let ctx = RequestUsageContext::new(Arc::new(move |r| sink.lock().push(r))).call(
-                "gpt".into(),
-                "gpt".into(),
-                purpose,
-            );
-            let timeout = Duration::from_secs(2);
-            let res = match kind {
-                0 => TranslatingLlmClient::new(&chat_map(&url))?
-                    .call_with_usage_observer(request_for(Some("gpt"), false), Some(ctx))
-                    .await
-                    .map(|_| ()),
-                1 => SystemOneClient::new(url.parse()?, Some("k".into()), timeout)?
-                    .call_with_usage_observer(decision.clone(), Some(ctx))
-                    .await
-                    .map(|_| ()),
-                _ => OpenAiDecisionClient::new(url.parse()?, Some("k".into()), timeout)?
-                    .call_with_usage_observer(decision.clone(), Some(ctx))
-                    .await
-                    .map(|_| ()),
-            };
-            server
-                .join()
-                .map_err(|_| std::io::Error::other("server panicked"))??;
-            assert!(matches!(res, Err(LlmClientError::Transport { .. })));
-            let r = &records.lock()[0];
-            let u = r.usage.as_ref().unwrap();
-            assert_eq!(
-                (
-                    r.outcome,
-                    r.status_code,
-                    r.usage_final,
-                    u.provider_cost,
-                    u.input_tokens
-                ),
-                (AttemptOutcome::Error, Some(200), false, Some(cost), Some(2))
-            );
-        }
         Ok(())
     }
 

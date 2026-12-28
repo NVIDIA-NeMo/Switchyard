@@ -141,6 +141,11 @@ impl CompositeRouter {
         mut profile_1: StageRouterConfig,
     ) -> Result<Self> {
         for profile in [&mut profile_0, &mut profile_1] {
+            if profile.handoff_on.is_some() {
+                return Err(LibsyError::AlgorithmError {
+                    message: "handoff_on requires a standalone Stage route".into(),
+                });
+            }
             // Only standalone Stage routes collect completed-call history.
             profile.cache_aware = false;
             if profile.mode == PickerMode::CapableFirst {

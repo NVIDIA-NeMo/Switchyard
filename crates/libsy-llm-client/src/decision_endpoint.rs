@@ -1,35 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dispatches decision HTTP requests and reports per-attempt usage.
+//! OpenAI Decisions and System One share HTTP dispatch and attempt reporting.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use reqwest::{Url, header::HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use switchyard_observability::UsageStats;
-use switchyard_protocol::{CallPurpose, CallUsageContext, DecisionRequest, DecisionResponse};
+use switchyard_protocol::{
+    CallPurpose, CallUsageContext, DecisionQuestion, DecisionRequest, DecisionResponse,
+};
 
-use crate::attempt_usage::{AttemptUsageGuard, UsageFormat, read_response_body};
-use crate::{LlmClientError, Result, client::convert_reqwest_error, metrics};
-
-pub(crate) type DecisionDecoder =
-    fn(DecisionRequest, &[u8], Option<serde_json::Result<Value>>) -> Result<DecisionResponse>;
-
-pub(crate) fn decode_json<T: DeserializeOwned>(
-    body: &[u8],
-    parsed: Option<serde_json::Result<Value>>,
-) -> Result<T> {
-    match parsed {
-        Some(Ok(value)) => serde_json::from_value(value),
-        Some(Err(error)) => Err(error),
-        None => serde_json::from_slice(body),
-    }
-    .map_err(|source| LlmClientError::InvalidResponse {
-        source: Box::new(source),
-    })
-}
+use crate::attempt_usage::{AttemptUsageGuard, UsageFormat, header_cost, read_response_body};
+use crate::client::convert_reqwest_error;
+use crate::{LlmClientError, Result, UsageStats, metrics};
 
 pub(crate) struct DecisionEndpoint {
     pub(crate) usage: UsageStats,
@@ -70,45 +56,50 @@ impl DecisionEndpoint {
         })
     }
 
-    pub(crate) async fn call(
+    pub(crate) async fn call<T: DeserializeOwned>(
         &self,
         request: DecisionRequest,
         context: Option<CallUsageContext>,
-        encoded: Value,
-        decode: DecisionDecoder,
+        encode: fn(&DecisionRequest) -> Result<Value>,
+        decode: fn(BTreeMap<String, DecisionQuestion>, T) -> Result<DecisionResponse>,
     ) -> Result<DecisionResponse> {
-        let mut builder = self.client.post(self.url.clone());
+        let model = request
+            .model
+            .as_ref()
+            .ok_or_else(|| LlmClientError::InvalidRequest {
+                message: format!("{} requires a selected model", self.name),
+            })?;
+        let mut builder = self.client.post(self.url.clone()).json(&encode(&request)?);
+        drop(request.input);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
-        let outgoing = builder
-            .json(&encoded)
-            .build()
-            .map_err(convert_reqwest_error)?;
-        drop(encoded);
+        let outgoing = builder.build().map_err(convert_reqwest_error)?;
         if let Some(body) = outgoing.body().and_then(reqwest::Body::as_bytes) {
             crate::payload_capture::record("request", || String::from_utf8_lossy(body));
         }
         let mut attempt = context
-            .or_else(|| {
-                self.usage
-                    .call(request.model.as_ref()?, CallPurpose::Decision)
-            })
+            .or_else(|| self.usage.call(model, CallPurpose::Decision))
             .map(|context| AttemptUsageGuard::dispatched(context, false, self.format));
-        let result = self.send(outgoing, attempt.as_mut(), request, decode).await;
+        let result = self
+            .send(outgoing, attempt.as_mut())
+            .await
+            .and_then(|(response, cost)| {
+                let mut decision = decode(request.questions, response)?;
+                decision.usage.provider_cost = decision.usage.provider_cost.or(cost);
+                Ok(decision)
+            });
         if let Some(mut attempt) = attempt {
             attempt.finish_ok(result.is_ok());
         }
         result
     }
 
-    async fn send(
+    async fn send<T: DeserializeOwned>(
         &self,
         request: reqwest::Request,
         mut attempt: Option<&mut AttemptUsageGuard>,
-        decision_request: DecisionRequest,
-        decode: DecisionDecoder,
-    ) -> Result<DecisionResponse> {
+    ) -> Result<(T, Option<f64>)> {
         let failure = |error| {
             metrics::record_upstream_attempt(None);
             convert_reqwest_error(error)
@@ -119,7 +110,7 @@ impl DecisionEndpoint {
             guard.capture_response(&response);
         }
         let headers = std::mem::take(response.headers_mut());
-        let (body, parsed) = read_response_body(response, attempt)
+        let (body, parsed) = read_response_body(response, attempt.as_deref_mut())
             .await
             .map_err(failure)?;
         metrics::record_upstream_attempt(Some(status.as_u16()));
@@ -137,6 +128,17 @@ impl DecisionEndpoint {
         }
         crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
         tracing::trace!(body = %String::from_utf8_lossy(&body), "{} decision response", self.name);
-        decode(decision_request, &body, parsed)
+        let response = match parsed {
+            Some(json) => json.and_then(serde_json::from_value),
+            None => serde_json::from_slice(&body),
+        }
+        .map_err(|source| LlmClientError::InvalidResponse {
+            source: Box::new(source),
+        })?;
+        let cost = match attempt {
+            Some(guard) => guard.provider_cost(),
+            None => header_cost(&headers),
+        };
+        Ok((response, cost))
     }
 }

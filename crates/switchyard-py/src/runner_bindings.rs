@@ -25,7 +25,7 @@ struct PyRunner {
 impl PyRunner {
     /// Load one route. Multiple routes require an explicit public ID.
     #[staticmethod]
-    #[pyo3(signature = (path, *, model=None))]
+    #[pyo3(signature = (path, model=None))]
     fn load(py: Python<'_>, path: PathBuf, model: Option<String>) -> PyResult<Self> {
         py.detach(|| {
             let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
@@ -90,7 +90,7 @@ impl PyRunner {
     }
 
     /// Make routing calls only; release the GIL while native execution runs.
-    #[pyo3(signature = (request, *, headers=None, timeout=60.0))]
+    #[pyo3(signature = (request, headers=None, timeout=60.0))]
     fn decide(
         &self,
         py: Python<'_>,

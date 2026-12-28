@@ -13,24 +13,27 @@ use switchyard_protocol::{
     AttemptOutcome, AttemptUsage, CallPurpose, CallUsageContext, ModelId, RequestUsageContext,
 };
 
-const MAX_MODELS: usize = 128;
-const MAX_MODEL_BYTES: usize = 256;
-static BUNDLED: LazyLock<Option<Pricing>> = LazyLock::new(|| {
+// A client can receive arbitrary model IDs. These limits leave room for all the IDs
+// in the bundled price table and keep at most 32 KiB of ID text per counter owner.
+const MAX_TRACKED_MODELS: usize = 128;
+const MAX_MODEL_ID_BYTES: usize = 256;
+
+static BUNDLED_PRICING: LazyLock<Option<Pricing>> = LazyLock::new(|| {
     Pricing::bundled()
-        .inspect_err(
-            |error| tracing::warn!(%error, "Failed to load bundled pricing; estimates disabled"),
-        )
+        .inspect_err(|error| {
+            tracing::warn!(%error, "Failed to load bundled pricing; estimates disabled");
+        })
         .ok()
 });
 
 /// Tracks one token subtotal and how many attempts reported it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Counter {
-    /// Holds the sum of reported values that did not overflow `u64`.
+    /// This subtotal skips values that would exceed `u64::MAX`. Later values can still fit.
     pub known: u64,
-    /// Reports whether any addition overflowed `u64::MAX`.
+    /// This flag stays true after the first skipped value, until reset.
     pub overflow: bool,
-    /// Counts attempts that reported this field, including zero values.
+    /// This count includes zeroes and skipped values, but excludes missing values.
     pub observations: u64,
 }
 
@@ -106,11 +109,11 @@ impl AttemptTotals {
 pub struct UsageSnapshot {
     /// Holds totals for all attempts since the last reset.
     pub total: AttemptTotals,
-    /// Maps each tracked model ID to its attempt totals, up to 128 models of at most 256 bytes each.
+    /// The first 128 distinct provider IDs of at most 256 bytes keep their entries until reset.
     pub models: BTreeMap<ModelId, AttemptTotals>,
     /// Maps each call purpose to its attempt totals.
     pub purposes: BTreeMap<CallPurpose, AttemptTotals>,
-    /// Counts attempts omitted from `models` after hitting the model count or name length cap.
+    /// Attempts for longer or additional IDs count here and in `total` and `purposes`.
     pub ungrouped_attempts: u64,
 }
 
@@ -120,11 +123,11 @@ pub struct UsageStats(Option<Arc<Mutex<UsageSnapshot>>>);
 
 impl Default for UsageStats {
     fn default() -> Self {
-        let disabled = std::env::var("SWITCHYARD_ACCOUNTING_OPT_OUT").is_ok_and(|v| {
-            let v = v.trim();
+        let disabled = std::env::var("SWITCHYARD_ACCOUNTING_OPT_OUT").is_ok_and(|value| {
+            let value = value.trim();
             ["1", "true", "yes", "on"]
                 .iter()
-                .any(|s| v.eq_ignore_ascii_case(s))
+                .any(|flag| value.eq_ignore_ascii_case(flag))
         });
         Self((!disabled).then(Arc::default))
     }
@@ -155,10 +158,11 @@ impl UsageStats {
     /// Starts a standalone call where target and provider model share one ID.
     pub fn call(&self, model: &ModelId, purpose: CallPurpose) -> Option<CallUsageContext> {
         self.request(None)
-            .map(|request| request.call(model.clone(), model.clone(), purpose))
+            .map(|request| request.call(Some(model.clone()), model.clone(), purpose))
     }
 
-    /// Records an attempt and returns the provider cost, or the estimate when the provider omits a cost.
+    /// The routing log uses the provider charge or, if absent, the estimate.
+    /// This method returns that cost even when the caller disabled counters.
     pub fn record(
         &self,
         attempt: &AttemptUsage,
@@ -167,24 +171,28 @@ impl UsageStats {
         let model = &attempt.provider_model;
         let usage = attempt.usage.as_ref();
         let reported = usage.and_then(RecordedCost::from_provider);
-        // Estimate token cost only from final usage counts so partial mid-stream counts from
-        // failed or cancelled attempts do not understate spend.
-        let estimate = usage
-            .filter(|_| attempt.usage_final)
-            .and_then(|usage| pricing.or_else(|| BUNDLED.as_ref())?.estimate(model, usage));
-        let cost = reported.or(estimate);
-        let Some(stats) = &self.0 else { return cost };
-        let mut stats = stats.lock();
-        let add = |totals: &mut AttemptTotals| totals.add(attempt, reported, estimate);
-        add(&mut stats.total);
-        add(stats.purposes.entry(attempt.purpose).or_default());
-        if let Some(bucket) = stats.models.get_mut(model) {
-            add(bucket);
-        } else if stats.models.len() < MAX_MODELS && model.len() <= MAX_MODEL_BYTES {
-            add(stats.models.entry(model.clone()).or_default());
-        } else {
-            stats.ungrouped_attempts += 1;
+        // Partial stream counts can understate the bill. Only estimate from final counts.
+        let estimate = match usage {
+            Some(usage) if attempt.usage_final => {
+                let rates = pricing.or_else(|| BUNDLED_PRICING.as_ref());
+                rates.and_then(|rates| rates.estimate(model, usage))
+            }
+            _ => None,
+        };
+
+        if let Some(stats) = &self.0 {
+            let mut stats = stats.lock();
+            let add = |totals: &mut AttemptTotals| totals.add(attempt, reported, estimate);
+            add(&mut stats.total);
+            add(stats.purposes.entry(attempt.purpose).or_default());
+            if let Some(totals) = stats.models.get_mut(model) {
+                add(totals);
+            } else if stats.models.len() < MAX_TRACKED_MODELS && model.len() <= MAX_MODEL_ID_BYTES {
+                add(stats.models.entry(model.clone()).or_default());
+            } else {
+                stats.ungrouped_attempts += 1;
+            }
         }
-        cost
+        reported.or(estimate)
     }
 }

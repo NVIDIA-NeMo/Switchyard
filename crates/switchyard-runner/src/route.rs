@@ -10,9 +10,9 @@ use libsy::{Algorithm, RoutingOutcome, RuntimeModels};
 use serde_json::Value;
 use switchyard_costs::Pricing;
 use switchyard_llm_client::{
-    AuxiliaryOperation, ClientRouter, SessionCallObserver, TranslatingLlmClient,
+    AuxiliaryOperation, ClientRouter, RequestAccounting, RunObserver, SessionCallObserver,
+    TranslatingLlmClient, UsageStats,
 };
-use switchyard_observability::{RequestAccounting, UsageStats};
 use switchyard_protocol::{
     CallPurpose, LlmClientError, ModelId, Request, RequestUsageContext, Response, RoutedLlmClient,
     WireFormat,
@@ -272,10 +272,12 @@ impl Route {
         self.standard.clients.usage_stats()
     }
 
-    fn clients(&self, lane: &ExecutionLane) -> ClientRouter {
-        lane.clients
-            .clone()
-            .with_usage_stats(self.usage_stats().clone(), self.pricing.clone())
+    // All eligibility lanes charge the same route unless the host supplied an observer.
+    fn accounting(&self, mut accounting: RequestAccounting) -> RequestAccounting {
+        accounting.attempts = accounting
+            .attempts
+            .or_else(|| self.usage_stats().request(self.pricing.clone()));
+        accounting
     }
 
     pub(crate) fn set_pricing(&mut self, pricing: Arc<Pricing>) {
@@ -305,9 +307,9 @@ impl Route {
     pub async fn execute(
         &self,
         request: Request,
-        accounting: impl Into<RequestAccounting>,
+        observer: Option<RunObserver>,
     ) -> Result<RunOutput, RunnerError> {
-        self.execute_with_session_observer(request, accounting, None)
+        self.execute_with_session_observer(request, observer, None)
             .await
     }
 
@@ -316,17 +318,28 @@ impl Route {
     pub async fn execute_with_session_observer(
         &self,
         request: Request,
-        accounting: impl Into<RequestAccounting>,
+        observer: Option<RunObserver>,
+        session_observer: Option<SessionCallObserver>,
+    ) -> Result<RunOutput, RunnerError> {
+        self.execute_with_accounting(request, observer.into(), session_observer)
+            .await
+    }
+
+    /// Reports individual provider attempts, including retries, alongside routing events.
+    pub async fn execute_with_accounting(
+        &self,
+        request: Request,
+        accounting: RequestAccounting,
         session_observer: Option<SessionCallObserver>,
     ) -> Result<RunOutput, RunnerError> {
         let lane = self.select_lane(&request)?;
         let models = self.routing_models(&lane, &request);
-        let (selected_model, response) = switchyard_llm_client::run_with_session_observer(
+        let (selected_model, response) = switchyard_llm_client::run_with_accounting(
             Arc::clone(&lane.algorithm),
-            self.clients(&lane),
+            lane.clients.clone(),
             request,
             models,
-            accounting,
+            self.accounting(accounting),
             session_observer,
         )
         .await?;
@@ -345,16 +358,25 @@ impl Route {
     pub async fn decide_with_observer(
         &self,
         request: Request,
-        accounting: impl Into<RequestAccounting>,
+        observer: Option<RunObserver>,
+    ) -> Result<RoutingOutcome, RunnerError> {
+        self.decide_with_accounting(request, observer.into()).await
+    }
+
+    /// Reports the calls and attempts made during routing, without a separate answer call.
+    pub async fn decide_with_accounting(
+        &self,
+        request: Request,
+        accounting: RequestAccounting,
     ) -> Result<RoutingOutcome, RunnerError> {
         let lane = self.select_lane(&request)?;
         let models = self.routing_models(&lane, &request);
-        switchyard_llm_client::decide_with_observer(
+        switchyard_llm_client::decide_with_accounting(
             Arc::clone(&lane.algorithm),
-            self.clients(&lane),
+            lane.clients.clone(),
             request,
             models,
-            accounting,
+            self.accounting(accounting),
         )
         .await
         .map_err(RunnerError::from)
@@ -408,12 +430,12 @@ impl Route {
         client: Arc<dyn RoutedLlmClient>,
     ) -> Result<RoutingOutcome, RunnerError> {
         let lane = self.select_lane(&request)?;
-        switchyard_llm_client::decide(
+        switchyard_llm_client::decide_with_accounting(
             Arc::clone(&lane.algorithm),
-            ClientRouter::single(client)
-                .with_usage_stats(self.usage_stats().clone(), self.pricing.clone()),
+            ClientRouter::single(client),
             request,
             Arc::clone(&lane.models),
+            self.accounting(RequestAccounting::default()),
         )
         .await
         .map_err(RunnerError::from)
@@ -445,17 +467,19 @@ impl Route {
         }
         .as_ref()
         .ok_or(RunnerError::AuxiliaryUnsupported)?;
-        let context = operation
-            .is_billable()
-            .then(|| usage_context.or_else(|| self.usage_stats().request(self.pricing.clone())))
-            .flatten()
-            .map(|ctx| {
-                ctx.call(
-                    target.model.clone(),
-                    target.client.provider_model(&target.model).clone(),
-                    CallPurpose::Auxiliary,
-                )
-            });
+        let context = if operation.is_billable() {
+            usage_context
+                .or_else(|| self.usage_stats().request(self.pricing.clone()))
+                .map(|request| {
+                    request.call(
+                        Some(target.model.clone()),
+                        target.client.provider_model(&target.model).clone(),
+                        CallPurpose::Auxiliary,
+                    )
+                })
+        } else {
+            None
+        };
         target
             .client
             .call_auxiliary_with_usage_observer(&target.model, request, operation, context)

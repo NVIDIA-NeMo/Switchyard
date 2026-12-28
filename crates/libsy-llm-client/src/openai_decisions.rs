@@ -10,17 +10,16 @@ use async_trait::async_trait;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use switchyard_observability::UsageStats;
 use switchyard_protocol::{
-    BooleanEstimate, CallUsageContext, DecisionAnswer, DecisionKind, DecisionRequest,
-    DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
+    BooleanEstimate, CallUsageContext, DecisionAnswer, DecisionKind, DecisionQuestion,
+    DecisionRequest, DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
     RoutedDecisionClient, ScoreValue, Usage,
 };
 use switchyard_translation::{WireFormat, uncached_input_tokens};
 
 use crate::attempt_usage::UsageFormat;
-use crate::decision_usage::{DecisionEndpoint, decode_json};
-use crate::{LlmClientError, Result};
+use crate::decision_endpoint::DecisionEndpoint;
+use crate::{LlmClientError, Result, UsageStats};
 
 /// Serves typed questions through OpenAI's Decisions API.
 pub struct OpenAiDecisionClient(DecisionEndpoint);
@@ -45,12 +44,9 @@ impl OpenAiDecisionClient {
     }
 
     fn decode(
-        request: DecisionRequest,
-        body: &[u8],
-        parsed: Option<serde_json::Result<Value>>,
+        mut questions: BTreeMap<String, DecisionQuestion>,
+        response: WireResponse,
     ) -> Result<DecisionResponse> {
-        let response: WireResponse = decode_json(body, parsed)?;
-        let mut questions = request.questions;
         let mut answers = BTreeMap::new();
         for answer in response.answers {
             let invalid = || {
@@ -140,6 +136,10 @@ impl OpenAiDecisionClient {
             model: Some(response.model),
             answers,
             usage: Usage {
+                provider_cost: usage
+                    .cost
+                    .as_f64()
+                    .filter(|cost| cost.is_finite() && *cost >= 0.0),
                 input_tokens: Some(uncached_input_tokens(
                     usage.input_tokens,
                     Some(cached),
@@ -166,18 +166,11 @@ impl RoutedDecisionClient for OpenAiDecisionClient {
         request: DecisionRequest,
         context: Option<CallUsageContext>,
     ) -> Result<DecisionResponse> {
-        let encoded = encode(&request)?;
-        self.0.call(request, context, encoded, Self::decode).await
+        self.0.call(request, context, encode, Self::decode).await
     }
 }
 
 fn encode(request: &DecisionRequest) -> Result<Value> {
-    let model = request
-        .model
-        .as_ref()
-        .ok_or_else(|| LlmClientError::InvalidRequest {
-            message: "OpenAI Decisions requires a selected model".into(),
-        })?;
     let questions: Vec<_> = request
         .questions
         .iter()
@@ -229,7 +222,7 @@ fn encode(request: &DecisionRequest) -> Result<Value> {
         .collect();
     // OpenAI Decisions accepts a string or its own message items. Sending the
     // input as text avoids translating each message and tool block.
-    Ok(json!({"model": model, "input": text(&request.input), "questions": questions}))
+    Ok(json!({"model": request.model, "input": text(&request.input), "questions": questions}))
 }
 
 // OpenAI requires text; retain structured IR content as JSON rather than dropping it.
@@ -280,6 +273,8 @@ struct WireProbability<T> {
 
 #[derive(Deserialize)]
 struct WireUsage {
+    #[serde(default)]
+    cost: serde_json::Value,
     input_tokens: u64,
     output_tokens: u64,
     total_tokens: u64,

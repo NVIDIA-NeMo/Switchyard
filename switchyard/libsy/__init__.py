@@ -24,7 +24,6 @@ from switchyard_rust.libsy import (
 )
 
 from . import algorithms as algorithms
-from . import deferred_images as deferred_images
 from . import delegation as delegation
 
 __all__ = [
@@ -46,6 +45,5 @@ __all__ = [
     "Step",
     "TaskClassifierConfig",
     "algorithms",
-    "deferred_images",
     "delegation",
 ]

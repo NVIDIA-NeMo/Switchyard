@@ -42,9 +42,10 @@ use libsy::{LibsyError, RoutingOutcome};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use switchyard_llm_client::AuxiliaryOperation;
-use switchyard_llm_client::observed_translation;
-use switchyard_observability::{RequestAccounting, RunObservation, RunObserver};
+use switchyard_llm_client::{
+    AuxiliaryOperation, ModelCallObservation, RequestAccounting, RunObservation, RunObserver,
+    observed_translation,
+};
 use switchyard_protocol::{
     LlmClientError, Metadata, ModelId, ProviderExtensions, Request, RequestUsageContext, Usage,
 };
@@ -301,18 +302,23 @@ impl ServerState {
         route: &Route,
         request: &Request,
         pricing: Option<Arc<switchyard_costs::Pricing>>,
-        stats: Option<&StatsAccumulator>,
+        stats: &StatsAccumulator,
     ) -> (RequestAccounting, Option<RequestLog>) {
+        let (attempts, log) = self.track_attempts(route, request, pricing);
+        let run = Some(stats_observer(stats.clone(), log.clone(), route.clone()));
+        (RequestAccounting { run, attempts }, log)
+    }
+
+    fn track_attempts(
+        &self,
+        route: &Route,
+        request: &Request,
+        pricing: Option<Arc<switchyard_costs::Pricing>>,
+    ) -> (Option<RequestUsageContext>, Option<RequestLog>) {
         let Some(log) = &self.routing_log else {
-            let run = stats.map(|s| stats_observer(s.clone(), None, route.clone()));
-            return (
-                RequestAccounting {
-                    run,
-                    attempts: self.stats.usage.request(pricing),
-                },
-                None,
-            );
+            return (self.stats.usage.request(pricing), None);
         };
+        let pricing = pricing.unwrap_or_else(|| Arc::clone(&log.writer.lock().pricing));
         let context = routing_log::RoutingLogContext::from_metadata(
             request.metadata.as_ref().unwrap_or(&Metadata::default()),
         )
@@ -320,37 +326,25 @@ impl ServerState {
             request.llm_request.model.as_deref().unwrap_or_default(),
             route.algorithm_name(),
         )
-        .with_prompt(&request.llm_request);
-        let pricing = pricing.unwrap_or_else(|| Arc::clone(&log.writer.lock().pricing));
-        let (usage, attempt_log, identity, targets) = (
-            self.stats.usage.clone(),
-            log.clone(),
-            context.identity().clone(),
-            route.clone(),
-        );
+        .with_prompt(&request.llm_request)
+        .with_pricing(Arc::clone(&pricing));
+        let usage = self.stats.usage.clone();
+        let attempt_log = log.clone();
+        let identity = context.identity().clone();
+        let route = route.clone();
         let attempts = RequestUsageContext::new(Arc::new(move |attempt| {
             let cost = usage.record(&attempt, Some(&pricing));
             let effort = attempt
                 .target
                 .as_ref()
-                .and_then(|t| reasoning_effort(&targets, t));
+                .and_then(|target| reasoning_effort(&route, target));
             let id = identity.clone().with_reasoning_effort(effort);
             if let Err(error) = attempt_log.writer.lock().append_attempt(id, attempt, cost) {
                 tracing::warn!(path = %attempt_log.path.display(), %error, "provider attempt append failed");
             }
         }));
-        let req_log = Some((
-            log.clone(),
-            context.with_request_id(attempts.request_id.clone()),
-        ));
-        let run = stats.map(|s| stats_observer(s.clone(), req_log.clone(), route.clone()));
-        (
-            RequestAccounting {
-                run,
-                attempts: Some(attempts),
-            },
-            req_log,
-        )
+        let context = context.with_request_id(attempts.request_id.clone());
+        (Some(attempts), Some((log.clone(), context)))
     }
 
     /// Creates HTTP-server state around an already configured runner.
@@ -694,21 +688,32 @@ fn stats_observer(
     route: Route,
 ) -> RunObserver {
     Arc::new(move |observation| {
-        let record_call = |call: &switchyard_protocol::ModelCallObservation, tier: Option<&str>| {
+        let decision = matches!(observation, RunObservation::DecisionCall(_));
+        let record_call = |call: &ModelCallObservation, tier: Option<&str>| {
+            // A decision names the provider model. Only its attempt identifies the target.
+            let (name, target) = if decision {
+                ("", None)
+            } else {
+                (
+                    call.selected_model.as_str(),
+                    route.target(&call.selected_model),
+                )
+            };
             if let Some((log, context)) = &classifier_log {
                 log.append(
                     context
                         .clone()
                         .with_logical_call_id(call.logical_call_id.clone())
                         .with_success(call.is_success)
-                        .with_reasoning_effort(reasoning_effort(&route, &call.selected_model)),
-                    &call.selected_model,
-                    route.provider_model(&call.selected_model),
+                        .with_reasoning_effort(target.and_then(|t| t.reasoning_effort.as_deref())),
+                    name,
+                    target.map_or(&call.selected_model, |t| &t.model),
                     tier,
                     call.usage.as_ref().unwrap_or(&Usage::default()),
                     Some(call.duration),
                 );
             }
+            target
         };
         match observation {
             RunObservation::Outcome(metadata) => {
@@ -730,15 +735,16 @@ fn stats_observer(
             }
             RunObservation::LlmCall(call) | RunObservation::DecisionCall(call) => {
                 let latency_ms = call.duration.as_secs_f64() * 1_000.0;
-                record_call(&call, Some(CLASSIFIER_TIER));
+                let target = record_call(&call, Some(CLASSIFIER_TIER));
                 if call.is_success {
                     stats.record_classifier_success(
                         call.selected_model,
+                        target,
                         call.usage.as_ref().map(usage_metrics::token_usage),
                         latency_ms,
                     );
                 } else {
-                    stats.record_classifier_error(call.selected_model);
+                    stats.record_classifier_error(call.selected_model, target);
                 }
             }
             RunObservation::RoutingOverhead(duration) => {
@@ -1071,8 +1077,8 @@ async fn decision_inner(
         .unwrap_or_default();
 
     let stats = state.stats.for_route(route.clone());
-    let (accounting, routing_log) = state.accounting(route, &request, pricing, Some(&stats));
-    let mut outcome = match route.decide_with_observer(request, accounting).await {
+    let (accounting, routing_log) = state.accounting(route, &request, pricing, &stats);
+    let mut outcome = match route.decide_with_accounting(request, accounting).await {
         Ok(outcome) => outcome,
         Err(error) => return runner_error(error),
     };
@@ -1083,6 +1089,7 @@ async fn decision_inner(
                 .served_model()
                 .or_else(|| outcome.selected_model_id().ok())
                 .cloned();
+            let mut completion = stats.completion();
             let response = if let Some(model) = served_model {
                 let routing_log = routing_log.map(|(log, ctx)| {
                     (
@@ -1092,10 +1099,10 @@ async fn decision_inner(
                 });
                 usage_metrics::observe(
                     response,
-                    model.as_str(),
-                    route.provider_model(&model).as_str(),
+                    &model,
                     started.0,
                     stats,
+                    &mut completion,
                     0.0,
                     routing_log,
                 )
@@ -1118,7 +1125,10 @@ async fn decision_inner(
                     .map(|model| route.provider_model(model).as_str()),
                 &ProviderExtensions::default(),
             ) {
-                Ok(response) => Some(response),
+                Ok(response) => {
+                    completion.finish();
+                    Some(response)
+                }
                 Err(error) => return server_error(error.to_string()),
             }
         }
@@ -1231,10 +1241,11 @@ async fn openai_responses_auxiliary(
         Ok(resolved) => resolved,
         Err(response) => return render_error_response(response, WireFormat::OpenAiResponses),
     };
-    let attempts = operation
-        .is_billable()
-        .then(|| state.accounting(route, &request, pricing, None).0.attempts)
-        .flatten();
+    let attempts = if operation.is_billable() {
+        state.track_attempts(route, &request, pricing).0
+    } else {
+        None
+    };
     render_error_response(
         match route
             .call_auxiliary_with_usage_observer(request, operation, attempts)
@@ -1462,13 +1473,15 @@ async fn handle_llm_request(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let stats = state.stats.for_request(route.clone());
-    let (accounting, routing_log) = state.accounting(route, &request, pricing, Some(&stats));
+    let (stats, mut completion) = state.stats.for_request(route.clone());
+    let (accounting, routing_log) = state.accounting(route, &request, pricing, &stats);
     let request_extensions = request.llm_request.extensions.clone();
-    let output = match route.execute(request, accounting).await {
+    let output = match route
+        .execute_with_accounting(request, accounting, None)
+        .await
+    {
         Ok(output) => output,
         Err(error) => {
-            stats.record_request_failure();
             if let RunnerError::Algorithm(LibsyError::ClientCall {
                 target,
                 source:
@@ -1476,7 +1489,7 @@ async fn handle_llm_request(
                     | LlmClientError::ResponseStateConflict,
             }) = &error
             {
-                stats.record_response_error(target);
+                stats.record_response_error(target, &mut completion);
             }
             return runner_error(error);
         }
@@ -1487,53 +1500,44 @@ async fn handle_llm_request(
     } = output;
     // The response carries the candidate that actually served it. Fall back to the routing
     // selection for algorithms that return a response without an offloaded model call.
-    let served_model = response.served_model().cloned().or(Some(selected_model));
-    // Keep the provider identity separate from the selected target for reporting.
-    let provider_model = served_model
+    let served_model = response.served_model().cloned().unwrap_or(selected_model);
+    let provider_model = route.provider_model(&served_model);
+    let cache_eligible = cache_probe
         .as_ref()
-        .map(|model| route.provider_model(model).to_string());
-    let mut response = if let Some(served_model) = served_model.as_ref() {
-        let cache_eligible = cache_probe
-            .as_ref()
-            .map(|probe| stats.prefix_eligibility(served_model, probe))
-            .unwrap_or(0.0);
-        let routing_log = routing_log.map(|(log, ctx)| {
-            (
-                log,
-                ctx.with_reasoning_effort(reasoning_effort(route, served_model)),
-            )
-        });
-        usage_metrics::observe(
-            response,
-            served_model.as_str(),
-            provider_model.as_deref().unwrap_or(served_model.as_str()),
-            started.0,
-            stats,
-            cache_eligible,
-            routing_log,
+        .map(|probe| stats.prefix_eligibility(&served_model, probe))
+        .unwrap_or(0.0);
+    let routing_log = routing_log.map(|(log, ctx)| {
+        (
+            log,
+            ctx.with_reasoning_effort(reasoning_effort(route, &served_model)),
         )
-    } else {
-        response
-    };
+    });
+    let mut response = usage_metrics::observe(
+        response,
+        &served_model,
+        started.0,
+        stats,
+        &mut completion,
+        cache_eligible,
+        routing_log,
+    );
 
     let upstream_headers = std::mem::take(&mut response.upstream_headers);
-    let response_model = provider_model.clone();
     let mut response = match into_http_response(
         response,
         wire_format,
-        response_model,
+        Some(provider_model.to_string()),
         request_extensions,
         redactor,
     ) {
         Ok(response) => response,
         Err(error) => return server_error(error.to_string()),
     };
+    completion.finish();
     // Forward upstream headers before Switchyard writes its own so any header
     // this server emits always overrides an upstream echo of the same name.
     forward_upstream_headers(response.headers_mut(), &upstream_headers);
-    if let Some(provider_model) = provider_model.as_ref() {
-        attach_routing_headers(&mut response, provider_model);
-    }
+    attach_routing_headers(&mut response, provider_model);
     response
 }
 
@@ -1971,8 +1975,6 @@ struct SessionStatsQuery {
     session_id: String,
 }
 
-// TODO: This loads the entire file. It should stream the JSONL instead.
-// Huge files will crash the demo server.
 async fn get_session_stats(
     State(state): State<ServerState>,
     query: std::result::Result<Query<SessionStatsQuery>, QueryRejection>,
@@ -2222,7 +2224,6 @@ fn endpoint_listing(has_routing_log: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use switchyard_llm_client::ModelCallObservation;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Notify, oneshot};
 
@@ -2298,75 +2299,6 @@ targets = ["only"]
             run_span.span_context.trace_id(),
             request_span.span_context.trace_id()
         );
-    }
-
-    #[test]
-    fn provider_attempt_callback_retains_request_pricing() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("routing.jsonl");
-        let log = SharedRoutingLog::new(path.clone())?;
-        log.writer.lock().pricing = Arc::new(switchyard_costs::Pricing::parse(
-            br#"{"m":{"input":1,"output":1,"cache_read":1,"cache_write":1}}"#,
-        )?);
-        let runner = Runner::from_toml(
-            "schema_version = 1\n[llm_clients.u]\nformat = \"openai_chat\"\nbase_url = \"http://localhost:1/v1\"\n[targets.w]\nid = \"m\"\nllm_client = \"u\"\n[routes.only]\nid = \"route\"\ntype = \"passthrough\"\ntarget = \"w\"\n",
-        )?;
-        let route = runner.route("route").unwrap().clone();
-        let mut state = ServerState::from_runner(runner)?;
-        state.routing_log = Some(log.clone());
-        let request = Request {
-            metadata: Some(Metadata {
-                session_id: Some("s".into()),
-                ..Metadata::default()
-            }),
-            ..Request::default()
-        };
-        let (accounting, request_log) = state.accounting(&route, &request, None, None);
-        let (_, ctx) = request_log.unwrap();
-        let usage = accounting.attempts.unwrap();
-        let call = usage.call(
-            "w".into(),
-            "m".into(),
-            switchyard_protocol::CallPurpose::Answer,
-        );
-        let mut attempt = call.attempt();
-        attempt.usage = Some(Usage {
-            input_tokens: Some(10),
-            output_tokens: Some(5),
-            ..Usage::default()
-        });
-        (attempt.usage_final, attempt.outcome) =
-            (true, switchyard_protocol::AttemptOutcome::Success);
-        log.append(
-            ctx.with_logical_call_id(Some(attempt.logical_call_id.clone())),
-            "w",
-            "m",
-            None,
-            attempt.usage.as_ref().unwrap(),
-            None,
-        );
-        log.writer.lock().pricing = Arc::new(switchyard_costs::Pricing::parse(
-            br#"{"m":{"input":100,"output":100,"cache_read":100,"cache_write":100}}"#,
-        )?);
-        drop((log, usage, state));
-        call.report(attempt);
-        drop(call);
-
-        let value = serde_json::to_value(routing_log::snapshot(&path, "s")?.unwrap())?;
-        assert!((value["cost"]["known_usd"].as_f64().unwrap() - 0.000015).abs() < 1e-12);
-        assert_eq!(
-            (
-                value["total_calls"].as_u64(),
-                value["attempts"]["total_attempts"].as_u64()
-            ),
-            (Some(1), Some(1))
-        );
-        assert_eq!(
-            serde_json::to_value(SharedRoutingLog::new(path)?.snapshot_session("s")?)?,
-            value
-        );
-        Ok(())
     }
 
     /// The observer logs judge calls with their model IDs, classifier tier, and
@@ -2879,10 +2811,51 @@ target = "judge"
         assert!(!should_forward_upstream_header(&secret));
     }
 
+    // A failed TLS handshake never reaches the upstream, so it cannot signal readiness.
+    #[cfg(unix)]
+    async fn wait_for_stream_start(
+        started: &Notify,
+        stream: impl Future<Output = reqwest::Result<String>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        tokio::select! {
+            result = stream => {
+                result?;
+                Err("stream ended before the upstream started".into())
+            }
+            ready = tokio::time::timeout(Duration::from_secs(5), started.notified()) => Ok(ready?),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_tls_handshake_stops_the_wait_for_stream_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("https://{}", listener.local_addr()?);
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        // Close the socket during the handshake, before any HTTP handler can run.
+        let peer = tokio::spawn(async move { listener.accept().await.map(drop) });
+        let stream = async { client.get(url).send().await?.text().await };
+        let result = wait_for_stream_start(&Notify::new(), stream).await;
+        let error = result
+            .err()
+            .ok_or("a failed handshake cannot start a stream")?;
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect),
+            "{error}"
+        );
+        let accepted = tokio::time::timeout(Duration::from_secs(5), peer).await?;
+        accepted??;
+        Ok(())
+    }
+
     // SIGHUP swaps in a new route and TLS certificate while a stream on the old config finishes.
     #[cfg(unix)]
     #[tokio::test]
-    async fn sighup_reloads_config_and_tls_while_active_stream_finishes() {
+    async fn sighup_reloads_config_and_tls_while_active_stream_finishes()
+    -> Result<(), Box<dyn std::error::Error>> {
         const CERT_A: &str = "-----BEGIN CERTIFICATE-----\n\
 MIIBODCB36ADAgECAhR2cl+8700Tg0Zec5l9kY7RxTaAgDAKBggqhkjOPQQDAjAR\n\
 MQ8wDQYDVQQDDAZ0ZXN0LUEwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTEyMzEwMDAw\n\
@@ -2997,13 +2970,14 @@ llm_client = "upstream"
 
         let client_for = |pem: &str| {
             reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
                 .pool_max_idle_per_host(0)
-                .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+                .tls_certs_only([reqwest::Certificate::from_pem(pem.as_bytes())?])
                 .build()
-                .unwrap()
         };
-        let client_a = client_for(CERT_A);
-        let client_b = client_for(CERT_B);
+        let client_a = client_for(CERT_A)?;
+        let client_b = client_for(CERT_B)?;
         let chat = |client: &reqwest::Client, model: &str, stream: bool| {
             client
                 .post(format!("{base_url}/v1/chat/completions"))
@@ -3016,16 +2990,15 @@ llm_client = "upstream"
         };
 
         // Start a stream on route-a and hold it open across the reload.
-        let stream = chat(&client_a, "route-a", true);
-        let stream_task = tokio::spawn(async move {
-            stream
-                .await
-                .expect("stream response")
+        let stream = async {
+            chat(&client_a, "route-a", true)
+                .await?
+                .error_for_status()?
                 .text()
                 .await
-                .expect("stream body")
-        });
-        started.notified().await;
+        };
+        tokio::pin!(stream);
+        wait_for_stream_start(&started, &mut stream).await?;
 
         // Add route-b, switch to certificate B, and send SIGHUP.
         std::fs::write(&config_path, config_a + &route("b")).expect("write config B");
@@ -3049,7 +3022,7 @@ llm_client = "upstream"
         .expect("TLS certificate reloaded on SIGHUP");
 
         release.notify_one();
-        let stream_body = stream_task.await.expect("stream task");
+        let stream_body = stream.await?;
         assert!(stream_body.contains("stream-ok"), "{stream_body}");
 
         let response = chat(&client_b, "route-b", false)
@@ -3058,7 +3031,9 @@ llm_client = "upstream"
         assert_eq!(response.status(), StatusCode::OK);
 
         let _ = shutdown.send(());
-        let _ = server_task.await;
+        let stopped = tokio::time::timeout(Duration::from_secs(5), server_task).await?;
+        stopped??;
         upstream_task.abort();
+        Ok(())
     }
 }

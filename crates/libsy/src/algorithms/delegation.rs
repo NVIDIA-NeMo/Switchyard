@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use switchyard_protocol::{Category, ModelId, Request, Tool, ToolChoice, ToolDefinition};
 
-use super::util::prompts::{drop_exact_replay, prepend_system_prompt};
+use super::util::prompts::{append_function, prepend_system_prompt};
 use crate::{Algorithm, Driver, LibsyError, Result, RoutingOutcome};
 
 const TOOL: &str = "switchyard_delegate";
@@ -171,10 +171,8 @@ impl Algorithm for Delegation {
             Tool::Mcp(_) => false,
         });
         if !has_tool && matches!(llm.tool_choice, None | Some(ToolChoice::Auto)) {
-            // Replaying the original request body would omit the new tool.
-            drop_exact_replay(llm);
             prepend_system_prompt(llm, &self.prompt);
-            llm.tools.push(Tool::Function(self.tool.clone()));
+            append_function(llm, &self.tool);
         }
         Ok(RoutingOutcome::route_to(target, vec![], request))
     }

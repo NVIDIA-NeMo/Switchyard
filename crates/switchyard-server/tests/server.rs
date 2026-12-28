@@ -207,40 +207,6 @@ async fn upstream_chat(
     }
 
     let model = body["model"].as_str().unwrap_or("unknown").to_string();
-    if matches!(
-        model.as_str(),
-        "model/billing-classifier" | "model/billing-answer"
-    ) {
-        let is_clf = model == "model/billing-classifier";
-        if is_clf
-            && calls
-                .lock()
-                .await
-                .iter()
-                .filter(|c| c["model"] == model)
-                .count()
-                == 1
-        {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [("retry-after", "0")],
-                Json(json!({"error": {"message": "unavailable"}, "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "cost": 0.02}})),
-            ).into_response();
-        }
-        let (content, cost) = if is_clf {
-            (
-                r#"{"crux":"bounded task","primary_rule":"SUP-1","capability_boundary":"supported","p_solve":0.9}"#,
-                0.01,
-            )
-        } else {
-            ("billed answer", 0.04)
-        };
-        return Json(json!({
-            "id": "chatcmpl-billing", "object": "chat.completion", "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "cost": cost}
-        })).into_response();
-    }
     if model == "model/rate-limited" {
         return (
             if prompt == "unavailable" {
@@ -793,17 +759,10 @@ async fn upstream_responses_silo(
         let mut created = response.clone();
         created["status"] = json!("in_progress");
         created["output"] = json!([]);
-        let terminal = if body.to_string().contains("unknown-stop") {
-            created["usage"] = json!({"input_tokens": 1, "output_tokens": 9, "total_tokens": 10, "output_tokens_details": {"reasoning_tokens": 0}});
-            response["status"] = json!("incomplete");
-            json!({"type": "response.incomplete", "response": response})
-        } else {
-            json!({"type": "response.completed", "response": response})
-        };
         let events = [
             json!({"type": "response.created", "response": created}),
             json!({"type": "response.output_text.delta", "output_index": 0, "delta": text}),
-            terminal,
+            json!({"type": "response.completed", "response": response}),
         ];
         let stream = futures_util::stream::iter(events.into_iter().map(|event| {
             Ok::<Event, Infallible>(
@@ -891,21 +850,6 @@ async fn upstream_fallback(
     response
 }
 
-fn backend_config(base_url: &str) -> HttpBackendConfig {
-    HttpBackendConfig {
-        base_url: base_url.to_string(),
-        api_key: None,
-        forward_auth: false,
-        extra_headers: BTreeMap::new(),
-        extra_body: BTreeMap::new(),
-        omit_body_fields: BTreeSet::new(),
-        reasoning_effort: None,
-        max_retries: 0,
-        failure_cooldown: std::time::Duration::ZERO,
-        timeout: None,
-    }
-}
-
 fn random_state(base_url: &str, routes: &[(&str, &[&str])]) -> TestResult<ServerState> {
     random_state_with_retries(base_url, routes, 0)
 }
@@ -916,9 +860,16 @@ fn random_state_with_retries(
     max_retries: u32,
 ) -> TestResult<ServerState> {
     let backend = Backend::OpenAiChat(HttpBackendConfig {
+        base_url: base_url.to_string(),
         api_key: Some("test-key".to_string()),
+        forward_auth: false,
+        extra_headers: BTreeMap::new(),
+        extra_body: BTreeMap::new(),
+        omit_body_fields: BTreeSet::new(),
+        reasoning_effort: None,
         max_retries,
-        ..backend_config(base_url)
+        failure_cooldown: std::time::Duration::ZERO,
+        timeout: None,
     });
     let target_models = routes
         .iter()
@@ -1530,7 +1481,6 @@ async fn stats_reset_returns_confirmation_and_clears_all_stats() -> TestResult {
     assert_eq!(stats["total_errors"], 0);
     assert_eq!(stats["total_tokens"], empty_token_totals());
     assert_eq!(stats["models"], json!({}));
-    assert!(stats.get("provider_usage").is_none());
     assert_eq!(stats["routing_overhead"]["count"], 0);
     assert_eq!(stats["classifier"]["total_requests"], 0);
     assert_eq!(stats["classifier"]["models"], json!({}));
@@ -1916,49 +1866,19 @@ seed = 17
     ))
 }
 
+fn read_routing_log(path: &std::path::Path) -> TestResult<Vec<Value>> {
+    let mut records = Vec::new();
+    for line in std::fs::read_to_string(path)?.lines() {
+        let record: Value = serde_json::from_str(line)?;
+        if record["record_type"] != "provider_attempt" {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
 async fn send(app: &Router, method: &str, path: &str, body: Option<Value>) -> TestResult<Response> {
     send_with_headers(app, method, path, body, &[]).await
-}
-
-async fn session_stats(app: &Router, session: &str) -> TestResult<Value> {
-    let res = send(
-        app,
-        "GET",
-        &format!("/v1/routing/session-stats?session_id={session}"),
-        None,
-    )
-    .await?;
-    assert_eq!(res.status, StatusCode::OK);
-    res.json()
-}
-
-fn assert_usd(actual: &Value, expected: f64) {
-    let actual = actual.as_f64().expect("known dollar amount");
-    assert!(
-        (actual - expected).abs() < 1e-12,
-        "expected {expected}, got {actual}"
-    );
-}
-
-fn read_routing_log(path: &std::path::Path) -> TestResult<Vec<Value>> {
-    Ok(std::fs::read_to_string(path)?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?)
-}
-
-fn logical_records(records: &[Value]) -> Vec<&Value> {
-    records
-        .iter()
-        .filter(|r| r["record_type"] != "provider_attempt" && r.get("outcome").is_none())
-        .collect()
-}
-
-fn attempt_records(records: &[Value]) -> Vec<&Value> {
-    records
-        .iter()
-        .filter(|r| r["record_type"] == "provider_attempt")
-        .collect()
 }
 
 async fn send_with_headers(
@@ -2797,11 +2717,6 @@ classify_trigger = "new_session"
             let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
             assert_eq!(stats["total_requests"], answers);
             assert_eq!(stats["classifier"]["total_requests"], classifiers);
-            let usage = &stats["provider_usage"]["total"];
-            assert_eq!(usage["attempts"], expected.len());
-            assert_eq!(usage["estimated"]["estimated_calls"], expected.len());
-            assert_eq!(usage["uncached_input"]["known"], expected.len() * 3);
-            assert_eq!(usage["cache_read"]["known"], expected.len() * 7);
             assert_eq!(
                 stats["classifier"]["models"]["model/classifier"]["calls"],
                 classifiers
@@ -2833,10 +2748,6 @@ classify_trigger = "new_session"
             let answered = step >= 2;
             assert_eq!(session["total_calls"], if answered { 2 } else { 1 });
             assert_eq!(
-                session["attempts"]["total_attempts"],
-                if answered { 2 } else { 1 }
-            );
-            assert_eq!(
                 session["total_prompt_tokens"],
                 if answered { 20 } else { 10 }
             );
@@ -2860,7 +2771,10 @@ classify_trigger = "new_session"
                 assert_eq!(session[field]["unknown_calls"], 0);
             }
             let records = read_routing_log(&log_path)?;
-            let calls = logical_records(&records);
+            let calls: Vec<_> = records
+                .iter()
+                .filter(|record| record.get("outcome").is_none())
+                .collect();
             assert_eq!(calls.len(), (classifiers + answers) as usize);
             let classifier = calls[0];
             assert_eq!(classifier["session_id"], "decision-accounting");
@@ -2933,7 +2847,7 @@ escalation = {{ confirmations = 1 }}
     .with_routing_log(&log_path)?;
     let app = build_switchyard_router(state);
 
-    let response = send_with_headers(
+    let response = send(
         &app,
         "POST",
         "/v1/decision",
@@ -2944,7 +2858,6 @@ escalation = {{ confirmations = 1 }}
                 "messages": [{"role": "user", "content": "bounded task"}]
             }
         })),
-        &[("x-switchyard-session-id", "decision-session")],
     )
     .await?;
 
@@ -2992,13 +2905,6 @@ escalation = {{ confirmations = 1 }}
         vec!["model/classifier".to_string()]
     );
     assert!(model_upstream.models().await.is_empty());
-    let session = session_stats(&app, "decision-session").await?;
-    assert_eq!(session["total_calls"], 1);
-    assert_eq!(session["total_prompt_tokens"], 10);
-    assert_eq!(session["total_completion_tokens"], 2);
-    assert_eq!(session["attempts"]["total_attempts"], 1);
-    assert_eq!(session["attempts"]["purposes"]["routing"]["attempts"], 1);
-    assert_eq!(session["routing_cost"]["unknown_calls"], 1);
 
     judge_upstream.calls.lock().await.clear();
     model_upstream.calls.lock().await.clear();
@@ -3048,9 +2954,11 @@ escalation = {{ confirmations = 1 }}
     assert_eq!(stats["models"]["model/weak"]["calls"], 1);
     assert_eq!(stats["total_tokens"]["prompt"], 10);
     let records = read_routing_log(&log_path)?;
-    let calls = logical_records(&records);
+    let calls: Vec<_> = records
+        .iter()
+        .filter(|record| record.get("outcome").is_none())
+        .collect();
     assert_eq!(calls.len(), 3);
-    assert_eq!(attempt_records(&records).len(), 3);
     assert_eq!(
         calls
             .iter()
@@ -3496,12 +3404,7 @@ seed = 17
         );
     }
     for record in read_routing_log(&log_path)? {
-        assert_eq!(
-            record["model"]
-                .as_str()
-                .or_else(|| record["provider_model"].as_str()),
-            Some("model/shared")
-        );
+        assert_eq!(record["model"], "model/shared");
         let target = record["target"].as_str().unwrap();
         assert_eq!(
             record["reasoning_effort"],
@@ -4579,7 +4482,6 @@ response_format_type = "json_object"
 #[tokio::test]
 async fn model_bearing_auxiliary_endpoints_use_configured_route_targets() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    let log_dir = tempfile::tempdir()?;
     let state = load_test_config(&format!(
         r#"
 schema_version = 1
@@ -4612,11 +4514,10 @@ type = "random"
 targets = ["responses", "other", "strong"]
 "#,
         base_url = upstream.base_url
-    ))?
-    .with_routing_log(log_dir.path().join("routing.jsonl"))?;
+    ))?;
     let app = build_switchyard_router(state);
 
-    let count_tokens = send_with_headers(
+    let count_tokens = send(
         &app,
         "POST",
         "/v1/messages/count_tokens",
@@ -4624,40 +4525,30 @@ targets = ["responses", "other", "strong"]
             "model": "switchyard/random",
             "messages": [{"role": "user", "content": "hi"}]
         })),
-        &[("x-switchyard-session-id", "auxiliary-session")],
     )
     .await?;
     assert_eq!(count_tokens.status, StatusCode::OK);
     assert_eq!(count_tokens.json()?["input_tokens"], 7);
 
-    let input_tokens = send_with_headers(
+    let input_tokens = send(
         &app,
         "POST",
         "/v1/responses/input_tokens",
         Some(json!({"model": "switchyard/random", "input": "count me"})),
-        &[("x-switchyard-session-id", "auxiliary-session")],
     )
     .await?;
     assert_eq!(input_tokens.status, StatusCode::OK);
     assert_eq!(input_tokens.json()?["input_tokens"], 11);
 
-    let compact = send_with_headers(
+    let compact = send(
         &app,
         "POST",
         "/v1/responses/compact",
         Some(json!({"model": "switchyard/random", "input": "compact me"})),
-        &[("x-switchyard-session-id", "auxiliary-session")],
     )
     .await?;
     assert_eq!(compact.status, StatusCode::OK);
     assert_eq!(compact.json()?["id"], "resp_compacted");
-    let session = session_stats(&app, "auxiliary-session").await?;
-    assert_eq!(session["total_calls"], 0);
-    assert_eq!(session["attempts"]["total_attempts"], 1);
-    assert_eq!(session["attempts"]["purposes"]["auxiliary"]["attempts"], 1);
-    assert_eq!(session["cost"]["unknown_calls"], 1);
-    assert_eq!(session["auxiliary_cost"]["unknown_calls"], 1);
-    assert_eq!(session["routing_cost"]["unknown_calls"], 0);
 
     let calls = upstream.calls.lock().await;
     assert_eq!(calls.len(), 3);
@@ -6093,17 +5984,15 @@ async fn routing_log_prefers_canonical_and_preserves_legacy_fallback() -> TestRe
     assert_eq!(legacy_stats.status, StatusCode::OK);
     assert_eq!(legacy_stats.json()?["total_calls"], 1);
 
-    let records = read_routing_log(&log_path)?;
-    assert_eq!(attempt_records(&records).len(), 2);
-    let mut logical = logical_records(&records).into_iter();
-    let first = logical.next().ok_or("routing log was empty")?;
+    let mut records = read_routing_log(&log_path)?.into_iter();
+    let first = records.next().ok_or("routing log was empty")?;
     assert_eq!(first["session_id"], "canonical-session");
     assert_eq!(first["model"], "anthropic/claude-haiku-4.5");
     assert_eq!(first["cost"]["source"], "estimated");
     assert!((first["cost"]["usd"].as_f64().ok_or("missing cost")? - 0.0000137).abs() < 1e-12);
     assert_eq!(first["turn_id"], "canonical-turn");
     assert_eq!(first["origin"], r#"custom-agent/"quoted"\path"#);
-    let second = logical.next().ok_or("missing record")?;
+    let second = records.next().ok_or("missing record")?;
     assert_eq!(second["turn_id"], Value::Null);
     assert_eq!(second.get("origin"), Some(&Value::Null));
     assert!(
@@ -6194,7 +6083,6 @@ confidence_threshold = 1.0
     }
 
     let records = read_routing_log(&log_path)?;
-    let records = logical_records(&records);
     assert_eq!(records.len(), 6);
     for (index, record) in records.iter().enumerate() {
         let (route, algorithm) = if index < 2 {
@@ -6358,12 +6246,9 @@ async fn routing_log_keeps_the_canonical_session_id_until_a_stream_drains() -> T
     assert_eq!(stats["total_completion_tokens"], 5);
 
     let records = read_routing_log(&log_path)?;
-    let attempts = attempt_records(&records);
-    assert_eq!(attempts.len(), 1);
-    assert!(attempts[0].get("prompt_bytes").is_none());
-    let record = *logical_records(&records)
-        .first()
-        .ok_or("logical stream record")?;
+    let [record] = records.as_slice() else {
+        return Err("expected one routing log record".into());
+    };
     assert_eq!(record["route_id"], ROUTE_MODEL);
     assert_eq!(record["model"], "anthropic/claude-haiku-4.5");
     assert_eq!(record["cost"]["source"], "estimated");
@@ -6371,25 +6256,6 @@ async fn routing_log_keeps_the_canonical_session_id_until_a_stream_drains() -> T
     assert_eq!(record["turn_id"], "streaming-turn");
     assert_eq!(record["algorithm"], "random");
     assert_eq!(record["origin"], "codex-cli");
-    assert_eq!(record["usage_complete"], true);
-    assert!(record["prompt_bytes"].as_u64().is_some_and(|b| b > 0));
-    assert!(record["started_ts"].as_str().is_some());
-    assert!(record["latency_ms"].as_f64().is_some_and(|ms| ms >= 0.0));
-    assert_eq!(stats["total_reasoning_tokens"], 3);
-    assert!(stats.get("agents").is_none());
-
-    let delegated = send_with_headers(
-        &app,
-        "POST",
-        "/v1/chat/completions",
-        Some(json!({"model": ROUTE_MODEL, "messages": [{"role": "user", "content": "subagent work"}], "stream": false})),
-        &[("x-claude-code-session-id", "streaming-session"), ("x-claude-code-agent-id", "child-agent")],
-    )
-    .await?;
-    assert_eq!(delegated.status, StatusCode::OK);
-    let stats = session_stats(&app, "streaming-session").await?;
-    assert_eq!(stats["total_calls"], 2);
-    assert_eq!(stats["agents"]["child-agent"]["calls"], 1);
     Ok(())
 }
 
@@ -6514,11 +6380,8 @@ async fn unavailable_target_fails_over_across_endpoints_and_stops_when_exhausted
     assert_eq!(stats["routing_fallbacks"]["context_window"], 0);
     assert_eq!(stats["models"]["model/strong"]["calls"], 3);
     assert_eq!(stats["models"]["model/weak"]["errors"], 3);
-    assert_eq!(stats["total_requests"], 3);
-    assert_eq!(stats["total_errors"], 0);
 
     let records = read_routing_log(&log_path)?;
-    let records = logical_records(&records);
     assert_eq!(records.len(), 6);
     assert_eq!(
         records
@@ -6761,35 +6624,6 @@ async fn streaming_error_records_error_without_usage_or_latency() -> TestResult 
     assert_eq!(stats["models"][MODEL]["errors"], 1);
     assert_eq!(stats["models"][MODEL]["total_latency"]["count"], 0);
     assert_eq!(stats["routing_overhead"]["count"], 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn incomplete_stream_keeps_terminal_usage_and_counts_the_error() -> TestResult {
-    let upstream = MockUpstream::start().await?;
-    let dir = tempfile::tempdir()?;
-    let app = build_switchyard_router(
-        load_test_config(&state_silo_config(&upstream.base_url))?
-            .with_routing_log(dir.path().join("routing.jsonl"))?,
-    );
-    let response = send_with_headers(
-        &app,
-        "POST",
-        "/v1/chat/completions",
-        Some(json!({"model": "route/dynamic", "messages": [{"role": "user", "content": "unknown-stop"}], "stream": true})),
-        &[("x-switchyard-session-id", "incomplete")],
-    )
-    .await?;
-    assert!(response.text()?.contains("incomplete response"));
-    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
-    assert_eq!(stats["models"]["model/provider-a"]["errors"], 1);
-    assert_eq!(stats["models"]["model/provider-a"]["completion_tokens"], 1);
-    let session = session_stats(&app, "incomplete").await?;
-    assert_eq!(session["models"]["model/provider-a"]["prompt_tokens"], 1);
-    assert_eq!(
-        session["models"]["model/provider-a"]["completion_tokens"],
-        1
-    );
     Ok(())
 }
 
@@ -7159,7 +6993,6 @@ async fn advisor_route_routing_log_records_classifier_tier() -> TestResult {
     assert_eq!(response.status, StatusCode::OK);
 
     let records = read_routing_log(&log_path)?;
-    let records = logical_records(&records);
     // The consult is appended under the shared judge tier; the served turn is
     // the terminal answer row. The discarded-turn row does not exist in v1 —
     // its tokens live in the advisor_gate stats block instead.
@@ -8054,68 +7887,6 @@ when = "After implementation."
     assert_eq!(
         upstream.models().await,
         ["model/lead", "model/fast", "model/fast", "model/lead"]
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn routing_session_spend_includes_billed_classifier_retry_once() -> TestResult {
-    let upstream = MockUpstream::start().await?;
-    let log_dir = tempfile::tempdir()?;
-    let log_path = log_dir.path().join("routing.jsonl");
-    let config = format!(
-        "schema_version = 1\n[llm_clients.u]\nformat = \"openai_chat\"\nbase_url = \"{}\"\nmax_retries = 1\n[targets.c]\nid = \"model/billing-classifier\"\nllm_client = \"u\"\n[targets.e]\nid = \"model/billing-answer\"\nllm_client = \"u\"\n[targets.q]\nid = \"model/billing-unused\"\nllm_client = \"u\"\n[routes.b]\nid = \"switchyard/billing\"\ntype = \"llm_classifier\"\nclassifier_target = \"c\"\nstrong_target = \"q\"\nweak_target = \"e\"\nbase_threshold = 0.5\n",
-        upstream.base_url
-    );
-    let app = build_switchyard_router(load_test_config(&config)?.with_routing_log(&log_path)?);
-    let res = send_with_headers(
-        &app, "POST", "/v1/chat/completions",
-        Some(json!({"model": "switchyard/billing", "messages": [{"role": "user", "content": "bounded task"}]})),
-        &[("x-switchyard-session-id", "billed-retry"), ("x-claude-code-agent-id", "worker")],
-    ).await?;
-    assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(
-        upstream.models().await,
-        [
-            "model/billing-classifier",
-            "model/billing-classifier",
-            "model/billing-answer"
-        ]
-    );
-
-    let session = session_stats(&app, "billed-retry").await?;
-    for (p, usd) in [
-        ("/cost/total_usd", 0.07),
-        ("/agents/worker/cost/known_usd", 0.07),
-        ("/routing_cost/known_usd", 0.03),
-        ("/answer_cost/known_usd", 0.04),
-    ] {
-        assert_usd(session.pointer(p).ok_or("missing spend")?, usd);
-    }
-    assert_eq!(
-        (
-            session["total_calls"].as_u64(),
-            session["attempts"]["total_attempts"].as_u64()
-        ),
-        (Some(2), Some(3))
-    );
-    assert_eq!(
-        (
-            session["attempts"]["outcomes"]["error"]["attempts"].as_u64(),
-            session["attempts"]["purposes"]["routing"]["attempts"].as_u64()
-        ),
-        (Some(1), Some(2))
-    );
-    assert_eq!(
-        send(&app, "GET", "/v1/stats", None).await?.json()?["total_requests"],
-        1
-    );
-
-    let records = read_routing_log(&log_path)?;
-    let req_id = &records[0]["request_id"];
-    assert!(
-        req_id.as_str().is_some_and(|id| !id.is_empty())
-            && records.iter().all(|r| &r["request_id"] == req_id)
     );
     Ok(())
 }

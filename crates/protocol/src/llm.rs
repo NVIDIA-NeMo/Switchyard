@@ -13,6 +13,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::codex_namespaces::{split_qualified_name, tool_namespaces};
 use crate::format::FormatId;
 
 /// Maximum temperature on the shared IR's zero-based scale.
@@ -231,6 +232,86 @@ pub struct ToolResult {
     pub content: Vec<ContentBlock>,
     /// Whether tool execution failed, when the provider reports it.
     pub is_error: Option<bool>,
+}
+
+impl ToolResult {
+    /// Compares the output with `expected` without changing the text sent to the model.
+    /// Codex can put timing information in a separate block or wrap `exec_command` output.
+    pub fn matches_output(
+        &self,
+        tool: &str,
+        expected: &str,
+        extensions: &ProviderExtensions,
+    ) -> bool {
+        match self.content.as_slice() {
+            [ContentBlock::Text { text }] if text == expected => true,
+            [ContentBlock::Text { text }] => {
+                let Some(output) = codex_exec_output(text) else {
+                    return false;
+                };
+                let is_exec = tool == "exec_command"
+                    || tool_namespaces(extensions)
+                        .and_then(|names| split_qualified_name(names, tool))
+                        .is_some_and(|(name, _)| name == "exec_command");
+                if !is_exec {
+                    return false;
+                }
+                // A final line terminator is optional, but an extra blank line is output.
+                match output.strip_prefix(expected) {
+                    Some("") => true,
+                    Some("\n") => !expected.ends_with('\n'),
+                    _ => false,
+                }
+            }
+            [
+                ContentBlock::Text { text: header },
+                ContentBlock::Text { text },
+            ] if text == expected => {
+                let Some((seconds, "Output:")) = codex_timing(header) else {
+                    return false;
+                };
+                seconds
+                    .parse::<f64>()
+                    .is_ok_and(|time| time.is_finite() && time >= 0.0)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn codex_timing(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix("Wall time: ")?.split_once(" seconds\n")
+}
+
+fn codex_exec_output(mut text: &str) -> Option<&str> {
+    fn digits(value: &str) -> bool {
+        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    if let Some(chunk) = text.strip_prefix("Chunk ID: ") {
+        let (id, rest) = chunk.split_once('\n')?;
+        if id.is_empty() {
+            return None;
+        }
+        text = rest;
+    }
+    let (seconds, rest) = codex_timing(text)?;
+    let valid_time = match seconds.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(seconds),
+    };
+    if !valid_time {
+        return None;
+    }
+    let mut rest = rest.strip_prefix("Process exited with code 0\n")?;
+    if let Some(tokens) = rest.strip_prefix("Original token count: ") {
+        let (count, output) = tokens.split_once('\n')?;
+        if !digits(count) {
+            return None;
+        }
+        rest = output;
+    }
+    rest.strip_prefix("Output:\n")
 }
 
 /// Normalized tool definition.
@@ -591,6 +672,22 @@ pub struct LlmRequest {
     /// This is separate from a host's optional
     /// [`Request::raw_request`](crate::Request::raw_request).
     pub preservation: PreservationMetadata,
+}
+
+impl LlmRequest {
+    /// Omits the trailing Codex checkpoint prompt only during compaction.
+    /// The full conversation remains available for replay.
+    pub fn messages_before_checkpoint(&self) -> &[Message] {
+        if self.is_compaction
+            && let [history @ .., last] = self.messages.as_slice()
+            && last.role == Role::User
+            && let [ContentBlock::Text { text }] = last.content.as_slice()
+            && text.starts_with("You are performing a CONTEXT CHECKPOINT")
+        {
+            return history;
+        }
+        &self.messages
+    }
 }
 
 /// Normalized token usage counts.

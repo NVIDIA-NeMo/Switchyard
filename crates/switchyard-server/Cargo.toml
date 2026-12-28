@@ -39,7 +39,6 @@ prometheus = "0.14"
 reqwest.workspace = true
 serde.workspace = true
 switchyard-llm-client.workspace = true
-switchyard-observability.workspace = true
 switchyard-protocol.workspace = true
 switchyard-runner.workspace = true
 serde_json.workspace = true

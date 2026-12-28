@@ -493,8 +493,11 @@ For each answer, the server records the charge that the provider reports, from
 rates. The app sums costs from completed-call records and does not price calls
 itself, so its totals exclude failed, retried, cancelled, or auxiliary attempts
 without a completed-call record. Use
-`GET /v1/routing/session-stats?session_id=...` for full attempt-aware session
-cost.
+`GET /v1/routing/session-stats?session_id=...` to include those attempts.
+
+Older desktop versions can stop reading the log at the first provider attempt
+or linked outcome. If you downgrade, save the existing log and start the older
+server and app with a fresh log. Use the updated app to read the saved history.
 
 - **Cost** is every recorded completed call, including Switchyard's own classifier calls.
 - **Baseline** is the caller-facing calls only, with their tokens priced at the

@@ -234,8 +234,8 @@ mod tests {
                 let written: u64 = if *target == "weak" { hour } else { 0 };
                 let mut cache = Usage::cache_details(Some(*read), Some(written));
                 cache.as_mut().unwrap().cache_creation_1h_input_tokens = Some(written);
-                let mut call = SessionCall::new(switchyard_protocol::ObservedCall {
-                    outcome: switchyard_protocol::ModelCallObservation {
+                let mut call = SessionCall::new(switchyard_observability::ObservedCall {
+                    outcome: switchyard_observability::ModelCallObservation {
                         logical_call_id: None,
                         selected_model: format!("provider/{target}").into(),
                         is_success: true,

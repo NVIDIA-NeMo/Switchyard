@@ -250,6 +250,7 @@ impl Pricing {
     /// Estimates the bill and its components from token rates alone.
     /// The write charge includes both short and one-hour writes.
     pub fn estimate_components(&self, model: &str, usage: &Usage) -> Option<CallCost> {
+        const RATE_UNIT_TOKENS: f64 = 1_000_000.0;
         let rate = self.0.get(model)?;
         let input = usage.input_tokens? as f64 * rate.input;
         let output = usage.output_tokens? as f64 * rate.output;
@@ -257,13 +258,13 @@ impl Pricing {
         let write = anthropic::cache_write_cost(usage, rate.cache_write, rate.cache_write_1h)?;
         Some(CallCost {
             cost: Some(RecordedCost {
-                usd: (input + output + read + write) / 1_000_000.0,
+                usd: (input + output + read + write) / RATE_UNIT_TOKENS,
                 source: CostSource::Estimated,
             }),
-            input_usd: Some(input / 1_000_000.0),
-            output_usd: Some(output / 1_000_000.0),
-            cache_read_usd: Some(read / 1_000_000.0),
-            cache_write_usd: Some(write / 1_000_000.0),
+            input_usd: Some(input / RATE_UNIT_TOKENS),
+            output_usd: Some(output / RATE_UNIT_TOKENS),
+            cache_read_usd: Some(read / RATE_UNIT_TOKENS),
+            cache_write_usd: Some(write / RATE_UNIT_TOKENS),
         })
     }
 }

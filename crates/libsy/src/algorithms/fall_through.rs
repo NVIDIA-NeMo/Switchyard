@@ -1068,8 +1068,8 @@ mod tests {
         let mut llm_request = text_request(Some("strong".to_string()), "private user prompt");
         prepend_system_prompt(&mut llm_request, "system secret");
         let mut call =
-            switchyard_costs::session::SessionCall::new(switchyard_protocol::ObservedCall {
-                outcome: switchyard_protocol::ModelCallObservation {
+            switchyard_costs::session::SessionCall::new(switchyard_observability::ObservedCall {
+                outcome: switchyard_observability::ModelCallObservation {
                     logical_call_id: None,
                     selected_model: "provider-strong".into(),
                     is_success: true,

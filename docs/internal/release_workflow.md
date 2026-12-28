@@ -93,8 +93,8 @@ ready.
 The same tag publishes these crates to crates.io in dependency order:
 
 1. `switchyard-protocol`
-2. `switchyard-costs`
-3. `switchyard-observability`
+2. `switchyard-observability`
+3. `switchyard-costs`
 4. `switchyard-translation`
 5. `switchyard-libsy`
 6. `switchyard-llm-client`

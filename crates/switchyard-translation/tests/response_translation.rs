@@ -1412,22 +1412,19 @@ fn openai_chat_response_with_tool_call_translates_to_responses_output_item() -> 
 
 // Custom tools match before namespaces are restored, buffered and streamed.
 #[test]
-fn namespaced_custom_and_function_calls_match_by_qualified_name() -> TestResult {
+fn namespaced_function_sharing_a_custom_tool_name_stays_a_function() -> TestResult {
     let engine = TranslationEngine::default();
     let policy = TranslationPolicy::default();
     let request = engine.decode_request(
         WireFormat::OpenAiResponses,
         &json!({
-            "input": [{"type": "additional_tools", "role": "developer", "tools": [
+            "input": "Patch the file",
+            "tools": [
                 {"type": "custom", "name": "apply_patch", "format": {"type": "text"}},
                 {"type": "namespace", "name": "workspace", "tools": [
                     {"type": "function", "name": "apply_patch", "parameters": {}}
-                ]},
-                {"type": "function", "name": "exec", "parameters": {}},
-                {"type": "namespace", "name": "functions", "tools": [
-                    {"type": "custom", "name": "exec", "format": {"type": "text"}}
                 ]}
-            ]}, {"type": "message", "role": "user", "content": "Patch the file"}]
+            ]
         }),
         &policy,
     )?;
@@ -1435,33 +1432,15 @@ fn namespaced_custom_and_function_calls_match_by_qualified_name() -> TestResult 
     let calls = [
         ("call_1", "apply_patch", r#"{"input": "*** Begin Patch"}"#),
         ("call_2", "workspace__apply_patch", "{}"),
-        ("call_3", "functions__exec", r#"{"input": "return 42"}"#),
-        ("call_4", "exec", "{}"),
     ];
     let expected = [
-        json!([
-            "custom_tool_call",
-            "apply_patch",
-            null,
-            "*** Begin Patch",
-            null
-        ]),
-        json!(["function_call", "apply_patch", "workspace", null, "{}"]),
-        json!(["custom_tool_call", "exec", "functions", "return 42", null]),
-        json!(["function_call", "exec", null, null, "{}"]),
+        json!(["custom_tool_call", "apply_patch", null]),
+        json!(["function_call", "apply_patch", "workspace"]),
     ];
     let items = |output: &[Value]| -> Vec<Value> {
         output
             .iter()
-            .map(|i| {
-                json!([
-                    i["type"],
-                    i["name"],
-                    i["namespace"],
-                    i["input"],
-                    i["arguments"]
-                ])
-            })
+            .map(|item| json!([item["type"], item["name"], item["namespace"]]))
             .collect()
     };
 
@@ -1496,23 +1475,6 @@ fn namespaced_custom_and_function_calls_match_by_qualified_name() -> TestResult 
         .ok_or("output should be an array")?;
     assert_eq!(items(output), expected, "buffered");
 
-    for replay in [policy.clone(), normalized_policy()] {
-        let same = engine
-            .translate_response_with_extensions(
-                WireFormat::OpenAiResponses,
-                WireFormat::OpenAiResponses,
-                &buffered,
-                extensions,
-                &replay,
-            )?
-            .body;
-        assert_eq!(
-            items(same["output"].as_array().ok_or("native output")?),
-            expected,
-            "native"
-        );
-    }
-
     let mut sse = String::new();
     for (index, (id, name, arguments)) in calls.iter().enumerate() {
         let chunk = json!({"id": "chatcmpl-1", "model": "m", "choices": [{"index": 0, "delta": {
@@ -1532,24 +1494,6 @@ fn namespaced_custom_and_function_calls_match_by_qualified_name() -> TestResult 
             .encode_stream_with_extensions(WireFormat::OpenAiResponses, decoded, None, extensions)?
             .try_collect::<Vec<_>>(),
     )?;
-    let added = events
-        .iter()
-        .find(|e| e["type"] == "response.output_item.added" && e["item"]["call_id"] == "call_3")
-        .ok_or("missing custom call")?;
-    assert_eq!(
-        (&added["item"]["type"], &added["item"]["namespace"]),
-        (&json!("custom_tool_call"), &json!("functions"))
-    );
-    assert!(!events.iter().any(|e| {
-        e["output_index"] == added["output_index"]
-            && matches!(
-                e["type"].as_str(),
-                Some(
-                    "response.function_call_arguments.delta"
-                        | "response.function_call_arguments.done"
-                )
-            )
-    }));
     let done: Vec<Value> = events
         .iter()
         .filter(|event| event["type"] == "response.output_item.done")
@@ -1809,23 +1753,6 @@ fn incomplete_responses_source_survives_translation() -> TestResult {
         .body;
 
     assert_eq!(output["choices"][0]["finish_reason"], "length");
-    Ok(())
-}
-
-#[test]
-fn unknown_incomplete_reason_does_not_authorize_a_tool_call() -> TestResult {
-    let body = json!({"status": "incomplete", "incomplete_details": {"reason": "other"},
-        "output": [{"type": "function_call", "call_id": "call_1", "name": "write", "arguments": "{}"}]});
-    let err = TranslationEngine::default()
-        .translate_response(
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            &body,
-            &TranslationPolicy::default(),
-        )
-        .err()
-        .ok_or("accepted incomplete tool call")?;
-    assert_eq!(err.kind(), "UpstreamFailure");
     Ok(())
 }
 

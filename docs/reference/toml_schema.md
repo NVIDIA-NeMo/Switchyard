@@ -456,8 +456,9 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 
 ### `delegation`
 
-The lead calls `switchyard_delegate(target, assignment)` to run a specialist on
-a copy of the conversation. Pass a short goal; the caller supplies the history.
+Switchyard offers `switchyard_delegate(target, assignment)` to the lead.
+Your application must run the specialist and return its result. The server
+does not execute tools or hide images. Pass a short goal and supply the history.
 The specialist can call approved tools across turns and returns control with
 `switchyard_handback(status, summary)`.
 
@@ -514,8 +515,10 @@ The [Python example](../../examples/delegation/harness.py) runs this Chat
 Completions loop with `(schema, async_handler)` `work_tools`. Specialists get
 `switchyard_handback` instead of `switchyard_delegate`; completed text from
 inherited forks prints to stdout and is marked visible to the lead.
-`specialist_turn_limit` caps turns per fork (uncapped by default) and raises on
-overflow.
+The example stops after four lead turns by default. Set `lead_turn_limit` to
+change that limit. Specialists can keep working until they return control unless
+you set `specialist_turn_limit`. The example raises an error when either limit
+runs out. Its local HTTP client allows 120 seconds per blocking operation.
 
 `specialist_request` builds the initial Chat or Responses request. Pass full
 history; `previous_response_id` cannot move the conversation to another model.
@@ -542,18 +545,21 @@ python3 examples/delegation/harness.py "Translate Hello into Spanish using the s
 ```
 
 Stderr receives one JSON record per model response (including specialist turns)
-with target, model, and token counts (missing counts stay `null`). Price saved
-responses with a rate file matching the model IDs in `routes.toml`:
+with the target, model, token counts and any cost the provider reported.
+Missing prompt, completion and cache-read counts stay `null` (unknown).
+The quote tool treats omitted cache writes as zero and explicit `null` as
+unknown. From the repo root, use a rate file matching the model IDs in `routes.toml`:
 
 ```bash
-jq -s '{calls: .}' calls.jsonl | switchyard-quote --pricing-file prices.toml
+jq -s '{calls: .}' calls.jsonl | cargo run -q -p switchyard-costs --bin switchyard-quote -- --pricing-file prices.toml
 ```
 
 #### Defer user images
 
-Set `image_target` on the delegation route to name a vision specialist. The lead
-decides whether to forward or inspect each image; omitting `image_target` sends
-images directly to the lead.
+`image_target` names the vision specialist in the routing result. **The setting
+alone does not hide images from the lead.** The Python example replaces images
+with placeholders before routing. Without `image_target`, it sends the original
+images to the lead.
 
 ```toml
 [routes.team]
@@ -590,7 +596,7 @@ history = [{"role": "user", "content": parts}]
 print(asyncio.run(run(history)))
 ```
 
-The lead first sees only text and placeholders (`img_1`, `img_2`), and can call
+In the example, the lead first sees text and placeholders (`img_1`, `img_2`) and can call
 either or both tools:
 
 - `forward_image()` sends selected images and the user's request (plus optional
@@ -602,7 +608,7 @@ either or both tools:
 Omitting `image_ids` selects all images in the latest user message; pass IDs for
 earlier images. IDs are local to one run and keep their original order.
 
-[`DeferredImages`](../../switchyard/libsy/deferred_images.py) masks Chat
+The example's [`DeferredImages`](../../examples/delegation/deferred_images.py) masks Chat
 `image_url` and Responses `input_image` parts. Construct
 `DeferredImages(history)` before the first call, append turns to its masked
 `history`, and build recipient copies with `lead_view` or `forward` (passing

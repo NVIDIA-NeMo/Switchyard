@@ -38,35 +38,27 @@ pub struct Entry {
     pub cost: Option<switchyard_costs::RecordedCost>,
 }
 
-const RECORD_TYPE_KEY: &[u8] = b"\"record_type\"";
-
-/// Parses one call entry, skipping valid provider attempts and routing outcomes.
+/// The desktop counts completed calls. Attempts and routing outcomes are separate records.
 pub(crate) fn parse_entry(line: &[u8]) -> serde_json::Result<Option<Entry>> {
-    // Skip direct `Entry` deserialization when `record_type` appears so typed rows cannot parse as call entries.
-    if !line.windows(RECORD_TYPE_KEY.len()).any(|w| w == RECORD_TYPE_KEY)
-        && let Ok(entry) = serde_json::from_slice::<Entry>(line)
-    {
-        return Ok(Some(entry));
-    }
     let record: serde_json::Value = serde_json::from_slice(line)?;
     if let Some(kind) = record.get("record_type") {
-        return if kind == "provider_attempt" {
-            serde_json::from_value::<switchyard_protocol::AttemptUsage>(record).map(|_| None)
-        } else {
-            Err(serde::de::Error::custom("unknown routing record type"))
-        };
+        if kind != "provider_attempt" {
+            return Err(serde::de::Error::custom("unknown routing record type"));
+        }
+        serde_json::from_value::<switchyard_protocol::AttemptUsage>(record)?;
+        return Ok(None);
     }
-    let is_outcome = record.as_object().is_some_and(|obj| {
-        obj.get("outcome").is_some_and(serde_json::Value::is_object)
-            && obj
-                .keys()
-                .all(|k| matches!(k.as_str(), "session_id" | "request_id" | "outcome"))
-    });
-    if is_outcome {
-        Ok(None)
-    } else {
-        serde_json::from_value(record).map(Some)
+    if let Some(fields) = record.as_object()
+        && fields
+            .get("outcome")
+            .is_some_and(serde_json::Value::is_object)
+        && fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "session_id" | "request_id" | "outcome"))
+    {
+        return Ok(None);
     }
+    serde_json::from_value(record).map(Some)
 }
 
 #[derive(Default)]
@@ -173,20 +165,14 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("routing.jsonl");
         let outcome = r#"{"session_id":"s","outcome":{"ts":"2026-10-08T12:00:00Z","route_id":"smart","judgments":[]}}"#;
-        let linked_outcome = r#"{"session_id":"s","request_id":"r","outcome":{}}"#;
-        let attempt = concat!(
-            r#"{"record_type":"provider_attempt","request_id":"r","logical_call_id":"c","attempt_id":"a","purpose":"answer","provider_model":"luna","outcome":"error","#,
-            r#""usage_final":false,"duration_ms":1}"#,
-        );
         let first = r#"{"ts":"2026-10-08T12:00:00Z","model":"luna"}"#;
         let second = r#"{"ts":"2026-10-08T12:00:01Z","model":"astra"}"#;
         let invalid_usage = r#"{"outcome":{},"prompt_tokens":100}"#;
         let invalid_cost = r#"{"outcome":{},"cost":{}}"#;
-        let unknown_typed = r#"{"record_type":"future_event","ts":"2026-10-08T12:00:02Z","model":"luna"}"#;
         std::fs::write(
             &path,
             format!(
-                "{outcome}\n{first}\n{attempt}\n{linked_outcome}\n{outcome}\nnot json\n{invalid_usage}\n{second}\n{invalid_cost}\n{unknown_typed}\n{outcome}\n"
+                "{outcome}\n{first}\n{outcome}\nnot json\n{invalid_usage}\n{second}\n{invalid_cost}\n{outcome}\n"
             ),
         )
         .expect("write log");
@@ -194,7 +180,7 @@ mod tests {
         assert_eq!(history.entries.len(), 2);
         assert_eq!(history.entries[0].model, "luna");
         assert_eq!(history.entries[1].model, "astra");
-        assert_eq!(history.skipped, 4);
+        assert_eq!(history.skipped, 3);
         assert!(!history.limited);
     }
 

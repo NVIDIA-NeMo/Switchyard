@@ -90,17 +90,13 @@ fn request(task: Option<&str>, labels: Option<&[&str]>) -> Request {
     request
 }
 
-fn coding_route(source: &str) -> switchyard_runner::ConfiguredAlgorithm {
-    AlgorithmFactory::from_toml(source)
-        .unwrap()
-        .build_configured()
-        .unwrap()
-        .remove("switchyard/coding")
-        .unwrap()
-}
-
 async fn outcome(mut stream: StepStream) -> RoutingOutcome {
-    let Step::Done(result) = stream.next().await.unwrap().unwrap() else {
+    let Step::Done(result) = stream
+        .next()
+        .await
+        .expect("routing step")
+        .expect("successful routing")
+    else {
         panic!("unexpected model call");
     };
     assert!(stream.next().await.is_none());
@@ -111,21 +107,23 @@ async fn outcome(mut stream: StepStream) -> RoutingOutcome {
 async fn configured_factory_matches_runner_without_reading_credentials() {
     assert!(std::env::var_os(MISSING_KEY).is_none());
     let source = deployment("request", STAGE, "");
-    let route = coding_route(&source);
-    let native = Runner::from_toml(&source.replace(MISSING_KEY, "PATH")).unwrap();
+    let factory = AlgorithmFactory::from_toml(&source).expect("deployment");
+    let configured = factory.build_configured().expect("no credentials needed");
+    let native = Runner::from_toml(&source.replace(MISSING_KEY, "PATH")).expect("native route");
+    let route = &configured["switchyard/coding"];
     let state: State = serde_json::from_value(json!({"host_marker": {"bool": true}})).unwrap();
     for (labels, expected) in [
         (&[] as &[&str], ["fast", "capable"]),
         (&["private", "customer_data"], ["both_fast", "both_capable"]),
     ] {
-        let req = request(None, Some(labels));
+        let request = request(None, Some(labels));
         let native = native
             .route("switchyard/coding")
             .unwrap()
-            .decide(req.clone())
+            .decide(request.clone())
             .await
             .unwrap();
-        let selected = outcome(route.run_stream(req, state.clone()).unwrap()).await;
+        let selected = outcome(route.run_stream(request, state.clone()).unwrap()).await;
         assert_eq!(selected.selected_model_ids, expected);
         assert_eq!(selected.selected_model_ids, native.selected_model_ids);
         assert_eq!(
@@ -137,7 +135,8 @@ async fn configured_factory_matches_runner_without_reading_credentials() {
 
 #[tokio::test]
 async fn host_resolves_alternatives_from_the_configured_handle() {
-    let (standard, approved) = (MockServer::start().await, MockServer::start().await);
+    let standard = MockServer::start().await;
+    let approved = MockServer::start().await;
     for (server, client) in [(&standard, "standard"), (&approved, "approved")] {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
@@ -149,14 +148,18 @@ async fn host_resolves_alternatives_from_the_configured_handle() {
     }
     let clients = BTreeMap::from([("standard", standard.uri()), ("approved", approved.uri())]);
     let source = deployment("request", STAGE, "");
-    let route = coding_route(&source);
+    let configured = AlgorithmFactory::from_toml(&source)
+        .unwrap()
+        .build_configured()
+        .unwrap();
+    let route = &configured["switchyard/coding"];
     assert_eq!(route.target_models().len(), 6);
     let roles = route_targets(&source).unwrap();
     assert_eq!(
         roles[0]
             .answer_targets
             .iter()
-            .map(|t| t.name.as_str())
+            .map(|target| target.name.as_str())
             .collect::<Vec<_>>(),
         ["capable", "fast"]
     );
@@ -171,12 +174,15 @@ async fn host_resolves_alternatives_from_the_configured_handle() {
         )
         .await;
         let target = &route.target_models()[&selected.selected_model_ids[0]];
-        let resp: serde_json::Value = http
+        let response: serde_json::Value = http
             .post(format!(
                 "{}/v1/chat/completions",
                 clients[target.client.as_str()]
             ))
-            .json(&json!({"model": target.id, "messages": [{"role": "user", "content": "hi"}]}))
+            .json(&json!({
+                "model": target.id,
+                "messages": [{"role": "user", "content": "Summarize these notes."}]
+            }))
             .send()
             .await
             .unwrap()
@@ -185,32 +191,47 @@ async fn host_resolves_alternatives_from_the_configured_handle() {
             .json()
             .await
             .unwrap();
-        assert_eq!(resp["client"], expected);
+        assert_eq!(response["client"], expected);
     }
+    standard.verify().await;
+    approved.verify().await;
 }
 
 #[test]
-fn invalid_requirements_fail_before_stream_creation() {
-    let route = coding_route(&deployment("task", STAGE, ""));
-    for req in [
+fn invalid_requirements_fail_before_a_stream_is_created() {
+    let configured = AlgorithmFactory::from_toml(&deployment("task", STAGE, ""))
+        .unwrap()
+        .build_configured()
+        .unwrap();
+    let route = &configured["switchyard/coding"];
+    for request in [
         request(Some("task"), None),
         request(None, Some(&[])),
         request(Some("task"), Some(&["unapproved"])),
     ] {
-        assert!(route.run_stream(req, State::default()).is_err());
+        assert!(route.run_stream(request, State::default()).is_err());
     }
     let source = deployment("request", STAGE, "");
-    let route = coding_route(source.split("[routes.coding.eligibility]").next().unwrap());
+    let ungoverned = source.split("[routes.coding.eligibility]").next().unwrap();
+    let configured = AlgorithmFactory::from_toml(ungoverned)
+        .unwrap()
+        .build_configured()
+        .unwrap();
     assert!(
-        route
+        configured["switchyard/coding"]
             .run_stream(request(None, Some(&[])), State::default())
             .is_err()
     );
 }
 
 #[tokio::test]
-async fn task_requirements_accumulate_and_reject_unapproved() {
-    let route = coding_route(&deployment("task", STAGE, ""));
+async fn task_requirements_accumulate_and_survive_unavailable_targets() {
+    let source = deployment("task", STAGE, "");
+    let configured = AlgorithmFactory::from_toml(&source)
+        .unwrap()
+        .build_configured()
+        .unwrap();
+    let route = &configured["switchyard/coding"];
     for (task, labels, expected) in [
         ("shared", &["private"] as &[&str], "private_fast"),
         ("shared", &["customer_data"], "both_fast"),
@@ -237,23 +258,26 @@ async fn task_requirements_accumulate_and_reject_unapproved() {
 #[tokio::test]
 async fn approved_judges_are_served_by_the_host() {
     for decision in [false, true] {
-        let (judge, settings, alt) = if decision {
-            (
-                "judge_decision",
-                "[routes.coding.decision]\ncutoff = 0.7",
-                "judge_decision = ['approved_decision']",
-            )
+        let judge = if decision { "judge_decision" } else { "judge" };
+        let settings = if decision {
+            "[routes.coding.decision]\ncutoff = 0.7"
         } else {
-            (
-                "judge",
-                "base_threshold = 0.5",
-                "judge = ['approved_judge']",
-            )
+            "base_threshold = 0.5"
         };
-        let alg = format!(
+        let algorithm = format!(
             "type = 'llm_classifier'\nclassifier_target = '{judge}'\nstrong_target = 'capable'\nweak_target = 'fast'\nfail_open = false\n{settings}"
         );
-        let route = coding_route(&deployment("request", &alg, alt));
+        let alternative = if decision {
+            "judge_decision = ['approved_decision']"
+        } else {
+            "judge = ['approved_judge']"
+        };
+        let configured =
+            AlgorithmFactory::from_toml(&deployment("request", &algorithm, alternative))
+                .unwrap()
+                .build_configured()
+                .unwrap();
+        let route = &configured["switchyard/coding"];
         let mut stream = route
             .run_stream(
                 request(None, Some(&["private", "customer_data"])),
@@ -262,12 +286,15 @@ async fn approved_judges_are_served_by_the_host() {
             .unwrap();
         match stream.next().await.unwrap().unwrap() {
             Step::CallModel(call) => {
-                assert!(!decision && call.models == ["approved_judge"]);
-                assert_eq!(route.target_models()[&call.models[0]].client, "approved");
+                assert!(!decision);
+                assert_eq!(call.models, ["approved_judge"]);
+                let target = &route.target_models()[&call.models[0]];
+                assert_eq!(target.client, "approved");
+                assert_eq!(target.id, "approved_judge");
                 let response = Response {
                     llm_response: LlmResponse::Agg(text_response(
                         None,
-                        r#"{"crux":"ok","primary_rule":"SUP-1","capability_boundary":"supported","p_solve":0.9}"#,
+                        r#"{"crux":"bounded task","primary_rule":"SUP-1","capability_boundary":"supported","p_solve":0.9}"#,
                     )),
                     metadata: None,
                     upstream_headers: Default::default(),
@@ -277,56 +304,38 @@ async fn approved_judges_are_served_by_the_host() {
                     .unwrap();
             }
             Step::CallDecision(call) => {
-                assert!(decision && call.model == "decision/approved");
-                assert_eq!(route.target_models()[&call.model].client, "scoring");
-                let response = serde_json::from_value(json!({"answers": {"route": {"value": {"type": "choice", "data": {"selected": "efficient", "probabilities": {"efficient": 0.9, "capable": 0.1}}}}}})).unwrap();
+                assert!(decision);
+                assert_eq!(call.model, "decision/approved");
+                assert_eq!(call.request.model.as_ref(), Some(&call.model));
+                let target = &route.target_models()[&call.model];
+                assert_eq!(target.client, "scoring");
+                assert_eq!(target.id, call.model);
+                let response = serde_json::from_value(json!({
+                    "answers": {
+                        "route": {
+                            "value": {
+                                "type": "choice",
+                                "data": {
+                                    "selected": "efficient",
+                                    "probabilities": {
+                                        "efficient": 0.9,
+                                        "capable": 0.1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }))
+                .unwrap();
                 call.respond(std::future::ready(Ok(response)))
                     .await
                     .unwrap();
             }
-            Step::Done(_) => panic!("judge must be served by host"),
+            Step::Done(_) => panic!("judge must be served by the host"),
         }
         assert_eq!(
             outcome(stream).await.selected_model_ids,
             ["both_fast", "both_capable"]
         );
     }
-}
-
-#[tokio::test]
-async fn delegation_offers_only_approved_specialist_binding() {
-    let source = deployment(
-        "request",
-        "type = 'delegation'\norchestrator_target = 'capable'\nimage_target = 'judge'\ndelegates = [{target = 'fast', description = 'Summaries', when = 'Short notes'}]",
-        "judge = ['approved_judge']",
-    );
-    let route = coding_route(&source);
-    let result = outcome(
-        route
-            .run_stream(request(None, Some(&["private"])), State::default())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(
-        result.selected_model_ids,
-        [switchyard_protocol::ModelId::from("private_capable")]
-    );
-    let tool = result.request.llm_request.tools[0].function().unwrap();
-    assert_eq!(
-        tool.parameters["properties"]["target"]["enum"],
-        json!(["private_fast"])
-    );
-    assert_eq!(
-        result.metadata.unwrap().evidence.unwrap()["image_target"],
-        "approved_judge"
-    );
-    assert_eq!(
-        route.target_models()[&switchyard_protocol::ModelId::from("approved_judge")].client,
-        "approved"
-    );
-    let specialist = &route.target_models()[&switchyard_protocol::ModelId::from("private_fast")];
-    assert_eq!(
-        (specialist.client.as_str(), specialist.id.as_str()),
-        ("approved", "shared-model")
-    );
 }

@@ -145,7 +145,7 @@ def judge():
             except BrokenPipeError:
                 pass
 
-        def log_message(self, format, a=None, b=None, c=None):
+        def log_message(self, *args):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -346,12 +346,10 @@ def test_route_validation_and_rewritten_input(judge, tmp_path):
         deployment(url).replace("[targets.a]", '[targets.a]\nsystem_prompt = "changed"')
     )
     tasks = pair_baselines({"a": [Record("id", "easy", 1, 1)], "b": [Record("id", "easy", 1, 3)]})
-    runner = Runner.load(path)
-    report = evaluate(tasks, runner)
+    report = evaluate(tasks, Runner.load(path))
     assert not report["complete"]
     assert report["counts"]["scored"] == 0
     assert "rewritten" in report["results"][0]["error"]
-    assert runner.usage_stats()["total"]["attempts"] == 1
     with pytest.raises(ValueError, match="baseline targets"):
         evaluate(
             pair_baselines({"x": [Record("id", "easy", 1, 1)], "y": [Record("id", "easy", 1, 3)]}),
@@ -397,7 +395,7 @@ def test_empty_selection_is_an_error():
         model, targets = "auto", ["a", "b"]
         classifier_mode = "capability"
 
-        def decide(self, request, headers=None, timeout=None):
+        def decide(self, request, **_):
             return SimpleNamespace(selected_model_ids=[], metadata=None)
 
     tasks = pair_baselines({"a": [Record("id", "easy", 1, 1)], "b": [Record("id", "easy", 1, 3)]})

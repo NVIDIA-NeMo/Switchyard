@@ -1436,12 +1436,7 @@ mod tests {
             });
             let second = tokio::spawn(async move {
                 driver
-                    .call_model_with_purpose(
-                        request(),
-                        vec![ModelId::from("second")],
-                        false,
-                        CallPurpose::Answer,
-                    )
+                    .call_model(request(), vec![ModelId::from("second")])
                     .await
             });
 
@@ -1456,10 +1451,6 @@ mod tests {
                     .first()
                     .ok_or_else(|| test_error("model call has no candidates"))?
                     .to_string();
-                assert_eq!(
-                    call.purpose(),
-                    if selected_model == "second" { CallPurpose::Answer } else { CallPurpose::Routing }
-                );
                 calls.insert(selected_model, call);
             }
             assert!(

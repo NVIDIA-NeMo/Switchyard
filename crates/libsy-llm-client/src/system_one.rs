@@ -10,16 +10,15 @@ use async_trait::async_trait;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use switchyard_observability::UsageStats;
 use switchyard_protocol::{
-    BooleanEstimate, CallUsageContext, DecisionAnswer, DecisionKind, DecisionRequest,
-    DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
+    BooleanEstimate, CallUsageContext, DecisionAnswer, DecisionKind, DecisionQuestion,
+    DecisionRequest, DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
     RoutedDecisionClient, ScoreValue, Usage,
 };
 
 use crate::attempt_usage::UsageFormat;
-use crate::decision_usage::{DecisionEndpoint, decode_json};
-use crate::{LlmClientError, Result};
+use crate::decision_endpoint::DecisionEndpoint;
+use crate::{LlmClientError, Result, UsageStats};
 
 /// Serves decision requests through a System One endpoint, such as TypeSafe's Jev API.
 pub struct SystemOneClient(DecisionEndpoint);
@@ -44,12 +43,10 @@ impl SystemOneClient {
     }
 
     fn decode(
-        request: DecisionRequest,
-        body: &[u8],
-        parsed: Option<serde_json::Result<Value>>,
+        questions: BTreeMap<String, DecisionQuestion>,
+        response: WireResponse,
     ) -> Result<DecisionResponse> {
-        let response: WireResponse = decode_json(body, parsed)?;
-        if !response.answers.keys().eq(request.questions.keys()) {
+        if !response.answers.keys().eq(questions.keys()) {
             return Err(LlmClientError::ResponseTranslation(
                 "System One answer keys do not match the requested question keys".into(),
             ));
@@ -58,7 +55,7 @@ impl SystemOneClient {
             .answers
             .into_iter()
             .map(|(id, answer)| {
-                let value = match (request.questions.get(&id).map(|q| &q.kind), answer.value) {
+                let value = match (questions.get(&id).map(|q| &q.kind), answer.value) {
                     (Some(_), WireValue::Refusal) => DecisionValue::Refusal,
                     (Some(DecisionKind::Boolean { .. }), WireValue::Noul { noul }) => {
                         DecisionValue::Boolean(BooleanEstimate::ProbabilityTrue(noul))
@@ -144,18 +141,11 @@ impl RoutedDecisionClient for SystemOneClient {
         request: DecisionRequest,
         context: Option<CallUsageContext>,
     ) -> Result<DecisionResponse> {
-        let encoded = encode(&request)?;
-        self.0.call(request, context, encoded, Self::decode).await
+        self.0.call(request, context, encode, Self::decode).await
     }
 }
 
 fn encode(request: &DecisionRequest) -> Result<Value> {
-    let model = request
-        .model
-        .as_ref()
-        .ok_or_else(|| LlmClientError::InvalidRequest {
-            message: "System One requires a selected model".into(),
-        })?;
     let mut questions = serde_json::Map::new();
     for (id, question) in &request.questions {
         let (kind, criteria) = match &question.kind {
@@ -196,7 +186,7 @@ fn encode(request: &DecisionRequest) -> Result<Value> {
             }),
         );
     }
-    Ok(json!({"model": model, "state": request.input, "questions": questions}))
+    Ok(json!({"model": request.model, "state": request.input, "questions": questions}))
 }
 
 #[derive(Deserialize)]

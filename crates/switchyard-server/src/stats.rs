@@ -7,5 +7,5 @@ mod accumulator;
 mod algorithms;
 mod cache_eligibility;
 
-pub(crate) use accumulator::{StatsAccumulator, StatsSnapshot, TokenUsage};
+pub(crate) use accumulator::{RequestCompletion, StatsAccumulator, StatsSnapshot, TokenUsage};
 pub(crate) use cache_eligibility::{prefix_probe, tracking_enabled_from_env};

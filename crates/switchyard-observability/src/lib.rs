@@ -7,9 +7,8 @@
 
 mod observation;
 mod outcome_metadata;
-mod usage_stats;
 
-pub use observation::{RequestAccounting, RunObservation, RunObserver};
+pub use observation::{
+    ModelCallObservation, ObservedCall, RequestAccounting, RunObservation, RunObserver,
+};
 pub use outcome_metadata::{JudgeDecision, OutcomeMetadata};
-pub use switchyard_protocol::{ModelCallObservation, ObservedCall};
-pub use usage_stats::{AttemptTotals, Counter, UsageSnapshot, UsageStats};

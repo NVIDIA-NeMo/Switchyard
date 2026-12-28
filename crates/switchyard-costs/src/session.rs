@@ -22,9 +22,9 @@ pub use prediction::{
     ComplexityLabel, CostPrediction, HealthLabel, PredictionHorizon, PredictionMethod,
     PredictionRequest, UsagePrediction,
 };
+pub use switchyard_observability::{ModelCallObservation, ObservedCall};
 pub use switchyard_protocol::{
-    AggLlmResponse, InputCacheUsage, LlmRequest, Metadata, ModelCallObservation, ModelId,
-    ObservedCall, ToolCall, Usage,
+    AggLlmResponse, InputCacheUsage, LlmRequest, Metadata, ModelId, ToolCall, Usage,
 };
 pub use trajectory::CallAnnotations;
 

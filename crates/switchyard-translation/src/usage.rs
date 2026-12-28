@@ -48,6 +48,12 @@ pub(crate) fn merge_usage(target: &mut Usage, snapshot: Usage) {
 #[derive(Default)]
 pub struct UsageAccumulator {
     usage: Usage,
+    totals: UsageTotals,
+}
+
+/// Keep the provider's totals separate from counts derived from earlier chunks.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UsageTotals {
     aggregate_input_tokens: Option<u64>,
     explicit_total_tokens: Option<u64>,
 }
@@ -72,31 +78,33 @@ impl UsageAccumulator {
         if decoded.usage == Usage::default() {
             return false;
         }
+        self.totals.merge(&mut self.usage, decoded, format);
+        true
+    }
+}
+
+impl UsageTotals {
+    pub(crate) fn merge(&mut self, usage: &mut Usage, decoded: DecodedUsage, format: WireFormat) {
         self.aggregate_input_tokens = decoded
             .aggregate_input_tokens
             .or(self.aggregate_input_tokens);
         self.explicit_total_tokens = decoded.explicit_total_tokens.or(self.explicit_total_tokens);
-        self.observe_usage(decoded.usage);
-        // Recompute uncached input tokens from `aggregate_input_tokens` on every snapshot so later
-        // cache-count updates do not subtract cached tokens twice.
-        if let Some(agg) = self.aggregate_input_tokens {
-            self.usage.input_tokens = Some(uncached_input_tokens(
-                agg,
-                self.usage.cached_input_tokens(),
-                self.usage.cache_creation_input_tokens(),
+        merge_usage(usage, decoded.usage);
+        // Cache counts may arrive after the prompt total. Subtract them only once.
+        if let Some(input) = self.aggregate_input_tokens {
+            usage.input_tokens = Some(uncached_input_tokens(
+                input,
+                usage.cached_input_tokens(),
+                usage.cache_creation_input_tokens(),
             ));
         }
-        self.usage.total_tokens =
+        usage.total_tokens =
             self.explicit_total_tokens
-                .or_else(|| match (self.aggregate_input_tokens, format) {
-                    (Some(agg), _) => self
-                        .usage
-                        .output_tokens
-                        .and_then(|out| agg.checked_add(out)),
-                    (None, WireFormat::AnthropicMessages) => anthropic_total(&self.usage),
-                    (None, _) => self.usage.total_tokens,
+                .or_else(|| match self.aggregate_input_tokens {
+                    Some(input) => input.checked_add(usage.output_tokens?),
+                    None if format == WireFormat::AnthropicMessages => anthropic_total(usage),
+                    None => usage.total_tokens,
                 });
-        true
     }
 }
 
