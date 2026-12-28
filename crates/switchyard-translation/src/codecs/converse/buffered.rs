@@ -1481,7 +1481,8 @@ fn encode_media(
                 "format": format,
             }});
             let document = &mut block["document"];
-            // With citations enabled, Bedrock can interpret TXT bytes as a PDF.
+            // In Converse a request containing a base64 encoded text document
+            // with citations enabled will fail.
             if format == "txt" && *citations == Some(true) {
                 document["source"]["text"] = decode_base64_text_document(bytes)?.into();
             } else {
