@@ -2730,7 +2730,7 @@ host's observations. Configure telemetry collection in your application and
 instrument model I/O performed by your own clients. See the
 <a href="../opentelemetry/#host-setup">OpenTelemetry reference</a>.</p>
 <p>For existing integrations, check <a href="../../integrations/nemo_relay/">NeMo Relay</a>
-or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3f67ae58e76f5d5ded0e6206d3a9c09440f74f48/examples/litellm/README.md#supported-algorithm-semantics">LiteLLM compatibility notes</a>.
+or the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3c7402c993287e5a2f714b125832655659131275/examples/litellm/README.md#supported-algorithm-semantics">LiteLLM compatibility notes</a>.
 The experimental LiteLLM plugin supports decision-only routing and cannot serve
 intermediate model calls.</p>
 <h2 id="serve-routing-time-calls">Serve routing-time calls<a class="headerlink" href="#serve-routing-time-calls" title="Permanent link">&para;</a></h2>
@@ -2768,7 +2768,7 @@ adapt errors to <a href="../../rust/switchyard_libsy/enum.LibsyError.html"><code
 <h2 id="python-bindings">Python bindings<a class="headerlink" href="#python-bindings" title="Permanent link">&para;</a></h2>
 <p>The bindings run the same Rust algorithms. Install <code>nemo-switchyard==0.5.0</code>
 for the asynchronous callbacks, target requirements, and cleanup described below.
-See the complete <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3f67ae58e76f5d5ded0e6206d3a9c09440f74f48/examples/libsy.py">Python host example</a>.</p>
+See the complete <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3c7402c993287e5a2f714b125832655659131275/examples/libsy.py">Python host example</a>.</p>
 <details>
 <summary>Python setup, callbacks, and metadata</summary>
 <p>With Python 3.10+ and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>,
@@ -2820,7 +2820,7 @@ labels and route eligibility. Build once and reuse the returned handles:</p>
 <p>For each <code>Step.CallModel</code>, resolve the returned target before calling your client.
 Here <code>clients</code> is supplied by the gateway and keyed by the TOML client aliases,
 not a new Switchyard interface. Its clients follow the
-<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3f67ae58e76f5d5ded0e6206d3a9c09440f74f48/examples/libsy.py">Python host example</a>: they accept a normalized request
+<a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3c7402c993287e5a2f714b125832655659131275/examples/libsy.py">Python host example</a>: they accept a normalized request
 and provider model ID, and return <code>LlmResponse.Agg</code> or <code>LlmResponse.Stream</code>.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">serve_model</span><span class="p">(</span><span class="n">call</span><span class="p">):</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="n">target</span> <span class="o">=</span> <span class="n">targets</span><span class="p">[</span><span class="n">call</span><span class="o">.</span><span class="n">models</span><span class="p">[</span><span class="mi">0</span><span class="p">]]</span>
@@ -2848,7 +2848,7 @@ Pass the coroutine itself to <code>respond</code>:</p>
 </span></code></pre></div>
 <p><code>respond</code> cancels and awaits the supplied provider work before returning.
 For concurrent algorithms, create handler tasks and cancel and await the remaining
-handlers when the run ends, as in the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3f67ae58e76f5d5ded0e6206d3a9c09440f74f48/examples/libsy.py">Python host example</a>.
+handlers when the run ends, as in the <a href="https://github.com/NVIDIA-NeMo/Switchyard/blob/3c7402c993287e5a2f714b125832655659131275/examples/libsy.py">Python host example</a>.
 Awaiting one handler at a time serializes execution. <code>call.fail(error)</code> is also
 awaitable; decision calls use the same reply pattern.</p>
 <p>For the shared cancellation behavior and upstream limits, see
@@ -2860,9 +2860,9 @@ a dictionary; algorithms without evidence return <code>None</code>. See the
 <a href="../opentelemetry/">OpenTelemetry reference</a> for signals and export setup.</p>
 </details>
 <h3 id="classify-text-with-a-host-scorer">Classify text with a host scorer<a class="headerlink" href="#classify-text-with-a-host-scorer" title="Permanent link">&para;</a></h3>
-<p>In a source build, use <code>DecisionClassifier</code> when your application calls the
-decision model and needs a yes or no. Pass an async callback that takes a
-nonblank string and returns a finite score in the same units as the cutoff.</p>
+<p>In a source build, <code>DecisionClassifier</code> wraps <code>run_stream</code> for a yes or no
+decision. Your async callback gets the original nonblank text and returns a
+finite score in the same units as the cutoff.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">switchyard.libsy</span><span class="w"> </span><span class="kn">import</span> <span class="n">DecisionClassifier</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">needs_review</span><span class="p">(</span><span class="n">text</span><span class="p">,</span> <span class="n">client</span><span class="p">):</span>
@@ -2870,12 +2870,15 @@ nonblank string and returns a finite score in the same units as the cutoff.</p>
 </span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">classifier</span><span class="o">.</span><span class="n">classify</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
 </span><span id="__span-6-6"><a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>    <span class="k">return</span> <span class="n">result</span><span class="o">.</span><span class="n">matched</span>
 </span></code></pre></div>
-<p>For a callback that returns choice probabilities, pass
-<code>choices=["billing", "returns"]</code> and a cutoff between 0 and 1. The classifier
-sums the named probabilities. A missing choice raises <code>ValueError</code>.</p>
-<p>The result includes <code>score</code>, <code>cutoff</code>, and <code>matched</code>. A match requires
-<code>score &gt; cutoff</code>. Callback errors and cancellation propagate to the caller.
-Use <code>run_stream</code> for model selection, fallback, and routing metadata.</p>
+<p>A score matches when <code>score &gt; cutoff</code>. If the callback returns probabilities,
+set <code>choices=["billing", "returns"]</code> to sum those probabilities and use a
+cutoff between 0 and 1.</p>
+<p>The result includes <code>score</code>, <code>cutoff</code>, and the native <code>metadata</code> with the
+outcome ID and routing evidence. If the callback fails or returns invalid
+data, <code>score</code> is <code>None</code> and <code>metadata.evidence["reason_code"]</code> explains the
+fallback. By default, fallback sets <code>matched</code> to <code>True</code> so the example sends
+the task for review. Pass <code>fallback=False</code> to reverse that choice.
+Cancellation propagates to the caller.</p>
 
 
 
