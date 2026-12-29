@@ -17,6 +17,13 @@ async def test_raw_score_and_strict_cutoff() -> None:
     assert await classifier.classify("another task") == DecisionResult(2.75, 2.5, True)
 
 
+async def test_result_reports_the_cutoff_used_for_comparison() -> None:
+    cutoff = 2**53 + 3
+    classifier = DecisionClassifier(decide=AsyncMock(return_value=float(cutoff)), cutoff=cutoff)
+    result = await classifier.classify("a task")
+    assert result == DecisionResult(float(cutoff), float(cutoff), False)
+
+
 async def test_sum_selected_choices_and_require_all_of_them() -> None:
     decide = AsyncMock(side_effect=[{"a": 0.25, "b": 0.375, "c": 0.375}, {"a": 0.25}])
     classifier = DecisionClassifier(decide=decide, cutoff=0.5, choices=["a", "b"])

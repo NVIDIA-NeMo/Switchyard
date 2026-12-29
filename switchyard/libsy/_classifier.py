@@ -5,6 +5,7 @@
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import SupportsFloat, SupportsIndex
 
 from switchyard_rust.libsy import _DecisionThreshold
 
@@ -34,13 +35,13 @@ class DecisionClassifier:
     ) -> None:
         if not callable(decide):
             raise TypeError("decide must be callable")
-        if isinstance(cutoff, bool):
+        if isinstance(cutoff, bool) or not isinstance(cutoff, (SupportsFloat, SupportsIndex)):
             raise TypeError("cutoff must be a number")
         if isinstance(choices, str):
             raise TypeError("choices must be a sequence of choice IDs, not a string")
-        self._threshold = _DecisionThreshold(cutoff, choices)
+        self._cutoff = float(cutoff)
+        self._threshold = _DecisionThreshold(self._cutoff, choices)
         self._decide = decide
-        self._cutoff = cutoff
 
     async def classify(self, text: str) -> DecisionResult:
         """Pass the original text to the callback. Errors and cancellation propagate."""
