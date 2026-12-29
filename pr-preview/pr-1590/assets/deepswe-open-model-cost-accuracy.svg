@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 691.2 471.6" width="691.2" height="471.6" role="img" aria-labelledby="title desc" font-family="DejaVu Sans, Arial, sans-serif">
+  <title id="title">DeepSWE v1.1 accuracy and cost with open models</title>
+  <desc id="desc">The horizontal axis shows approximate OpenRouter cost per 113-task run in US dollars. The vertical axis shows accuracy. Across three runs, DeepSeek only solved 228 of 339 attempts at about $11 per run, Composite solved 252 of 339 at about $75, and Kimi only solved 259 of 339 at about $110. Stage solved 82 of 113 in one run at about $88. DeepSeek cost estimates ranged from $6.50 to $22 depending on the provider and pricing date.</desc>
+  <rect width="100%" height="100%" fill="white"/>
+  <text x="62.21" y="33.48" font-size="23" fill="#20271f" font-weight="700">DeepSWE v1.1 with open models</text>
+  <text x="62.21" y="55.18" font-size="12" fill="#546052">113 tasks per run · Three runs per strategy except Stage (one run)</text>
+
+  <g stroke="#e3e7e2" stroke-width="0.75">
+    <line x1="64.28" y1="83" x2="582.68" y2="83"/>
+    <line x1="64.28" y1="155.5" x2="582.68" y2="155.5"/>
+    <line x1="64.28" y1="228" x2="582.68" y2="228"/>
+    <line x1="64.28" y1="300.5" x2="582.68" y2="300.5"/>
+    <line x1="64.28" y1="373" x2="582.68" y2="373"/>
+  </g>
+  <g text-anchor="end" font-size="10" fill="#546052">
+    <text x="57.28" y="86.65">80%</text>
+    <text x="57.28" y="159.15">75%</text>
+    <text x="57.28" y="231.65">70%</text>
+    <text x="57.28" y="304.15">65%</text>
+    <text x="57.28" y="376.65">60%</text>
+  </g>
+  <text x="24.3" y="228" transform="rotate(-90 24.3 228)" font-size="11" fill="#20271f" font-weight="700" text-anchor="middle">Accuracy</text>
+  <line x1="64.28" y1="383.88" x2="582.68" y2="383.88" stroke="#aeb8ad" stroke-width="0.8"/>
+  <g text-anchor="middle" font-size="10" fill="#546052">
+    <text x="70" y="398.18">$0</text>
+    <text x="155" y="398.18">$20</text>
+    <text x="240" y="398.18">$40</text>
+    <text x="325" y="398.18">$60</text>
+    <text x="410" y="398.18">$80</text>
+    <text x="495" y="398.18">$100</text>
+    <text x="580" y="398.18">$120</text>
+  </g>
+  <text x="325" y="421.45" font-size="11.8" fill="#20271f" font-weight="700" text-anchor="middle">OpenRouter cost per run (USD)</text>
+
+  <g stroke="white" stroke-width="1.1">
+    <circle cx="116.75" cy="267.78" r="3.78" fill="#f3b700"/>
+    <circle cx="388.75" cy="165.12" r="3.78" fill="#76b900"/>
+    <circle cx="444" cy="190.79" r="3.78" fill="#76b900"/>
+    <circle cx="537.5" cy="135.18" r="3.78" fill="#f3b700"/>
+  </g>
+  <g font-size="10.8" fill="#20271f" font-weight="700">
+    <text x="124" y="270.58">DeepSeek only</text>
+    <text x="381.75" y="167.92" text-anchor="end">Composite</text>
+    <text x="451" y="193.59">Stage</text>
+    <text x="544.5" y="137.98">Kimi only</text>
+  </g>
+  <g font-size="10" fill="#546052">
+    <text x="124" y="282.78">67.3% accuracy · ≈$11</text>
+    <text x="124" y="294.78">$6.50-$22 depending on provider and date</text>
+    <text x="381.75" y="180.12" text-anchor="end">74.3% accuracy · ≈$75</text>
+    <text x="451" y="205.79">72.6% accuracy · ≈$88</text>
+    <text x="544.5" y="150.18">76.4% accuracy · ≈$110</text>
+  </g>
+  <circle cx="64.28" cy="449.91" r="3.45" fill="#76b900"/>
+  <circle cx="189.56" cy="449.91" r="3.45" fill="#f3b700"/>
+  <g font-size="10.15" fill="#20271f">
+    <text x="72.2" y="452.54">Switchyard routing</text>
+    <text x="197.48" y="452.54">Single model</text>
+  </g>
+</svg>

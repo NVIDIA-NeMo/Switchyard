@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["completion_text","text_request","text_response"],"mod":["category","client","client_config","codex_namespaces","decision","envelope","format","infra","llm","metadata","model_id","stream"]};
