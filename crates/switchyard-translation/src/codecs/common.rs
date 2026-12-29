@@ -267,7 +267,7 @@ pub(crate) fn reasoning_text_from_blocks(content: &[ContentBlock], separator: &s
 }
 
 /// Extracts displayable text from structured reasoning details.
-pub(crate) fn reasoning_text_from_details(details: &[Value]) -> Option<String> {
+pub fn reasoning_text_from_details(details: &[Value]) -> Option<String> {
     let parts = details
         .iter()
         .filter_map(Value::as_object)

@@ -54,6 +54,17 @@ pub struct Message {
     /// OpenAI Responses assistant message `phase`, such as `commentary` or `final_answer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    /// Original OpenAI Chat field spelling when it differs from the default `reasoning`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_reasoning: Option<ChatReasoningSource>,
+}
+
+/// Non-default OpenAI Chat reasoning field spelling recorded on decode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatReasoningSource {
+    /// The assistant turn supplied reasoning under `reasoning_content`.
+    ReasoningContent,
 }
 
 impl Message {
@@ -63,6 +74,7 @@ impl Message {
             role,
             content,
             phase: None,
+            chat_reasoning: None,
         }
     }
 

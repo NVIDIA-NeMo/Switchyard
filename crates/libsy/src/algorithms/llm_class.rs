@@ -241,6 +241,7 @@ impl TaskInput {
                     role: message.role,
                     content,
                     phase: message.phase.clone(),
+                    chat_reasoning: None,
                 })
             })
             .collect()
@@ -1037,6 +1038,7 @@ mod tests {
         let mut request = classify_request();
         request.llm_request.messages = vec![Message {
             phase: None,
+            chat_reasoning: None,
             role: Role::User,
             content: vec![
                 image.clone(),

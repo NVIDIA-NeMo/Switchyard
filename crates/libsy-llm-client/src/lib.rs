@@ -43,7 +43,7 @@ pub use run::{
     ClientRouter, SessionCallObserver, decide, decide_with_observer, run, run_with_session_observer,
 };
 pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
-pub use switchyard_protocol::{MediaConfig, ResponsesReasoningPolicy, VideoMode};
+pub use switchyard_protocol::{MediaConfig, ReasoningFormat, ResponsesReasoningPolicy, VideoMode};
 pub use switchyard_translation::RawEventStream;
 pub use system_one::SystemOneClient;
 

@@ -76,6 +76,9 @@ llm_client = "openrouter"
 # Maps exact caller reasoning effort strings to target effort strings.
 #reasoning_effort_map = {}
 
+# OpenAI Chat history field: openai uses reasoning, deepseek uses reasoning_content.
+#reasoning_format = <unset>
+
 # Optional per-target media preparation settings (requires the media Cargo feature).
 #[targets.ds1017.media]
 # Maximum pixel edge for downscaling still images.
