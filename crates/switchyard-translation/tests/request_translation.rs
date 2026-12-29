@@ -330,6 +330,61 @@ fn a_required_choice_is_dropped_when_only_server_tools_were_offered() -> TestRes
     Ok(())
 }
 
+/// Converse drops Anthropic server tools the same way: the client-run tool is
+/// offered, a forced server tool is not forced, and a strict policy rejects.
+#[test]
+fn anthropic_server_tools_are_dropped_or_rejected_for_converse() -> TestResult {
+    let engine = TranslationEngine::default();
+    let body = |tools: Value, choice: Value| {
+        json!({
+            "model": "route", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+            "tool_choice": choice
+        })
+    };
+    let server_tool = json!({"type": "web_search_20250305", "name": "web_search"});
+    let client_tool = json!({"name": "edit", "input_schema": {"type": "object"}});
+    let translate = |body: &Value, lossy_conversion_policy| {
+        let policy = TranslationPolicy {
+            lossy_conversion_policy,
+            ..normalized_policy()
+        };
+        engine.translate_request(
+            WireFormat::AnthropicMessages,
+            WireFormat::AmazonConverse,
+            body,
+            &policy,
+        )
+    };
+
+    let forced = body(
+        json!([server_tool, client_tool]),
+        json!({"type": "tool", "name": "web_search"}),
+    );
+    assert!(matches!(
+        translate(&forced, LossyConversionPolicy::Reject),
+        Err(TranslationError::LossyConversion(_))
+    ));
+    let output = translate(&forced, LossyConversionPolicy::AllowWithDiagnostics)?;
+    let tools = output.body["toolConfig"]["tools"]
+        .as_array()
+        .ok_or("expected Converse tools")?;
+    assert_eq!(tools.len(), 1, "only the client-run tool is offered");
+    assert!(!output.body.to_string().contains("web_search"));
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("web_search_20250305"))
+    );
+
+    let only_server = body(json!([server_tool]), json!({"type": "any"}));
+    let output = translate(&only_server, LossyConversionPolicy::AllowWithDiagnostics)?;
+    assert!(output.body.get("toolConfig").is_none());
+    Ok(())
+}
+
 #[test]
 fn anthropic_rejects_provider_tools_from_other_formats() {
     use switchyard_translation::{LlmRequest, Tool};
