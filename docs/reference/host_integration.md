@@ -203,3 +203,29 @@ a dictionary; algorithms without evidence return `None`. See the
 [OpenTelemetry reference](opentelemetry.md) for signals and export setup.
 
 </details>
+
+### Classify text with a host scorer
+
+In a source build, `DecisionClassifier` wraps `run_stream` for a yes or no
+decision. Your async callback gets the original nonblank text and returns a
+finite score in the same units as the cutoff.
+
+```python
+from switchyard.libsy import DecisionClassifier
+
+async def needs_review(text, client):
+    classifier = DecisionClassifier(decide=client.score, cutoff=2.5)
+    result = await classifier.classify(text)
+    return result.matched
+```
+
+A score matches when `score > cutoff`. If the callback returns probabilities,
+set `choices=["billing", "returns"]` to sum those probabilities and use a
+cutoff between 0 and 1.
+
+The result includes `score`, `cutoff`, and the native `metadata` with the
+outcome ID and routing evidence. If the callback fails or returns invalid
+data, `score` is `None` and `metadata.evidence["reason_code"]` explains the
+fallback. By default, fallback sets `matched` to `True` so the example sends
+the task for review. Pass `fallback=False` to reverse that choice.
+Cancellation propagates to the caller.

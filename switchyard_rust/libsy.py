@@ -138,6 +138,15 @@ if TYPE_CHECKING:
         async def fail(self, error: BaseException) -> None: ...
 
     @final
+    class _DecisionPolicy:
+        def __init__(
+            self, cutoff: float, choices: Sequence[str] | None, fallback: bool
+        ) -> None: ...
+        @property
+        def router(self) -> Algorithm: ...
+        def evaluate(self, answer: float | dict[str, float]) -> tuple[float, bool]: ...
+
+    @final
     class DecisionCall:
         @property
         def algorithm(self) -> str: ...
@@ -385,7 +394,7 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> object:
-    if name in _EXPORTS:
+    if name in _EXPORTS or name == "_DecisionPolicy":
         native: Any = load_native()
         return getattr(native.libsy, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
