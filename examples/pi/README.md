@@ -71,9 +71,13 @@ pi -e ./examples/pi/switchyard-router.ts --model switchyard/auto
 
 The extension passes visible text, tool-call arguments, paired tool results, and
 failure flags to Switchyard. Pi keeps the original images and reasoning for the
-chosen completion model. The classifier sees the opening user task and latest
-user message. Its instructions come from libsy and are sent to Pi as text. The
-classifier state is `{ "input": [...] }`, holding the routing messages.
+chosen completion model.
+
+Pi passes the opening task and a recent conversation window to the configured
+`decision_model` in the classifier state (`{ "input": [...] }`). This can
+include assistant text, tool arguments, and tool results. If the classifier
+is remote, that data can leave your machine even when both completion models
+run locally. The classifier instructions come from libsy.
 
 Pi stores routing state on the session branch. It follows forks and `/tree`, and
 survives compaction, resume, and extension reload. Tool continuations reuse the
