@@ -203,3 +203,26 @@ a dictionary; algorithms without evidence return `None`. See the
 [OpenTelemetry reference](opentelemetry.md) for signals and export setup.
 
 </details>
+
+### Classify text with a host scorer
+
+In a source build, use `DecisionClassifier` when your application calls the
+decision model and needs a yes or no. Pass an async callback that takes a
+nonblank string and returns a finite score in the same units as the cutoff.
+
+```python
+from switchyard.libsy import DecisionClassifier
+
+async def needs_review(text, client):
+    classifier = DecisionClassifier(decide=client.score, cutoff=2.5)
+    result = await classifier.classify(text)
+    return result.matched
+```
+
+For a callback that returns choice probabilities, pass
+`choices=["billing", "returns"]` and a cutoff between 0 and 1. The classifier
+sums the named probabilities. A missing choice raises `ValueError`.
+
+The result includes `score`, `cutoff`, and `matched`. A match requires
+`score > cutoff`. Callback errors and cancellation propagate to the caller.
+Use `run_stream` for model selection, fallback, and routing metadata.

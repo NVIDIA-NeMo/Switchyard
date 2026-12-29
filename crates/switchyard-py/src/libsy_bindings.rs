@@ -16,11 +16,11 @@ use serde_json::Value;
 use switchyard_libsy::{
     Algorithm, CallDecision, CallModel, CapabilityJudgeConfig, ClassifierContractConfig,
     ClassifierResponseFormat, ClassifyTrigger, CustomClassifierConfig, CustomClassifierPolicy,
-    DEFAULT_UNMATCHED_STEPS, DecisionJudgeConfig, DeescalationConfig, EscalationJudgeConfig,
-    HandoffNoteConfig, LibsyError as RustLibsyError, LlmCapabilityConfig, LlmClassifierConfig,
-    LlmFallback, LlmTaskClassifier, Noop, PickerMode, Random, RoutingOutcome, RuntimeModels,
-    StageRouter, StageRouterConfig, State, Step as RustStep, StepStream, TaskClassifierConfig,
-    ToolSemantics,
+    DEFAULT_UNMATCHED_STEPS, DecisionJudgeConfig, DecisionThreshold, DeescalationConfig,
+    EscalationJudgeConfig, HandoffNoteConfig, LibsyError as RustLibsyError, LlmCapabilityConfig,
+    LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, PickerMode, Random, RoutingOutcome,
+    RuntimeModels, StageRouter, StageRouterConfig, State, Step as RustStep, StepStream,
+    TaskClassifierConfig, ToolSemantics,
 };
 use switchyard_protocol::{
     Category, DecisionResponse, LlmClientError, LlmResponse, LlmResponseStream,
@@ -92,6 +92,29 @@ pub(crate) fn request_from_python(
         raw_request: None,
         metadata: headers.map(|headers| Metadata::from_headers(&headers)),
     })
+}
+
+/// Validated scoring policy shared with the decision judge.
+#[pyclass(name = "_DecisionThreshold", module = "switchyard_rust.libsy", frozen)]
+struct PyDecisionThreshold(DecisionThreshold);
+
+#[pymethods]
+impl PyDecisionThreshold {
+    #[new]
+    fn new(cutoff: f64, choices: Option<Vec<String>>) -> PyResult<Self> {
+        DecisionThreshold::new(cutoff, choices)
+            .map(Self)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn evaluate(&self, answer: &Bound<'_, PyAny>) -> PyResult<(f64, bool)> {
+        let result = if answer.is_instance_of::<PyDict>() {
+            self.0.evaluate_choices(&from_python(answer)?)
+        } else {
+            self.0.evaluate_score(from_python(answer)?)
+        };
+        result.map_err(PyValueError::new_err)
+    }
 }
 
 /// Classifier settings shared by standalone and stage-router classifiers.
@@ -1344,6 +1367,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     libsy_module.add_class::<PyConfiguredAlgorithm>()?;
     libsy_module.add_class::<PyCustomClassifierConfig>()?;
     libsy_module.add_class::<PyDecisionCall>()?;
+    libsy_module.add_class::<PyDecisionThreshold>()?;
     libsy_module.add_class::<PyDeescalationConfig>()?;
     libsy_module.add_class::<PyEscalationClassifierConfig>()?;
     libsy_module.add_class::<PyLlmClassifierConfig>()?;
