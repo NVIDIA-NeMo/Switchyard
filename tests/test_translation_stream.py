@@ -350,3 +350,24 @@ async def test_stream_cleanup_owns_only_translation_resources(method, exit_mode)
     if exit_mode == "break":
         del source
         assert source_ref() is None
+
+
+@pytest.mark.parametrize("field,variant", [("content", "TextDelta"), ("refusal", "RefusalDelta")])
+async def test_stream_fragment_precedes_upstream_timeout(field, variant):
+    engine = TranslationEngine()
+    timeout = TimeoutError("upstream stalled")
+
+    async def source():
+        event = {"choices": [{"index": 0, "delta": {field: "First"}, "finish_reason": None}]}
+        yield f"data: {json.dumps(event)}\n\n".encode()
+        raise timeout
+
+    async with engine.decode_stream("openai_chat", source()) as decoded:
+        first = await anext(decoded)
+        assert {variant: {"index": 0, "text": "First"}} in first["normalized"]
+        first["preservation"] = None
+        async with engine.encode_stream("openai_chat", items([first])) as encoded:
+            assert (await anext(encoded))["choices"][0]["delta"] == {field: "First"}
+        with pytest.raises(TimeoutError) as caught:
+            await anext(decoded)
+        assert caught.value is timeout

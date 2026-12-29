@@ -13,8 +13,8 @@ use crate::codecs::common::{
     collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
 };
 use crate::codecs::stream::{
-    DecodedPrefix, StreamCodec, StreamTranslationState, record_source_identity,
-    target_message_id_or_source_message_id, target_model_or_source_model,
+    DecodedPrefix, ResponseMessageState, StreamCodec, StreamTranslationState,
+    record_source_identity, target_message_id_or_source_message_id, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
 use crate::llm::Usage;
@@ -164,7 +164,8 @@ fn decode_responses_stream(
             .get("delta")
             .and_then(Value::as_str)
             .map(|text| {
-                if event_type == Some("response.refusal.delta") {
+                let refusal = event_type == Some("response.refusal.delta");
+                if refusal {
                     state.stop_reason = Some("refusal".to_string());
                 }
                 let index = event
@@ -183,16 +184,18 @@ fn decode_responses_stream(
                     .entry(content_index)
                     .or_default()
                     .record(text);
-                vec![LlmResponseChunk::TextDelta {
-                    index,
-                    text: text.to_string(),
+                let text = text.to_string();
+                vec![if refusal {
+                    LlmResponseChunk::RefusalDelta { index, text }
+                } else {
+                    LlmResponseChunk::TextDelta { index, text }
                 }]
             })
             .unwrap_or_default(),
-        Some("response.refusal.done") => {
-            let Some(text) = event.get("refusal").and_then(Value::as_str) else {
-                return Vec::new();
-            };
+        Some(
+            "response.output_text.done" | "response.refusal.done" | "response.content_part.done",
+        ) => {
+            let part = event.get("part").unwrap_or(event);
             let index = event
                 .get("output_index")
                 .and_then(Value::as_u64)
@@ -201,7 +204,14 @@ fn decode_responses_stream(
                 .get("content_index")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
-            decode_responses_refusal(state, index, content_index, text)
+            let chunk = decode_responses_part_snapshot(state, index, content_index, part);
+            if matches!(
+                chunk,
+                Some(LlmResponseChunk::TextDelta { .. } | LlmResponseChunk::RefusalDelta { .. })
+            ) {
+                state.decoded_blocks.insert(index, ContentBlockKind::Text);
+            }
+            chunk.into_iter().collect()
         }
         Some("response.reasoning_text.delta") | Some("response.reasoning_summary_text.delta") => {
             event
@@ -524,7 +534,10 @@ fn encode_responses_chunk(
             out
         }
         LlmResponseChunk::TextDelta { index, text } => {
-            encode_responses_text_delta(state, index, text)
+            encode_responses_text_delta(state, index, text, false)
+        }
+        LlmResponseChunk::RefusalDelta { index, text } => {
+            encode_responses_text_delta(state, index, text, true)
         }
         LlmResponseChunk::ReasoningDelta { index, text } => {
             encode_responses_reasoning_delta(state, index, text)
@@ -621,8 +634,7 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     let incomplete_details = incomplete_reason.map(|reason| json!({ "reason": reason }));
     let mut out = open_held_reasoning(state, None);
     out.extend(ensure_responses_created(state));
-    let refusal = state.stop_reason.as_deref() == Some("refusal");
-    finish_responses_text(state, &mut out, status, refusal);
+    finish_responses_text(state, &mut out, status);
     let mut reasoning_items: Vec<(usize, usize)> = state
         .response_reasoning
         .iter()
@@ -655,99 +667,69 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
 }
 
 fn finish_stopped_text(state: &mut StreamTranslationState, out: &mut Vec<Value>) {
-    if state.response_text_started && state.text_source_index.is_none() {
-        finish_responses_text(state, out, "completed", false);
+    if state.text_source_index.is_none() {
+        finish_responses_text(state, out, "completed");
     }
 }
 
-fn finish_responses_text(
-    state: &mut StreamTranslationState,
-    out: &mut Vec<Value>,
-    status: &str,
-    refusal: bool,
-) {
+fn response_part(refusal: bool, text: &str) -> Value {
     if refusal {
-        out.extend(ensure_responses_message_started(state));
+        json!({"type": "refusal", "refusal": text})
+    } else {
+        json!({"type": "output_text", "text": text, "annotations": [], "logprobs": []})
     }
-    let mut content = Vec::new();
-    if state.response_text_started
-        && let Some(output_index) = state.response_text_output_index
-    {
-        let item_id = responses_item_id(state, "msg", output_index);
-        out.push(json!({
-            "type": "response.output_text.done",
+}
+
+impl ResponseMessageState {
+    fn finish_part(&mut self, item_id: &str, out: &mut Vec<Value>) {
+        let content_index = self.completed_parts.len();
+        let mut done = json!({
             "item_id": item_id,
-            "output_index": output_index,
-            "content_index": 0,
-            "text": state.response_text,
-            "logprobs": [],
-        }));
+            "output_index": self.output_index,
+            "content_index": content_index,
+        });
+        let part = response_part(self.refusal, &self.text);
+        if self.refusal {
+            done["type"] = json!("response.refusal.done");
+            done["refusal"] = Value::String(std::mem::take(&mut self.text));
+        } else {
+            done["type"] = json!("response.output_text.done");
+            done["text"] = Value::String(std::mem::take(&mut self.text));
+            done["logprobs"] = json!([]);
+        }
+        out.push(done);
         out.push(json!({
             "type": "response.content_part.done",
             "item_id": item_id,
-            "output_index": output_index,
-            "content_index": 0,
-            "part": {"type": "output_text", "text": state.response_text, "annotations": [], "logprobs": []},
-        }));
-        content.push(json!({"type": "output_text", "text": state.response_text, "annotations": [], "logprobs": []}));
-    }
-    if refusal {
-        // Text was already emitted; this empty part retains only the refusal signal.
-        let refusal = "";
-        let output_index = state.response_text_output_index.unwrap_or(0);
-        let item_id = responses_item_id(state, "msg", output_index);
-        let content_index = content.len();
-        let part = json!({"type": "refusal", "refusal": refusal});
-        out.push(json!({
-            "type": "response.content_part.added",
-            "item_id": item_id,
-            "output_index": output_index,
-            "content_index": content_index,
-            "part": {"type": "refusal", "refusal": ""},
-        }));
-        out.push(json!({
-            "type": "response.refusal.delta",
-            "item_id": item_id,
-            "output_index": output_index,
-            "content_index": content_index,
-            "delta": refusal,
-        }));
-        out.push(json!({
-            "type": "response.refusal.done",
-            "item_id": item_id,
-            "output_index": output_index,
-            "content_index": content_index,
-            "refusal": refusal,
-        }));
-        out.push(json!({
-            "type": "response.content_part.done",
-            "item_id": item_id,
-            "output_index": output_index,
+            "output_index": self.output_index,
             "content_index": content_index,
             "part": part,
         }));
-        content.push(part);
+        self.completed_parts.push(part);
     }
+}
 
-    if let Some(output_index) = state.response_text_output_index {
-        let item = json!({
-            "type": "message",
-            "id": responses_item_id(state, "msg", output_index),
-            "role": "assistant",
-            "status": status,
-            "content": content,
-        });
-        out.push(json!({
-            "type": "response.output_item.done",
-            "output_index": output_index,
-            "item": item,
-        }));
-        state.response_completed_items.insert(output_index, item);
-        state.response_text.clear();
-        state.response_text_started = false;
-        state.response_text_output_index = None;
-        state.text_source_index = None;
-    }
+fn finish_responses_text(state: &mut StreamTranslationState, out: &mut Vec<Value>, status: &str) {
+    let Some(mut message) = state.response_message.take() else {
+        return;
+    };
+    let output_index = message.output_index;
+    let item_id = responses_item_id(state, "msg", output_index);
+    message.finish_part(&item_id, out);
+    let mut item = json!({
+        "type": "message",
+        "id": item_id,
+        "role": "assistant",
+        "status": status,
+    });
+    item["content"] = Value::Array(message.completed_parts);
+    out.push(json!({
+        "type": "response.output_item.done",
+        "output_index": output_index,
+        "item": item,
+    }));
+    state.response_completed_items.insert(output_index, item);
+    state.text_source_index = None;
 }
 
 fn finish_responses_reasoning(
@@ -981,30 +963,12 @@ fn decode_responses_completed_item(
         let mut out = Vec::new();
         if let Some(content) = item.get("content").and_then(Value::as_array) {
             for (content_index, part) in content.iter().enumerate() {
-                let text = match part.get("type").and_then(Value::as_str) {
-                    Some("output_text") => part.get("text"),
-                    Some("refusal") => {
-                        if let Some(text) = part.get("refusal").and_then(Value::as_str) {
-                            out.extend(decode_responses_refusal(state, index, content_index, text));
-                            if matches!(out.last(), Some(LlmResponseChunk::DecodeError { .. })) {
-                                return out;
-                            }
-                        }
-                        continue;
-                    }
-                    _ => continue,
-                };
-                if let Some(text) = text.and_then(Value::as_str) {
-                    let decoded = state
-                        .decoded_response_text
-                        .entry(index)
-                        .or_default()
-                        .entry(content_index)
-                        .or_default();
-                    match snapshot_suffix(decoded, text) {
-                        Ok(Some(text)) => out.push(LlmResponseChunk::TextDelta { index, text }),
-                        Ok(None) => {}
-                        Err(error) => return vec![error],
+                if let Some(chunk) =
+                    decode_responses_part_snapshot(state, index, content_index, part)
+                {
+                    out.push(chunk);
+                    if matches!(out.last(), Some(LlmResponseChunk::DecodeError { .. })) {
+                        return out;
                     }
                 }
             }
@@ -1051,23 +1015,34 @@ fn decode_responses_completed_item(
     Vec::new()
 }
 
-fn decode_responses_refusal(
+// Part, item, and terminal snapshots can repeat or extend the same streamed prefix.
+fn decode_responses_part_snapshot(
     state: &mut StreamTranslationState,
     index: usize,
     content_index: usize,
-    text: &str,
-) -> Vec<LlmResponseChunk> {
-    state.stop_reason = Some("refusal".to_string());
-    let decoded = state
-        .decoded_response_text
-        .entry(index)
-        .or_default()
-        .entry(content_index)
-        .or_default();
+    part: &Value,
+) -> Option<LlmResponseChunk> {
+    let (text, refusal) = match part.get("type").or_else(|| part.get("event"))?.as_str()? {
+        "output_text" | "response.output_text.done" => (part["text"].as_str()?, false),
+        "refusal" | "response.refusal.done" => (part["refusal"].as_str()?, true),
+        _ => return None,
+    };
+    if refusal {
+        state.stop_reason = Some("refusal".to_string());
+    }
+    let parts = state.decoded_response_text.entry(index).or_default();
+    let first = !parts.contains_key(&content_index);
+    let decoded = parts.entry(content_index).or_default();
     match snapshot_suffix(decoded, text) {
-        Ok(Some(text)) => vec![LlmResponseChunk::TextDelta { index, text }],
-        Ok(None) => Vec::new(),
-        Err(error) => vec![error],
+        Ok(Some(text)) if refusal => Some(LlmResponseChunk::RefusalDelta { index, text }),
+        Ok(Some(text)) => Some(LlmResponseChunk::TextDelta { index, text }),
+        // An empty refusal is meaningful even when there are no bytes to append.
+        Ok(None) if first && refusal => Some(LlmResponseChunk::RefusalDelta {
+            index,
+            text: String::new(),
+        }),
+        Ok(None) => None,
+        Err(error) => Some(error),
     }
 }
 
@@ -1170,63 +1145,72 @@ fn add_sequence_numbers(state: &mut StreamTranslationState, mut events: Vec<Valu
     events
 }
 
-// Text and refusal parts share one assistant message output item.
-fn ensure_responses_message_started(state: &mut StreamTranslationState) -> Vec<Value> {
-    let mut out = open_held_reasoning(state, None);
+// A change of delta kind opens another part within the same assistant message.
+fn encode_responses_text_delta(
+    state: &mut StreamTranslationState,
+    index: usize,
+    text: String,
+    refusal: bool,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    finish_stopped_text(state, &mut out);
+    state.text_source_index = Some(index);
+    out.extend(open_held_reasoning(state, None));
     out.extend(ensure_responses_created(state));
-    if state.response_text_output_index.is_none() {
-        let output_index = state.next_response_output_index;
+
+    let new_message = state.response_message.is_none();
+    let output_index = state
+        .response_message
+        .as_ref()
+        .map_or(state.next_response_output_index, |m| m.output_index);
+    let item_id = responses_item_id(state, "msg", output_index);
+    let message = state.response_message.get_or_insert_with(|| {
         state.next_response_output_index += 1;
-        state.response_text_output_index = Some(output_index);
         out.push(json!({
             "type": "response.output_item.added",
             "output_index": output_index,
             "item": {
                 "type": "message",
-                "id": responses_item_id(state, "msg", output_index),
+                "id": item_id,
                 "role": "assistant",
                 "status": "in_progress",
                 "content": [],
             },
         }));
-    }
-    out
-}
-
-// Accumulates assistant text and emits Responses text delta events.
-fn encode_responses_text_delta(
-    state: &mut StreamTranslationState,
-    index: usize,
-    text: String,
-) -> Vec<Value> {
-    let mut out = Vec::new();
-    // Anthropic refusal details follow the text block stop and belong to the
-    // same message. Other deltas can implicitly start a new block.
-    if state.stop_reason.as_deref() != Some("refusal") {
-        finish_stopped_text(state, &mut out);
-    }
-    state.text_source_index = Some(index);
-    out.extend(ensure_responses_message_started(state));
-    if !state.response_text_started {
-        state.response_text_started = true;
-        let output_index = state.response_text_output_index.unwrap_or(0);
+        ResponseMessageState {
+            output_index,
+            completed_parts: Vec::new(),
+            refusal,
+            text: String::new(),
+        }
+    });
+    if new_message || message.refusal != refusal {
+        if !new_message {
+            message.finish_part(&item_id, &mut out);
+            message.refusal = refusal;
+        }
         out.push(json!({
             "type": "response.content_part.added",
-            "item_id": responses_item_id(state, "msg", output_index),
+            "item_id": item_id,
             "output_index": output_index,
-            "content_index": 0,
-            "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []},
+            "content_index": message.completed_parts.len(),
+            "part": response_part(refusal, ""),
         }));
     }
-    state.response_text.push_str(&text);
-    out.push(json!({
-        "type": "response.output_text.delta",
-        "item_id": responses_item_id(state, "msg", state.response_text_output_index.unwrap_or(0)),
-        "output_index": state.response_text_output_index.unwrap_or(0),
-        "content_index": 0,
+    message.text.push_str(&text);
+    let mut delta = json!({
+        "item_id": item_id,
+        "output_index": output_index,
+        "content_index": message.completed_parts.len(),
         "delta": text,
-        "logprobs": [],
-    }));
+    });
+    if refusal {
+        delta["type"] = json!("response.refusal.delta");
+    } else {
+        delta["type"] = json!("response.output_text.delta");
+        delta["logprobs"] = json!([]);
+    }
+    out.push(delta);
     out
 }
 

@@ -534,7 +534,8 @@ impl FormatCodec for AnthropicMessagesCodec {
                 .unwrap_or("end_turn"),
             "stop_sequence": Value::Null,
             "stop_details": normalized_stop_reason
-                .map(|reason| anthropic_stop_details(reason, refusal.as_deref()))
+                .filter(|reason| *reason == StopReason::ContentFilter)
+                .map(|_| anthropic_refusal_details(refusal.as_deref()))
                 .unwrap_or(Value::Null),
             "usage": encode_anthropic_usage(&response.usage),
         });
@@ -1496,13 +1497,10 @@ fn anthropic_stop_reason(reason: StopReason) -> &'static str {
 // Emits the metadata object Anthropic pairs with a `refusal` stop reason.
 //
 // The IR refusal text is opaque; a category prefix must not be parsed back out.
-fn anthropic_stop_details(reason: StopReason, explanation: Option<&str>) -> Value {
-    match reason {
-        StopReason::ContentFilter => json!({
-            "type": "refusal",
-            "category": Value::Null,
-            "explanation": explanation,
-        }),
-        _ => Value::Null,
-    }
+pub(super) fn anthropic_refusal_details(explanation: Option<&str>) -> Value {
+    json!({
+        "type": "refusal",
+        "category": Value::Null,
+        "explanation": explanation,
+    })
 }
