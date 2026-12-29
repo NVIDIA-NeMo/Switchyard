@@ -130,6 +130,16 @@ impl FormatCodec for OpenAiChatCodec {
                     policy,
                     format!("$.messages[{index}].content"),
                 )?;
+                if role == Role::Assistant
+                    && let Some(text) = first_nonempty_string(message, &["refusal"])
+                {
+                    if is_empty_text_only(&content) {
+                        content.clear();
+                    }
+                    content.push(ContentBlock::Refusal {
+                        text: text.to_string(),
+                    });
+                }
                 prepend_openai_reasoning_blocks(&mut content, message);
                 if role == Role::Assistant
                     && let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array)
