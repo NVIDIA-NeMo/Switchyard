@@ -17,10 +17,10 @@ use switchyard_libsy::{
     Algorithm, CallDecision, CallModel, CapabilityJudgeConfig, ClassifierContractConfig,
     ClassifierResponseFormat, ClassifyTrigger, CustomClassifierConfig, CustomClassifierPolicy,
     DEFAULT_UNMATCHED_STEPS, DecisionJudgeConfig, DecisionThreshold, DeescalationConfig,
-    EscalationJudgeConfig, HandoffNoteConfig, LibsyError as RustLibsyError, LlmCapabilityConfig,
-    LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, PickerMode, Random, RoutingOutcome,
-    RuntimeModels, StageRouter, StageRouterConfig, State, Step as RustStep, StepStream,
-    TaskClassifierConfig, ToolSemantics,
+    DirectClassifierConfig, EscalationJudgeConfig, HandoffNoteConfig, LibsyError as RustLibsyError,
+    LlmCapabilityConfig, LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, PickerMode,
+    Random, RoutingOutcome, RuntimeModels, StageRouter, StageRouterConfig, State, Step as RustStep,
+    StepStream, TaskClassifierConfig, ToolSemantics,
 };
 use switchyard_protocol::{
     Category, DecisionResponse, LlmClientError, LlmResponse, LlmResponseStream,
@@ -94,24 +94,49 @@ pub(crate) fn request_from_python(
     })
 }
 
-/// Validated scoring policy shared with the decision judge.
-#[pyclass(name = "_DecisionThreshold", module = "switchyard_rust.libsy", frozen)]
-struct PyDecisionThreshold(DecisionThreshold);
+/// Route the host's threshold decision without turning a raw score into a probability.
+#[pyclass(name = "_DecisionPolicy", module = "switchyard_rust.libsy", frozen)]
+struct PyDecisionPolicy {
+    threshold: DecisionThreshold,
+    #[pyo3(get)]
+    router: Py<PyAlgorithm>,
+}
 
 #[pymethods]
-impl PyDecisionThreshold {
+impl PyDecisionPolicy {
     #[new]
-    fn new(cutoff: f64, choices: Option<Vec<String>>) -> PyResult<Self> {
-        DecisionThreshold::new(cutoff, choices)
-            .map(Self)
-            .map_err(PyValueError::new_err)
+    fn new(
+        py: Python<'_>,
+        cutoff: f64,
+        choices: Option<Vec<String>>,
+        fallback: bool,
+    ) -> PyResult<Self> {
+        let threshold = DecisionThreshold::new(cutoff, choices).map_err(PyValueError::new_err)?;
+        let router = build_llm_classifier(LlmClassifierConfig::Direct {
+            default_target: if fallback {
+                Category::Capable
+            } else {
+                Category::Efficient
+            },
+            config: DirectClassifierConfig {
+                options: vec![Category::Capable, Category::Efficient],
+                fail_open: true,
+                classify_trigger: ClassifyTrigger::EveryRequest,
+                message_hash_fallback: false,
+                recent_turn_window: None,
+            },
+        })?;
+        Ok(Self {
+            threshold,
+            router: Py::new(py, router)?,
+        })
     }
 
     fn evaluate(&self, answer: &Bound<'_, PyAny>) -> PyResult<(f64, bool)> {
         let result = if answer.is_instance_of::<PyDict>() {
-            self.0.evaluate_choices(&from_python(answer)?)
+            self.threshold.evaluate_choices(&from_python(answer)?)
         } else {
-            self.0.evaluate_score(from_python(answer)?)
+            self.threshold.evaluate_score(from_python(answer)?)
         };
         result.map_err(PyValueError::new_err)
     }
@@ -1367,7 +1392,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     libsy_module.add_class::<PyConfiguredAlgorithm>()?;
     libsy_module.add_class::<PyCustomClassifierConfig>()?;
     libsy_module.add_class::<PyDecisionCall>()?;
-    libsy_module.add_class::<PyDecisionThreshold>()?;
+    libsy_module.add_class::<PyDecisionPolicy>()?;
     libsy_module.add_class::<PyDeescalationConfig>()?;
     libsy_module.add_class::<PyEscalationClassifierConfig>()?;
     libsy_module.add_class::<PyLlmClassifierConfig>()?;

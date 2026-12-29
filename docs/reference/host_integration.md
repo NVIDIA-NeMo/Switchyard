@@ -206,9 +206,9 @@ a dictionary; algorithms without evidence return `None`. See the
 
 ### Classify text with a host scorer
 
-In a source build, use `DecisionClassifier` when your application calls the
-decision model and needs a yes or no. Pass an async callback that takes a
-nonblank string and returns a finite score in the same units as the cutoff.
+In a source build, `DecisionClassifier` wraps `run_stream` for a yes or no
+decision. Your async callback gets the original nonblank text and returns a
+finite score in the same units as the cutoff.
 
 ```python
 from switchyard.libsy import DecisionClassifier
@@ -219,10 +219,13 @@ async def needs_review(text, client):
     return result.matched
 ```
 
-For a callback that returns choice probabilities, pass
-`choices=["billing", "returns"]` and a cutoff between 0 and 1. The classifier
-sums the named probabilities. A missing choice raises `ValueError`.
+A score matches when `score > cutoff`. If the callback returns probabilities,
+set `choices=["billing", "returns"]` to sum those probabilities and use a
+cutoff between 0 and 1.
 
-The result includes `score`, `cutoff`, and `matched`. A match requires
-`score > cutoff`. Callback errors and cancellation propagate to the caller.
-Use `run_stream` for model selection, fallback, and routing metadata.
+The result includes `score`, `cutoff`, and the native `metadata` with the
+outcome ID and routing evidence. If the callback fails or returns invalid
+data, `score` is `None` and `metadata.evidence["reason_code"]` explains the
+fallback. By default, fallback sets `matched` to `True` so the example sends
+the task for review. Pass `fallback=False` to reverse that choice.
+Cancellation propagates to the caller.
