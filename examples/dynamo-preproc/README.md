@@ -83,10 +83,18 @@ Once the queue drains, requests use the original task choice again. EPP selects 
 worker. This rule does not estimate waiting time or cache reuse. Removing `infra`
 or `METRICS_CONFIG` disables the override; StageRouter is unaffected.
 
-PreProc polls `sglang:num_queue_reqs` and `sglang:num_running_reqs` through the
-Prometheus endpoint in [metrics.toml](config/metrics.toml). Select every engine in
-each pool exactly once. Duplicate rank series or missing workers distort the counts;
-this example does not detect those cases or check worker health.
+PreProc polls `sglang:num_queue_reqs` and `sglang:num_running_reqs` by default.
+Setting `engine = "vllm"` on a `[[models]]` entry polls
+`vllm:num_requests_waiting` and `vllm:num_requests_running` instead. Set `model` to
+the provider model ID from `targets.<name>.id`, or set `target` to the routing
+target name when separate routes or judge-only targets reuse a provider model ID.
+Completion targets using different serving pools within one route require
+distinct gateway model IDs because PreProc dispatches by `x-gateway-model-name`;
+aliases sharing the same serving pool (`engine` and `selector`) remain supported.
+Queries run through the Prometheus endpoint in [metrics.toml](config/metrics.toml). Select
+every engine in each pool exactly once; if one serving pool has multiple aliases,
+bind it with a single provider `model` entry or explicit `target` entries. Duplicate rank series or missing workers
+distort the counts; this example does not detect those cases or check worker health.
 
 Failed queries, missing aggregates or stale samples keep the task choice. Freshness
 uses the oldest original scrape time, not the time of the Prometheus query.
@@ -130,6 +138,10 @@ kubectl -n "$AGW_NAMESPACE" rollout status deployment/switchyard-preproc --timeo
 
 For later TOML edits, reapply the ConfigMap and restart `deployment/switchyard-preproc`
 with `kubectl rollout restart`; the service loads configuration only at startup.
+Back up the existing ConfigMap before replacing a running replica. Validate
+`routes.toml` and `metrics.toml` together with the new image, and convert any
+ambiguous legacy `model` entries to `target`. Restore the previous ConfigMap
+before rolling back to an image that predates `target` or `engine`.
 
 ### Check the deployment
 

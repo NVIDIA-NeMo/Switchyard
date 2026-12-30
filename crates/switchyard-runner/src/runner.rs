@@ -63,6 +63,18 @@ pub(crate) struct ModelPropertiesProbe {
     pub(crate) client: Arc<TranslatingLlmClient>,
 }
 
+/// Metadata for one completion target within a configured route.
+pub struct CompletionTargetBinding<'a> {
+    /// Route owning this target.
+    pub route_id: &'a ModelId,
+    /// Routing target alias.
+    pub target_id: &'a ModelId,
+    /// Upstream provider model ID rewritten onto outgoing requests.
+    pub provider_model: &'a ModelId,
+    /// Physical serving-pool identity (`client` + `provider_model`).
+    pub serving_pool: ModelId,
+}
+
 impl Runner {
     /// Loads and validates a version-1 deployment TOML file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RunnerError> {
@@ -118,6 +130,64 @@ impl Runner {
             .iter()
             .find(|(id, _)| id.as_str() == model)
             .map(|(_, route)| route)
+    }
+
+    /// Returns the `(target_key, serving_pool_id)` pairs for targets serving `provider_model`.
+    pub fn targets_for_provider_model(&self, provider_model: &ModelId) -> Vec<(ModelId, ModelId)> {
+        let mut matched = std::collections::BTreeSet::new();
+        for (_, route) in &self.routes {
+            for (target_id, target) in route.decision_targets() {
+                if &target.model == provider_model {
+                    let pool = route
+                        .models()
+                        .serving_pool(target_id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            libsy::RuntimeModels::serving_pool_id(&target.base_url, &target.model)
+                        });
+                    matched.insert((target_id.clone(), pool));
+                }
+            }
+        }
+        matched.into_iter().collect()
+    }
+
+    /// Whether any configured route enables infrastructure spillover policy.
+    pub fn has_infra(&self) -> bool {
+        self.routes.iter().any(|(_, route)| route.has_infra())
+    }
+
+    /// Whether any route registers `target` as a routing target key.
+    pub fn has_target(&self, target: &ModelId) -> bool {
+        self.routes
+            .iter()
+            .any(|(_, route)| route.decision_targets().any(|(id, _)| id == target))
+    }
+
+    /// Lists completion targets across all configured routes alongside their serving-pool identities.
+    pub fn completion_target_bindings(&self) -> Vec<CompletionTargetBinding<'_>> {
+        let mut out = Vec::new();
+        for (route_id, route) in &self.routes {
+            for (target_id, target) in route.decision_targets() {
+                if !route.is_completion_target(target_id) {
+                    continue;
+                }
+                let serving_pool = route
+                    .models()
+                    .serving_pool(target_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        libsy::RuntimeModels::serving_pool_id(&target.base_url, &target.model)
+                    });
+                out.push(CompletionTargetBinding {
+                    route_id,
+                    target_id,
+                    provider_model: &target.model,
+                    serving_pool,
+                });
+            }
+        }
+        out
     }
 
     /// Shares the deployment's rate table with its routing algorithms.
