@@ -11,7 +11,7 @@ mod buffered;
 pub(crate) mod stream;
 pub use stream::{AmazonConverseStreamCodec, encode_frame};
 
-pub(super) use buffered::inline_image_part;
+pub(super) use buffered::image_part;
 pub use buffered::{
     AmazonConverseCodec, decode_request, decode_response, encode_request, encode_response,
 };

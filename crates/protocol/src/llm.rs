@@ -160,13 +160,26 @@ pub enum ImageSource {
         url: String,
         /// Optional provider-specific image detail level.
         detail: Option<String>,
+        /// MIME type, when supplied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        /// Image extensions grouped by provider (`openai`, `anthropic`, `amazon_converse`).
+        /// For S3 URLs, `fields.amazon_converse.bucket_owner` holds the owner's AWS account ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extensions: Option<ProviderExtensions>,
     },
     /// Base64-encoded image bytes.
     Base64 {
-        /// MIME type, when supplied.
-        media_type: Option<String>,
+        /// MIME type of the encoded image.
+        media_type: String,
         /// Base64-encoded bytes.
         data: String,
+        /// Optional provider-specific image detail level.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        /// Image extensions grouped by provider (`openai`, `anthropic`, `amazon_converse`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extensions: Option<ProviderExtensions>,
     },
     /// Provider image source with no normalized representation.
     Raw(Value),
@@ -802,6 +815,24 @@ mod tests {
                 "arguments": {"query": "rust"}
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn image_sources_require_a_media_type_only_for_base64() -> Result<(), serde_json::Error> {
+        for value in [
+            json!({"type":"url","data":{"url":"https://example.org/photo","detail":"high"}}),
+            json!({"type":"base64","data":{"media_type":"image/png","data":"YQ=="}}),
+        ] {
+            let source: ImageSource = serde_json::from_value(value.clone())?;
+            assert_eq!(serde_json::to_value(source)?, value);
+        }
+        for value in [
+            json!({"type":"base64","data":{"data":"YQ=="}}),
+            json!({"type":"base64","data":{"media_type":null,"data":"YQ=="}}),
+        ] {
+            assert!(serde_json::from_value::<ImageSource>(value).is_err());
+        }
         Ok(())
     }
 
