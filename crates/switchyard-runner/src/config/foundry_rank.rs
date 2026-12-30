@@ -60,9 +60,12 @@ impl DeploymentConfig {
         }
         let mut mapped_targets = BTreeSet::new();
         let mut mapped_bindings = BTreeSet::new();
-        for (category, targets) in models.groups() {
-            if targets.is_empty() || matches!(category, Category::Judge | Category::Any) {
-                continue;
+        let offered = models.groups().filter(|(category, targets)| {
+            !targets.is_empty() && !matches!(category, Category::Judge | Category::Any)
+        });
+        for (index, (category, targets)) in offered.enumerate() {
+            if index >= 100 {
+                return Err(invalid("supports at most 100 models in the offered pool"));
             }
             let id = category.as_str();
             if id.trim() != id
@@ -95,8 +98,21 @@ impl DeploymentConfig {
                 ))
             })?;
             // Client aliases and retry settings do not identify a deployment.
+            #[cfg(not(target_os = "wasi"))]
+            let endpoint =
+                super::Backend::resolve_url(client.base_url.as_str(), client.format.wire_format())
+                    .map_err(|source| {
+                        RunnerError::configuration_source(
+                            format!(
+                                "route {name}: invalid generation endpoint for target {target}"
+                            ),
+                            source,
+                        )
+                    })?;
+            #[cfg(target_os = "wasi")]
+            let endpoint = client.base_url.0.as_str();
             let destination = (
-                client.base_url.0.as_str(),
+                endpoint,
                 client.format,
                 &binding.id,
                 &client.api_key_env,

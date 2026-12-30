@@ -227,16 +227,23 @@ impl Backend {
     /// `/v1`), matching the join rules of the existing native backends.
     pub fn url(&self) -> String {
         let base_url = &self.config().base_url;
-        let result = match self {
-            Backend::OpenAiChat(_) => openai_url(base_url, "/chat/completions"),
-            Backend::OpenAiResponses(_) => openai_url(base_url, "/responses"),
-            Backend::Anthropic(_) => anthropic_url(base_url, ""),
-            Backend::AmazonConverse(_) => converse_url(base_url),
-        };
-        result.map(Into::into).unwrap_or_else(|error| {
-            tracing::error!(%error, "Unable to build provider endpoint URL");
-            base_url.clone()
-        })
+        Self::resolve_url(base_url, self.wire_format())
+            .map(Into::into)
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Unable to build provider endpoint URL");
+                base_url.clone()
+            })
+    }
+
+    /// Resolves a configured base URL using the backend's endpoint rules.
+    /// For Converse, this returns the `/model` prefix before the model and operation.
+    pub fn resolve_url(base_url: &str, format: WireFormat) -> Result<reqwest::Url> {
+        match format {
+            WireFormat::OpenAiChat => openai_url(base_url, "/chat/completions"),
+            WireFormat::OpenAiResponses => openai_url(base_url, "/responses"),
+            WireFormat::AnthropicMessages => anthropic_url(base_url, ""),
+            WireFormat::AmazonConverse => converse_url(base_url),
+        }
     }
 
     /// Builds the completion endpoint for the selected model and streaming mode.

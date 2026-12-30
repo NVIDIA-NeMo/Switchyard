@@ -153,11 +153,16 @@ async fn upstream_foundry_rank(
             )
                 .into_response();
         }
-        Some("no_models") => {
+        Some(case @ ("no_models" | "legacy_no_models")) => {
+            let code = if case == "no_models" {
+                "no_eligible_models"
+            } else {
+                "no_supported_models"
+            };
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"error": {
-                    "code": "no_eligible_models", "message": "provider diagnostic"
+                    "code": code, "message": "provider diagnostic"
                 }})),
             )
                 .into_response();
@@ -2266,6 +2271,47 @@ async fn foundry_rank_requires_https_for_entra_and_credentials_for_remote_endpoi
 }
 
 #[tokio::test]
+async fn foundry_rank_enforces_model_pool_limit_at_startup() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let base = foundry_rank_config(&upstream);
+    for (count, should_load) in [(100, true), (101, false)] {
+        let names: Vec<_> = (0..count).map(|i| format!("candidate-{i}")).collect();
+        let targets = names
+            .iter()
+            .map(|name| {
+                format!("\n{name} = {{ id = \"deployment/{name}\", llm_client = \"mock\" }}")
+            })
+            .collect::<String>();
+        let versions = names
+            .iter()
+            .map(|name| format!("{name} = \"test-version\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let groups = names
+            .iter()
+            .map(|name| format!("\n{name} = [\"{name}\"]"))
+            .collect::<String>();
+        let config = base
+            .replace("[targets]", &format!("[targets]{targets}"))
+            .replace("model_versions = {", &format!("model_versions = {{ {versions},"))
+            .replace("default_target = \"gpt-5\"", "default_target = \"candidate-0\"")
+            .replace(
+                "any = [\"large\", \"other\", \"mini\"]\ngpt-5-mini = [\"mini\"]\n\"gpt-4.1\" = [\"other\"]\ngpt-5 = [\"large\"]",
+                &format!("any = {}{groups}", json!(names)),
+            );
+        if should_load {
+            Runner::from_toml(&config)?;
+        } else {
+            let error = Runner::from_toml(&config)
+                .err()
+                .ok_or("oversized pool loaded")?;
+            assert!(error.to_string().contains("at most 100 models"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn foundry_rank_rejects_duplicate_deployments_across_client_aliases() -> TestResult {
     let upstream = MockUpstream::start().await?;
     let config = foundry_rank_config(&upstream).replace(
@@ -2277,7 +2323,8 @@ async fn foundry_rank_rejects_duplicate_deployments_across_client_aliases() -> T
             "{config}\n[llm_clients.alias]\nformat = \"openai_chat\"\nbase_url = {base_url:?}\n{settings}"
         )
     };
-    let error = Runner::from_toml(&with_alias(&upstream.base_url, "max_retries = 0"))
+    let alias = format!("{}/chat/completions/", upstream.base_url);
+    let error = Runner::from_toml(&with_alias(&alias, "max_retries = 0"))
         .err()
         .ok_or("duplicate deployment loaded under a different client name")?;
     assert!(
@@ -2290,7 +2337,7 @@ async fn foundry_rank_rejects_duplicate_deployments_across_client_aliases() -> T
         "",
     ))?;
     Runner::from_toml(&with_alias(
-        &upstream.base_url,
+        &alias,
         r#"extra_headers = { "x-project-id" = "other-project" }"#,
     ))?;
     Ok(())
@@ -2379,6 +2426,22 @@ async fn foundry_rank_rechecks_single_model_pool_and_generates_in_native_format(
                 } else {
                     json!([{"name":"lookup","input_schema":{"type":"object"}}])
                 };
+                if format == "openai_responses" {
+                    body["tools"]
+                        .as_array_mut()
+                        .ok_or("expected tools")?
+                        .push(json!({
+                            "type": "mcp", "server_label": "inventory",
+                            "server_url": "https://example.invalid/mcp",
+                            "authorization": "test-token", "headers": {"X-Tool-Key": "test-key"},
+                            "allowed_tools": ["lookup"]
+                        }));
+                } else {
+                    body["mcp_servers"] = json!([{
+                        "type": "url", "name": "inventory", "url": "https://example.invalid/mcp",
+                        "authorization_token": "test-token"
+                    }]);
+                }
             }
             let response = send_with_headers(
                 &app,
@@ -2395,7 +2458,22 @@ async fn foundry_rank_rechecks_single_model_pool_and_generates_in_native_format(
                 calls[0]["rank"]["routing_config"]["models"],
                 json!(["gpt-5-mini"])
             );
-            assert_eq!(calls[0]["rank"]["payload"], body);
+            let mut rank_body = body.clone();
+            if with_tools && format == "openai_responses" {
+                let tool = rank_body["tools"][1]
+                    .as_object_mut()
+                    .ok_or("expected MCP tool")?;
+                tool.remove("authorization");
+                tool.remove("headers");
+                assert_eq!(calls[1]["tools"][1], body["tools"][1]);
+            } else if with_tools {
+                rank_body["mcp_servers"][0]
+                    .as_object_mut()
+                    .ok_or("expected MCP server")?
+                    .remove("authorization_token");
+                assert_eq!(calls[1]["mcp_servers"], body["mcp_servers"]);
+            }
+            assert_eq!(calls[0]["rank"]["payload"], rank_body);
             assert_eq!(calls[1]["model"], "model/fallback");
             if with_tools {
                 let schema = if format == "openai_responses" {
@@ -2418,6 +2496,7 @@ async fn foundry_rank_preserves_messages_recovery_signals() -> TestResult {
     let app = build_switchyard_router(load_test_config(&foundry_rank_config(&upstream))?);
     for (case, status) in [
         ("no_models", StatusCode::UNPROCESSABLE_ENTITY),
+        ("legacy_no_models", StatusCode::UNPROCESSABLE_ENTITY),
         ("throttled", StatusCode::TOO_MANY_REQUESTS),
         ("expired_token", StatusCode::BAD_GATEWAY),
     ] {
@@ -2438,6 +2517,10 @@ async fn foundry_rank_preserves_messages_recovery_signals() -> TestResult {
             "no_models" => assert_eq!(
                 response.headers["x-switchyard-error-code"],
                 "no_eligible_models"
+            ),
+            "legacy_no_models" => assert_eq!(
+                response.headers["x-switchyard-error-code"],
+                "no_supported_models"
             ),
             "throttled" => {
                 assert_eq!(response.headers["retry-after"], "7");

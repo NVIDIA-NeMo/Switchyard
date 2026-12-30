@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -177,9 +178,10 @@ impl FoundryRankClient {
             }
         };
         let models: Vec<_> = options.iter().map(|option| option.id.as_str()).collect();
+        let payload = rank_payload(native);
         let body = RankRequest {
             payload_format: format,
-            payload: &native.payload,
+            payload: &payload,
             routing_config: RoutingConfig {
                 models: &models,
                 require_parameters: true,
@@ -235,8 +237,11 @@ impl FoundryRankClient {
                 .and_then(|value| value.pointer("/error/code"))
                 .and_then(Value::as_str);
             let public_error = match (status, code) {
-                (http::StatusCode::UNPROCESSABLE_ENTITY, Some("no_eligible_models")) => Some((
-                    "no_eligible_models",
+                (
+                    http::StatusCode::UNPROCESSABLE_ENTITY,
+                    Some(code @ ("no_eligible_models" | "no_supported_models")),
+                ) => Some((
+                    code,
                     "Foundry Rank found no compatible model in the offered pool",
                 )),
                 (http::StatusCode::BAD_REQUEST, Some("invalid_parameter")) => Some((
@@ -311,6 +316,43 @@ impl FoundryRankClient {
             )]),
         })
     }
+}
+
+fn rank_payload(native: &NativeDecisionInput) -> Cow<'_, Value> {
+    let (field, credentials): (&str, &[&str]) = match native.format {
+        WireFormat::OpenAiResponses => ("tools", &["authorization", "headers"]),
+        WireFormat::AnthropicMessages => ("mcp_servers", &["authorization_token"]),
+        _ => return Cow::Borrowed(&native.payload),
+    };
+    let is_mcp = |value: &Value| {
+        native.format == WireFormat::AnthropicMessages
+            || value.get("type").and_then(Value::as_str) == Some("mcp")
+    };
+    let has_credentials = native
+        .payload
+        .get(field)
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| is_mcp(tool) && credentials.iter().any(|key| tool.get(key).is_some()))
+        });
+    if !has_credentials {
+        return Cow::Borrowed(&native.payload);
+    }
+
+    // Keep the original credentials available to the generation request.
+    let mut payload = native.payload.clone();
+    if let Some(tools) = payload.get_mut(field).and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut().filter(|tool| is_mcp(tool)) {
+            if let Some(object) = tool.as_object_mut() {
+                for key in credentials {
+                    object.remove(*key);
+                }
+            }
+        }
+    }
+    Cow::Owned(payload)
 }
 
 fn invalid_request(message: &str) -> LlmClientError {
