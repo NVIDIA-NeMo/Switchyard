@@ -915,6 +915,8 @@ pub(crate) enum RoutingIdentity {
     Session(String),
     /// Child request, keyed by session and agent IDs.
     Subagent { session: String, agent: String },
+    /// Unkeyed root request, keyed by first-user-message hash.
+    MessageHash(String),
 }
 
 impl RoutingIdentity {
@@ -924,9 +926,15 @@ impl RoutingIdentity {
     /// rather than sharing the parent's.
     pub(crate) fn from_request(request: &Request) -> Option<Self> {
         let metadata = request.metadata.as_ref()?;
-        let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
+        let session = metadata
+            .session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())?;
         if metadata.is_subagent {
-            let agent = metadata.agent_id.as_deref().filter(|id| !id.is_empty())?;
+            let agent = metadata
+                .agent_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())?;
             Some(Self::Subagent {
                 session: session.to_string(),
                 agent: agent.to_string(),
