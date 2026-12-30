@@ -29,10 +29,11 @@ A review fires on one of two triggers:
   `gate_trigger_pattern`, for text-protocol harnesses where every turn lacks
   tool calls and completion is declared with a textual marker instead.
 
-Independently, `gate_stall_turns` adds a mid-task checkpoint: when a
-conversation reaches that many assistant turns without ever triggering, the
-next turn is reviewed once — catching executors that grind without declaring
-completion.
+Independently, `gate_stall_turns` adds a mid-task checkpoint. Once the
+request history contains at least that many assistant turns, a turn that
+does not match the regular review trigger can receive a one-time stall
+review, provided review budget remains. Earlier regular reviews do not
+disable this checkpoint.
 
 The advisor receives the serialized transcript (task, actions, results, and the
 gated turn) under a reviewer contract that demands APPROVE or REDO as the first
