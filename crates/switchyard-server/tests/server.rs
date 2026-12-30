@@ -7634,7 +7634,10 @@ seed = 17
 #[tokio::test]
 async fn vgr_time_limits_can_be_disabled_from_toml() -> TestResult {
     let upstream = MockUpstream::start().await?;
-    for limit in ["deadline_seconds", "efficient_turn_budget_seconds"] {
+    for (limit, seconds) in [
+        ("deadline_seconds", "0.000000001"),
+        ("efficient_turn_budget_seconds", "0.05"),
+    ] {
         for (configured, served) in [
             ("", "model/vgr-capable"),
             ("bounded_efficient = false", "model/vgr-efficient"),
@@ -7658,20 +7661,39 @@ judge_target = "judge"
 mode = "evaluate"
 task_typing = false
 {configured}
-{limit} = 0.000000001
+{limit} = {seconds}
 "#,
                 upstream.base_url
             ))?);
-            let response = send(
-                &app,
-                "POST",
-                "/v1/chat/completions",
-                Some(json!({
-                    "model": "switchyard/vgr",
-                    "messages": [{"role": "user", "content": "answer the question"}]
-                })),
-            )
-            .await?;
+            let request = |initiator| {
+                let app = &app;
+                async move {
+                    send_with_headers(
+                        app,
+                        "POST",
+                        "/v1/chat/completions",
+                        Some(json!({
+                            "model": "switchyard/vgr",
+                            "messages": [{"role": "user", "content": "answer the question"}]
+                        })),
+                        &[
+                            ("x-switchyard-session-id", "vgr-limits"),
+                            ("x-initiator", initiator),
+                        ],
+                    )
+                    .await
+                }
+            };
+            let mut response = request("user").await?;
+            if limit == "efficient_turn_budget_seconds" {
+                assert_eq!(response.status, StatusCode::OK, "{}", response.text()?);
+                assert_eq!(
+                    response.headers.get("x-model-router-selected-model"),
+                    Some(&HeaderValue::from_static("model/vgr-efficient")),
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                response = request("agent").await?;
+            }
             assert_eq!(response.status, StatusCode::OK, "{}", response.text()?);
             assert_eq!(
                 response.headers.get("x-model-router-selected-model"),
