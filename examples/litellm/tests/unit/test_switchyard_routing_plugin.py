@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -12,6 +13,7 @@ from switchyard_litellm.plugins.request_rewrite import build_request_patch
 from switchyard_litellm.plugins.switchyard_routing_plugin import _request
 
 from switchyard.libsy import Step, TaskClassifierConfig, algorithms
+from switchyard.translation import TranslationEngine
 
 SOL = "openrouter/openai/gpt-5.6-sol"
 TERRA = "openrouter/openai/gpt-5.6-terra"
@@ -238,14 +240,23 @@ async def test_unsupported_structured_messages_fail_closed(
         await stage_plugin().run(routing_context(messages))
 
 
-async def test_classifier_backed_algorithm_fails_on_intermediate_model_call() -> None:
+@pytest.mark.parametrize(
+    "config",
+    [
+        TaskClassifierConfig(0.5),
+        TaskClassifierConfig.decision(cutoff=0.5),
+    ],
+)
+async def test_classifier_backed_algorithm_fails_on_intermediate_model_call(
+    config: TaskClassifierConfig,
+) -> None:
     plugin = SwitchyardRoutingPlugin(
         algorithms.llm_task_classifier(
-            config=TaskClassifierConfig(0.5),
+            config=config,
         )
     )
 
-    with pytest.raises(ValueError, match="intermediate model call"):
+    with pytest.raises(ValueError, match=r"intermediate (model|decision) call"):
         await plugin.run(routing_context([{"role": "user", "content": "hello"}]))
 
 
@@ -318,6 +329,102 @@ async def test_stage_request_rewrite_is_applied_after_litellm_selects_a_deployme
     assert rewritten["tools"] == [{"type": "function", "function": {"name": "Bash"}}]
     assert "request_patch" not in rewritten["metadata"]["routing_plugin_signals"]["switchyard"]
     assert "request_patch" in context.signals["switchyard"]
+
+
+async def test_rewriter_removes_max_tokens_when_applying_output_budget_patch() -> None:
+    plugin = stage_plugin()
+    wire: dict[str, Any] = {
+        "model": SOL,
+        "messages": [{"role": "user", "content": "Hello."}],
+        "max_tokens": 9,
+    }
+    original = TranslationEngine().decode_request("openai_chat", wire)["request"]
+    assert original["output"]["max_output_tokens"] == 9
+
+    sampling_rewritten = copy.deepcopy(original)
+    sampling_rewritten["sampling"]["temperature"] = 0.2
+    sampling_patch = build_request_patch(original, sampling_rewritten, selected_model_id=SOL)
+    sampling_result = await plugin.async_pre_call_deployment_hook(
+        {
+            **copy.deepcopy(wire),
+            "metadata": {
+                "caller": "kept",
+                "routing_plugin_signals": {
+                    "previous": {"kept": True},
+                    "switchyard": {"selected_model_id": SOL, "request_patch": sampling_patch},
+                },
+            },
+        },
+        None,
+    )
+    assert sampling_result is not None
+    assert sampling_result["temperature"] == 0.2
+    assert sampling_result["max_tokens"] == 9
+    assert sampling_result["metadata"]["caller"] == "kept"
+    assert sampling_result["metadata"]["routing_plugin_signals"]["previous"] == {"kept": True}
+    assert (
+        "request_patch" not in sampling_result["metadata"]["routing_plugin_signals"]["switchyard"]
+    )
+
+    budget_rewritten = copy.deepcopy(original)
+    budget_rewritten["output"]["max_output_tokens"] = 57
+    budget_patch = build_request_patch(original, budget_rewritten, selected_model_id=SOL)
+    assert budget_patch == {"set": {"max_completion_tokens": 57}, "remove": ["max_tokens"]}
+    rewritten = await plugin.async_pre_call_deployment_hook(
+        {
+            **copy.deepcopy(wire),
+            "metadata": {
+                "caller": "kept",
+                "routing_plugin_signals": {
+                    "previous": {"kept": True},
+                    "switchyard": {"selected_model_id": SOL, "request_patch": budget_patch},
+                },
+            },
+        },
+        None,
+    )
+
+    assert rewritten is not None
+    assert "max_tokens" not in rewritten
+    assert rewritten["max_completion_tokens"] == 57
+    assert rewritten["metadata"]["caller"] == "kept"
+    assert rewritten["metadata"]["routing_plugin_signals"]["previous"] == {"kept": True}
+    assert "request_patch" not in rewritten["metadata"]["routing_plugin_signals"]["switchyard"]
+
+    with pytest.raises(ValueError, match="cannot set fields: max_tokens"):
+        await plugin.async_pre_call_deployment_hook(
+            {
+                "messages": [{"role": "user", "content": "Hello"}],
+                "metadata": {
+                    "routing_plugin_signals": {
+                        "switchyard": {"request_patch": {"set": {"max_tokens": 512}}}
+                    }
+                },
+            },
+            None,
+        )
+
+
+async def test_stage_routes_compaction_summary_without_request_shape_error() -> None:
+    context = routing_context(
+        [
+            {
+                "role": "user",
+                "content": (
+                    "This session is being continued from a previous conversation "
+                    "that ran out of context. Continue."
+                ),
+            }
+        ]
+    )
+
+    await stage_plugin().run(context)
+
+    assert context.candidate_models == [SOL]
+    assert context.signals["switchyard"] == {
+        "selected_model_id": SOL,
+        "fallback_models": [TERRA],
+    }
 
 
 def test_request_patch_maps_supported_switchyard_request_overrides() -> None:
@@ -405,6 +512,14 @@ def test_request_patch_maps_supported_switchyard_request_overrides() -> None:
         {"reasoning": {"effort": None, "raw": {"budget_tokens": 512}}},
         {"extensions": {"fields": {"api_key": "must-not-be-forwarded"}}},
         {"preservation": {"requests": {"openai_chat": {}}, "responses": {}}},
+        {"has_compaction": 1},
+        {
+            "output": {
+                "max_output_tokens": None,
+                "response_format": None,
+                "is_schema_enforced": True,
+            }
+        },
     ],
 )
 def test_request_patch_rejects_unsafe_or_unrepresentable_overrides(
