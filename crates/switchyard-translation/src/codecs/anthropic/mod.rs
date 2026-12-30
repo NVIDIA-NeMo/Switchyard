@@ -7,6 +7,7 @@ mod buffered;
 mod stream;
 
 pub use buffered::AnthropicMessagesCodec;
+pub(crate) use buffered::decode_anthropic_usage;
 pub use stream::AnthropicMessagesStreamCodec;
 
 // Legacy models accept temperature and top_p in 0.0..=1.0 and nonnegative integers for top_k.
