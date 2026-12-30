@@ -229,7 +229,7 @@ impl Backend {
         let base_url = &self.config().base_url;
         let result = match self {
             Backend::OpenAiChat(_) => openai_url(base_url, "/chat/completions"),
-            Backend::OpenAiResponses(_) => openai_url(base_url, "/responses"),
+            Backend::OpenAiResponses(_) => Self::openai_responses_url(base_url),
             Backend::Anthropic(_) => anthropic_url(base_url, ""),
             Backend::AmazonConverse(_) => converse_url(base_url),
         };
@@ -237,6 +237,11 @@ impl Backend {
             tracing::error!(%error, "Unable to build provider endpoint URL");
             base_url.clone()
         })
+    }
+
+    /// Resolves a base URL using the same endpoint rules as a Responses backend.
+    pub fn openai_responses_url(base_url: &str) -> Result<reqwest::Url> {
+        openai_url(base_url, "/responses")
     }
 
     /// Builds the completion endpoint for the selected model and streaming mode.

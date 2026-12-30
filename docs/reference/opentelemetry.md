@@ -10,6 +10,36 @@ Libsy installs none of these and sends no telemetry itself. Environment variable
 alone do not enable collection. See [OTel Rust setup](https://opentelemetry.io/docs/languages/rust/)
 and [OTLP configuration](https://opentelemetry.io/docs/specs/otel/protocol/exporter/).
 
+## Request mirroring
+
+For a [passthrough route with `mirror_targets`](toml_schema.md#passthrough),
+the model-call spans share the inbound request trace. `switchyard.call_role`
+identifies the `primary` and `mirror` calls. `switchyard.mirror.outcome` on the
+primary span records aggregate admission: `admitted` (all targets),
+`partially_admitted` (some targets), or `overloaded` (no slots were available).
+It can also record a request-wide skip or `primary_not_sent` if the primary
+never reached dispatch.
+
+Each target gets a `switchyard.mirror` child span once dispatch runs. It records
+`selected_target`, `gen_ai.request.model`, and that target's
+`switchyard.mirror.outcome`, including overload, skips, timeouts, and failures.
+If Switchyard calls the mirror, its model-call span is a child of that attempt.
+
+OpenAI Responses model-call spans record `switchyard.response.terminal_status`
+when Switchyard observes an explicit provider status. A provider can return an
+`incomplete` generation successfully, for example after reaching its output token
+limit. The mirror attempt can report `ok` in this case, but the generation is not
+`completed`. This attribute does not require content capture.
+
+The Switchyard server records model-call content only when trace export is
+enabled and `SWITCHYARD_OTEL_CAPTURE_CONTENT=true`. For OpenAI Responses calls,
+`input.value` contains the final upstream JSON body and `output.value` contains
+the model's returned output items, including proposed tool names and arguments.
+For a stream, the output comes from the terminal response event. Each field is
+omitted if its JSON exceeds 128 KiB. The server applies its configured provider
+key redaction. Hosts using the client library can enable the same capture for a
+call with `switchyard_llm_client::with_trace_content` and a JSON redactor.
+
 ## Spans and attributes
 
 | Span | Emitted by | Meaning |

@@ -1663,6 +1663,244 @@ impl RoutedLlmClient for BufferedErrorClient {
 }
 
 #[tokio::test]
+async fn responses_terminal_status_on_primary_and_mirror_without_capture()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use switchyard_llm_client::{
+        Backend, HttpBackendConfig, MirroringClient, ModelConfig, TranslatingLlmClient,
+    };
+    use wiremock::matchers::{body_partial_json, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _guard = serialize_test().lock().await;
+    let (_, _, _, exporter, _) = telemetry();
+    let server = MockServer::start().await;
+    for (name, streaming, terminal_status) in [
+        ("buffered-completed", false, Some("completed")),
+        ("buffered-incomplete", false, Some("incomplete")),
+        ("buffered-failed", false, Some("failed")),
+        ("buffered-unknown", false, None),
+        ("buffered-missing", false, None),
+        ("stream-completed", true, Some("completed")),
+        ("stream-incomplete", true, Some("incomplete")),
+        ("stream-failed", true, Some("failed")),
+        ("stream-eof", true, None),
+        ("stream-done", true, None),
+        ("stream-invalid-terminal", true, None),
+        ("stream-error-before-terminal", true, None),
+    ] {
+        let wire_status = match name {
+            "buffered-unknown" => Some("in_progress"),
+            "stream-invalid-terminal" | "stream-error-before-terminal" => Some("completed"),
+            _ => terminal_status,
+        };
+        let model_outcome = match name {
+            "buffered-failed"
+            | "stream-failed"
+            | "stream-eof"
+            | "stream-invalid-terminal"
+            | "stream-error-before-terminal" => "error",
+            _ => "ok",
+        };
+        let mirror_outcome = if name == "stream-done" {
+            "incomplete_stream"
+        } else {
+            model_outcome
+        };
+        let primary = format!("terminal-{name}-primary");
+        let mirror = format!("terminal-{name}-mirror");
+        let client = |model: &str| {
+            TranslatingLlmClient::new(&[ModelConfig::new(
+                model,
+                Backend::OpenAiResponses(HttpBackendConfig {
+                    base_url: server.uri(),
+                    api_key: None,
+                    forward_auth: false,
+                    extra_headers: Default::default(),
+                    extra_body: Default::default(),
+                    omit_body_fields: Default::default(),
+                    reasoning_effort: None,
+                    max_retries: 0,
+                    failure_cooldown: Duration::ZERO,
+                    timeout: None,
+                }),
+                None,
+            )])
+            .map(Arc::new)
+        };
+        let client = Arc::new(MirroringClient::new(
+            client(&primary)?,
+            client(&mirror)?,
+            ModelId::from(mirror.clone()),
+        ));
+
+        for model in [&primary, &mirror] {
+            let mut body = json!({
+                "id": "resp_test", "object": "response", "model": model, "output": [],
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "error": {"message": "provider generation failed"},
+            });
+            if let Some(status) = wire_status {
+                body["status"] = json!(status);
+            }
+            let template = ResponseTemplate::new(200);
+            let template = if streaming {
+                let created = json!({"type": "response.created", "response": {"model": model}});
+                let mut sse = format!("data: {created}\n\n");
+                if name == "stream-invalid-terminal" {
+                    sse.push_str("data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"prefix\"}\n\n");
+                    body["output"] = json!([{"type": "message", "content": [
+                        {"type": "output_text", "text": "conflict"}
+                    ]}]);
+                }
+                if name == "stream-error-before-terminal" {
+                    sse.push_str("data: {\"type\":\"error\",\"message\":\"stream error\"}\n\n");
+                }
+                if let Some(status) = wire_status {
+                    // Match the codec fallback for Responses envelopes without `type`.
+                    let event = if status == "incomplete" {
+                        json!({"event": "response.incomplete", "response": body})
+                    } else {
+                        json!({"type": format!("response.{status}"), "response": body})
+                    };
+                    sse.push_str(&format!("data: {event}\n\n"));
+                }
+                if name == "stream-done" {
+                    sse.push_str("data: [DONE]\n\n");
+                }
+                template.set_body_raw(sse, "text/event-stream")
+            } else {
+                template.set_body_json(body)
+            };
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"model": model})))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let mut request = request_with_metadata(name, name);
+        request.llm_request.stream = streaming;
+        let result = run(algo(name, &primary), client, request).await;
+        if name == "buffered-failed" {
+            assert!(
+                matches!(
+                    result,
+                    Err(LibsyError::ClientCall {
+                        source: LlmClientError::UpstreamHttp {
+                            status: http::StatusCode::BAD_GATEWAY,
+                            ..
+                        },
+                        ..
+                    })
+                ),
+                "{name}: expected provider failure mapped to HTTP 502"
+            );
+        } else if streaming {
+            let (_, response) = result?;
+            let LlmResponse::Stream(mut stream) = response.llm_response else {
+                panic!("expected a streamed response");
+            };
+            let mut stopped = false;
+            let mut failed = false;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(event) => {
+                        for chunk in event.normalized() {
+                            stopped |= matches!(chunk, LlmResponseChunk::MessageStop { .. });
+                            failed |= matches!(
+                                chunk,
+                                LlmResponseChunk::StreamError { .. }
+                                    | LlmResponseChunk::DecodeError { .. }
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        assert_eq!(name, "stream-eof", "unexpected stream error: {error}");
+                        assert!(matches!(error, LlmClientError::ResponseTranslation(_)));
+                        failed = true;
+                    }
+                }
+            }
+            assert_eq!(failed, model_outcome == "error", "{name}");
+            if matches!(terminal_status, Some("completed" | "incomplete")) {
+                assert!(stopped, "{name}");
+            }
+            if matches!(
+                name,
+                "stream-eof" | "stream-done" | "stream-invalid-terminal"
+            ) {
+                assert!(!stopped, "{name}");
+            }
+        } else {
+            assert!(
+                matches!(result?.1.llm_response, LlmResponse::Agg(_)),
+                "{name}"
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let attempt = loop {
+                if let Some(span) =
+                    exporter
+                        .get_finished_spans()
+                        .unwrap()
+                        .into_iter()
+                        .find(|span| {
+                            span.name == "switchyard.mirror"
+                                && otel_attribute(span, "selected_target")
+                                    .is_some_and(|value| value.as_str() == mirror)
+                        })
+                {
+                    break span;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(
+                otel_attribute(&attempt, "switchyard.mirror.outcome"),
+                Some(&OtelValue::String(mirror_outcome.into())),
+                "{name}"
+            );
+        })
+        .await
+        .unwrap_or_else(|_| panic!("mirror attempt did not finish for {name}"));
+        for (role, model) in [("primary", primary), ("mirror", mirror)] {
+            let span = find_otel_span(exporter, &format!("chat {model}"), &model);
+            assert_eq!(
+                otel_attribute(&span, "switchyard.call_role"),
+                Some(&OtelValue::String(role.into())),
+                "{name}"
+            );
+            assert_eq!(
+                otel_attribute(&span, "outcome"),
+                Some(&OtelValue::String(model_outcome.into())),
+                "{name} {role}"
+            );
+            let statuses: Vec<_> = span
+                .attributes
+                .iter()
+                .filter(|attribute| attribute.key.as_str() == "switchyard.response.terminal_status")
+                .map(|attribute| attribute.value.as_str())
+                .collect();
+            assert_eq!(
+                statuses,
+                terminal_status.into_iter().collect::<Vec<_>>(),
+                "{name} {role}"
+            );
+            assert!(
+                otel_attribute(&span, "input.value").is_none(),
+                "{name} {role}"
+            );
+            assert!(
+                otel_attribute(&span, "output.value").is_none(),
+                "{name} {role}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn streamed_usage_updates_the_client_call_span() -> switchyard_libsy::Result<()> {
     let _guard = serialize_test().lock().await;
     let (store, _, _, span_exporter, _) = telemetry();
