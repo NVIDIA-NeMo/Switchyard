@@ -126,8 +126,9 @@ pub struct AdvisorGateConfig {
     pub advisor_max_tokens: u64,
     /// Sampling temperature for the consult; `None` omits the field on the wire.
     pub advisor_temperature: Option<f64>,
-    /// Cap on the serialized transcript handed to the advisor; the middle of
-    /// an over-cap conversation is dropped (task head + recent tail survive).
+    /// Character budget for retained history JSON, keeping the head and tail.
+    /// The truncation marker and wrapper text are additional; the latest
+    /// executor turn is appended in full.
     pub transcript_max_chars: usize,
     /// When true (default), an advisor failure degrades to APPROVE; when
     /// false, it propagates as the turn's error.
