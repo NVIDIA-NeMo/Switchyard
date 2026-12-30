@@ -8,8 +8,8 @@ use switchyard_protocol::MAX_IR_TEMPERATURE;
 
 use super::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, MAX_TEMPERATURE};
 use crate::codecs::common::{
-    anthropic_cache_control, is_anthropic_request, is_known_role_name, provider_extensions,
-    scale_temperature, text_from_blocks,
+    anthropic_cache_control, decode_stop_sequences, is_anthropic_model, is_anthropic_request,
+    is_known_role_name, provider_extensions, scale_temperature, text_from_blocks,
 };
 use crate::codecs::media::{image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
@@ -79,6 +79,7 @@ impl FormatCodec for AnthropicMessagesCodec {
                 .map(ToOwned::to_owned),
             output: OutputParams {
                 max_output_tokens,
+                stop_sequences: body.get("stop_sequences").and_then(decode_stop_sequences),
                 is_schema_enforced: response_format.as_ref().map(|_| true),
                 response_format,
             },
@@ -172,6 +173,7 @@ impl FormatCodec for AnthropicMessagesCodec {
                 "tools",
                 "tool_choice",
                 "max_tokens",
+                "stop_sequences",
                 "temperature",
                 "top_p",
                 "top_k",
@@ -311,7 +313,6 @@ impl FormatCodec for AnthropicMessagesCodec {
             for field in [
                 "inference_geo",
                 "service_tier",
-                "stop_sequences",
                 "metadata",
                 "cache_control",
                 "container",
@@ -323,17 +324,15 @@ impl FormatCodec for AnthropicMessagesCodec {
                     body.insert(field.to_string(), value.clone());
                 }
             }
-        }
-        // Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
-        // despite older Anthropic docs claiming Bedrock rejects it.
-        if let Some(cache_control) = anthropic_cache_control(request) {
-            body.entry("cache_control".to_string())
-                .or_insert(cache_control);
-        }
-        if let Some(stop_sequences) =
-            anthropic_stop_sequences_from_extensions(&request.extensions.fields)
+        } else if is_anthropic_model(request.model.as_deref())
+            && let Some(cache_control) = anthropic_cache_control(request)
         {
-            body.entry("stop_sequences").or_insert(stop_sequences);
+            // Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
+            // despite older Anthropic docs claiming Bedrock rejects it.
+            body.insert("cache_control".to_string(), cache_control);
+        }
+        if let Some(stops) = &request.output.stop_sequences {
+            body.insert("stop_sequences".into(), json!(stops));
         }
         if let Some(max_tokens) = request.output.max_output_tokens {
             body.insert("max_tokens".to_string(), json!(max_tokens));
@@ -437,6 +436,7 @@ impl FormatCodec for AnthropicMessagesCodec {
                         index + 1,
                         &mut Vec::new(),
                         &TranslationPolicy::default(),
+                        false,
                     )?);
                 }
             }
@@ -499,22 +499,23 @@ impl FormatCodec for AnthropicMessagesCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         super::super::responses::validate_response_output(response, WireFormat::AnthropicMessages)?;
         if let Some(body) = exact_preserved_response(
             &response.preservation,
             WireFormat::AnthropicMessages,
-            _policy,
+            policy,
         ) {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
         }
+        let mut diagnostics = Vec::new();
         let output = response.first_output();
         let (content, refusal) = output
-            .map(|output| encode_anthropic_content(&output.content))
+            .map(|output| encode_anthropic_content(&output.content, &mut diagnostics, policy))
             .transpose()?
             .unwrap_or_else(|| (vec![json!({"type": "text", "text": ""})], None));
         let normalized_stop_reason = if refusal.is_some() {
@@ -538,8 +539,8 @@ impl FormatCodec for AnthropicMessagesCodec {
             "usage": encode_anthropic_usage(&response.usage),
         });
         Ok(EncodedResponse {
-            body: embed_preservation(body, &response.preservation, _policy),
-            diagnostics: Vec::new(),
+            body: embed_preservation(body, &response.preservation, policy),
+            diagnostics,
         })
     }
 }
@@ -756,6 +757,7 @@ fn decode_anthropic_content(
                     generated_counter + index,
                     diagnostics,
                     policy,
+                    true,
                 )?);
             }
             if content.is_empty() {
@@ -778,7 +780,15 @@ fn decode_anthropic_content_block(
     generated_counter: usize,
     _diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
+    is_request: bool,
 ) -> Result<Vec<ContentBlock>> {
+    let decode_tool_id = |id: &str| {
+        if is_request {
+            desanitize_anthropic_tool_use_id(id)
+        } else {
+            id.to_string()
+        }
+    };
     Ok(match block.get("type").and_then(Value::as_str) {
         Some("text") => vec![ContentBlock::Text {
             text: block
@@ -805,7 +815,7 @@ fn decode_anthropic_content_block(
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
-                .map(desanitize_anthropic_tool_use_id)
+                .map(decode_tool_id)
                 .unwrap_or_else(|| match &policy.deterministic_ids {
                     DeterministicIdPolicy::GenerateStable { prefix } => {
                         stable_id(prefix, generated_counter)
@@ -823,7 +833,7 @@ fn decode_anthropic_content_block(
             tool_call_id: block
                 .get("tool_use_id")
                 .and_then(Value::as_str)
-                .map(desanitize_anthropic_tool_use_id)
+                .map(decode_tool_id)
                 .unwrap_or_default(),
             content: decode_tool_result_content(block.get("content").unwrap_or(&Value::Null)),
             is_error: block.get("is_error").and_then(Value::as_bool),
@@ -1029,15 +1039,6 @@ fn encode_anthropic_messages(
     Ok(encoded)
 }
 
-// Maps preserved OpenAI-style stop extensions to Anthropic stop sequences.
-fn anthropic_stop_sequences_from_extensions(extensions: &Map<String, Value>) -> Option<Value> {
-    match extensions.get("stop") {
-        Some(Value::String(stop)) => Some(json!([stop])),
-        Some(Value::Array(stops)) => Some(Value::Array(stops.clone())),
-        _ => None,
-    }
-}
-
 // Checks whether a message contains only tool-result blocks.
 fn message_is_tool_result_only(message: &Message) -> bool {
     (message.role == Role::Tool || message.role == Role::User)
@@ -1129,8 +1130,12 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
     }
 }
 
-// Encodes content without producing diagnostics for response paths.
-fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Option<String>)> {
+// Encodes response content while honoring the lossy-conversion policy.
+fn encode_anthropic_content(
+    content: &[ContentBlock],
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<(Vec<Value>, Option<String>)> {
     let mut blocks = Vec::new();
     let mut refusal = None::<String>;
     for block in content {
@@ -1138,7 +1143,11 @@ fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Opt
         if let ContentBlock::Refusal { text } = block {
             refusal.get_or_insert_with(String::new).push_str(text);
         } else {
-            blocks.extend(encode_one_anthropic_response_block(block)?);
+            blocks.extend(encode_one_anthropic_response_block(
+                block,
+                diagnostics,
+                policy,
+            )?);
         }
     }
     if blocks.is_empty() && refusal.is_none() {
@@ -1148,7 +1157,21 @@ fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Opt
 }
 
 // Encodes response content, where synthetic reasoning may be shown to clients.
-fn encode_one_anthropic_response_block(block: &ContentBlock) -> Result<Vec<Value>> {
+fn encode_one_anthropic_response_block(
+    block: &ContentBlock,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Vec<Value>> {
+    if let ContentBlock::Unknown { provider, raw } = block
+        && super::super::responses::is_hosted_output_block(provider, raw)
+    {
+        push_lossy(
+            diagnostics,
+            policy,
+            "Responses hosted output item omitted from Anthropic Messages",
+        )?;
+        return Ok(Vec::new());
+    }
     if let ContentBlock::Unknown { provider, raw } = block
         && provider.as_str() == WireFormat::AmazonConverse.as_str()
         && let Some(data) = raw
@@ -1454,6 +1477,7 @@ fn map_anthropic_stop_reason(reason: Option<&str>) -> StopReason {
         Some("tool_use") => StopReason::ToolUse,
         Some("refusal") => StopReason::ContentFilter,
         Some("end_turn") | None => StopReason::EndTurn,
+        Some("stop_sequence") => StopReason::StopSequence,
         _ => StopReason::Unknown,
     }
 }
@@ -1465,6 +1489,7 @@ fn anthropic_stop_reason(reason: StopReason) -> &'static str {
         StopReason::ToolUse => "tool_use",
         StopReason::ContentFilter => "refusal",
         StopReason::EndTurn | StopReason::Error | StopReason::Unknown => "end_turn",
+        StopReason::StopSequence => "stop_sequence",
     }
 }
 

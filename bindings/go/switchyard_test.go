@@ -351,6 +351,84 @@ func TestStreamTranslatorDoneMarker(t *testing.T) {
 	}
 }
 
+// Either Chat terminal signal flushes a split tool name and its arguments exactly once.
+func TestStreamTranslatorDoneMarkerPreservesToolCalls(t *testing.T) {
+	for _, ending := range []string{"finish_reason", "done_only", "finish_reason_and_done"} {
+		t.Run(ending, func(t *testing.T) {
+			stream, err := NewStreamTranslator(FormatOpenAIChat, FormatOpenAIResponses, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			var events []json.RawMessage
+			chunks := []string{
+				`{"id":"1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_weather","type":"function","function":{"name":"lookup_","arguments":"{\"city\":"}}]}}]}`,
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"\"Paris\"}"}}]}}]}`,
+			}
+			if ending != "done_only" {
+				chunks = append(chunks, toolCallsFinish)
+			}
+			for _, chunk := range chunks {
+				translated, err := stream.Translate(json.RawMessage(chunk))
+				if err != nil {
+					t.Fatal(err)
+				}
+				events = append(events, translated...)
+			}
+			if ending != "finish_reason" {
+				stream.DoneMarker()
+			}
+			closing, err := stream.Finish()
+			if err != nil {
+				t.Fatal(err)
+			}
+			events = append(events, closing...)
+
+			type functionCall struct {
+				Type      string
+				CallID    string `json:"call_id"`
+				Name      string
+				Arguments string
+			}
+			want := functionCall{"function_call", "call_weather", "lookup_weather", `{"city":"Paris"}`}
+			counts := map[string]int{}
+			var arguments string
+			for _, raw := range events {
+				var event struct {
+					Type     string
+					Delta    string
+					Item     functionCall
+					Response struct{ Output []functionCall }
+				}
+				if err := json.Unmarshal(raw, &event); err != nil {
+					t.Fatal(err)
+				}
+				counts[event.Type]++
+				switch event.Type {
+				case "response.function_call_arguments.delta":
+					arguments += event.Delta
+				case "response.output_item.done":
+					if event.Item != want {
+						t.Errorf("completed tool=%+v, want %+v", event.Item, want)
+					}
+				case "response.completed":
+					if !slices.Equal(event.Response.Output, []functionCall{want}) {
+						t.Errorf("response output=%+v, want %+v", event.Response.Output, want)
+					}
+				}
+			}
+			if arguments != want.Arguments {
+				t.Errorf("argument deltas=%q, want %q", arguments, want.Arguments)
+			}
+			for _, kind := range []string{"response.output_item.added", "response.output_item.done", "response.completed"} {
+				if counts[kind] != 1 {
+					t.Errorf("%s count=%d, want 1", kind, counts[kind])
+				}
+			}
+		})
+	}
+}
+
 // toolExtensions decodes a Responses request with a top-level custom tool apply_patch and a
 // namespaced function workspace.apply_patch, and returns its extensions.
 func toolExtensions(t *testing.T) json.RawMessage {

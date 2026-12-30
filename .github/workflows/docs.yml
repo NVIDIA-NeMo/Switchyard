@@ -5,6 +5,7 @@ on:
     paths:
       - "docs/**"
       - "mkdocs_hooks.py"
+      - "scripts/prepare_fern_pages.py"
       - "mkdocs.yml"
       - "pyproject.toml"
       - "uv.lock"
@@ -23,6 +24,7 @@ on:
     paths:
       - "docs/**"
       - "mkdocs_hooks.py"
+      - "scripts/prepare_fern_pages.py"
       - "mkdocs.yml"
       - "pyproject.toml"
       - "uv.lock"
@@ -62,6 +64,10 @@ jobs:
       - run: uv sync --only-group docs --locked
       - name: Build documentation
         run: uv run --only-group docs mkdocs build --strict
+      - name: Keep guide previews out of search results
+        if: github.event_name == 'pull_request'
+        run: |
+          find site -name '*.html' -exec sed -i 's|<head>|<head><meta name="robots" content="noindex">|' {} +
       - name: Build Rust crate documentation
         env:
           RUSTDOCFLAGS: -D warnings --enable-index-page
@@ -79,7 +85,7 @@ jobs:
           mkdir -p site/rust
           cp -R target/doc/. site/rust/
       - name: Install lychee
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
+        uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
         with:
           tool: lychee@0.24.2
       - name: Check Rustdoc and excluded Markdown links
@@ -102,11 +108,17 @@ jobs:
             lychee --offline --include-fragments=full --root-dir "$PWD" \
               --index-files index.html,README.md,. --format detailed \
               "${remap_flags[@]}" --files-from -
+      - name: Prepare production redirects and Rust API docs
+        if: github.event_name == 'push'
+        run: |
+          python3 scripts/prepare_fern_pages.py
+          mv site/rust build/pages/
+          cp -R docs/assets build/pages/
       - name: Upload site artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docs-site
-          path: site/
+          path: ${{ github.event_name == 'push' && 'build/pages/' || 'site/' }}
           retention-days: 1
 
   deploy:
@@ -117,17 +129,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download site artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: docs-site
           path: site/
       - name: Deploy to GitHub Pages
-        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4
+        uses: JamesIves/github-pages-deploy-action@fa24774553152dd7873cd16ebd8d959b010c5445 # v4.9.0
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./site
-          keep_files: true
+          folder: site
+          branch: gh-pages
+          force: false
+          clean-exclude: |
+            pr-preview/
+            review-assets/
 
   # Fork PRs can't write to gh-pages with GITHUB_TOKEN, so the preview is
   # gated to same-repo PRs.

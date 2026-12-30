@@ -1,11 +1,9 @@
 # Evaluate and tune routing with Switchyard Sim
 
-!!! tip "Start here"
-    Use Switchyard Sim (SSIM) to answer: can routing reduce cost on my workload
-    while preserving acceptable task quality?
-    First collect comparable, scored outcomes for both candidates; then evaluate
-    configurations, tune on development data, and validate a frozen candidate on
-    held-out tasks.
+> **Start here.** To find out whether routing can reduce cost while preserving
+> task quality, collect comparable, scored outcomes for both models. Then
+> evaluate configurations, tune on development data, and validate a frozen
+> candidate on held-out tasks.
 
 SSIM evaluates routing configurations using recorded task outcomes from two models.
 It calls the configured judge for each task, then scores the selected model using
@@ -302,12 +300,15 @@ calls no model and runs without Switchyard's Python bindings.
 
 SSIM does not record sessions. Run your tasks with `cache_aware = false` and
 build the `histories` file from your own logs, with one session on each line.
-This example session is wrapped for reading:
+The selected histories must include a complete session with a switch between
+the two models. Both calls must record usage. At that switch, the ratio of the
+capable model's input tokens to the efficient model's must be between 0.3 and
+1.5, inclusive. The replay uses these switches to estimate relative prompt sizes.
+
+Save this example as one line in `histories.jsonl`:
 
 ```json
-{"label": "check-off", "session": "s1", "complete": true,
- "calls": [{"t": 0.0, "target": "capable", "conf": 0.6, "model": "large",
-            "usage": {"input": 20000, "cached": 0, "written": 0, "output": 500}}]}
+{"label":"check-off","session":"s1","complete":true,"calls":[{"t":0,"target":"capable","conf":0.6,"model":"large","usage":{"input":20000,"cached":0,"written":0,"output":500}},{"t":30,"target":"efficient","conf":0.7,"model":"small","usage":{"input":18000,"cached":0,"written":0,"output":350}}]}
 ```
 
 `complete` is `true` when the line has every call of the session. The command

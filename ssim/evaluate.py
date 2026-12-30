@@ -8,12 +8,39 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from switchyard.runner import Runner
 
 from .dataset import Record, Task
 from .oracle import ORACLES
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+
+def load_runner(path: Path, model: str | None = None) -> tuple[Runner, dict[str, Any]]:
+    """Load a route whose target inputs can be scored against recorded outcomes."""
+    runner = Runner.load(path, model=model)
+    try:
+        with path.open("rb") as stream:
+            config = tomllib.load(stream)
+    except tomllib.TOMLDecodeError:
+        raise ValueError("could not parse routing TOML") from None
+    # Transport overrides are applied after decide(), so its request cannot reveal them.
+    input_fields = {"messages", "input", "prompt", "instructions", "system", "tools", "toolConfig"}
+    for target in runner.targets:
+        settings = config["targets"][target]
+        if (
+            settings.get("system_prompt")
+            or input_fields.intersection(settings.get("extra_body", {}))
+            or input_fields.intersection(settings.get("omit_body_fields", []))
+        ):
+            raise ValueError("recorded outcomes cannot score target prompt or tool rewrites")
+    return runner, config
 
 
 @dataclass

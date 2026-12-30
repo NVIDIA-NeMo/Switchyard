@@ -17,6 +17,7 @@ mod route;
 #[cfg(not(target_os = "wasi"))]
 mod runner;
 mod runner_error;
+mod teams;
 
 pub use config::{ConfiguredTarget, RouteTargets, TargetModel, api_key_variables, route_targets};
 pub use eligibility::require_target_labels;
@@ -40,3 +41,4 @@ pub use runner::{DecisionDescription, DecisionTarget, ModelInfo, Runner};
 pub use runner_error::{CallerAuthKind, RunnerError};
 #[cfg(not(target_os = "wasi"))]
 pub use switchyard_llm_client::SessionCallObserver;
+pub use teams::TeamMember;
