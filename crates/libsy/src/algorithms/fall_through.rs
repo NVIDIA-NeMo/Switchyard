@@ -106,17 +106,14 @@ impl FallThrough {
 
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
     pub(crate) async fn execute(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
-        let session_key = self
-            .session_states
-            .is_some()
+        let host_managed = driver.is_host_managed();
+        let session_key = (!host_managed && self.session_states.is_some())
             .then(|| request.metadata.as_ref().and_then(Metadata::session_key))
             .flatten();
         if session_key.is_some() {
             self.start_cleanup_task();
         }
-        let final_session_id = self
-            .session_states
-            .is_some()
+        let final_session_id = (!host_managed && self.session_states.is_some())
             .then(|| {
                 request
                     .metadata
@@ -157,19 +154,28 @@ impl FallThrough {
         // The request is threaded mutably through the whole fold: any component may rewrite
         // it, later components see the rewrite, and the final value reaches the model.
         let mut request = request;
+        let unkeyed_subagent = request.metadata.as_ref().is_some_and(|metadata| {
+            metadata.is_subagent && metadata.agent_id.as_deref().is_none_or(str::is_empty)
+        });
         let session_state = session_key.and_then(|key| self.session_state(key));
-        let (score, served, prompts) = match &session_state {
-            Some(state) => {
-                let mut state = state.lock().await;
-                let (score, served) = self.route(&mut state, &driver, &mut request).await?;
-                (score, served, std::mem::take(&mut state.target_prompts))
-            }
-            None => {
-                let mut state = driver.take_state();
-                let (score, served) = self.route(&mut state, &driver, &mut request).await?;
-                let prompts = std::mem::take(&mut state.target_prompts);
-                driver.set_state(state);
-                (score, served, prompts)
+        let (score, served, prompts) = if driver.is_host_managed() && unkeyed_subagent {
+            let mut ephemeral = State::default();
+            let (score, served) = self.route(&mut ephemeral, &driver, &mut request).await?;
+            (score, served, std::mem::take(&mut ephemeral.target_prompts))
+        } else {
+            match &session_state {
+                Some(state) => {
+                    let mut state = state.lock().await;
+                    let (score, served) = self.route(&mut state, &driver, &mut request).await?;
+                    (score, served, std::mem::take(&mut state.target_prompts))
+                }
+                None => {
+                    let mut state = driver.take_state();
+                    let (score, served) = self.route(&mut state, &driver, &mut request).await?;
+                    let prompts = std::mem::take(&mut state.target_prompts);
+                    driver.set_state(state);
+                    (score, served, prompts)
+                }
             }
         };
 
@@ -402,6 +408,15 @@ impl Algorithm for FallThrough {
                 .classifiers
                 .iter()
                 .any(|classifier| classifier.tracks_answers())
+    }
+
+    fn supports_host_state(&self) -> bool {
+        !self.tracks_answers()
+            && !(self.session_states.is_some()
+                && self
+                    .processors
+                    .iter()
+                    .any(|processor| processor.tracks_calls()))
     }
 
     /// Collects calls only for stateful routes with a processor that uses the history.
@@ -1307,6 +1322,113 @@ mod tests {
                 .unwrap()
                 .lock()
                 .contains_key(&SessionKey::new("session-1", None))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caller_managed_state_overrides_in_memory_sessions_and_clears_on_final() -> Result<()> {
+        use crate::core::state::StateValue;
+        use crate::core::testing::{test_drive_with_host_state, test_drive_with_state};
+
+        struct CountingProcessor;
+
+        #[async_trait]
+        impl Processor for CountingProcessor {
+            async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
+                if let Event::Request { .. } = event {
+                    let next = match state.extra.get("count") {
+                        Some(StateValue::Count(n)) => *n + 1,
+                        _ => 1,
+                    };
+                    state
+                        .extra
+                        .insert("count".to_string(), StateValue::Count(next));
+                }
+                Ok(())
+            }
+        }
+
+        struct ThresholdClassifier;
+
+        #[async_trait]
+        impl Classifier for ThresholdClassifier {
+            async fn score(
+                &self,
+                state: &mut State,
+                _request: &mut Request,
+                _driver: &Driver,
+            ) -> Result<(Classification, Option<Response>)> {
+                let count = match state.extra.get("count") {
+                    Some(StateValue::Count(n)) => *n,
+                    _ => 0,
+                };
+                let target = if count >= 2 { "strong" } else { "weak" };
+                Ok((Classification::Scores(vec![score(target, 1.0)]), None))
+            }
+        }
+
+        let make_router = || {
+            Arc::new(
+                FallThrough::new_with_state()
+                    .with_processor(Arc::new(CountingProcessor))
+                    .with_classifier(Arc::new(ThresholdClassifier)),
+            )
+        };
+        let pod_a = make_router();
+        let pod_b = make_router();
+        let models = category_models(Category::Any, &["weak", "strong"]);
+
+        let first = test_drive_with_host_state(
+            pod_a.clone(),
+            request(),
+            models.clone(),
+            State::default(),
+            echo(),
+        )
+        .await?;
+        assert_eq!(first.selected_model_id()?, &ModelId::from("weak"));
+        assert!(pod_a.session_states.as_ref().unwrap().lock().is_empty());
+
+        let second = test_drive_with_host_state(
+            pod_b.clone(),
+            request(),
+            models.clone(),
+            first.state,
+            echo(),
+        )
+        .await?;
+        assert_eq!(second.selected_model_id()?, &ModelId::from("strong"));
+        assert!(pod_b.session_states.as_ref().unwrap().lock().is_empty());
+
+        let final_req = Request {
+            metadata: Some(Metadata {
+                session_id: Some("session-1".to_string()),
+                session_final: Some(true),
+                ..Metadata::default()
+            }),
+            ..request()
+        };
+        let ended = test_drive_with_host_state(
+            pod_a,
+            final_req.clone(),
+            models.clone(),
+            second.state,
+            echo(),
+        )
+        .await?;
+        assert!(ended.state.extra.is_empty());
+
+        let stateless = Arc::new(
+            FallThrough::new()
+                .with_processor(Arc::new(CountingProcessor))
+                .with_classifier(Arc::new(ThresholdClassifier)),
+        );
+        let ordinary_final =
+            test_drive_with_state(stateless, final_req, models, State::default(), echo()).await?;
+        assert_eq!(
+            ordinary_final.state.extra.get("count"),
+            Some(&StateValue::Count(1))
         );
         Ok(())
     }
