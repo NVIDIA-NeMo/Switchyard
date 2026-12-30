@@ -49,7 +49,7 @@ impl Router {
         let mut router = Self::new(Runner::load(routes)?);
         router.metrics = std::env::var("METRICS_CONFIG")
             .ok()
-            .map(|path| crate::metrics::Metrics::load(Path::new(&path)))
+            .map(|path| crate::metrics::Metrics::load(Path::new(&path), &router.runner))
             .transpose()?;
         Ok(router)
     }
