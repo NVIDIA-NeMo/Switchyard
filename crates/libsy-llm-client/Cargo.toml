@@ -32,6 +32,8 @@ switchyard-protocol.workspace = true
 switchyard-translation.workspace = true
 reqwest.workspace = true
 async-trait.workspace = true
+azure_core = { version = "0.32", default-features = false, features = ["reqwest", "tokio"] }
+azure_identity = { version = "0.32", default-features = false, features = ["tokio"] }
 futures.workspace = true
 futures-util.workspace = true
 opentelemetry = { workspace = true, features = ["metrics"] }
