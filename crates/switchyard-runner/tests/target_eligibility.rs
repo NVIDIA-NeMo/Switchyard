@@ -688,6 +688,56 @@ labels = ["private", "customer_data"]
 }
 
 #[tokio::test]
+async fn handoff_eligibility_collision_is_an_invalid_request() {
+    let server = MockServer::start().await;
+    let algorithm = r#"
+type = "handoff"
+capable_target = "capable"
+efficient_target = "fast"
+judge_target = "judge_decision"
+"#;
+    let policy = r#"target_alternatives = { fast = ["both_fast"], capable = ["both_fast"] }"#;
+    let source = format!(
+        r#"{}
+[decision_clients.judge]
+format = "system_one"
+endpoint = "{}/v1/systemone"
+api_key_env = "PATH"
+timeout_ms = 2000
+[decision_targets.judge_decision]
+id = "approved/judge"
+decision_client = "judge"
+labels = ["private", "customer_data"]
+"#,
+        config(&server.uri(), algorithm, policy),
+        server.uri()
+    );
+    let runner = Runner::from_toml(&source).expect("valid handoff route");
+    let err = match runner
+        .route("chat")
+        .expect("route")
+        .execute(
+            request("collision", Some(&["private", "customer_data"])),
+            None,
+        )
+        .await
+    {
+        Ok(_) => panic!("capable and efficient bound to one target must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            RunnerError::Client(LlmClientError::InvalidRequest { ref message })
+                if message.contains("handoff route alternatives map multiple capable and efficient roles")
+                    && message.contains("both_fast")
+        ),
+        "expected InvalidRequest for handoff collision, got {err:?}"
+    );
+    assert!(models_called(&server).await.is_empty());
+}
+
+#[tokio::test]
 async fn stage_pool_eligibility_collision_is_an_invalid_request() {
     let server = MockServer::start().await;
 

@@ -114,7 +114,10 @@ both are `true`, the first tier switch pins its destination. Switches chosen by
 signals, the fallback judge, or the picker default all count.
 
 Holds use the existing session state and are separate for each agent ID. Supply
-a stable session ID across requests. A pin ends when that session state is
+a stable session ID across requests. When a request has no session ID, Stage uses
+the request body's `prompt_cache_key` as the session ID. Codex sets this field to
+its conversation ID, so holds and pins still carry over when a relay drops Codex's
+session headers. A pin ends when that session state is
 cleared (including session completion, expiry, or a server restart). Negative
 `hold_turns` values (including `-1`) and values above `4294967295` are rejected.
 
