@@ -125,6 +125,13 @@ impl Algorithm for SubagentRouter {
             && self.parent.tracks_calls(request)
     }
 
+    fn supports_host_state(&self) -> bool {
+        self.parent.supports_host_state()
+            && !self.parent.tracks_answers()
+            && self.subagent.supports_host_state()
+            && !self.subagent.tracks_answers()
+    }
+
     /// Forwards feedback for the parent calls admitted by `tracks_calls`.
     async fn observe_call(
         &self,
@@ -141,11 +148,137 @@ impl Algorithm for SubagentRouter {
             .is_some_and(Metadata::is_subagent_work)
         {
             // Delegated work routes over the sub-agent's own models, never the parent's.
-            self.subagent.execute(driver.for_subagent()?, request).await
+            let subagent_driver = driver.for_subagent()?;
+            if subagent_driver.is_host_managed() {
+                let full_state = subagent_driver.take_state();
+                let Some(agent_id) = request
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.agent_id.as_deref())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                else {
+                    subagent_driver.set_state(crate::State::default());
+                    let outcome = self
+                        .subagent
+                        .execute(subagent_driver.clone(), request)
+                        .await?;
+                    subagent_driver.set_state(full_state);
+                    return Ok(outcome);
+                };
+                let prefix = subagent_state_prefix(&agent_id);
+                let child_state = crate::State {
+                    extra: full_state
+                        .extra
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            key.strip_prefix(&prefix)
+                                .map(|key| (key.to_string(), value.clone()))
+                        })
+                        .collect(),
+                    ..crate::State::default()
+                };
+                subagent_driver.set_state(child_state);
+                let outcome = self
+                    .subagent
+                    .execute(subagent_driver.clone(), request)
+                    .await?;
+                let child_after = subagent_driver.take_state();
+                let mut merged = full_state;
+                merged.extra.retain(|key, _| !key.starts_with(&prefix));
+                if !child_after.extra.is_empty() {
+                    evict_excess_subagent_prefixes(&mut merged.extra, &prefix);
+                    merged.extra.extend(
+                        child_after
+                            .extra
+                            .into_iter()
+                            .map(|(key, value)| (format!("{prefix}{key}"), value)),
+                    );
+                }
+                subagent_driver.set_state(merged);
+                Ok(outcome)
+            } else {
+                self.subagent.execute(subagent_driver, request).await
+            }
         } else {
             self.warn_if_subagent_identity_unsupported(&request);
-            self.parent.clone().route(driver, request).await
+            if driver.is_host_managed() {
+                let full_state = driver.take_state();
+                let mut child_entries = std::collections::BTreeMap::new();
+                let mut parent_extra = std::collections::BTreeMap::new();
+                for (key, value) in full_state.extra {
+                    if key.starts_with("subagent.") {
+                        child_entries.insert(key, value);
+                    } else if let Some(unescaped) = key.strip_prefix("parent.") {
+                        parent_extra.insert(unescaped.to_string(), value);
+                    } else {
+                        parent_extra.insert(key, value);
+                    }
+                }
+                driver.set_state(crate::State {
+                    extra: parent_extra,
+                    ..crate::State::default()
+                });
+                let outcome = self.parent.clone().route(driver.clone(), request).await?;
+                let parent_after = driver.take_state();
+                let mut merged = child_entries;
+                for (key, value) in parent_after.extra {
+                    let stored_key = if key.starts_with("subagent.") || key.starts_with("parent.") {
+                        format!("parent.{key}")
+                    } else {
+                        key
+                    };
+                    merged.insert(stored_key, value);
+                }
+                driver.set_state(crate::State {
+                    extra: merged,
+                    ..crate::State::default()
+                });
+                Ok(outcome)
+            } else {
+                self.parent.clone().route(driver, request).await
+            }
         }
+    }
+}
+
+/// Maximum distinct child-agent namespaces retained inside one shared [`crate::State`].
+const MAX_HOST_STATE_SUBAGENTS: usize = 64;
+
+fn subagent_state_prefix(agent_id: &str) -> String {
+    format!("subagent.{}:{agent_id}.", agent_id.len())
+}
+
+fn parse_subagent_prefix(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("subagent.")?;
+    let (len_str, after_colon) = rest.split_once(':')?;
+    let len: usize = len_str.parse().ok()?;
+    if after_colon.len() <= len || after_colon.as_bytes().get(len) != Some(&b'.') {
+        return None;
+    }
+    let prefix_len = "subagent.".len() + len_str.len() + 1 + len + 1;
+    key.get(..prefix_len)
+}
+
+fn evict_excess_subagent_prefixes(
+    extra: &mut std::collections::BTreeMap<String, crate::StateValue>,
+    incoming_prefix: &str,
+) {
+    loop {
+        let mut prefixes: Vec<String> = Vec::new();
+        for key in extra.keys() {
+            if let Some(prefix) = parse_subagent_prefix(key)
+                && prefix != incoming_prefix
+                && prefixes.last().map(String::as_str) != Some(prefix)
+            {
+                prefixes.push(prefix.to_string());
+            }
+        }
+        if prefixes.len() < MAX_HOST_STATE_SUBAGENTS {
+            break;
+        }
+        let victim = &prefixes[0];
+        extra.retain(|key, _| !key.starts_with(victim));
     }
 }
 
@@ -309,6 +442,291 @@ mod tests {
         )?);
         let (fixed, _) = test_drive_with_models(fixed, child("fixed"), models, echo()).await?;
         assert_eq!(fixed, "worker");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caller_state_preserves_subagent_affinity_and_clears_on_final() -> crate::Result<()> {
+        use crate::{Algorithm, SessionKey};
+        use std::collections::HashMap;
+        use switchyard_protocol::{ContentBlock, Message, Role};
+
+        struct AnswerTrackingChild;
+
+        #[async_trait::async_trait]
+        impl Classifier for AnswerTrackingChild {
+            fn tracks_answers(&self) -> bool {
+                true
+            }
+
+            async fn score(
+                &self,
+                _state: &mut State,
+                _request: &mut Request,
+                _driver: &Driver,
+            ) -> crate::Result<(Classification, Option<Response>)> {
+                Ok((Classification::Scores(Vec::new()), None))
+            }
+        }
+
+        let answer_child = SubagentRouter::new(
+            Arc::new(Passthrough),
+            SubagentRouterConfig {
+                classifier: Arc::new(AnswerTrackingChild),
+                default_target: Category::Efficient,
+                classify_trigger: ClassifyTrigger::NewSession,
+                message_hash_fallback: false,
+            },
+        )?;
+        assert!(!answer_child.supports_host_state());
+
+        let classifier_b = Arc::new(ScriptedClassifier {
+            calls: AtomicUsize::new(0),
+        });
+        let make_stateful_pod =
+            |classifier: Arc<dyn Classifier>| -> crate::Result<Arc<SubagentRouter>> {
+                let parent = Arc::new(crate::StageRouter::new(crate::StageRouterConfig::new(
+                    crate::PickerMode::EfficientFirst,
+                    0.5,
+                ))?);
+                Ok(Arc::new(SubagentRouter::new(
+                    parent,
+                    SubagentRouterConfig {
+                        classifier,
+                        default_target: Category::Efficient,
+                        classify_trigger: ClassifyTrigger::NewSession,
+                        message_hash_fallback: false,
+                    },
+                )?))
+            };
+        let pod_a = make_stateful_pod(Arc::new(ScriptedClassifier {
+            calls: AtomicUsize::new(0),
+        }))?;
+        let pod_b = make_stateful_pod(classifier_b.clone())?;
+        let models = RuntimeModels::new(
+            [
+                (
+                    Category::Any,
+                    vec![ModelId::from("parent_strong"), ModelId::from("parent_fast")],
+                ),
+                (Category::Capable, vec![ModelId::from("parent_strong")]),
+                (Category::Efficient, vec![ModelId::from("parent_fast")]),
+            ]
+            .into(),
+        )
+        .with_subagent(
+            [
+                (
+                    Category::Any,
+                    vec![ModelId::from("worker"), ModelId::from("reviewer")],
+                ),
+                (Category::Capable, vec![ModelId::from("worker")]),
+                (Category::Efficient, vec![ModelId::from("reviewer")]),
+            ]
+            .into(),
+        );
+
+        let tool_turn = |meta: Metadata, output: &str, is_error: bool| Request {
+            llm_request: switchyard_protocol::LlmRequest {
+                messages: vec![
+                    Message::new(
+                        Role::User,
+                        vec![ContentBlock::Text {
+                            text: "fix build".to_string(),
+                        }],
+                    ),
+                    Message::new(
+                        Role::Assistant,
+                        vec![ContentBlock::ToolCall(switchyard_protocol::ToolCall {
+                            id: "call-1".to_string(),
+                            name: "Bash".to_string(),
+                            arguments: serde_json::json!({"command": "cargo test"}),
+                        })],
+                    ),
+                    Message::new(
+                        Role::Tool,
+                        vec![ContentBlock::ToolResult(switchyard_protocol::ToolResult {
+                            tool_call_id: "call-1".to_string(),
+                            content: vec![ContentBlock::Text {
+                                text: output.to_string(),
+                            }],
+                            is_error: Some(is_error),
+                        })],
+                    ),
+                ],
+                ..Default::default()
+            },
+            metadata: Some(meta),
+            ..Default::default()
+        };
+
+        let mut store: HashMap<SessionKey, State> = HashMap::new();
+        let route_keyed = |algo: Arc<SubagentRouter>,
+                           req: Request,
+                           models: RuntimeModels,
+                           mut store: HashMap<SessionKey, State>| async move {
+            let close_id = SessionKey::close_id_from_request(&req);
+            let keyed = SessionKey::from_request(&req).map(|(key, _)| key);
+            let loaded = keyed
+                .as_ref()
+                .and_then(|key| store.get(key))
+                .cloned()
+                .unwrap_or_default();
+            let outcome =
+                crate::core::testing::test_drive_with_host_state(algo, req, models, loaded, echo())
+                    .await?;
+            let selected = outcome.selected_model_id()?.clone();
+            if let Some(session_id) = close_id {
+                store.retain(|stored, _| stored.session_id != session_id);
+            } else if let Some(key) = keyed {
+                if outcome.state.extra.is_empty() {
+                    store.remove(&key);
+                } else {
+                    store.insert(key, outcome.state);
+                }
+            }
+            Ok::<_, crate::LibsyError>((selected, store))
+        };
+
+        let root_meta = Metadata {
+            session_id: Some("session-1".to_string()),
+            ..Metadata::default()
+        };
+        let (root_open, next_store) = route_keyed(
+            pod_a.clone(),
+            request(Some(root_meta.clone())),
+            models.clone(),
+            store,
+        )
+        .await?;
+        store = next_store;
+        assert_eq!(root_open, ModelId::from("parent_fast"));
+
+        let (root_escalated, next_store) = route_keyed(
+            pod_a.clone(),
+            tool_turn(
+                root_meta.clone(),
+                "fatal runtime error: out of memory",
+                true,
+            ),
+            models.clone(),
+            store,
+        )
+        .await?;
+        store = next_store;
+        assert_eq!(root_escalated, ModelId::from("parent_strong"));
+
+        let (first_sel, next_store) =
+            route_keyed(pod_a.clone(), child("child-1"), models.clone(), store).await?;
+        store = next_store;
+        assert_eq!(first_sel, ModelId::from("worker"));
+
+        let (sibling_sel, next_store) =
+            route_keyed(pod_a.clone(), child("child-2"), models.clone(), store).await?;
+        store = next_store;
+        assert_eq!(sibling_sel, ModelId::from("reviewer"));
+
+        let maintenance = tool_turn(
+            Metadata {
+                session_id: Some("session-1".to_string()),
+                agent_id: Some("child-1".to_string()),
+                is_subagent: true,
+                is_delegated_work: false,
+                agent_kind: Some("compact".to_string()),
+                ..Metadata::default()
+            },
+            "summary complete",
+            false,
+        );
+        let (maint_sel, next_store) =
+            route_keyed(pod_b.clone(), maintenance, models.clone(), store).await?;
+        store = next_store;
+        assert_eq!(maint_sel, ModelId::from("parent_fast"));
+
+        for _ in 0..2 {
+            let (held_sel, next_store) = route_keyed(
+                pod_b.clone(),
+                tool_turn(root_meta.clone(), "ok", false),
+                models.clone(),
+                store,
+            )
+            .await?;
+            store = next_store;
+            assert_eq!(held_sel, ModelId::from("parent_strong"));
+        }
+
+        let (resumed_sel, next_store) =
+            route_keyed(pod_b.clone(), child("child-1"), models.clone(), store).await?;
+        store = next_store;
+        assert_eq!(resumed_sel, ModelId::from("worker"));
+        assert_eq!(classifier_b.calls.load(Ordering::Relaxed), 0);
+
+        let root_key = SessionKey::new("session-1", None);
+        let before_unkeyed = store.get(&root_key).cloned().unwrap();
+        let unkeyed_child = request(Some(Metadata {
+            session_id: Some("session-1".to_string()),
+            is_subagent: true,
+            is_delegated_work: true,
+            ..Metadata::default()
+        }));
+        let unkeyed_outcome = crate::core::testing::test_drive_with_host_state(
+            pod_a,
+            unkeyed_child,
+            models.clone(),
+            before_unkeyed.clone(),
+            echo(),
+        )
+        .await?;
+        assert_eq!(unkeyed_outcome.state.extra, before_unkeyed.extra);
+
+        let unkeyed_final_child = request(Some(Metadata {
+            session_id: Some("session-1".to_string()),
+            is_subagent: true,
+            is_delegated_work: true,
+            session_final: Some(true),
+            ..Metadata::default()
+        }));
+        assert!(SessionKey::from_request(&unkeyed_final_child).is_none());
+        assert_eq!(
+            SessionKey::close_id_from_request(&unkeyed_final_child).as_deref(),
+            Some("session-1")
+        );
+        let (_, store) =
+            route_keyed(pod_b.clone(), unkeyed_final_child, models.clone(), store).await?;
+        assert!(store.is_empty());
+
+        // Direct Rust callers sharing one State across many subagents stay bounded and
+        // collision-free even when agent IDs contain dots or colons.
+        let mut shared = State::default();
+        shared.extra.insert(
+            "parent.root_marker".to_string(),
+            crate::StateValue::Count(7),
+        );
+        for id in ["worker.a", "worker:b"]
+            .into_iter()
+            .map(str::to_string)
+            .chain((0..70).map(|idx| format!("storm-{idx:03}")))
+        {
+            let outcome = crate::core::testing::test_drive_with_host_state(
+                pod_b.clone(),
+                child(&id),
+                models.clone(),
+                shared,
+                echo(),
+            )
+            .await?;
+            shared = outcome.state;
+        }
+        assert_eq!(
+            shared.extra.get("parent.root_marker"),
+            Some(&crate::StateValue::Count(7))
+        );
+        let distinct_prefixes: std::collections::BTreeSet<&str> = shared
+            .extra
+            .keys()
+            .filter_map(|key| super::parse_subagent_prefix(key))
+            .collect();
+        assert_eq!(distinct_prefixes.len(), super::MAX_HOST_STATE_SUBAGENTS);
         Ok(())
     }
 }
