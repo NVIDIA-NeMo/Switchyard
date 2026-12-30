@@ -32,7 +32,7 @@ use crate::core::algorithm::{self, Algorithm, AnswerSummary, Driver, SessionGuar
 use crate::core::classifier::{Classifier, Score};
 use crate::core::processor::{Event, Processor};
 use crate::core::state::State;
-use crate::{Classification, LibsyError, Result, RoutingOutcome};
+use crate::{LibsyError, Result, RoutingOutcome};
 use switchyard_protocol::{Category, Metadata, ModelId, Request, Response, SessionKey};
 
 struct SessionState {
@@ -158,25 +158,18 @@ impl FallThrough {
         // it, later components see the rewrite, and the final value reaches the model.
         let mut request = request;
         let session_state = session_key.and_then(|key| self.session_state(key));
-        let (score, served, preferred_fallbacks, prompts) = match &session_state {
+        let (score, served, prompts) = match &session_state {
             Some(state) => {
                 let mut state = state.lock().await;
-                let (score, served, preferred_fallbacks) =
-                    self.route(&mut state, &driver, &mut request).await?;
-                (
-                    score,
-                    served,
-                    preferred_fallbacks,
-                    std::mem::take(&mut state.target_prompts),
-                )
+                let (score, served) = self.route(&mut state, &driver, &mut request).await?;
+                (score, served, std::mem::take(&mut state.target_prompts))
             }
             None => {
                 let mut state = driver.take_state();
-                let (score, served, preferred_fallbacks) =
-                    self.route(&mut state, &driver, &mut request).await?;
+                let (score, served) = self.route(&mut state, &driver, &mut request).await?;
                 let prompts = std::mem::take(&mut state.target_prompts);
                 driver.set_state(state);
-                (score, served, preferred_fallbacks, prompts)
+                (score, served, prompts)
             }
         };
 
@@ -191,14 +184,13 @@ impl FallThrough {
         let mut outcome = match served {
             Some(response) => RoutingOutcome::answered(target, request, response),
             None => {
-                // Prefer explicitly ranked fallbacks, then the selected group and the route pool.
+                // The rest of the category the decision came from leads: those are the
+                // alternatives to the model the classifier picked, in the order it ranked
+                // them. Every other runtime target follows as a last resort, so a route
+                // whose category holds one model still fails over to the other tier.
                 let chosen = driver.models_for(score.category.as_ref().unwrap_or(&Category::Any));
                 let mut fallback_models: Vec<ModelId> = Vec::new();
-                for candidate in preferred_fallbacks
-                    .iter()
-                    .chain(chosen)
-                    .chain(driver.models_for(&Category::Any))
-                {
+                for candidate in chosen.iter().chain(driver.models_for(&Category::Any)) {
                     if *candidate != target && !fallback_models.contains(candidate) {
                         fallback_models.push(candidate.clone());
                     }
@@ -273,7 +265,7 @@ impl FallThrough {
         state: &mut State,
         driver: &Driver,
         request: &mut Request,
-    ) -> Result<(Score, Option<Response>, Vec<ModelId>)> {
+    ) -> Result<(Score, Option<Response>)> {
         // 1. Processor chain accumulates request-side facts into the composition's state.
         //    The driver is offered here so a processor may consult a model first.
         for processor in &self.processors {
@@ -289,15 +281,11 @@ impl FallThrough {
             if let Some(score) = scores.argmax(false)? {
                 // Only the deciding classifier's response answers the turn; an abstaining
                 // classifier selected nothing for it to be the answer to.
-                let fallbacks = match scores {
-                    Classification::Ranked { fallbacks, .. } => fallbacks,
-                    _ => Vec::new(),
-                };
-                routed = Some((score, response, fallbacks));
+                routed = Some((score, response));
                 break;
             }
         }
-        let Some((mut score, served, fallbacks)) = routed else {
+        let Some((mut score, served)) = routed else {
             return Err(LibsyError::AlgorithmError {
                 message: "every classifier abstained".to_string(),
             });
@@ -317,11 +305,7 @@ impl FallThrough {
             append_note(&mut request.llm_request, &note);
         }
 
-        let available = driver.models_for(&Category::Any);
-        algorithm::ensure_model_is_target(available, &score.target)?;
-        for fallback in &fallbacks {
-            algorithm::ensure_model_is_target(available, fallback)?;
-        }
+        algorithm::ensure_model_is_target(driver.models_for(&Category::Any), &score.target)?;
 
         // Bind affinity, holds, and prompts only after the final target is known.
         for processor in &self.processors {
@@ -334,7 +318,7 @@ impl FallThrough {
             processor.process(state, event).await?;
         }
 
-        Ok((score, served, fallbacks))
+        Ok((score, served))
     }
 }
 

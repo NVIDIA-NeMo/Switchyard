@@ -407,30 +407,21 @@ impl DirectClassifier {
         decision: DecisionRequest,
         driver: &Driver,
         judge: &ModelId,
-    ) -> Result<(&Category, Vec<ModelId>)> {
+    ) -> Result<&Category> {
         let response = driver.call_decision(decision, judge.clone()).await?;
-        let invalid = |message| LibsyError::invalid_decision(judge.clone(), message);
-        let ranked = match route_value(&response, judge)? {
-            DecisionValue::Choice { selected, .. } => std::slice::from_ref(selected),
-            DecisionValue::RankedChoice { ranked } => ranked.as_slice(),
-            _ => return Err(invalid("expected a route choice")),
+        let DecisionValue::Choice { selected, .. } = route_value(&response, judge)? else {
+            return Err(LibsyError::invalid_decision(
+                judge.clone(),
+                "expected a route choice",
+            ));
         };
-        let [first, remaining @ ..] = ranked else {
-            return Err(invalid("expected at least one route choice"));
-        };
-        let category = |selected: &str| {
-            self.config
-                .options
-                .iter()
-                .find(|option| option.as_str() == selected)
-                .ok_or_else(|| invalid("route choice is not an option"))
-        };
-        let first = category(first)?;
-        let fallbacks = remaining
+        self.config
+            .options
             .iter()
-            .map(|selected| driver.first_model_for(category(selected)?).cloned())
-            .collect::<Result<_>>()?;
-        Ok((first, fallbacks))
+            .find(|option| option.as_str() == selected)
+            .ok_or_else(|| {
+                LibsyError::invalid_decision(judge.clone(), "route choice is not an option")
+            })
     }
 }
 
@@ -452,8 +443,8 @@ impl Classifier for DirectClassifier {
         } else {
             route_request(driver, self.input.messages(request), &self.question)?
         };
-        let (category, fallbacks) = match self.try_select(decision, driver, judge).await {
-            Ok(selection) => selection,
+        let category = match self.try_select(decision, driver, judge).await {
+            Ok(category) => category,
             Err(error) if self.config.fail_open => {
                 return Ok(unavailable(
                     driver,
@@ -477,15 +468,7 @@ impl Classifier for DirectClassifier {
         };
         driver.record_judgment(Some(selected.clone()), Some(evidence.clone()));
         driver.set_evidence(evidence);
-        let classification = if fallbacks.is_empty() {
-            Classification::Scores(vec![selected])
-        } else {
-            Classification::Ranked {
-                winner: selected,
-                fallbacks,
-            }
-        };
-        Ok((classification, None))
+        Ok((Classification::Scores(vec![selected]), None))
     }
 }
 

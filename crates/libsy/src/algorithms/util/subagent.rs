@@ -225,7 +225,7 @@ mod tests {
                 assert_eq!(scores.len(), 1);
                 assert_eq!(scores[0].confidence, 1.0);
             }
-            _ => panic!("expected subagent override scores"),
+            Classification::Ambiguous(_) => panic!("override must score definitively"),
         }
         Ok(())
     }

@@ -171,11 +171,7 @@ async fn upstream_foundry_rank(
     };
     let winner = json!({"rank": 1, "model": model, "version": version});
     let candidates = match body["payload"]["metadata"]["rank_test"].as_str() {
-        Some("ranked") => json!([
-            {"rank": 2, "model": "gpt-4.1", "version": "test-version"},
-            winner,
-        ]),
-        Some("duplicate_fallback") => json!([winner, {"rank": 2, "model": "gpt-5-mini"}]),
+        Some("multiple_candidates") => json!([winner, {"rank": 2, "model": "gpt-4.1"}]),
         _ => json!([winner]),
     };
     Json(json!({
@@ -2050,6 +2046,15 @@ async fn foundry_rank_preserves_native_formats_and_stops_on_no_usable_model() ->
             "chat_completions",
             json!({
                 "model": ROUTE_MODEL, "messages": [{"role": "user", "content": "Give a color."}],
+                "metadata": {"rank_test": "multiple_candidates"}
+            }),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            json!({
+                "model": ROUTE_MODEL, "messages": [{"role": "user", "content": "Give a color."}],
                 "metadata": {"rank_test": "oversized"}
             }),
             StatusCode::BAD_GATEWAY,
@@ -2088,6 +2093,9 @@ async fn foundry_rank_preserves_native_formats_and_stops_on_no_usable_model() ->
         }
         if body["metadata"]["rank_test"] == "oversized" {
             assert!(response.text()?.contains("ranking response exceeded"));
+        }
+        if body["metadata"]["rank_test"] == "multiple_candidates" {
+            assert!(response.text()?.contains("expected one winning model"));
         }
         let mut calls = upstream.calls.lock().await;
         assert_eq!(calls.len(), 1, "{path}");
@@ -2142,71 +2150,6 @@ async fn foundry_rank_uses_configured_fallback_after_generation_failure() -> Tes
 }
 
 #[tokio::test]
-async fn foundry_rank_tries_ranked_targets_before_toml_fallbacks() -> TestResult {
-    let upstream = MockUpstream::start().await?;
-    let config = foundry_rank_config(&upstream)
-        .replace(
-            "format = \"foundry_rank\"",
-            "format = \"foundry_rank\"\nmax_candidate = 3",
-        )
-        .replace("deployment/mini", "model/weak")
-        .replace("deployment/other", "model/rate-limited")
-        .replace("[targets]", "max_retries = 0\n[targets]");
-    let app = build_switchyard_router(load_test_config(&config)?);
-    let mut body = json!({
-        "model": ROUTE_MODEL,
-        "messages": [{"role": "user", "content": "unavailable"}],
-        "metadata": {"rank_test": "ranked"},
-    });
-    let decision = send(
-        &app,
-        "POST",
-        "/v1/decision",
-        Some(json!({
-            "input_format": "openai_chat", "request": body,
-        })),
-    )
-    .await?;
-    assert_eq!(decision.status, StatusCode::OK, "{}", decision.text()?);
-    let decision = decision.json()?;
-    assert_eq!(decision["selected"]["model"], "model/weak");
-    let fallbacks = decision["fallbacks"]
-        .as_array()
-        .ok_or("missing fallback list")?;
-    assert_eq!(
-        fallbacks
-            .iter()
-            .map(|target| target["model"].as_str())
-            .collect::<Vec<_>>(),
-        [Some("model/rate-limited"), Some("deployment/large")]
-    );
-
-    let answer = send(&app, "POST", "/v1/chat/completions", Some(body.clone())).await?;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text()?);
-    assert_eq!(
-        answer.headers["x-model-router-selected-model"],
-        "deployment/large"
-    );
-    assert_eq!(
-        upstream.models().await,
-        ["model/weak", "model/rate-limited", "deployment/large"]
-    );
-    {
-        let calls = upstream.calls.lock().await;
-        assert_eq!(calls.len(), 5);
-        for call in &calls[..2] {
-            assert_eq!(call["rank"]["routing_config"]["max_candidate"], 3);
-        }
-    }
-
-    body["metadata"]["rank_test"] = json!("duplicate_fallback");
-    let rejected = send(&app, "POST", "/v1/chat/completions", Some(body)).await?;
-    assert_eq!(rejected.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(upstream.models().await.len(), 3);
-    Ok(())
-}
-
-#[tokio::test]
 async fn foundry_rank_rejects_invalid_mappings_and_transcript_window() -> TestResult {
     let upstream = MockUpstream::start().await?;
     let config = foundry_rank_config(&upstream);
@@ -2214,10 +2157,6 @@ async fn foundry_rank_rejects_invalid_mappings_and_transcript_window() -> TestRe
         (
             config.replace("fail_open = false", "recent_turn_window = 2"),
             "does not use recent_turn_window",
-        ),
-        (
-            config.replace("format = \"foundry_rank\"", "format = \"foundry_rank\"\nmax_candidate = 4"),
-            "max_candidate must be between 1 and 3",
         ),
         (
             config.replace("gpt-5-mini = \"test-version\", ", ""),

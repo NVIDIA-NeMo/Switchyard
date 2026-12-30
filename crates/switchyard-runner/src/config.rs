@@ -1364,7 +1364,6 @@ impl DeploymentConfig {
                         endpoint,
                         auth,
                         model_versions,
-                        max_candidate,
                         ..
                     } => FoundryRankClient::new(
                         endpoint.0.clone(),
@@ -1375,7 +1374,6 @@ impl DeploymentConfig {
                             FoundryRankAuthConfig::AzureCli => FoundryRankAuth::AzureCli,
                         }),
                         model_versions.clone(),
-                        max_candidate.unwrap_or(1),
                         timeout,
                     )
                     .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>),
@@ -1737,7 +1735,6 @@ enum DecisionClientConfig {
         endpoint: HttpBaseUrl,
         auth: Option<FoundryRankAuthConfig>,
         model_versions: BTreeMap<String, String>,
-        max_candidate: Option<u8>,
         timeout_ms: u64,
     },
 }
