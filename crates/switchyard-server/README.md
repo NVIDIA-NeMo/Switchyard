@@ -406,7 +406,7 @@ Routed-call compatibility metrics are:
 | `switchyard_router_retry_recovered_total` | counter | none | Upstream operations recovered by a retry |
 
 `switchyard_classifier_fail_open_total` counts requests that still reached a target after the
-judge call failed. `judge_model` names the configured judge target, and `reason` is one of eight
+judge call failed. `judge_model` names the configured judge target, and `reason` is one of ten
 fixed error categories.
 
 `switchyard_llm_calls_total` and `switchyard_llm_call_duration_ms` retain the logical call

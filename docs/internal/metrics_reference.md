@@ -71,9 +71,10 @@ Each histogram emits `_bucket`, `_sum`, and `_count` series. Use
 |---|---|---|
 | `switchyard_classifier_fail_open_total{judge_model,reason}` | counter | Judge failures that made a classifier route without a verdict. The caller's request can still succeed on the fallback target. |
 
-`judge_model` is the configured judge target. `reason` is one of `timeout`, `transport`,
-`upstream_5xx`, `upstream_non_5xx`, `invalid_response`, `parse_error`, `client_error`, or
-`call_error`. The labels never include request or response text.
+`judge_model` is the configured judge target. `reason` is one of `timeout`, `deadline`,
+`transport`, `upstream_5xx`, `upstream_non_5xx`, `invalid_response`, `parse_error`,
+`invalid_verdict`, `client_error`, or `call_error`. The labels never include request or
+response text.
 
 ## Translation diagnostic counter
 
@@ -171,7 +172,7 @@ into label space.
 | `algorithm` | One stable value per configured algorithm. | Routing-overhead histogram, in-flight gauge |
 | `tier` | Small enumerated set, optional. | Per-endpoint counters and histograms on algorithms that supply it |
 | `judge_model` | One per configured judge target. | Classifier fail-open counter |
-| `reason` | Exactly 8 fixed error categories. | Classifier fail-open counter |
+| `reason` | Exactly 10 fixed error categories. | Classifier fail-open counter |
 | `operation` | Exactly 4 translation boundaries: request/response decode/encode. | Translation diagnostic counter |
 | `format` | Exactly 3 built-in wire formats. | Translation diagnostic counter |
 | `severity` | Exactly 3 diagnostic levels: `info`, `warning`, `error`. | Translation diagnostic counter |
