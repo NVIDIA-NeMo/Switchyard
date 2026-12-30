@@ -212,8 +212,8 @@ impl AggLlmResponse {
     /// downstream expects `LlmResponse::Stream` — for instance when `stream: true` was
     /// requested and the algorithm had to aggregate before it could return.
     ///
-    /// This conversion is lossy: only text, reasoning, and tool-call content has
-    /// a synthetic chunk representation. Refusals, tool results, media, files,
+    /// This conversion is lossy: only text, refusal, reasoning, and tool-call content has
+    /// a synthetic chunk representation. Tool results, media, files,
     /// MCP activity, unknown blocks, response extensions, and preservation metadata are omitted.
     pub fn into_stream(self) -> LlmResponseStream {
         let mut chunks: Vec<LlmResponseChunk> = Vec::new();
@@ -227,6 +227,12 @@ impl AggLlmResponse {
                 match block {
                     ContentBlock::Text { text } => {
                         chunks.push(LlmResponseChunk::TextDelta {
+                            index: output_index,
+                            text,
+                        });
+                    }
+                    ContentBlock::Refusal { text } => {
+                        chunks.push(LlmResponseChunk::RefusalDelta {
                             index: output_index,
                             text,
                         });
@@ -297,7 +303,7 @@ fn push_checked_chunk(
 /// The kind of content identified by a streaming block boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentBlockKind {
-    /// Assistant text.
+    /// Assistant and refusal text.
     Text,
     /// Reasoning text, signature, or encrypted data.
     Reasoning,
@@ -363,6 +369,13 @@ pub enum LlmResponseChunk {
         /// Fragment of the serialized tool arguments.
         arguments_delta: Option<String>,
     },
+    /// Adds a refusal fragment to a text block.
+    RefusalDelta {
+        /// Source index shared with the block, when present.
+        index: usize,
+        /// An empty string represents an explicit refusal without an explanation.
+        text: String,
+    },
     /// Reports token usage, normally near the end of the stream.
     Usage(Usage),
     /// Ends a response message.
@@ -384,15 +397,15 @@ pub enum LlmResponseChunk {
 
 /// Folds a sequence of [`LlmResponseChunk`]s into the terminal [`AggLlmResponse`].
 ///
-/// Text and reasoning deltas concatenate; tool-call deltas assemble by index (name,
+/// Text and refusal deltas form separate runs within each text block.
+/// Reasoning deltas concatenate. Tool-call deltas assemble by index (name,
 /// id, and a growing arguments string parsed as JSON at the end); `MessageStart`,
 /// `Usage`, and `MessageStop` set the corresponding fields.
 /// [`DecodeError`](LlmResponseChunk::DecodeError) and
 /// [`StreamError`](LlmResponseChunk::StreamError) chunks are ignored here; use
 /// [`LlmResponse::into_agg`] when they must become errors.
 ///
-/// Folding is lossy for multiple outputs: text and reasoning indices are ignored,
-/// and [`finish`](Self::finish) produces one assistant output. Prefer
+/// [`finish`](Self::finish) combines multiple outputs into one assistant output. Prefer
 /// [`LlmResponse::into_agg`] when stream errors must be surfaced.
 ///
 /// Drive it by `push`-ing each chunk in order, then call [`finish`](Self::finish).
@@ -400,7 +413,8 @@ pub enum LlmResponseChunk {
 pub struct ResponseAccumulator {
     id: Option<String>,
     model: Option<String>,
-    text: String,
+    text_blocks: Vec<ContentBlock>,
+    text_index: Option<usize>,
     reasoning: Option<String>,
     reasoning_details: Vec<Value>,
     tool_calls: BTreeMap<usize, PartialToolCall>,
@@ -434,9 +448,34 @@ impl ResponseAccumulator {
                     self.model = model;
                 }
             }
-            LlmResponseChunk::ContentBlockStart { .. }
-            | LlmResponseChunk::ContentBlockStop { .. } => {}
-            LlmResponseChunk::TextDelta { text, .. } => self.text.push_str(&text),
+            LlmResponseChunk::ContentBlockStart { kind, .. }
+            | LlmResponseChunk::ContentBlockStop { kind, .. } => {
+                if kind == ContentBlockKind::Text {
+                    self.text_index = None;
+                }
+            }
+            LlmResponseChunk::TextDelta { index, text } => {
+                if text.is_empty() {
+                    return;
+                }
+                if self.text_index.replace(index) == Some(index)
+                    && let Some(ContentBlock::Text { text: current }) = self.text_blocks.last_mut()
+                {
+                    current.push_str(&text);
+                } else {
+                    self.text_blocks.push(ContentBlock::Text { text });
+                }
+            }
+            LlmResponseChunk::RefusalDelta { index, text } => {
+                if self.text_index.replace(index) == Some(index)
+                    && let Some(ContentBlock::Refusal { text: current }) =
+                        self.text_blocks.last_mut()
+                {
+                    current.push_str(&text);
+                } else {
+                    self.text_blocks.push(ContentBlock::Refusal { text });
+                }
+            }
             LlmResponseChunk::ReasoningDelta { text, .. } => {
                 self.reasoning
                     .get_or_insert_with(String::new)
@@ -477,7 +516,7 @@ impl ResponseAccumulator {
         }
     }
 
-    /// Build the buffered response. Content is ordered reasoning, then text, then
+    /// Build the buffered response. Content is ordered reasoning, then text and refusals, then
     /// tool calls (by ascending delta index) — a single assistant output.
     pub fn finish(self) -> AggLlmResponse {
         let mut content = Vec::new();
@@ -493,9 +532,7 @@ impl ResponseAccumulator {
                     .collect(),
             });
         }
-        if !self.text.is_empty() {
-            content.push(ContentBlock::Text { text: self.text });
-        }
+        content.extend(self.text_blocks);
         for call in self.tool_calls.into_values() {
             content.push(ContentBlock::ToolCall(ToolCall {
                 id: call.id.unwrap_or_default(),
@@ -591,6 +628,60 @@ mod tests {
             vec![ContentBlock::Text {
                 text: "Hello".to_string()
             }]
+        );
+    }
+
+    #[test]
+    fn folds_text_and_refusals_in_block_order() {
+        let kind = ContentBlockKind::Text;
+        let refusal = |text: &str| LlmResponseChunk::RefusalDelta {
+            index: 0,
+            text: text.into(),
+        };
+        let empty = refusal("");
+        let wire = json!({"RefusalDelta": {"index": 0, "text": ""}});
+        assert_eq!(serde_json::to_value(&empty).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<LlmResponseChunk>(wire).unwrap(),
+            empty
+        );
+        let agg = fold(vec![
+            LlmResponseChunk::ContentBlockStart { kind, index: 0 },
+            LlmResponseChunk::TextDelta {
+                index: 0,
+                text: "A".into(),
+            },
+            refusal("I "),
+            refusal("decline."),
+            LlmResponseChunk::TextDelta {
+                index: 0,
+                text: "B".into(),
+            },
+            LlmResponseChunk::ContentBlockStop { kind, index: 0 },
+            LlmResponseChunk::ContentBlockStart { kind, index: 1 },
+            LlmResponseChunk::TextDelta {
+                index: 1,
+                text: "C".into(),
+            },
+            LlmResponseChunk::RefusalDelta {
+                index: 1,
+                text: String::new(),
+            },
+            LlmResponseChunk::ContentBlockStop { kind, index: 1 },
+        ]);
+        assert_eq!(
+            agg.outputs[0].content,
+            vec![
+                ContentBlock::Text { text: "A".into() },
+                ContentBlock::Refusal {
+                    text: "I decline.".into()
+                },
+                ContentBlock::Text { text: "B".into() },
+                ContentBlock::Text { text: "C".into() },
+                ContentBlock::Refusal {
+                    text: String::new()
+                },
+            ]
         );
     }
 
@@ -760,9 +851,14 @@ mod tests {
             model: Some("m".to_string()),
             outputs: vec![ResponseOutput {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "hello".to_string(),
-                }],
+                content: vec![
+                    ContentBlock::Text {
+                        text: "hello".to_string(),
+                    },
+                    ContentBlock::Refusal {
+                        text: "declined".to_string(),
+                    },
+                ],
                 url_citations: Vec::new(),
                 stop_reason: Some(StopReason::EndTurn),
             }],

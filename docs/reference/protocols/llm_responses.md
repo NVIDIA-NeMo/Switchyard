@@ -60,6 +60,7 @@ one parsed provider event for same-format replay.
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.ReasoningDelta"><code>LlmResponseChunk::ReasoningDelta</code></a> | Append reasoning text. | Thinking deltas | Reasoning summary deltas | Provider-specific reasoning deltas | `delta.reasoningContent.text` |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.ReasoningDetailsDelta"><code>LlmResponseChunk::ReasoningDetailsDelta</code></a> | Retain structured or encrypted reasoning detail. | Reasoning signatures and related detail | Encrypted reasoning items | Provider-specific structured reasoning fields | `delta.reasoningContent.signature` |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.ToolCallDelta"><code>LlmResponseChunk::ToolCallDelta</code></a> | Build a tool call's ID, name, and argument string. | Tool start and input JSON deltas | Function-call item and argument events | Tool-call deltas | `start.toolUse` and `delta.toolUse.input` |
+| <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.RefusalDelta"><code>LlmResponseChunk::RefusalDelta</code></a> | Append a refusal fragment. | Refusal details in `message_delta` | `response.refusal.delta` | `choices[].delta.refusal` | Encoded as `delta.text` |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.Usage"><code>LlmResponseChunk::Usage</code></a> | Update available token counts. | Message usage and deltas | Usage on response events | Usage chunks | `metadata.usage` |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.MessageStop"><code>LlmResponseChunk::MessageStop</code></a> | End the message. | Message stop events | Response completion events | Finish reasons and terminal framing | `messageStop.stopReason` |
 | <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.DecodeError"><code>LlmResponseChunk::DecodeError</code></a> / <a href="../../../rust/switchyard_protocol/stream/enum.LlmResponseChunk.html#variant.StreamError"><code>LlmResponseChunk::StreamError</code></a> | Report decoding or in-band upstream failure. | Codec/upstream error events | Codec/upstream error events | Codec/upstream error events | EventStream exception and error messages |
@@ -70,6 +71,10 @@ events. Algorithms read neutral chunks through <a href="../../../rust/switchyard
 
 Use both the block kind (`Text`, `Reasoning`, or `ToolCall`) and source index to
 match a stop to its block. A delta can open a block without an explicit start.
+A `Text` block can contain both `TextDelta` and `RefusalDelta`. Read both
+variants to display the full reply. An empty refusal still carries a refusal signal.
+Anthropic supplies refusal details at the end of the turn. Switchyard decodes
+them into a separate text block, which becomes a separate Responses message.
 Several tool calls can be open at once. Message end closes any remaining blocks.
 Chat Completions carries text in one field per choice, so assembling a Chat
 message can join text that appeared on either side of a tool call.

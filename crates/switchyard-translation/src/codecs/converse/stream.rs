@@ -208,7 +208,8 @@ impl StreamCodec for AmazonConverseStreamCodec {
                     out.push(json!({"contentBlockStop":{"contentBlockIndex":index}}));
                 }
             }
-            LlmResponseChunk::TextDelta { ref text, .. } => {
+            LlmResponseChunk::TextDelta { ref text, .. }
+            | LlmResponseChunk::RefusalDelta { ref text, .. } => {
                 emit_block_delta(state, &mut out, &event, json!({"text":text}));
             }
             LlmResponseChunk::ReasoningDelta { ref text, .. } => {
@@ -373,7 +374,8 @@ fn emit_block_delta(
         index
     };
     let index = match event {
-        LlmResponseChunk::TextDelta { index, .. } => {
+        LlmResponseChunk::TextDelta { index, .. }
+        | LlmResponseChunk::RefusalDelta { index, .. } => {
             state.text_source_index = Some(*index);
             *state.text_block_index.get_or_insert_with(open_block)
         }

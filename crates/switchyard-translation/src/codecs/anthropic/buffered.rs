@@ -515,7 +515,7 @@ impl FormatCodec for AnthropicMessagesCodec {
         let mut diagnostics = Vec::new();
         let output = response.first_output();
         let (content, refusal) = output
-            .map(|output| encode_anthropic_content(&output.content, &mut diagnostics, policy))
+            .map(|output| encode_anthropic_content(output, &mut diagnostics, policy))
             .transpose()?
             .unwrap_or_else(|| (vec![json!({"type": "text", "text": ""})], None));
         let normalized_stop_reason = if refusal.is_some() {
@@ -534,7 +534,8 @@ impl FormatCodec for AnthropicMessagesCodec {
                 .unwrap_or("end_turn"),
             "stop_sequence": Value::Null,
             "stop_details": normalized_stop_reason
-                .map(|reason| anthropic_stop_details(reason, refusal.as_deref()))
+                .filter(|reason| *reason == StopReason::ContentFilter)
+                .map(|_| anthropic_refusal_details(refusal.as_deref()))
                 .unwrap_or(Value::Null),
             "usage": encode_anthropic_usage(&response.usage),
         });
@@ -1132,15 +1133,21 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
 
 // Encodes response content while honoring the lossy-conversion policy.
 fn encode_anthropic_content(
-    content: &[ContentBlock],
+    output: &ResponseOutput,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<(Vec<Value>, Option<String>)> {
     let mut blocks = Vec::new();
     let mut refusal = None::<String>;
-    for block in content {
+    for block in &output.content {
         crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
-        if let ContentBlock::Refusal { text } = block {
+        // Preserve the stop reason and keep the explanation in its original position.
+        if let ContentBlock::Refusal { text } = block
+            && !matches!(
+                output.stop_reason,
+                Some(StopReason::MaxTokens | StopReason::ToolUse)
+            )
+        {
             refusal.get_or_insert_with(String::new).push_str(text);
         } else {
             blocks.extend(encode_one_anthropic_response_block(
@@ -1496,13 +1503,10 @@ fn anthropic_stop_reason(reason: StopReason) -> &'static str {
 // Emits the metadata object Anthropic pairs with a `refusal` stop reason.
 //
 // The IR refusal text is opaque; a category prefix must not be parsed back out.
-fn anthropic_stop_details(reason: StopReason, explanation: Option<&str>) -> Value {
-    match reason {
-        StopReason::ContentFilter => json!({
-            "type": "refusal",
-            "category": Value::Null,
-            "explanation": explanation,
-        }),
-        _ => Value::Null,
-    }
+pub(super) fn anthropic_refusal_details(explanation: Option<&str>) -> Value {
+    json!({
+        "type": "refusal",
+        "category": Value::Null,
+        "explanation": explanation,
+    })
 }

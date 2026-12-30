@@ -210,7 +210,7 @@ fn decode_openai_chat_stream(
             }
             if let Some(text) = delta.get("refusal").and_then(Value::as_str) {
                 state.chat_refusal_choices.insert(choice_index);
-                out.push(LlmResponseChunk::TextDelta {
+                out.push(LlmResponseChunk::RefusalDelta {
                     index: choice_index,
                     text: text.to_string(),
                 });
@@ -322,6 +322,14 @@ fn encode_openai_chat_stream(
                 None,
             )]
         }
+        LlmResponseChunk::RefusalDelta { text, .. } => {
+            vec![openai_stream_chunk(
+                state,
+                json!({"refusal": text}),
+                None,
+                None,
+            )]
+        }
         LlmResponseChunk::ReasoningDelta { text, .. } => {
             vec![openai_stream_chunk(
                 state,
@@ -400,26 +408,15 @@ fn encode_openai_chat_stream(
             if state.finished {
                 return Vec::new();
             }
-            let mut out = Vec::new();
-            if reason.as_deref() == Some("refusal") {
-                // Text was already emitted. Preserve the refusal signal without repeating it.
-                out.push(openai_stream_chunk(
-                    state,
-                    json!({"refusal": ""}),
-                    None,
-                    None,
-                ));
-            }
             state.finished = true;
-            out.push(openai_stream_chunk(
+            vec![openai_stream_chunk(
                 state,
                 json!({}),
                 Some(openai_finish_reason(reason.as_deref())),
                 state
                     .saw_backend_usage
                     .then(|| encode_openai_usage(&state.usage)),
-            ));
-            out
+            )]
         }
         LlmResponseChunk::DecodeError { message } | LlmResponseChunk::StreamError { message } => {
             // An in-band error is terminal: emit the error, then nothing further.

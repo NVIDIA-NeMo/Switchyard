@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::buffered::decode_anthropic_refusal;
+use super::buffered::{anthropic_refusal_details, decode_anthropic_refusal};
 use crate::codecs::stream::{
     StreamCodec, StreamTranslationState, record_source_identity, state_source_is,
     target_message_id_or_source_message_id, target_model_or_source_model,
@@ -152,14 +152,18 @@ fn decode_anthropic_stream(
                 // Remember the provider stop reason: Anthropic delivers it here, on
                 // `message_delta`, while the terminal `message_stop` carries none of its own.
                 if stop_reason == "refusal" && state.stop_reason.as_deref() != Some("refusal") {
-                    out.push(LlmResponseChunk::TextDelta {
-                        index: 0,
+                    let index = state.next_anthropic_source_index;
+                    let kind = ContentBlockKind::Text;
+                    out.push(LlmResponseChunk::ContentBlockStart { kind, index });
+                    out.push(LlmResponseChunk::RefusalDelta {
+                        index,
                         text: decode_anthropic_refusal(
                             object
                                 .get("delta")
                                 .and_then(|delta| delta.get("stop_details")),
                         ),
                     });
+                    out.push(LlmResponseChunk::ContentBlockStop { kind, index });
                 }
                 state.stop_reason = Some(stop_reason.to_string());
                 out.push(LlmResponseChunk::MessageStop {
@@ -249,6 +253,13 @@ fn encode_anthropic_stream(
                 "delta": {"type": "text_delta", "text": text},
             }));
             out
+        }
+        LlmResponseChunk::RefusalDelta { text, .. } => {
+            state
+                .anthropic_refusal
+                .get_or_insert_with(String::new)
+                .push_str(&text);
+            Vec::new()
         }
         LlmResponseChunk::ReasoningDelta { index, text } => {
             let mut out = ensure_anthropic_reasoning_block(state, index);
@@ -344,12 +355,30 @@ fn finish_anthropic_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     out.extend(close_anthropic_reasoning_block(state));
     out.extend(close_anthropic_tool_blocks(state, true));
 
-    if !state.emitted_content_block
-        && !matches!(
-            state.stop_reason.as_deref(),
-            Some("refusal" | "content_filter")
-        )
+    // Chat may finish with [DONE] alone. A typed refusal still carries the explanation.
+    let mut refusal = state.anthropic_refusal.take();
+    let reason = state
+        .stop_reason
+        .as_deref()
+        .or(refusal.as_ref().map(|_| "refusal"));
+    let stop_reason = anthropic_stop_reason(reason);
+    // Only a refusal stop can carry the explanation in stop_details.
+    if stop_reason != "refusal"
+        && let Some(text) = refusal.take().filter(|text| !text.is_empty())
     {
+        out.extend(encode_anthropic_stream(
+            state,
+            LlmResponseChunk::TextDelta { index: 0, text },
+        ));
+        out.extend(close_anthropic_text_block(state));
+    }
+    // Start any tool held back until we knew where to send the refusal text.
+    if let Some(index) = state.active_anthropic_tool {
+        out.extend(encode_anthropic_tool_delta(state, index, None, None, None));
+        out.extend(close_anthropic_tool_blocks(state, true));
+    }
+
+    if !state.emitted_content_block && stop_reason != "refusal" {
         out.push(json!({
             "type": "content_block_start",
             "index": 0,
@@ -359,14 +388,12 @@ fn finish_anthropic_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     }
 
     if !state.emitted_message_delta {
-        let stop_reason = anthropic_stop_reason(state.stop_reason.as_deref());
-        let stop_details = anthropic_stop_details(&stop_reason);
         let mut delta = json!({
             "stop_reason": stop_reason,
             "stop_sequence": Value::Null,
         });
-        if !stop_details.is_null() {
-            delta["stop_details"] = stop_details;
+        if stop_reason == "refusal" {
+            delta["stop_details"] = anthropic_refusal_details(refusal.as_deref());
         }
         out.push(json!({
             "type": "message_delta",
@@ -386,6 +413,7 @@ fn decode_anthropic_content_block_start(
     object: &Map<String, Value>,
 ) -> Vec<LlmResponseChunk> {
     let index = object.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    state.next_anthropic_source_index = state.next_anthropic_source_index.max(index + 1);
     let Some(block) = object.get("content_block").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -629,7 +657,7 @@ fn close_anthropic_tool_blocks(state: &mut StreamTranslationState, flush: bool) 
         let Some(tool) = state.tool_states.get_mut(&index) else {
             break;
         };
-        if !flush && (!tool.block_stopped || !tool.started) {
+        if !tool.started || (!flush && !tool.block_stopped) {
             break;
         }
         if let Some(content_index) = tool.content_index.take() {
@@ -679,6 +707,10 @@ fn encode_anthropic_tool_delta(
     }
 
     if !tool.started {
+        // The stop reason decides whether refusal text belongs before this tool or in metadata.
+        if state.anthropic_refusal.is_some() {
+            return out;
+        }
         // A published tool-use ID cannot be replaced when a later snapshot supplies it.
         let (Some(id), Some(name)) = (
             tool.id.as_deref().filter(|id| !id.is_empty()),
@@ -831,19 +863,6 @@ fn anthropic_stop_reason(reason: Option<&str>) -> String {
             reason.to_string()
         }
         _ => "end_turn".to_string(),
-    }
-}
-
-// Emits the metadata object Anthropic pairs with a `refusal` stop reason.
-// Streaming IR does not distinguish refusal text from ordinary text.
-fn anthropic_stop_details(reason: &str) -> Value {
-    match reason {
-        "refusal" => json!({
-            "type": "refusal",
-            "category": Value::Null,
-            "explanation": Value::Null,
-        }),
-        _ => Value::Null,
     }
 }
 

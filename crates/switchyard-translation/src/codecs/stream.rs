@@ -47,6 +47,10 @@ pub struct StreamTranslationState {
     pub(crate) emitted_message_delta: bool,
 
     pub(crate) next_content_index: usize,
+    /// Source block index for a terminal Anthropic refusal after earlier blocks have closed.
+    #[serde(default)]
+    pub(crate) next_anthropic_source_index: usize,
+    pub(crate) anthropic_refusal: Option<String>,
     /// Anthropic and Converse stop events carry only the block index. The decoder
     /// remembers the kind from the start or first delta so it can include both
     /// the kind and index in `ContentBlockStop`.
@@ -85,9 +89,7 @@ pub struct StreamTranslationState {
     pub(crate) decoded_response_text: BTreeMap<usize, BTreeMap<usize, DecodedPrefix>>,
 
     pub(crate) response_created: bool,
-    pub(crate) response_text_started: bool,
-    pub(crate) response_text_output_index: Option<usize>,
-    pub(crate) response_text: String,
+    pub(crate) response_message: Option<ResponseMessageState>,
     /// The Responses encoder keeps completed items in output index order because
     /// `response.completed` must include the full output, even for items already
     /// sent in `response.output_item.done`.
@@ -116,6 +118,15 @@ pub struct StreamTranslationState {
     pub(crate) reasoning_block_started: bool,
     #[serde(default)]
     pub(crate) anthropic_signature_emitted: bool,
+}
+
+// An open Responses message retains its parts for the item and terminal snapshots.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ResponseMessageState {
+    pub(crate) output_index: usize,
+    pub(crate) completed_parts: Vec<Value>,
+    pub(crate) refusal: bool,
+    pub(crate) text: String,
 }
 
 // One Responses reasoning output item under construction by the encoder.
@@ -374,20 +385,6 @@ pub(crate) fn encode_response_stream_event(
         state.source = Some(source);
     }
 
-    // The Responses encoder needs the refusal reason before it handles the
-    // explanation carried by the preceding text delta in the same event.
-    if target.as_str() == WireFormat::OpenAiResponses.as_str()
-        && let [
-            ..,
-            LlmResponseChunk::TextDelta { .. },
-            LlmResponseChunk::MessageStop {
-                reason: Some(reason),
-            },
-        ] = normalized.as_slice()
-        && reason == "refusal"
-    {
-        state.stop_reason = Some(reason.clone());
-    }
     normalized
         .into_iter()
         .flat_map(|chunk| target_codec.encode_event(state, chunk))

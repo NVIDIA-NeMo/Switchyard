@@ -595,7 +595,13 @@ fn anthropic_errors_include_type_and_terminate_stream() -> TestResult {
         let events = engine.encode_stream_event(
             &mut state,
             target,
-            LlmResponseStreamEvent::new(vec![chunk]),
+            LlmResponseStreamEvent::new(vec![
+                LlmResponseChunk::RefusalDelta {
+                    index: 0,
+                    text: "Partial".into(),
+                },
+                chunk,
+            ]),
         )?;
         assert_eq!(
             events,
@@ -1035,11 +1041,10 @@ fn refusal_stream_translates_to_anthropic() -> TestResult {
         let mut encoder = StreamTranslationState::new(source, target);
         let mut events = Vec::new();
         assert_eq!(input.len(), expected_text.len(), "{case}");
-        let expected_fragments: Vec<_> = expected_text.iter().copied().flatten().collect();
         for (event_index, (event, text)) in input.into_iter().zip(expected_text).enumerate() {
             let mut expected = Vec::new();
             if let Some(text) = text {
-                expected.push(LlmResponseChunk::TextDelta {
+                expected.push(LlmResponseChunk::RefusalDelta {
                     index: 0,
                     text: text.to_string(),
                 });
@@ -1058,21 +1063,35 @@ fn refusal_stream_translates_to_anthropic() -> TestResult {
                 .filter(|chunk| {
                     matches!(
                         chunk,
-                        LlmResponseChunk::TextDelta { .. } | LlmResponseChunk::MessageStop { .. }
+                        LlmResponseChunk::TextDelta { .. }
+                            | LlmResponseChunk::RefusalDelta { .. }
+                            | LlmResponseChunk::MessageStop { .. }
                     )
                 })
                 .cloned()
                 .collect();
             assert_eq!(text_and_stops, expected, "{case}, event {event_index}");
-            events.extend(engine.encode_stream_event(&mut encoder, target, decoded)?);
+            let encoded = engine.encode_stream_event(&mut encoder, target, decoded)?;
+            if case == "responses_full_lifecycle" && event_index == 1 {
+                assert_eq!(encoded[0]["type"], "content_block_start");
+            }
+            events.extend(encoded);
         }
         events.extend(engine.finish_stream(&mut encoder, target)?);
-        let fragments: Vec<_> = events
+        assert!(
+            !events.iter().any(|e| e["type"] == "content_block_delta"),
+            "{case}"
+        );
+        let boundaries: Vec<_> = events
             .iter()
-            .filter(|event| event["type"] == "content_block_delta")
-            .filter_map(|event| event["delta"]["text"].as_str())
+            .filter_map(|e| e["type"].as_str())
+            .filter(|t| t.starts_with("content_block_"))
             .collect();
-        assert_eq!(fragments, expected_fragments, "{case}");
+        if case == "responses_full_lifecycle" {
+            assert_eq!(boundaries, ["content_block_start", "content_block_stop"]);
+        } else {
+            assert!(boundaries.is_empty(), "{case}");
+        }
         let terminal_deltas: Vec<_> = events
             .iter()
             .filter(|event| event["type"] == "message_delta")
@@ -1083,7 +1102,7 @@ fn refusal_stream_translates_to_anthropic() -> TestResult {
             vec![json!({
                 "stop_reason": "refusal",
                 "stop_sequence": null,
-                "stop_details": {"type": "refusal", "category": null, "explanation": null}
+                "stop_details": {"type": "refusal", "category": null, "explanation": refusal}
             })],
             "{case}"
         );
@@ -1208,7 +1227,7 @@ fn anthropic_stream_usage_and_stop_translate_to_openai_chunks() -> TestResult {
     Ok(())
 }
 
-// Streamed moderation stops retain their signal; refusal details become opaque IR text.
+// Moderation stops and typed refusal fragments retain their distinct meanings.
 #[test]
 fn content_filter_and_refusal_streams_translate_across_formats() -> TestResult {
     let engine = TranslationEngine::default();
@@ -1240,7 +1259,7 @@ fn content_filter_and_refusal_streams_translate_across_formats() -> TestResult {
         json!({"type": "refusal", "category": null, "explanation": null})
     );
 
-    // Refusal text is emitted as ordinary text, followed by an empty refusal marker.
+    // Only the refusal field carries the explanation.
     let mut state =
         StreamTranslationState::new(WireFormat::AnthropicMessages, WireFormat::OpenAiChat);
     let delta = json!({
@@ -1261,18 +1280,26 @@ fn content_filter_and_refusal_streams_translate_across_formats() -> TestResult {
         WireFormat::OpenAiChat,
         &delta,
     )?;
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 2);
     let refusal_text = "cyber: This request was declined because it could enable cyber harm.";
-    assert_eq!(events[0]["choices"][0]["delta"]["content"], refusal_text);
-    assert_eq!(events[1]["choices"][0]["delta"]["refusal"], "");
-    assert_eq!(events[2]["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        events[0]["choices"][0]["delta"],
+        json!({"refusal":refusal_text})
+    );
+    assert_eq!(events[1]["choices"][0]["finish_reason"], "stop");
 
     // Anthropic can supply refusal details after the last text block closes.
-    // Responses keeps the text and the refusal marker in one message.
+    // Its separate IR block opens a second Responses message.
     let source = WireFormat::AnthropicMessages;
     let target = WireFormat::OpenAiResponses;
     let no_details = json!({"type":"message_delta","delta":{"stop_reason":"refusal"}});
-    for (stop, suffix) in [(no_details, ""), (delta.clone(), refusal_text)] {
+    let null_details = json!({"type":"message_delta","delta":{"stop_reason":"refusal",
+        "stop_details":{"type":"refusal","category":null,"explanation":null}}});
+    for (stop, suffix) in [
+        (no_details, ""),
+        (null_details, ""),
+        (delta.clone(), refusal_text),
+    ] {
         let input = [
             json!({"type":"message_start","message":{"id":"msg_1","model":"test"}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi. "}}),
@@ -1286,6 +1313,24 @@ fn content_filter_and_refusal_streams_translate_across_formats() -> TestResult {
         let mut rebuilt = Vec::new();
         for event in input {
             let chunks = decode_stream_event(&mut decoder, source, &event);
+            if event["type"] == "message_delta" {
+                assert!(matches!(
+                    chunks.as_slice(),
+                    [
+                        ..,
+                        LlmResponseChunk::ContentBlockStart {
+                            kind: ContentBlockKind::Text,
+                            index: 1
+                        },
+                        LlmResponseChunk::RefusalDelta { index: 1, .. },
+                        LlmResponseChunk::ContentBlockStop {
+                            kind: ContentBlockKind::Text,
+                            index: 1
+                        },
+                        LlmResponseChunk::MessageStop { .. },
+                    ]
+                ));
+            }
             rebuilt.extend(engine.encode_stream_event(
                 &mut encoder,
                 target,
@@ -1299,18 +1344,28 @@ fn content_filter_and_refusal_streams_translate_across_formats() -> TestResult {
             .filter(|event| event["type"] == "response.output_item.done")
             .map(|event| &event["item"])
             .collect();
-        assert_eq!(done.len(), 1);
-        assert_eq!(done[0]["content"][0]["text"], format!("Hi. {suffix}"));
+        assert_eq!(done.len(), 2);
+        assert_ne!(done[0]["id"], done[1]["id"]);
+        assert_eq!(done[0]["content"][0]["text"], "Hi. ");
         assert_eq!(
-            done[0]["content"][1],
-            json!({"type":"refusal","refusal":""})
+            done[1]["content"],
+            json!([{"type":"refusal","refusal":suffix}])
         );
+        let refusals: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "response.refusal.delta")
+            .collect();
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0]["output_index"], 1);
+        assert_eq!(refusals[0]["item_id"], done[1]["id"]);
+        assert_eq!(refusals[0]["content_index"], 0);
+        assert_eq!(refusals[0]["delta"], suffix);
         let terminal = events.last().ok_or("missing terminal Responses event")?;
         assert_eq!(terminal["type"], "response.completed");
         assert_eq!(terminal["response"]["output"], json!(done));
     }
 
-    // Without preservation, refusal metadata carries no explanation; it is already text.
+    // Rebuilt Anthropic metadata carries the opaque explanation once.
     let mut state =
         StreamTranslationState::new(WireFormat::AnthropicMessages, WireFormat::AnthropicMessages);
     let mut events = engine.translate_event(
@@ -1330,7 +1385,7 @@ fn content_filter_and_refusal_streams_translate_across_formats() -> TestResult {
         json!({
             "type": "refusal",
             "category": null,
-            "explanation": null
+            "explanation": refusal_text
         })
     );
     Ok(())
@@ -4558,8 +4613,24 @@ fn responses_terminal_snapshots_recover_missing_output_once() -> TestResult {
                     accumulator.push(chunk);
                 }
             }
+            let mut expected_outputs = expected.outputs.clone();
+            if target == WireFormat::AnthropicMessages && mode == "partial" {
+                // The tool closes the first text block before the snapshot supplies its suffix.
+                use switchyard_protocol::ContentBlock;
+                expected_outputs[0].content.splice(
+                    0..1,
+                    [
+                        ContentBlock::Text {
+                            text: "Visible ".into(),
+                        },
+                        ContentBlock::Text {
+                            text: "answer".into(),
+                        },
+                    ],
+                );
+            }
             assert_eq!(
-                expected.outputs,
+                expected_outputs,
                 accumulator.finish().outputs,
                 "{target:?}: {mode}"
             );
@@ -4841,4 +4912,249 @@ fn converse_parallel_tool_stops_preserve_call_order() -> TestResult {
         }
     }
     Ok(())
+}
+
+#[test]
+fn mixed_refusal_parts_stream_before_completion_and_round_trip() -> TestResult {
+    let engine = TranslationEngine::default();
+    let chat = WireFormat::OpenAiChat;
+    let responses = WireFormat::OpenAiResponses;
+    let mut state = StreamTranslationState::new(chat, responses);
+    let mut events = Vec::new();
+    let fragments = [
+        (
+            json!({"content":"A", "refusal":null}),
+            "response.output_text.delta",
+            0,
+            "A",
+        ),
+        (json!({"refusal":"I "}), "response.refusal.delta", 1, "I "),
+        (
+            json!({"refusal":"decline."}),
+            "response.refusal.delta",
+            1,
+            "decline.",
+        ),
+        (json!({"content":"B"}), "response.output_text.delta", 2, "B"),
+    ];
+    for (delta, kind, index, text) in &fragments {
+        let input = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+        let output = engine.translate_event(&mut state, chat, responses, &input)?;
+        let event = output.last().ok_or("delayed fragment")?;
+        assert_eq!(event["type"], *kind);
+        assert_eq!(event["content_index"], *index);
+        assert_eq!(event["delta"], *text);
+        events.extend(output);
+    }
+    let stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    events.extend(engine.translate_event(&mut state, chat, responses, &stop)?);
+    events.extend(engine.finish_stream(&mut state, responses)?);
+    let output = &events.last().ok_or("missing completion")?["response"]["output"];
+    assert_eq!(output.as_array().unwrap().len(), 1);
+    let parts: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "response.content_part.done")
+        .map(|e| &e["part"])
+        .collect();
+    assert_eq!(output[0]["content"], json!(parts));
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0]["text"], "A");
+    assert_eq!(parts[1], &json!({"type":"refusal","refusal":"I decline."}));
+    assert_eq!(parts[2]["text"], "B");
+    let rebuilt = translate_stream(&engine, responses, chat, &events)?;
+    let deltas: Vec<_> = rebuilt
+        .iter()
+        .map(|e| &e["choices"][0]["delta"])
+        .filter(|d| d.get("content").is_some() || d.get("refusal").is_some())
+        .collect();
+    assert_eq!(
+        deltas,
+        vec![
+            &json!({"content":"A"}),
+            &fragments[1].0,
+            &fragments[2].0,
+            &fragments[3].0
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_refusal_snapshots_emit_once_even_without_a_delta() -> TestResult {
+    let engine = TranslationEngine::default();
+    let done =
+        json!({"type":"response.refusal.done","output_index":0,"content_index":0,"refusal":""});
+    let completed = json!({"type":"response.completed","response":{"output":[{
+        "type":"message","content":[{"type":"refusal","refusal":""}]
+    }]}});
+    for events in [
+        vec![completed.clone()],
+        vec![done.clone(), completed.clone()],
+        vec![
+            json!({"type":"response.refusal.delta","output_index":0,"content_index":0,"delta":""}),
+            done,
+            completed,
+        ],
+    ] {
+        let chat = translate_stream(
+            &engine,
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &events,
+        )?;
+        let deltas: Vec<_> = chat
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["refusal"].as_str())
+            .collect();
+        assert_eq!(deltas, [""]);
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_refusal_preserves_stop_reasons_and_content() -> TestResult {
+    let engine = TranslationEngine::default();
+    let chat = WireFormat::OpenAiChat;
+    let partial =
+        json!({"choices":[{"index":0,"delta":{"refusal":"Partial"},"finish_reason":null}]});
+    let finish = |reason: &str| json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+
+    for (reason, expected) in [
+        ("length", "max_output_tokens"),
+        ("content_filter", "content_filter"),
+    ] {
+        let input = [partial.clone(), finish(reason)];
+        let events = translate_stream(&engine, chat, WireFormat::OpenAiResponses, &input)?;
+        let last = events.last().ok_or("missing terminal event")?;
+        assert_eq!(last["type"], "response.incomplete");
+        assert_eq!(last["response"]["incomplete_details"]["reason"], expected);
+        assert_eq!(
+            last["response"]["output"][0]["content"][0]["refusal"],
+            "Partial"
+        );
+    }
+
+    let anthropic = WireFormat::AnthropicMessages;
+    for (reason, expected, with_tool) in [
+        ("length", "max_tokens", false),
+        ("tool_calls", "tool_use", true),
+        ("content_filter", "refusal", true),
+    ] {
+        let mut input = vec![partial.clone()];
+        if with_tool {
+            input.extend(chat_tool_events());
+        }
+        input.push(finish(reason));
+        let events = translate_chat_sse(&input, "data: [DONE]\n\n", anthropic)?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let [_, blocks @ .., stop, _] = events.as_slice() else {
+            return Err("missing Anthropic message events".into());
+        };
+        // Each block in this fixture has a start, one delta, and a stop.
+        let (blocks, remainder) = blocks.as_chunks::<3>();
+        assert!(remainder.is_empty());
+        assert_eq!(stop["type"], "message_delta");
+        assert_eq!(stop["delta"]["stop_reason"], expected);
+
+        let mut decoder = StreamTranslationState::default();
+        let mut accumulator = ResponseAccumulator::new();
+        for event in &input {
+            for chunk in decode_stream_event(&mut decoder, chat, event) {
+                accumulator.push(chunk);
+            }
+        }
+        let buffered = engine
+            .encode_response(anthropic, &accumulator.finish(), &Default::default())?
+            .body;
+        assert_eq!(buffered["stop_reason"], expected);
+
+        let mut content = Vec::new();
+        if expected == "refusal" {
+            assert_eq!(stop["delta"]["stop_details"]["explanation"], "Partial");
+            assert_eq!(buffered["stop_details"]["explanation"], "Partial");
+        } else {
+            assert_eq!(buffered["stop_details"], Value::Null);
+            let [start, delta, end] = &blocks[0];
+            assert_eq!(start["content_block"]["type"], "text");
+            assert_eq!(delta["delta"]["text"], "Partial");
+            assert_eq!(end, &json!({"type":"content_block_stop","index":0}));
+            content.push(json!({"type":"text","text":"Partial"}));
+        }
+        if with_tool {
+            let index = content.len();
+            let [start, delta, end] = &blocks[index];
+            assert_eq!(start["content_block"]["id"], "call_weather");
+            assert_eq!(delta["delta"]["partial_json"], r#"{"city":"Paris"}"#);
+            assert_eq!(end, &json!({"type":"content_block_stop","index":index}));
+            content.push(json!({
+                "type":"tool_use", "id":"call_weather", "name":"lookup_weather",
+                "input":{"city":"Paris"}
+            }));
+        }
+        assert_eq!(blocks.len(), content.len());
+        assert_eq!(buffered["content"], Value::Array(content));
+    }
+
+    let converse = translate_stream(&engine, chat, WireFormat::AmazonConverse, &[partial])?;
+    assert_eq!(
+        converse[1]["contentBlockDelta"]["delta"],
+        json!({"text":"Partial"})
+    );
+    Ok(())
+}
+
+#[test]
+fn refusal_survives_chat_done_without_finish_reason() -> TestResult {
+    let input = ["Sorry", ", no."]
+        .map(|text| json!({"choices":[{"index":0,"delta":{"refusal":text},"finish_reason":null}]}));
+    let events = translate_chat_sse(&input, "data: [DONE]\n\n", WireFormat::AnthropicMessages)?
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let stop = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .ok_or("missing message_delta")?;
+    assert_eq!(stop["delta"]["stop_reason"], "refusal");
+    assert_eq!(stop["delta"]["stop_details"]["explanation"], "Sorry, no.");
+    Ok(())
+}
+
+#[test]
+fn refusal_follows_text_in_responses_part_snapshots() {
+    let text = json!({"type":"output_text","text":"First"});
+    let refusal = json!({"type":"refusal","refusal":"Second"});
+    let item = json!({"type":"message","content":[text,refusal]});
+    for done in [
+        json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":"First"}),
+        json!({"type":"response.content_part.done","output_index":0,"content_index":0,"part":text}),
+    ] {
+        let mut state = StreamTranslationState::default();
+        let chunks: Vec<_> = [
+            done,
+            json!({"type":"response.content_part.done","output_index":0,"content_index":1,"part":refusal}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"output":[item]}}),
+        ].iter().flat_map(|e| decode_stream_event(&mut state, WireFormat::OpenAiResponses, e)).collect();
+        assert_eq!(
+            chunks,
+            vec![
+                LlmResponseChunk::TextDelta {
+                    index: 0,
+                    text: "First".into()
+                },
+                LlmResponseChunk::RefusalDelta {
+                    index: 0,
+                    text: "Second".into()
+                },
+                LlmResponseChunk::ContentBlockStop {
+                    kind: ContentBlockKind::Text,
+                    index: 0
+                },
+                LlmResponseChunk::MessageStop {
+                    reason: Some("refusal".into())
+                },
+            ]
+        );
+    }
 }
