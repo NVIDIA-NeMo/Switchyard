@@ -439,6 +439,17 @@ output = 0.13
 cache_read = 0.006
 cache_write = 0.038
 
+# MiniMax M4 direct and OpenRouter rates, checked 2026-12-10.
+# https://platform.minimax.io/docs/pricing/overview
+# https://openrouter.ai/api/v1/models/minimax/minimax-m4/endpoints
+# Neither lists a separate write fee. Use the input rate for separately counted writes.
+[[prices]]
+models = ["MiniMax-M4", "minimax/minimax-m4"]
+input = 0.8
+output = 3.1
+cache_read = 0.05
+cache_write = 0.8
+
 [[prices]]
 models = ["minimax/minimax-m3", "minimax/minimax-m2.7"]
 input = 0.3
