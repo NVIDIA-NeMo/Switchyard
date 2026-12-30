@@ -27,6 +27,43 @@ use tokio_util::task::TaskTracker;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type ModelGroups = HashMap<String, Option<Vec<ModelId>>>;
 
+/// Machine-readable result of delivering a host reply, independent of its diagnostic text.
+#[repr(u32)]
+pub enum SyRespondStatus {
+    /// The reply was accepted; the algorithm may still fail on its next step.
+    Ok = 0,
+    /// A required run or JSON pointer was null.
+    InvalidArgument = 1,
+    /// The reply envelope or response payload was invalid.
+    InvalidReply = 2,
+    /// The call ID is not pending, including a duplicate reply.
+    UnknownCallId = 3,
+    /// The run already delivered its outcome.
+    RunCompleted = 4,
+    /// The run was cancelled.
+    RunCancelled = 5,
+    /// The run had already failed.
+    RunFailed = 6,
+    /// Delivering the reply failed, including an abort or unrecovered host error.
+    CallFailed = 7,
+    /// An unwinding Rust panic was caught at the boundary.
+    Panicked = 8,
+}
+
+struct RespondError {
+    status: SyRespondStatus,
+    message: String,
+}
+
+impl RespondError {
+    fn new(status: SyRespondStatus, error: impl std::fmt::Display) -> Self {
+        Self {
+            status,
+            message: error.to_string(),
+        }
+    }
+}
+
 /// Returns the compatibility generation for C signatures and JSON payloads.
 #[unsafe(no_mangle)]
 pub extern "C" fn sy_abi_version() -> u32 {
@@ -866,96 +903,141 @@ pub unsafe extern "C" fn sy_run_respond(
     call_id: u64,
     reply_json: *const c_char,
 ) -> *mut c_char {
-    ffi_call(|| {
-        let run = unsafe { run.as_ref() }.ok_or("missing run")?;
-        let reply: CallReply = unsafe { parse_json_input(reply_json) }?;
-        let mut lifecycle = run.state.lifecycle.lock();
-        lifecycle.status.require_active()?;
-        let call = lifecycle
-            .pending
-            .remove(&call_id)
-            .ok_or("unknown call ID")?;
-        let is_abort = matches!(reply, CallReply::Abort { .. });
-        let result = match call {
-            Call::Model(call) => {
-                let response = match reply {
-                    CallReply::Error { error } => Ok(Err(LibsyError::external(
-                        "host model call",
-                        std::io::Error::other(error),
-                    ))),
-                    CallReply::Abort { abort } => Ok(Err(LibsyError::external(
-                        "host routing",
-                        std::io::Error::other(abort),
-                    ))),
-                    CallReply::Response {
-                        response,
-                        served_model,
-                    } => serde_json::from_value(response).map(|response| {
-                        Ok(Response {
-                            llm_response: LlmResponse::Agg(response),
-                            metadata: served_model.map(|model| Metadata {
-                                served_model: Some(model),
-                                ..Default::default()
-                            }),
-                            upstream_headers: Default::default(),
-                        })
-                    }),
+    unsafe { sy_run_respond_with_status(run, call_id, reply_json, std::ptr::null_mut()) }
+}
+
+/// Delivers a host reply and optionally writes its machine-readable status.
+/// Returns the same owned error string as `sy_run_respond`, or NULL on acceptance.
+/// # Safety
+/// The run and JSON follow `sy_run_respond`'s rules. A non-null `out_status` must be
+/// writable for one `u32` and must not alias the run or JSON input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sy_run_respond_with_status(
+    run: *const SyRun,
+    call_id: u64,
+    reply_json: *const c_char,
+    out_status: *mut u32,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(
+        || -> std::result::Result<(), RespondError> {
+            let run = unsafe { run.as_ref() }.ok_or_else(|| {
+                RespondError::new(SyRespondStatus::InvalidArgument, "missing run")
+            })?;
+            let reply: CallReply = unsafe { parse_json_input(reply_json) }.map_err(|error| {
+                let status = if reply_json.is_null() {
+                    SyRespondStatus::InvalidArgument
+                } else {
+                    SyRespondStatus::InvalidReply
                 };
-                let response = match response {
-                    Ok(response) => response,
-                    Err(error) => {
-                        lifecycle.pending.insert(call_id, Call::Model(call));
-                        return Err(error.into());
+                RespondError::new(status, error)
+            })?;
+            let mut lifecycle = run.state.lifecycle.lock();
+            lifecycle.status.require_active().map_err(|error| {
+                let status = match lifecycle.status {
+                    RunStatus::Active => SyRespondStatus::Ok,
+                    RunStatus::Completed => SyRespondStatus::RunCompleted,
+                    RunStatus::Cancelled => SyRespondStatus::RunCancelled,
+                    RunStatus::Failed => SyRespondStatus::RunFailed,
+                };
+                RespondError::new(status, error)
+            })?;
+            let call = lifecycle.pending.remove(&call_id).ok_or_else(|| {
+                RespondError::new(SyRespondStatus::UnknownCallId, "unknown call ID")
+            })?;
+            let is_abort = matches!(reply, CallReply::Abort { .. });
+            let result = match call {
+                Call::Model(call) => {
+                    let response = match reply {
+                        CallReply::Error { error } => Ok(Err(LibsyError::external(
+                            "host model call",
+                            std::io::Error::other(error),
+                        ))),
+                        CallReply::Abort { abort } => Ok(Err(LibsyError::external(
+                            "host routing",
+                            std::io::Error::other(abort),
+                        ))),
+                        CallReply::Response {
+                            response,
+                            served_model,
+                        } => serde_json::from_value(response).map(|response| {
+                            Ok(Response {
+                                llm_response: LlmResponse::Agg(response),
+                                metadata: served_model.map(|model| Metadata {
+                                    served_model: Some(model),
+                                    ..Default::default()
+                                }),
+                                upstream_headers: Default::default(),
+                            })
+                        }),
+                    };
+                    let response = match response {
+                        Ok(response) => response,
+                        Err(error) => {
+                            lifecycle.pending.insert(call_id, Call::Model(call));
+                            return Err(RespondError::new(SyRespondStatus::InvalidReply, error));
+                        }
+                    };
+                    match response {
+                        Err(error) if is_abort => call.fail(error),
+                        response => run
+                            .engine
+                            .runtime
+                            .block_on(call.respond(std::future::ready(response))),
                     }
-                };
-                match response {
-                    Err(error) if is_abort => call.fail(error),
-                    response => run
-                        .engine
-                        .runtime
-                        .block_on(call.respond(std::future::ready(response))),
                 }
-            }
-            Call::Decision(call) => {
-                let response = match reply {
-                    CallReply::Error { error } => Ok(Err(LibsyError::external(
-                        "host decision call",
-                        std::io::Error::other(error),
-                    ))),
-                    CallReply::Abort { abort } => Ok(Err(LibsyError::external(
-                        "host routing",
-                        std::io::Error::other(abort),
-                    ))),
-                    CallReply::Response { response, .. } => {
-                        serde_json::from_value(response).map(Ok)
+                Call::Decision(call) => {
+                    let response = match reply {
+                        CallReply::Error { error } => Ok(Err(LibsyError::external(
+                            "host decision call",
+                            std::io::Error::other(error),
+                        ))),
+                        CallReply::Abort { abort } => Ok(Err(LibsyError::external(
+                            "host routing",
+                            std::io::Error::other(abort),
+                        ))),
+                        CallReply::Response { response, .. } => {
+                            serde_json::from_value(response).map(Ok)
+                        }
+                    };
+                    let response = match response {
+                        Ok(response) => response,
+                        Err(error) => {
+                            lifecycle.pending.insert(call_id, Call::Decision(call));
+                            return Err(RespondError::new(SyRespondStatus::InvalidReply, error));
+                        }
+                    };
+                    match response {
+                        Err(error) if is_abort => call.fail(error),
+                        response => run
+                            .engine
+                            .runtime
+                            .block_on(call.respond(std::future::ready(response))),
                     }
-                };
-                let response = match response {
-                    Ok(response) => response,
-                    Err(error) => {
-                        lifecycle.pending.insert(call_id, Call::Decision(call));
-                        return Err(error.into());
-                    }
-                };
-                match response {
-                    Err(error) if is_abort => call.fail(error),
-                    response => run
-                        .engine
-                        .runtime
-                        .block_on(call.respond(std::future::ready(response))),
                 }
+            };
+            if result.is_err() {
+                lifecycle.status = RunStatus::Failed;
+                lifecycle.pending.clear();
             }
-        };
-        if result.is_err() {
-            lifecycle.status = RunStatus::Failed;
-            lifecycle.pending.clear();
-        }
-        drop(lifecycle);
-        if result.is_err() {
-            run.state.stop(RunStatus::Failed);
-        }
-        Ok(result?)
-    })
+            drop(lifecycle);
+            if result.is_err() {
+                run.state.stop(RunStatus::Failed);
+            }
+            result.map_err(|error| RespondError::new(SyRespondStatus::CallFailed, error))
+        },
+    ));
+    let (status, error) = match result {
+        Ok(Ok(())) => (SyRespondStatus::Ok, std::ptr::null_mut()),
+        Ok(Err(error)) => (error.status, error_string(error.message)),
+        Err(_) => (
+            SyRespondStatus::Panicked,
+            error_string("Switchyard binding panicked".to_owned()),
+        ),
+    };
+    if !out_status.is_null() {
+        unsafe { out_status.write(status as u32) };
+    }
+    error
 }
 
 /// Signals cancellation without waiting for callbacks.

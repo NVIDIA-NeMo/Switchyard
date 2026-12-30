@@ -12,7 +12,7 @@ NUL-terminated JSON strings. Ownership and concurrency rules are in
 | `sy_router_new` | `{algorithm, targets}` or `{configured: {toml, route_id}}` |
 | `sy_router_target_models` | Configured router handle; returns an owned target-to-`{client,id}` map |
 | `sy_run_new` | `{request, models?, subagent_models?, metadata?, required_labels?}` |
-| `sy_run_respond` | `{response, served_model?}` or `{error}` |
+| `sy_run_respond`, `sy_run_respond_with_status` | `{response, served_model?}`, `{error}`, or `{abort}` |
 | `sy_decode_request`, `sy_decode_response` | `{format, body}` |
 | `sy_encode_request` | `{format, request, model}` |
 | `sy_encode_response` | `{format, response, request_extensions?}` |
@@ -49,6 +49,27 @@ For model replies, `served_model` identifies the target that answered, which
 can differ from both the first candidate and the provider's response model name.
 Decision replies contain a normalized `DecisionResponse`; `served_model` does
 not apply to them. Error replies contain a string.
+
+## Typed reply status
+
+`sy_run_respond_with_status(run, call_id, reply_json, &status)` returns the same
+owned error string as `sy_run_respond` and writes a `SyRespondStatus`. The status
+distinguishes invalid arguments/replies, unknown call IDs, terminal runs, delivery
+failures, and caught unwinding panics. Numeric values are in the C header; callers
+should handle unknown future codes. `out_status` may be NULL.
+
+`SY_RESPOND_OK` means the reply was accepted, not that routing succeeded. An ordinary
+`{error}` can be accepted for the algorithm to handle, while `{abort}` fails the run
+with `SY_RESPOND_CALL_FAILED`. Invalid replies do not consume their pending call ID.
+Free diagnostic strings with `sy_string_free`, as before. After a caught panic,
+discard the run. WASI builds use aborting panics, which trap instead of returning
+`SY_RESPOND_PANICKED`.
+
+This is an additive ABI-generation-1 symbol. Existing callers and reply payloads
+are unchanged. New callers must rebuild the native library or WASM guest before
+using it; ABI generation 1 alone does not establish that the symbol is present.
+
+## Routing steps
 
 Each accepted read delivers one step or an error through its callback:
 
