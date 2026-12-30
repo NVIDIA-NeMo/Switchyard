@@ -515,7 +515,7 @@ impl FormatCodec for AnthropicMessagesCodec {
         let mut diagnostics = Vec::new();
         let output = response.first_output();
         let (content, refusal) = output
-            .map(|output| encode_anthropic_content(&output.content, &mut diagnostics, policy))
+            .map(|output| encode_anthropic_content(output, &mut diagnostics, policy))
             .transpose()?
             .unwrap_or_else(|| (vec![json!({"type": "text", "text": ""})], None));
         let normalized_stop_reason = if refusal.is_some() {
@@ -1133,15 +1133,21 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
 
 // Encodes response content while honoring the lossy-conversion policy.
 fn encode_anthropic_content(
-    content: &[ContentBlock],
+    output: &ResponseOutput,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<(Vec<Value>, Option<String>)> {
     let mut blocks = Vec::new();
     let mut refusal = None::<String>;
-    for block in content {
+    for block in &output.content {
         crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
-        if let ContentBlock::Refusal { text } = block {
+        // Preserve the stop reason and keep the explanation in its original position.
+        if let ContentBlock::Refusal { text } = block
+            && !matches!(
+                output.stop_reason,
+                Some(StopReason::MaxTokens | StopReason::ToolUse)
+            )
+        {
             refusal.get_or_insert_with(String::new).push_str(text);
         } else {
             blocks.extend(encode_one_anthropic_response_block(

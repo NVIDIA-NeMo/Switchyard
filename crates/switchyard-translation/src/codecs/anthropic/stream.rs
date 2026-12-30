@@ -356,23 +356,26 @@ fn finish_anthropic_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     out.extend(close_anthropic_tool_blocks(state, true));
 
     // Chat may finish with [DONE] alone. A typed refusal still carries the explanation.
+    let mut refusal = state.anthropic_refusal.take();
     let reason = state
         .stop_reason
         .as_deref()
-        .or(state.anthropic_refusal.as_ref().map(|_| "refusal"));
+        .or(refusal.as_ref().map(|_| "refusal"));
     let stop_reason = anthropic_stop_reason(reason);
-    // An interrupted refusal cannot be carried in a max_tokens stop.
-    if stop_reason == "max_tokens"
-        && let Some(text) = state
-            .anthropic_refusal
-            .take()
-            .filter(|text| !text.is_empty())
+    // Only a refusal stop can carry the explanation in stop_details.
+    if stop_reason != "refusal"
+        && let Some(text) = refusal.take().filter(|text| !text.is_empty())
     {
         out.extend(encode_anthropic_stream(
             state,
             LlmResponseChunk::TextDelta { index: 0, text },
         ));
         out.extend(close_anthropic_text_block(state));
+    }
+    // Start any tool held back until we knew where to send the refusal text.
+    if let Some(index) = state.active_anthropic_tool {
+        out.extend(encode_anthropic_tool_delta(state, index, None, None, None));
+        out.extend(close_anthropic_tool_blocks(state, true));
     }
 
     if !state.emitted_content_block && stop_reason != "refusal" {
@@ -390,7 +393,7 @@ fn finish_anthropic_stream(state: &mut StreamTranslationState) -> Vec<Value> {
             "stop_sequence": Value::Null,
         });
         if stop_reason == "refusal" {
-            delta["stop_details"] = anthropic_refusal_details(state.anthropic_refusal.as_deref());
+            delta["stop_details"] = anthropic_refusal_details(refusal.as_deref());
         }
         out.push(json!({
             "type": "message_delta",
@@ -654,7 +657,7 @@ fn close_anthropic_tool_blocks(state: &mut StreamTranslationState, flush: bool) 
         let Some(tool) = state.tool_states.get_mut(&index) else {
             break;
         };
-        if !flush && (!tool.block_stopped || !tool.started) {
+        if !tool.started || (!flush && !tool.block_stopped) {
             break;
         }
         if let Some(content_index) = tool.content_index.take() {
@@ -704,6 +707,10 @@ fn encode_anthropic_tool_delta(
     }
 
     if !tool.started {
+        // The stop reason decides whether refusal text belongs before this tool or in metadata.
+        if state.anthropic_refusal.is_some() {
+            return out;
+        }
         // A published tool-use ID cannot be replaced when a later snapshot supplies it.
         let (Some(id), Some(name)) = (
             tool.id.as_deref().filter(|id| !id.is_empty()),

@@ -5012,19 +5012,18 @@ fn empty_refusal_snapshots_emit_once_even_without_a_delta() -> TestResult {
 }
 
 #[test]
-fn partial_refusal_preserves_interruptions_and_converse_text() -> TestResult {
+fn partial_refusal_preserves_stop_reasons_and_content() -> TestResult {
     let engine = TranslationEngine::default();
     let chat = WireFormat::OpenAiChat;
     let partial =
         json!({"choices":[{"index":0,"delta":{"refusal":"Partial"},"finish_reason":null}]});
+    let finish = |reason: &str| json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+
     for (reason, expected) in [
         ("length", "max_output_tokens"),
         ("content_filter", "content_filter"),
     ] {
-        let input = [
-            partial.clone(),
-            json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]}),
-        ];
+        let input = [partial.clone(), finish(reason)];
         let events = translate_stream(&engine, chat, WireFormat::OpenAiResponses, &input)?;
         let last = events.last().ok_or("missing terminal event")?;
         assert_eq!(last["type"], "response.incomplete");
@@ -5033,13 +5032,70 @@ fn partial_refusal_preserves_interruptions_and_converse_text() -> TestResult {
             last["response"]["output"][0]["content"][0]["refusal"],
             "Partial"
         );
-        if reason == "length" {
-            let anthropic = translate_stream(&engine, chat, WireFormat::AnthropicMessages, &input)?;
-            let deltas: Vec<_> = anthropic.iter().filter_map(|e| e.get("delta")).collect();
-            assert_eq!(deltas[0]["text"], "Partial");
-            assert_eq!(deltas[1]["stop_reason"], "max_tokens");
-        }
     }
+
+    let anthropic = WireFormat::AnthropicMessages;
+    for (reason, expected, with_tool) in [
+        ("length", "max_tokens", false),
+        ("tool_calls", "tool_use", true),
+        ("content_filter", "refusal", true),
+    ] {
+        let mut input = vec![partial.clone()];
+        if with_tool {
+            input.extend(chat_tool_events());
+        }
+        input.push(finish(reason));
+        let events = translate_chat_sse(&input, "data: [DONE]\n\n", anthropic)?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let [_, blocks @ .., stop, _] = events.as_slice() else {
+            return Err("missing Anthropic message events".into());
+        };
+        // Each block in this fixture has a start, one delta, and a stop.
+        let (blocks, remainder) = blocks.as_chunks::<3>();
+        assert!(remainder.is_empty());
+        assert_eq!(stop["type"], "message_delta");
+        assert_eq!(stop["delta"]["stop_reason"], expected);
+
+        let mut decoder = StreamTranslationState::default();
+        let mut accumulator = ResponseAccumulator::new();
+        for event in &input {
+            for chunk in decode_stream_event(&mut decoder, chat, event) {
+                accumulator.push(chunk);
+            }
+        }
+        let buffered = engine
+            .encode_response(anthropic, &accumulator.finish(), &Default::default())?
+            .body;
+        assert_eq!(buffered["stop_reason"], expected);
+
+        let mut content = Vec::new();
+        if expected == "refusal" {
+            assert_eq!(stop["delta"]["stop_details"]["explanation"], "Partial");
+            assert_eq!(buffered["stop_details"]["explanation"], "Partial");
+        } else {
+            assert_eq!(buffered["stop_details"], Value::Null);
+            let [start, delta, end] = &blocks[0];
+            assert_eq!(start["content_block"]["type"], "text");
+            assert_eq!(delta["delta"]["text"], "Partial");
+            assert_eq!(end, &json!({"type":"content_block_stop","index":0}));
+            content.push(json!({"type":"text","text":"Partial"}));
+        }
+        if with_tool {
+            let index = content.len();
+            let [start, delta, end] = &blocks[index];
+            assert_eq!(start["content_block"]["id"], "call_weather");
+            assert_eq!(delta["delta"]["partial_json"], r#"{"city":"Paris"}"#);
+            assert_eq!(end, &json!({"type":"content_block_stop","index":index}));
+            content.push(json!({
+                "type":"tool_use", "id":"call_weather", "name":"lookup_weather",
+                "input":{"city":"Paris"}
+            }));
+        }
+        assert_eq!(blocks.len(), content.len());
+        assert_eq!(buffered["content"], Value::Array(content));
+    }
+
     let converse = translate_stream(&engine, chat, WireFormat::AmazonConverse, &[partial])?;
     assert_eq!(
         converse[1]["contentBlockDelta"]["delta"],
