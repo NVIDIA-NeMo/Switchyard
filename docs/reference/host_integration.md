@@ -175,7 +175,38 @@ Consume `steps` through the same model and Decision call handlers. Switchyard
 does not create provider clients or read their credentials. The host owns target
 prompts, provider settings and transport, and must keep answer attempts and
 fallbacks within the returned candidates. Existing `build()` handles do not
-accept target requirements. Per-run libsy state is not carried between Python calls.
+accept target requirements.
+
+### Store routing state in your application
+
+!!! note
+    Caller-managed `state`, `session_key`, and `session_close_id` apply to
+    unreleased `main` builds after `0.5.0`.
+
+Pass `state=None` to let the router keep session state. To store it yourself,
+pass `{}` on the first request. On later requests, pass the previous
+`outcome.state`.
+
+Call `session_key(headers)` to get the per-agent storage identity and final-turn
+flag, and `session_close_id(headers)` to detect session-wide final turns
+(including unidentifiable sub-agent turns where `session_key(headers)` returns
+`None`). When `session_key(headers)` returns `None`, route with `state={}` and
+do not save `outcome.state`. Otherwise store each agent separately, including
+the tenant and route ID in the storage key, for example
+`(tenant, route_id, identity["session_id"], identity["agent_id"])`.
+
+Run one request at a time for each key. On non-final turns, if a store read
+fails, route with `{}` and leave the saved state unchanged.
+
+When `session_close_id(headers)` returns an ID, stop accepting new requests for
+that session and record the close before waiting for active requests to finish.
+Delete the records for every agent in the session, even if routing or a store
+read fails, and resume unfinished cleanup after a restart. If you reuse session
+IDs, check the stored generation on both reads and writes so an earlier request
+cannot change the new session.
+
+Caller-managed state is unavailable for VGR, Advisor, Prefill, cache-aware
+Stage, and routes with task-scoped target requirements.
 
 ### Concurrent calls and cancellation
 
