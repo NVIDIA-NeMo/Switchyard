@@ -405,8 +405,13 @@ impl TranslatingLlmClient {
             return Err(LlmClientError::TemporarilyUnavailable);
         }
 
-        let mut body = observed_translation::encode_request(&llm_request, wire_format)
-            .map_err(|error| LlmClientError::RequestEncoding(error.to_string()))?;
+        let encoded = observed_translation::encode_request(&llm_request, wire_format);
+        let mut body = encoded.map_err(|error| match error {
+            TranslationError::LossyConversion(_) => LlmClientError::InvalidRequest {
+                message: error.to_string(),
+            },
+            _ => LlmClientError::RequestEncoding(error.to_string()),
+        })?;
         // `encode_request` round-trips a preserved same-format body verbatim,
         // which keeps the caller's original `model`. Set the provider model explicitly.
         let provider_model_id = self.provider_model(target_name);

@@ -1225,6 +1225,49 @@ id = "{ROUTE_MODEL}"
 }
 
 #[tokio::test]
+async fn invalid_chat_tool_allowlist_returns_client_error_before_dispatch() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = buffered_responses_app(&upstream, "model/efficient", false, false)?;
+    let mut request = json!({
+        "model": ROUTE_MODEL,
+        "messages": [{"role": "user", "content": "Look up the record"}],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}}
+        }],
+        "tool_choice": {
+            "type": "allowed_tools",
+            "allowed_tools": {
+                "mode": "required",
+                "tools": [{"type": "function", "function": {"name": "unknown_tool"}}]
+            }
+        }
+    });
+
+    let rejected = send(&app, "POST", "/v1/chat/completions", Some(request.clone())).await?;
+    assert!(upstream.calls.lock().await.is_empty());
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    let error = rejected.json()?;
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("allowed_tools translation requires"))
+    );
+
+    request["tool_choice"]["allowed_tools"]["tools"][0]["function"]["name"] = json!("lookup");
+    let corrected = send(&app, "POST", "/v1/chat/completions", Some(request)).await?;
+    assert_eq!(corrected.status, StatusCode::OK);
+    let calls = upstream.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["tool_choice"],
+        json!({"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn caller_metadata_cannot_replace_upstream_request() -> TestResult {
     let upstream = MockUpstream::start().await?;
     let app = buffered_responses_app(&upstream, "model/fallback", false, false)?;
