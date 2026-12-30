@@ -135,10 +135,14 @@ fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<&Messag
 /// instructions and the latest ordinary user message alone.
 fn trim_messages_before_latest(messages: &[Message], recent_turn_window: usize) -> Vec<&Message> {
     let is_instruction = |message: &Message| matches!(message.role, Role::System | Role::Developer);
-    let mut kept: Vec<&Message> = messages.iter().filter(|m| is_instruction(m)).collect();
     let Some(task) = latest_task_index(messages) else {
-        return kept;
+        return messages.iter().filter(|m| is_instruction(m)).collect();
     };
+    // Instructions after the task belong to a later turn, so they stay out.
+    let mut kept: Vec<&Message> = messages[..task]
+        .iter()
+        .filter(|m| is_instruction(m))
+        .collect();
     if recent_turn_window == 0 {
         kept.push(&messages[task]);
         return kept;
@@ -264,7 +268,23 @@ impl TaskInput {
     /// Selects conversation content without adding judge instructions.
     fn messages(&self, request: &Request) -> Vec<Message> {
         let latest = latest_task_message(&request.llm_request.messages);
-        self.selected_messages(request)
+        let selected = self.selected_messages(request);
+        // The latest-user-turn window ends at the task, so a tool call kept in
+        // the window can have its result after the task, outside the window.
+        // Drop such calls: the judge must not see a call without its result.
+        let answered: Option<HashSet<&str>> = (self.task_anchor == TaskAnchor::LatestUserTurn
+            && self.recent_turn_window.is_some())
+        .then(|| {
+            selected
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult(result) => Some(result.tool_call_id.as_str()),
+                    _ => None,
+                })
+                .collect()
+        });
+        selected
             .into_iter()
             .filter_map(|message| {
                 let is_latest = latest.is_some_and(|latest| std::ptr::eq(latest, message));
@@ -278,6 +298,12 @@ impl TaskInput {
                     .content
                     .iter()
                     .filter(|block| Self::includes(block, task_only))
+                    .filter(|block| match (block, &answered) {
+                        (ContentBlock::ToolCall(call), Some(answered)) => {
+                            answered.contains(call.id.as_str())
+                        }
+                        _ => true,
+                    })
                     .map(|block| {
                         if self.judge_max_images == Some(0)
                             && is_latest
@@ -2595,6 +2621,26 @@ mod tests {
                 Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION),
             ]
         );
+        // An instruction after the latest task belongs to a later turn.
+        let mut later_instruction = request.clone();
+        later_instruction
+            .llm_request
+            .messages
+            .push(Message::text(Role::Developer, "later instructions"));
+        assert_eq!(
+            TaskInput {
+                task_anchor: TaskAnchor::LatestUserTurn,
+                recent_turn_window: Some(0),
+                judge_max_images: None,
+                omit_inline_instructions: false,
+            }
+            .build_messages(&State::default(), &later_instruction),
+            vec![
+                Message::text(Role::System, "client instructions"),
+                Message::text(Role::User, "now write the migration"),
+                Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION),
+            ]
+        );
         assert_eq!(
             build(1, true),
             vec![
@@ -2691,6 +2737,49 @@ mod tests {
         assert_eq!(
             kept_pair[2],
             Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION)
+        );
+    }
+
+    #[test]
+    fn latest_user_turn_window_drops_tool_calls_whose_results_follow_the_task() {
+        // One assistant message calls two tools. The mixed user message answers
+        // the first call and carries the latest task, and the second result
+        // follows it, so the window ends before that result. The judge must not
+        // see the second call without its result.
+        let mut calls = tool_call("call-a");
+        calls.content.extend(tool_call("call-b").content);
+        let mut mixed = tool_result("call-a");
+        mixed.role = Role::User;
+        mixed.content.push(ContentBlock::Text {
+            text: "now write the migration".to_string(),
+        });
+        let mut trailing = tool_result("call-b");
+        trailing.role = Role::User;
+        let request = Request {
+            llm_request: LlmRequest {
+                messages: vec![
+                    Message::text(Role::User, "add caching to the fetcher"),
+                    calls,
+                    mixed.clone(),
+                    trailing,
+                ],
+                ..LlmRequest::default()
+            },
+            ..Request::default()
+        };
+        assert_eq!(
+            TaskInput {
+                task_anchor: TaskAnchor::LatestUserTurn,
+                recent_turn_window: Some(1),
+                judge_max_images: None,
+                omit_inline_instructions: false,
+            }
+            .build_messages(&State::default(), &request),
+            vec![
+                tool_call("call-a"),
+                mixed,
+                Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION),
+            ]
         );
     }
 
