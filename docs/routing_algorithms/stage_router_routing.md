@@ -752,8 +752,13 @@ adjacent anchors. Boundary ties resolve to the lower target.
 
 Around each interior boundary `m` between adjacent target anchors `a` and `b`,
 the closed ambiguity band is `[m - confidence_threshold * (m - a), m + confidence_threshold * (b - m)]`.
-Scores inside any band abstain and go to the optional classifier, then to the
-`picker` default. At `confidence_threshold = 1.0`, every score is ambiguous.
+Scores inside any band abstain and go to the optional classifier. If routing
+reaches the picker fallback, a score between anchors rounds down to the lower
+target for `efficient_first` or up to the upper target for `capable_first`.
+Exact anchor matches keep that target. This can select an intermediate target.
+The fallback uses the `picker` endpoint default when there are no tool signals
+or when there is no tool-result history and the score is neutral (`0.5`).
+At `confidence_threshold = 1.0`, every score is ambiguous.
 
 Worked example for `positions = [0.0, 0.4, 1.0]` and `confidence_threshold = 0.5`:
 
@@ -765,12 +770,12 @@ Worked example for `positions = [0.0, 0.4, 1.0]` and `confidence_threshold = 0.5
 A neutral tool signal scores `0.5`. In an evenly spaced three-target pool, `0.5`
 lands on the middle anchor, so neutral turns resolve straight to the middle
 target. Reaching the efficient target requires a clearly low score, and the
-fallback classifier and `picker` default see fewer turns. Shift `positions` if
+fallback classifier and picker see fewer turns. Shift `positions` if
 you want `0.5` to land inside an ambiguity band instead.
 
-Holds, hard overrides, handoff notes, endpoint system prompts, and the fall-open
-picker keep working on the two endpoints. Intermediate targets receive no hold
-and no endpoint prompt. Moving to an intermediate target clears active holds;
+Holds, hard overrides, handoff notes, and endpoint system prompts keep working
+on the two endpoints. Intermediate targets receive no hold and no endpoint
+prompt. Moving to an intermediate target clears active holds;
 switching from an intermediate target to an endpoint arms that endpoint's hold.
 
 When `pool.targets` has more than two targets and a `[routes.<name>.classifier]`
