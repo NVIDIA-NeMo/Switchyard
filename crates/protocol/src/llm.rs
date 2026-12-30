@@ -182,8 +182,34 @@ pub enum FileSource {
     FileData {
         /// Encoded or textual file data as supplied by the provider format.
         data: String,
-        /// Original filename, when supplied.
+        /// Original filename, document title, or filename derived from a document name and format.
         filename: Option<String>,
+        /// Whether to enable structured document citations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        citations: Option<bool>,
+        /// Additional context describing the document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+        /// File options grouped by wire format, such as `fields.openai_responses.detail`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extensions: Option<ProviderExtensions>,
+    },
+    /// A remote document reference. Translation never fetches the document.
+    FileUrl {
+        /// Original URL or S3 URI, including any query string.
+        url: String,
+        /// Explicit or inferred filename, including the format when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        /// Whether to enable structured document citations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        citations: Option<bool>,
+        /// Additional context describing the document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+        /// File options grouped by wire format, such as `fields.amazon_converse.bucket_owner`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extensions: Option<ProviderExtensions>,
     },
     /// Provider file source with no normalized representation.
     Raw(Value),
@@ -787,6 +813,10 @@ mod tests {
             }]
         }))?;
         assert_eq!(request.messages[0], Message::text(Role::User, "hello"));
+
+        let file = json!({"type": "file_data", "data": {"data": "aGk=", "filename": "hi.txt"}});
+        let source: FileSource = serde_json::from_value(file.clone())?;
+        assert_eq!(serde_json::to_value(source)?, file);
 
         let tool_call = ContentBlock::ToolCall(ToolCall {
             id: "call-1".to_string(),

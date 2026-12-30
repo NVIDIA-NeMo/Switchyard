@@ -1524,6 +1524,9 @@ async fn attachment_verifiers_receive_the_evidence_even_without_user_text() -> R
         source: FileSource::FileData {
             data: "data:application/pdf;base64,cGRm".into(),
             filename: Some("invoice.pdf".into()),
+            citations: None,
+            context: None,
+            extensions: None,
         },
     };
     let route = route(|_| {})?;
