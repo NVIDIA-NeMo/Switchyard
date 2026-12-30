@@ -88,14 +88,20 @@ impl InfraPolicy {
                 message: "infra requires one efficient and one capable model".into(),
             });
         };
-        if outcome.selected_model_id()? != efficient || efficient == capable {
+        if outcome.selected_model_id()? != efficient || models.same_serving_pool(efficient, capable)
+        {
             return Ok(false);
         }
         let (is_spillover, reason) = self
             .evaluate(signals, efficient, capable)
             .unwrap_or((false, "unknown_or_stale_signals"));
-        tracing::info!(task_model = %efficient, alternate_model = %capable, spillover = is_spillover, reason,
-            "queue routing decision");
+        tracing::info!(
+            task_model = %models.provider_model(efficient),
+            alternate_model = %models.provider_model(capable),
+            spillover = is_spillover,
+            reason,
+            "queue routing decision"
+        );
         if is_spillover {
             outcome.selected_model_ids.retain(|id| id != capable);
             outcome.selected_model_ids.insert(0, capable.clone());
@@ -190,8 +196,114 @@ mod tests {
             outcome.request.llm_request.model = None;
             assert_eq!(outcome.request.llm_request, request.llm_request);
         }
-        let mut invalid = policy;
+        let mut invalid = policy.clone();
         invalid.min_waiting_requests = 0;
         assert!(invalid.validate().is_err());
+
+        // Targets sharing a serving pool never spill to each other, whereas targets on
+        // distinct backends remain eligible even when they serve the same provider model ID.
+        let shared_pool_models = RuntimeModels::new(
+            [
+                (Category::Efficient, vec!["low-effort".into()]),
+                (Category::Capable, vec!["high-effort".into()]),
+            ]
+            .into(),
+        )
+        .with_provider_models(
+            [
+                (ModelId::from("low-effort"), ModelId::from("Qwen/Qwen3-32B")),
+                (
+                    ModelId::from("high-effort"),
+                    ModelId::from("Qwen/Qwen3-32B"),
+                ),
+            ]
+            .into(),
+        )
+        .with_serving_pools(
+            [
+                (
+                    ModelId::from("low-effort"),
+                    ModelId::from("dynamo\0Qwen/Qwen3-32B"),
+                ),
+                (
+                    ModelId::from("high-effort"),
+                    ModelId::from("dynamo\0Qwen/Qwen3-32B"),
+                ),
+            ]
+            .into(),
+        );
+        let split_backend_models = RuntimeModels::new(
+            [
+                (Category::Efficient, vec!["low-effort".into()]),
+                (Category::Capable, vec!["high-effort".into()]),
+            ]
+            .into(),
+        )
+        .with_provider_models(
+            [
+                (ModelId::from("low-effort"), ModelId::from("Qwen/Qwen3-32B")),
+                (
+                    ModelId::from("high-effort"),
+                    ModelId::from("Qwen/Qwen3-32B"),
+                ),
+            ]
+            .into(),
+        )
+        .with_serving_pools(
+            [
+                (
+                    ModelId::from("low-effort"),
+                    ModelId::from("cluster-a\0Qwen/Qwen3-32B"),
+                ),
+                (
+                    ModelId::from("high-effort"),
+                    ModelId::from("cluster-b\0Qwen/Qwen3-32B"),
+                ),
+            ]
+            .into(),
+        );
+        let target_signals: InfraSignals = [
+            (
+                ModelId::from("low-effort"),
+                ModelInfraSignals {
+                    load: Some(PoolLoad {
+                        sampled_at: Instant::now(),
+                        running: 1,
+                        min_waiting: 6,
+                        max_waiting: 6,
+                    }),
+                    local_inflight: 0,
+                },
+            ),
+            (
+                ModelId::from("high-effort"),
+                ModelInfraSignals {
+                    load: Some(PoolLoad {
+                        sampled_at: Instant::now(),
+                        running: 0,
+                        min_waiting: 0,
+                        max_waiting: 0,
+                    }),
+                    local_inflight: 0,
+                },
+            ),
+        ]
+        .into();
+        let mut shared_outcome =
+            RoutingOutcome::route_to("low-effort".into(), vec![], request.clone());
+        assert!(
+            !policy
+                .apply(&mut shared_outcome, &shared_pool_models, &target_signals)
+                .unwrap()
+        );
+        assert_eq!(shared_outcome.selected_model_id().unwrap(), "low-effort");
+
+        let mut split_outcome = RoutingOutcome::route_to("low-effort".into(), vec![], request);
+        assert!(
+            policy
+                .apply(&mut split_outcome, &split_backend_models, &target_signals)
+                .unwrap()
+        );
+        assert_eq!(split_outcome.selected_model_id().unwrap(), "high-effort");
     }
 }

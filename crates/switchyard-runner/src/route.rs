@@ -127,12 +127,24 @@ impl Route {
         targets: Vec<DecisionTarget>,
         models: RuntimeModels,
     ) -> Self {
-        let models = models.with_provider_models(
-            targets
-                .iter()
-                .map(|target| (ModelId::from(target.target.as_str()), target.model.clone()))
-                .collect(),
-        );
+        let models = models
+            .with_provider_models(
+                targets
+                    .iter()
+                    .map(|target| (ModelId::from(target.target.as_str()), target.model.clone()))
+                    .collect(),
+            )
+            .with_default_serving_pools(
+                targets
+                    .iter()
+                    .map(|target| {
+                        (
+                            ModelId::from(target.target.as_str()),
+                            RuntimeModels::serving_pool_id(&target.base_url, &target.model),
+                        )
+                    })
+                    .collect(),
+            );
         Self::from_lane(
             ExecutionLane::new(
                 algorithm,
@@ -352,6 +364,42 @@ impl Route {
         self
     }
 
+    /// Whether this route configures an infrastructure queue/spillover policy.
+    pub fn has_infra(&self) -> bool {
+        self.infra.is_some()
+    }
+
+    pub(crate) fn decision_targets(&self) -> impl Iterator<Item = (&ModelId, &DecisionTarget)> {
+        self.targets.iter()
+    }
+
+    pub(crate) fn is_completion_target(&self, target_id: &ModelId) -> bool {
+        let in_standard = |name: &str| {
+            let id = ModelId::from(name);
+            self.standard
+                .models
+                .models_for(&switchyard_protocol::Category::Any)
+                .contains(&id)
+                || self
+                    .standard
+                    .models
+                    .subagent_models_for(&switchyard_protocol::Category::Any)
+                    .contains(&id)
+        };
+        if in_standard(target_id.as_str()) {
+            return true;
+        }
+        #[cfg(not(target_os = "wasi"))]
+        if let Some(eligibility) = &self.eligibility
+            && eligibility
+                .lanes
+                .is_completion_alternative(target_id, in_standard)
+        {
+            return true;
+        }
+        false
+    }
+
     /// Apply the optional queue policy to a completed task decision.
     ///
     /// The host must hold its in-flight accounting lock through this call and the
@@ -364,12 +412,24 @@ impl Route {
         match &self.infra {
             Some(policy) => {
                 let lane = self.select_lane(&outcome.request)?;
-                if outcome.selected_model_ids.iter().any(|model| {
-                    !lane
-                        .models
-                        .models_for(&switchyard_protocol::Category::Any)
-                        .contains(model)
-                }) {
+                let is_subagent = outcome
+                    .request
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.is_subagent_work());
+                let subagent_pool = lane
+                    .models
+                    .subagent_models_for(&switchyard_protocol::Category::Any);
+                let allowed_models = if is_subagent && !subagent_pool.is_empty() {
+                    subagent_pool
+                } else {
+                    lane.models.models_for(&switchyard_protocol::Category::Any)
+                };
+                if outcome
+                    .selected_model_ids
+                    .iter()
+                    .any(|model| !allowed_models.contains(model))
+                {
                     return Err(LlmClientError::InvalidRequest {
                         message: "target requirements changed after the routing decision".into(),
                     }
