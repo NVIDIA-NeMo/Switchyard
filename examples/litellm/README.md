@@ -14,7 +14,7 @@ roles: before deployment selection it narrows the candidate set to the model sel
 Switchyard; after selection it applies any supported Switchyard request rewrite before LiteLLM
 translates and sends the provider request.
 
-The integration pins LiteLLM 1.102.0. Model inventory and routing policy are both owned by the
+The integration pins LiteLLM 1.108.33. Model inventory and routing policy are both owned by the
 deployer:
 
 - LiteLLM YAML defines the public model group, candidate models, credentials, and provider options.
@@ -93,7 +93,7 @@ service intermediate model calls. Stage's system prompts and handoff notes do no
 intermediate call, so the dual-role Stage plugin supports them. Unsupported behavior fails closed
 before LiteLLM sends inference.
 
-LiteLLM 1.102.0's routing context exposes structured messages but does not expose the caller's tools,
+LiteLLM 1.108.33's routing context exposes structured messages but does not expose the caller's tools,
 sampling controls, output controls, or provider-specific arguments. The adapter therefore uses
 delta semantics: a field explicitly changed by Switchyard overrides the corresponding LiteLLM
 argument, while a field Switchyard leaves at the adapter default does not clear or replace the
@@ -109,12 +109,14 @@ content, legacy `function` messages, and unknown roles or content blocks.
 
 ## Quick start with the local proxy
 
-Prerequisites are Docker Compose and an OpenRouter key with access to the example models. From this
-directory:
+You need Docker Compose and an OpenRouter key with access to the example models.
+Generate a separate key for the local proxy. Run the commands below in the same shell
+from this directory.
 
 ```bash
 cp deployment/.env.example deployment/.env
 # Set OPENROUTER_API_KEY in deployment/.env.
+export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 32)"
 docker compose -f deployment/compose.yaml up -d --build --wait
 curl -fsS http://127.0.0.1:4000/health/liveliness
 ```
@@ -123,6 +125,7 @@ The default profile is `stage`. Send a request to its public `switchyard` model 
 
 ```bash
 curl -i http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "switchyard",
@@ -209,7 +212,7 @@ efficient_system_prompt = "Handle this request as the efficient tier."
 | `capable_system_prompt` | no | nonempty system instruction used for the capable tier |
 | `efficient_system_prompt` | no | nonempty system instruction used for the efficient tier |
 
-Stage requires exactly two unique candidate model IDs. In pinned LiteLLM 1.102.0, the routing context
+Stage requires exactly two unique candidate model IDs. In pinned LiteLLM 1.108.33, the routing context
 preserves the matching `model_list` declaration order. Declare the capable model first and the
 efficient model second, as in the checked-in profile; an integration test locks this ordering
 contract. `picker` controls which tier is chosen without an escalation signal; it does not change
@@ -309,13 +312,14 @@ including its proxy dependencies, then install this Switchyard checkout into tha
 Point the plugin loader at a routing TOML and LiteLLM at the matching model YAML:
 
 ```bash
+export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 32)"
 export SWITCHYARD_LITELLM_CONFIG=/absolute/path/to/switchyard-new/examples/litellm/deployment/profiles/stage/switchyard.toml
 PYTHONPATH=/absolute/path/to/switchyard-new/examples/litellm/src \
   uv run litellm --config \
   /absolute/path/to/switchyard-new/examples/litellm/deployment/profiles/stage/litellm.yaml
 ```
 
-Keep LiteLLM at v1.102.0 when reproducing this example's verified behavior.
+Keep LiteLLM at v1.108.33 when reproducing this example's verified behavior.
 
 ## Tests
 
@@ -339,7 +343,8 @@ SWITCHYARD_LITELLM_E2E=1 \
 
 ## Troubleshooting
 
-- If Compose says the key is missing, place `OPENROUTER_API_KEY` in `deployment/.env`, or pass
+- If Compose reports a missing `LITELLM_MASTER_KEY`, export the local proxy key in your shell.
+- For a missing `OPENROUTER_API_KEY`, set it in `deployment/.env`, or pass
   another file with `docker compose --env-file /path/to/.env -f deployment/compose.yaml ...`.
 - If startup reports `SWITCHYARD_LITELLM_CONFIG`, verify that the selected profile contains a
   readable `switchyard.toml` and that its `algorithm` and fields match the tables above.
@@ -350,10 +355,12 @@ SWITCHYARD_LITELLM_E2E=1 \
 
 ## Security
 
-The bundled proxy is unauthenticated and binds only to loopback. It is intended for local
-development. Local `.env` files are excluded from the Docker build context; keep credentials out of
-YAML, TOML, source control, and command output. Configure LiteLLM authentication and follow its
-production deployment guidance before exposing the service.
+The bundled proxy requires `LITELLM_MASTER_KEY` to start. The quick start uses this key to
+authenticate inference requests. Compose publishes the proxy port only on loopback for local
+development. Follow LiteLLM's production deployment guidance before exposing the service.
+
+The Docker build excludes local `.env` files. Keep credentials out of YAML, TOML, source control,
+and command output.
 
 ## References
 

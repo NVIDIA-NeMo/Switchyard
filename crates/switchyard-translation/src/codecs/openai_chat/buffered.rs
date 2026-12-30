@@ -255,9 +255,27 @@ impl FormatCodec for OpenAiChatCodec {
                 "content": text_from_blocks(&instruction.content, "\n\n"),
             }));
         }
+        // Images from parallel tool calls must follow the entire group of replies.
+        let mut deferred_messages = Vec::new();
         for message in &request.messages {
-            messages.extend(encode_message_to_openai(message, &mut diagnostics, policy)?);
+            if message_has_tool_results(message) {
+                encode_message_with_tool_results_to_openai(
+                    message,
+                    &mut messages,
+                    &mut deferred_messages,
+                    &mut diagnostics,
+                    policy,
+                )?;
+            } else {
+                messages.append(&mut deferred_messages);
+                messages.push(encode_message_without_tool_results_to_openai(
+                    message,
+                    &mut diagnostics,
+                    policy,
+                )?);
+            }
         }
+        messages.append(&mut deferred_messages);
         body.insert("messages".to_string(), Value::Array(messages));
 
         if !tools.is_empty() {
@@ -928,30 +946,14 @@ pub(crate) fn decode_openai_tool_choice(value: &Value) -> ToolChoice {
     }
 }
 
-/// Encodes one normalized message into one or more OpenAI messages.
-pub(crate) fn encode_message_to_openai(
-    message: &Message,
-    diagnostics: &mut Vec<TranslationDiagnostic>,
-    policy: &TranslationPolicy,
-) -> Result<Vec<Value>> {
-    if message_has_tool_results(message) {
-        return encode_message_with_tool_results_to_openai(message, diagnostics, policy);
-    }
-
-    Ok(vec![encode_message_without_tool_results_to_openai(
-        message,
-        diagnostics,
-        policy,
-    )?])
-}
-
 // Splits mixed content so OpenAI tool-result messages stay separate.
 fn encode_message_with_tool_results_to_openai(
     message: &Message,
+    out: &mut Vec<Value>,
+    deferred_messages: &mut Vec<Value>,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
-) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
+) -> Result<()> {
     let mut pending_content = Vec::new();
 
     for block in &message.content {
@@ -986,13 +988,12 @@ fn encode_message_with_tool_results_to_openai(
     }
 
     push_pending_openai_message(
-        &mut out,
+        deferred_messages,
         message.role,
         &mut pending_content,
         diagnostics,
         policy,
-    )?;
-    Ok(out)
+    )
 }
 
 // Flushes accumulated non-tool-result content as a normal OpenAI message.

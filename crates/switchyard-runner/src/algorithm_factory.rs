@@ -25,15 +25,16 @@ impl AlgorithmFactory {
     /// Parses deployment TOML without resolving credentials or constructing provider clients.
     /// Invalid TOML returns a configuration error; routing settings are checked when building.
     pub fn from_toml(source: &str) -> Result<Self, RunnerError> {
-        let parse_error = |error: toml::de::Error| {
-            RunnerError::configuration_source(format!("failed to parse TOML: {error}"), error)
-        };
-        let mut config: DeploymentConfig = toml::from_str(source).map_err(parse_error)?;
-        config.source = toml::from_str(source).map_err(parse_error)?;
+        let mut config = DeploymentConfig::parse(source)?;
         config.infer_decision_judges();
         Ok(Self {
             config: Arc::new(config),
         })
+    }
+
+    /// Public aliases and delegation guidance keyed by role, including the reserved lead.
+    pub fn team(&self, name: &str) -> Option<&BTreeMap<String, crate::TeamMember>> {
+        self.config.teams.get(name)
     }
 
     /// Builds algorithms and their model groups, keyed by configured route `id`.

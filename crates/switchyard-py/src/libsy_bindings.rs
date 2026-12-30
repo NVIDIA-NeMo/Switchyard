@@ -16,11 +16,11 @@ use serde_json::Value;
 use switchyard_libsy::{
     Algorithm, CallDecision, CallModel, CapabilityJudgeConfig, ClassifierContractConfig,
     ClassifierResponseFormat, ClassifyTrigger, CustomClassifierConfig, CustomClassifierPolicy,
-    DEFAULT_UNMATCHED_STEPS, DecisionJudgeConfig, DeescalationConfig, EscalationJudgeConfig,
-    HandoffNoteConfig, LibsyError as RustLibsyError, LlmCapabilityConfig, LlmClassifierConfig,
-    LlmFallback, LlmTaskClassifier, Noop, PickerMode, Random, RoutingOutcome, RuntimeModels,
-    StageRouter, StageRouterConfig, State, Step as RustStep, StepStream, TaskClassifierConfig,
-    ToolSemantics,
+    DEFAULT_UNMATCHED_STEPS, DecisionJudgeConfig, DecisionThreshold, DeescalationConfig,
+    DirectClassifierConfig, EscalationJudgeConfig, HandoffNoteConfig, LibsyError as RustLibsyError,
+    LlmCapabilityConfig, LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, PickerMode,
+    Random, RoutingOutcome, RuntimeModels, StageRouter, StageRouterConfig, State, Step as RustStep,
+    StepStream, TaskClassifierConfig, ToolSemantics,
 };
 use switchyard_protocol::{
     Category, DecisionResponse, LlmClientError, LlmResponse, LlmResponseStream,
@@ -92,6 +92,54 @@ pub(crate) fn request_from_python(
         raw_request: None,
         metadata: headers.map(|headers| Metadata::from_headers(&headers)),
     })
+}
+
+/// Route the host's threshold decision without turning a raw score into a probability.
+#[pyclass(name = "_DecisionPolicy", module = "switchyard_rust.libsy", frozen)]
+struct PyDecisionPolicy {
+    threshold: DecisionThreshold,
+    #[pyo3(get)]
+    router: Py<PyAlgorithm>,
+}
+
+#[pymethods]
+impl PyDecisionPolicy {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        cutoff: f64,
+        choices: Option<Vec<String>>,
+        fallback: bool,
+    ) -> PyResult<Self> {
+        let threshold = DecisionThreshold::new(cutoff, choices).map_err(PyValueError::new_err)?;
+        let router = build_llm_classifier(LlmClassifierConfig::Direct {
+            default_target: if fallback {
+                Category::Capable
+            } else {
+                Category::Efficient
+            },
+            config: DirectClassifierConfig {
+                options: vec![Category::Capable, Category::Efficient],
+                fail_open: true,
+                classify_trigger: ClassifyTrigger::EveryRequest,
+                message_hash_fallback: false,
+                recent_turn_window: None,
+            },
+        })?;
+        Ok(Self {
+            threshold,
+            router: Py::new(py, router)?,
+        })
+    }
+
+    fn evaluate(&self, answer: &Bound<'_, PyAny>) -> PyResult<(f64, bool)> {
+        let result = if answer.is_instance_of::<PyDict>() {
+            self.threshold.evaluate_choices(&from_python(answer)?)
+        } else {
+            self.threshold.evaluate_score(from_python(answer)?)
+        };
+        result.map_err(PyValueError::new_err)
+    }
 }
 
 /// Classifier settings shared by standalone and stage-router classifiers.
@@ -1029,6 +1077,15 @@ impl PyAlgorithmFactory {
         Ok(Self { inner })
     }
 
+    /// Look up a team's public model aliases and worker guidance.
+    fn team(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let members = self
+            .inner
+            .team(name)
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name.to_owned()))?;
+        to_python(py, members)
+    }
+
     /// Build independent configured handles keyed by each route's public ID.
     fn build(&self, py: Python<'_>) -> PyResult<BTreeMap<String, Py<PyConfiguredAlgorithm>>> {
         let algorithms = py
@@ -1335,6 +1392,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     libsy_module.add_class::<PyConfiguredAlgorithm>()?;
     libsy_module.add_class::<PyCustomClassifierConfig>()?;
     libsy_module.add_class::<PyDecisionCall>()?;
+    libsy_module.add_class::<PyDecisionPolicy>()?;
     libsy_module.add_class::<PyDeescalationConfig>()?;
     libsy_module.add_class::<PyEscalationClassifierConfig>()?;
     libsy_module.add_class::<PyLlmClassifierConfig>()?;

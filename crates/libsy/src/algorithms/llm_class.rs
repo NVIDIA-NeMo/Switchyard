@@ -12,7 +12,9 @@ use serde_json::Value;
 use switchyard_protocol::{Category, ContentBlock, Message, Role};
 
 mod decision;
-pub use decision::{DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig};
+pub use decision::{
+    DecisionChoice, DecisionJudgeConfig, DecisionThreshold, DirectClassifierConfig,
+};
 use decision::{DecisionClassifier, DirectClassifier};
 
 use super::escalation;

@@ -25,9 +25,13 @@ If you need to preserve the upstream status for unmanaged traffic on these
 setups, send that traffic through a separate Relay instance with the plugin
 disabled.
 
-Relay 0.10.1 adds the HTTP-error API used by the 0.4.0 plugin. For managed
-routes, known upstream HTTP errors retain their status through this API.
-The client receives the generic message
+This plugin build uses `nemo-relay-plugin` `1.0.0` and requires Relay
+`>=1.0.0, <2.0.0`. Relay 1.0 uses native plugin API `v1.0`.
+Rebuild older plugin libraries before loading them into Relay 1.0.
+Upgrading Switchyard alone does not upgrade the Relay host.
+
+For managed routes, known upstream HTTP errors retain their status through
+Relay's HTTP-error API. The client receives the generic message
 `Switchyard route execution failed`; provider error bodies remain private.
 Failures without a known HTTP error status keep Relay's existing error handling.
 
@@ -188,8 +192,9 @@ Check the Relay host version against the published bundle you plan to install:
   requires Relay `>=0.10.1, <1.0.0` and native plugin API `1`, as specified in
   its packaged `relay-plugin.toml`.
 
-For other bundles, see the release notes and packaged manifest. For a source
-build, see the [manifest in your checkout](../../crates/switchyard-nemo-relay-plugin/relay-plugin.toml).
+For other bundles, see the release notes and packaged manifest. Builds from
+this checkout require Relay `>=1.0.0, <2.0.0` and native plugin API `v1.0`.
+For a source build, see the [manifest in your checkout](../../crates/switchyard-nemo-relay-plugin/relay-plugin.toml).
 
 Configure exactly one Switchyard deployment source: either
 `switchyard_config_path`, which points to the TOML used by `switchyard-server`,
