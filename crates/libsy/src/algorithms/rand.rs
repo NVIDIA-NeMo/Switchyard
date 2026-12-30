@@ -142,6 +142,10 @@ impl Algorithm for Random {
         "random"
     }
 
+    fn supports_host_state(&self) -> bool {
+        self.inner.supports_host_state()
+    }
+
     async fn route(
         self: Arc<Self>,
         driver: Driver,
