@@ -609,6 +609,7 @@ base_threshold = 0.5
 # How often the standalone judge runs: every_request (default), user_turn, or new_session.
 classify_trigger = "new_session"
 message_hash_fallback = true
+#task_anchor = "opening_task"
 #recent_turn_window = <unset>
 #judge_max_images = <unset>
 

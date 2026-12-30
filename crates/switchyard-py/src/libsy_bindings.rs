@@ -20,7 +20,7 @@ use switchyard_libsy::{
     DirectClassifierConfig, EscalationJudgeConfig, HandoffNoteConfig, LibsyError as RustLibsyError,
     LlmCapabilityConfig, LlmClassifierConfig, LlmFallback, LlmTaskClassifier, Noop, PickerMode,
     Random, RoutingOutcome, RuntimeModels, StageRouter, StageRouterConfig, State, Step as RustStep,
-    StepStream, TaskClassifierConfig, ToolSemantics,
+    StepStream, TaskAnchor, TaskClassifierConfig, ToolSemantics,
 };
 use switchyard_protocol::{
     Category, DecisionResponse, LlmClientError, LlmResponse, LlmResponseStream,
@@ -447,6 +447,7 @@ impl PyTaskClassifierConfig {
                 fail_open: true,
                 classify_trigger: classify_trigger(session_affinity),
                 message_hash_fallback,
+                task_anchor: TaskAnchor::default(),
                 recent_turn_window,
                 judge_max_images,
             },
