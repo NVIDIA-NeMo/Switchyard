@@ -532,7 +532,6 @@ impl Driver {
         self.session_final = session_final;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_host_managed(&self) -> bool {
         self.host_managed
     }
@@ -727,6 +726,42 @@ impl Driver {
             Scope::Parent => self.models.models_for(category),
             Scope::Subagent => self.models.subagent_models_for(category),
         }
+    }
+
+    pub(crate) fn allows_affinity_target(
+        &self,
+        target: &ModelId,
+        category: Option<&Category>,
+    ) -> bool {
+        if category == Some(&Category::Judge) {
+            return false;
+        }
+        if let Some(pair) = self.tier_targets.get() {
+            return match category {
+                None | Some(Category::Any) => pair.contains(target),
+                Some(Category::Capable) => pair[0] == *target,
+                Some(Category::Efficient) => pair[1] == *target,
+                Some(_) => false,
+            };
+        }
+        let groups = match self.scope {
+            Scope::Parent => Some(&self.models.by_category),
+            Scope::Subagent => self.models.subagent.as_ref(),
+        };
+        let Some(groups) = groups else {
+            return false;
+        };
+        let in_completion_pool = match groups.get(&Category::Any) {
+            Some(any) if !any.is_empty() => any.contains(target),
+            _ => groups
+                .iter()
+                .any(|(cat, models)| *cat != Category::Judge && models.contains(target)),
+        };
+        let in_category = category.is_none_or(|cat| {
+            let pool = self.models_for(cat);
+            pool.is_empty() || pool.contains(target)
+        });
+        in_completion_pool && in_category
     }
 
     pub(crate) fn for_judge(&self, judge: ModelId) -> Self {
