@@ -63,7 +63,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
         let index = data["contentBlockIndex"].as_u64().unwrap_or_default() as usize;
         let chunk = match kind.as_str() {
             "messageStart" => LlmResponseChunk::MessageStart {
-                id: Some(new_response_id()),
+                id: Some(new_response_id("converse_id")),
                 model: None,
             },
             "contentBlockStart" => {

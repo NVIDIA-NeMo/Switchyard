@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 use switchyard_translation::codecs::converse::{decode_response, encode_response};
 use switchyard_translation::{
-    ContentBlock, LossyConversionPolicy, PreservationPolicy, Result, Role, StopReason,
-    TranslationEngine, TranslationError, TranslationPolicy, UrlCitation, WireFormat,
+    ContentBlock, DeterministicIdPolicy, LossyConversionPolicy, PreservationPolicy, Result, Role,
+    StopReason, TranslationEngine, TranslationError, TranslationPolicy, UrlCitation, WireFormat,
 };
 
 fn response(content: Value) -> Value {
@@ -29,22 +29,32 @@ fn decodes_one_ordered_output_including_parallel_tool_calls() -> Result<()> {
         future
     ]));
     body["stopReason"] = json!("tool_use");
-    let decoded = decode_response(&body, &TranslationPolicy::default())?;
+    let preserve = TranslationPolicy {
+        deterministic_ids: DeterministicIdPolicy::Preserve,
+        ..strict_rebuild()
+    };
+    let decoded = decode_response(&body, &preserve)?;
     assert!(decoded.diagnostics.is_empty());
     let response = decoded.response;
-    let uuid = response
-        .id
-        .as_deref()
-        .unwrap()
-        .strip_prefix("converse_id_")
-        .unwrap();
-    assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 7);
-    assert_ne!(
-        response.id,
-        decode_response(&body, &TranslationPolicy::default())?
-            .response
-            .id
-    );
+    assert_eq!(response.id, None);
+    let custom = TranslationPolicy {
+        deterministic_ids: DeterministicIdPolicy::GenerateStable {
+            prefix: "claim12".into(),
+        },
+        ..strict_rebuild()
+    };
+    for (prefix, policy) in [("sw_", TranslationPolicy::default()), ("claim12_", custom)] {
+        let generated = decode_response(&body, &policy)?;
+        assert!(generated.diagnostics.is_empty());
+        assert_eq!(generated.response.outputs, response.outputs);
+        let id = generated.response.id.as_deref().unwrap();
+        let uuid = uuid::Uuid::parse_str(id.strip_prefix(prefix).unwrap()).unwrap();
+        assert_eq!(uuid.get_version_num(), 7);
+        assert_ne!(
+            generated.response.id,
+            decode_response(&body, &policy)?.response.id
+        );
+    }
     assert_eq!(response.model, None);
     assert_eq!(response.outputs.len(), 1);
     let output = &response.outputs[0];

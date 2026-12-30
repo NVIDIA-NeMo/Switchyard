@@ -20,6 +20,7 @@ use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
 };
 use crate::format::FormatId;
+use crate::policy::DeterministicIdPolicy;
 use crate::util::{
     capture_request_preservation, capture_response_preservation, exact_preserved_request,
     exact_preserved_response, json_string, push_lossy, reject_responses_native_input_item,
@@ -431,7 +432,10 @@ impl FormatCodec for AmazonConverseCodec {
             normalized
         });
         let mut response = AggLlmResponse {
-            id: Some(new_response_id()),
+            id: match &policy.deterministic_ids {
+                DeterministicIdPolicy::Preserve => None,
+                DeterministicIdPolicy::GenerateStable { prefix } => Some(new_response_id(prefix)),
+            },
             outputs: vec![ResponseOutput {
                 role: Role::Assistant,
                 content,

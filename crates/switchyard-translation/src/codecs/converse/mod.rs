@@ -25,9 +25,9 @@ pub(crate) const MAX_TEMPERATURE: f64 = 1.0;
 // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InferenceConfiguration.html
 const MAX_STOP_SEQUENCES: usize = 2_500;
 
-// Converse omits a response ID, so assign one to each decoded response.
-fn new_response_id() -> String {
-    format!("converse_id_{}", uuid::Uuid::now_v7())
+// Stored conversations need distinct IDs even when Converse returns identical replies.
+fn new_response_id(prefix: &str) -> String {
+    format!("{prefix}_{}", uuid::Uuid::now_v7())
 }
 
 fn usage_fields(usage: &Usage) -> Value {
