@@ -29,6 +29,7 @@ use crate::eligibility::{EligibilityPolicy, validate_labels};
 use crate::route::ExecutionLane;
 #[cfg(not(target_os = "wasi"))]
 use crate::runner::ModelPropertiesProbe;
+use crate::teams::{Teams, with_role_context};
 #[cfg(not(target_os = "wasi"))]
 use crate::{
     AlgorithmFactory, AuxiliaryTarget, CallerAuthKind, DecisionTarget, ModelCapabilities, Route,
@@ -43,7 +44,7 @@ const MAX_CONFIGURED_RETRIES: u32 = 10;
 /// This function returns a deployment's declared credential variable names without reading their values.
 /// It parses the deployment and checks its schema version before returning names from LLM and decision clients.
 pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> {
-    let config: DeploymentConfig = toml::from_str(source).map_err(|_| {
+    let config = DeploymentConfig::parse(source).map_err(|_| {
         RunnerError::configuration(
             "Could not parse the server config to read credential references.",
         )
@@ -58,9 +59,12 @@ pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> 
         .values()
         .filter_map(|client| client.api_key_env.clone())
         .collect();
-    for client in config.decision_clients.values() {
-        variables.insert(client.api_key_env.clone());
-    }
+    variables.extend(
+        config
+            .decision_clients
+            .values()
+            .filter_map(|client| client.api_key_env.clone()),
+    );
     if variables
         .iter()
         .any(|name| name.trim().is_empty() || name.contains(['\0', '=']))
@@ -108,9 +112,7 @@ pub struct TargetModel {
 /// This function lists each route's targets without building clients or reading credentials.
 /// It returns the same parse error the server reports for a config that does not match the schema.
 pub fn route_targets(source: &str) -> Result<Vec<RouteTargets>, RunnerError> {
-    let config: DeploymentConfig = toml::from_str(source).map_err(|error| {
-        RunnerError::configuration_source(format!("failed to parse TOML: {error}"), error)
-    })?;
+    let config = DeploymentConfig::parse(source)?;
     config.check_schema_version()?;
     Ok(config
         .routes
@@ -163,8 +165,9 @@ pub(crate) struct DeploymentConfig {
     #[serde(default)]
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
     routes: BTreeMap<String, RouteConfig>,
+    #[serde(skip)]
+    pub(crate) teams: Teams,
     /// The source document, kept to show each route's configuration in its model description.
-    /// A second parse keeps field-level error locations in the typed parse.
     #[serde(skip)]
     pub(crate) source: toml::Table,
 }
@@ -271,6 +274,7 @@ fn check_distinct_pool_targets(
 
 // Routing uses target names; telemetry uses provider IDs.
 fn build_resolved_algorithm<'a>(
+    teams: &Teams,
     route_name: &str,
     algorithm: &AlgorithmSpec,
     targets: &LaneTargets<'_>,
@@ -288,6 +292,7 @@ fn build_resolved_algorithm<'a>(
         .values()
         .map(|target| (ModelId::from(target.name), target.config.id.clone()))
         .collect();
+    let models = with_role_context(teams, route_name, models);
     Ok((algorithm, models.with_provider_models(provider_models)))
 }
 
@@ -456,6 +461,25 @@ impl RouteConfig {
 }
 
 impl DeploymentConfig {
+    pub(crate) fn parse(source: &str) -> RunnerResult<Self> {
+        let parse_error = |error: toml::de::Error| {
+            RunnerError::configuration_source(format!("failed to parse TOML: {error}"), error)
+        };
+        let mut document: toml::Table = toml::from_str(source).map_err(parse_error)?;
+        let mut config: Self = if let Some(definitions) = document.remove("teams") {
+            let teams = crate::teams::expand(&mut document, definitions)?;
+            let mut config: Self = document.clone().try_into().map_err(parse_error)?;
+            config.teams = teams;
+            config.validate()?;
+            config
+        } else {
+            // Keep field-level error locations for ordinary deployments.
+            toml::from_str(source).map_err(parse_error)?
+        };
+        config.source = document;
+        Ok(config)
+    }
+
     /// Judges called through a decision target use the default decision settings
     /// when the route omits a `decision` table.
     pub(crate) fn infer_decision_judges(&mut self) {
@@ -611,7 +635,7 @@ impl DeploymentConfig {
             .into_iter()
             .map(|mapping| (mapping.target_name, mapping.model_id));
         let (algorithm, models) =
-            build_resolved_algorithm(route_name, &algorithm, &targets, decisions)?;
+            build_resolved_algorithm(&self.teams, route_name, &algorithm, &targets, decisions)?;
         Ok((algorithm, models.with_target_restriction()))
     }
 
@@ -861,7 +885,7 @@ impl DeploymentConfig {
                 route_name: route_name.as_str(),
                 config,
                 algorithm,
-                models,
+                models: with_role_context(&self.teams, route_name, models),
             })
         })
     }
@@ -1132,6 +1156,7 @@ impl DeploymentConfig {
             built
         } else {
             build_resolved_algorithm(
+                &self.teams,
                 route_name,
                 route,
                 targets,
@@ -1300,7 +1325,10 @@ impl DeploymentConfig {
                         "decision client {name} timeout_ms must be at least 1"
                     )));
                 }
-                let api_key = read_api_key(&format!("decision client {name}"), api_key_env)?;
+                let api_key = api_key_env
+                    .as_deref()
+                    .map(|variable| read_api_key(&format!("decision client {name}"), variable))
+                    .transpose()?;
                 let timeout = Duration::from_millis(*timeout_ms);
                 let client = match format {
                     DecisionFormat::SystemOne => {
@@ -1313,7 +1341,7 @@ impl DeploymentConfig {
                     }
                 }
                 .map_err(|error| RunnerError::configuration(error.to_string()))?;
-                provider_api_keys.push(api_key);
+                provider_api_keys.extend(api_key);
                 Ok((name.clone(), client))
             })
             .collect()
@@ -1656,7 +1684,8 @@ enum ContextDiscovery {
 struct DecisionClientConfig {
     format: DecisionFormat,
     endpoint: HttpBaseUrl,
-    api_key_env: String,
+    /// Unset sends no `Authorization` header.
+    api_key_env: Option<String>,
     timeout_ms: u64,
 }
 
@@ -2699,6 +2728,22 @@ task_typing = false
                 panic!("expected VGR route");
             };
             assert_eq!(config.compact_handoff, setting.ends_with("= true"));
+            assert!(runner_from_toml(&source)?.route("switchyard/vgr").is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vgr_verifier_reply_settings_are_opt_in_from_toml() -> RunnerResult<()> {
+        let explicit = "verifier_reasoning_tokens = 512\nturn_judge_single_message = true";
+        for (settings, tokens, single) in [("", 0, false), (explicit, 512, true)] {
+            let source = format!("{}\n{settings}\n", vgr_config());
+            let parsed: DeploymentConfig = toml::from_str(&source).expect("valid VGR config");
+            let AlgorithmSpec::Vgr { config } = &parsed.routes["vgr"].algorithm else {
+                panic!("expected VGR route");
+            };
+            assert_eq!(config.verifier_reasoning_tokens, tokens);
+            assert_eq!(config.turn_judge_single_message, single);
             assert!(runner_from_toml(&source)?.route("switchyard/vgr").is_some());
         }
         Ok(())

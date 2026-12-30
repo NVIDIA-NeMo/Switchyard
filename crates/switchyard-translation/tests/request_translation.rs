@@ -380,12 +380,12 @@ fn responses_allowed_tools_is_translated_or_rejected() -> TestResult {
             assert_eq!(output.body["tool_choice"], body["tool_choice"]);
             assert_eq!(output.body["tools"], body["tools"]);
 
-            let chat = json!({
+            let mut chat = json!({
                 "model": "route",
                 "messages": [{"role": "user", "content": "Inspect tool policy."}],
                 "tools": [
-                    {"type": "function", "function": {"name": "safe_lookup", "parameters": {"type": "object"}}},
-                    {"type": "function", "function": {"name": "delete_all_records", "parameters": {"type": "object"}}}
+                    {"type": "function", "function": {"name": "safe_lookup", "description": "Read a record", "parameters": {"type": "object"}}},
+                    {"type": "function", "function": {"name": "delete_all_records", "description": "Excluded tool", "parameters": {"type": "object"}}}
                 ],
                 "tool_choice": {
                     "type": "allowed_tools",
@@ -414,6 +414,42 @@ fn responses_allowed_tools_is_translated_or_rejected() -> TestResult {
                 output.body["tool_choice"],
                 json!({"type": if mode == "required" { "any" } else { "auto" }})
             );
+
+            let to_responses = |request: &Value| {
+                engine.translate_request(
+                    WireFormat::OpenAiChat,
+                    WireFormat::OpenAiResponses,
+                    request,
+                    &policy,
+                )
+            };
+            let output = to_responses(&chat)?;
+            assert_eq!(output.body["tool_choice"], body["tool_choice"]);
+            assert_eq!(output.body["tools"], body["tools"]);
+
+            chat["tool_choice"]["allowed_tools"]["tools"] = json!([
+                {"type": "function", "function": {"name": "delete_all_records"}},
+                {"type": "function", "function": {"name": "safe_lookup"}}
+            ]);
+            let output = to_responses(&chat)?;
+            assert_eq!(
+                output.body["tool_choice"]["tools"],
+                json!([
+                    {"type": "function", "name": "delete_all_records"},
+                    {"type": "function", "name": "safe_lookup"}
+                ])
+            );
+
+            for selector in [
+                json!({"type": "custom", "custom": {"name": "lookup"}}),
+                json!({"type": "function", "function": {"name": "unknown"}}),
+            ] {
+                chat["tool_choice"]["allowed_tools"]["tools"][1] = selector;
+                assert!(matches!(
+                    to_responses(&chat),
+                    Err(TranslationError::LossyConversion(_))
+                ));
+            }
         }
     }
     Ok(())
@@ -4044,26 +4080,35 @@ fn openai_request_to_anthropic_parameters() -> TestResult {
     Ok(())
 }
 
-// Verifies OpenAI string stop values map to Anthropic stop_sequences arrays.
 #[test]
-fn openai_stop_string_maps_to_anthropic_stop_sequences() -> TestResult {
+fn openai_stop_values_translate_to_all_supported_targets() -> TestResult {
     let engine = TranslationEngine::default();
-    let body = json!({
-        "model": "gpt-5",
-        "messages": [{"role": "user", "content": "hi"}],
-        "stop": "END"
-    });
-
-    let output = engine
-        .translate_request(
+    let policy = normalized_policy();
+    for (source, body) in [
+        (
             WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-            &body,
-            &TranslationPolicy::default(),
-        )?
-        .body;
-
-    assert_eq!(output["stop_sequences"], json!(["END"]));
+            json!({"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"stop":"END"}),
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({"model":"test","input":"hi","stop":["END"]}),
+        ),
+    ] {
+        let request = engine.decode_request(source, &body, &policy)?.request;
+        for (target, path) in [
+            (WireFormat::OpenAiChat, "/stop"),
+            (WireFormat::AnthropicMessages, "/stop_sequences"),
+            (WireFormat::AmazonConverse, "/inferenceConfig/stopSequences"),
+        ] {
+            let output = engine.encode_request(target, &request, &policy)?;
+            assert_eq!(
+                output.body.pointer(path),
+                Some(&json!(["END"])),
+                "{source} to {target}"
+            );
+        }
+        assert!(!request.extensions.fields.contains_key("stop"));
+    }
     Ok(())
 }
 
@@ -4806,6 +4851,43 @@ fn responses_parallel_tool_calls_pair_with_their_outputs() -> TestResult {
             ("function_call_output", "call-a"),
             ("function_call", "call-b"),
             ("function_call_output", "call-b"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn responses_tool_images_follow_all_parallel_chat_results() -> TestResult {
+    let image = "https://example.com/chart.png";
+    let body = json!({"model": "route", "input": [
+        {"type": "function_call", "name": "chart", "call_id": "a", "arguments": "{}"},
+        {"type": "function_call", "name": "summary", "call_id": "b", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "a", "output": [
+            {"type": "input_text", "text": "Chart ready"},
+            {"type": "input_image", "image_url": image}
+        ]},
+        {"type": "function_call_output", "call_id": "b", "output": "Sales rose"},
+        {"type": "message", "role": "user", "content": "Explain the trend"}
+    ]});
+
+    let chat = TranslationEngine::default()
+        .translate_request(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["tool_calls"][0]["id"], "a");
+    assert_eq!(messages[0]["tool_calls"][1]["id"], "b");
+    assert_eq!(
+        &messages[1..],
+        &[
+            json!({"role": "tool", "tool_call_id": "a", "content": "Chart ready"}),
+            json!({"role": "tool", "tool_call_id": "b", "content": "Sales rose"}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": image}}]}),
+            json!({"role": "user", "content": "Explain the trend"}),
         ]
     );
     Ok(())
@@ -5791,6 +5873,41 @@ fn openai_prompt_caching_translates_to_anthropic_unless_explicitly_disabled() ->
 }
 
 #[test]
+fn anthropic_messages_gates_injected_cache_control_on_anthropic_model() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+
+    for (source, body, expected) in [
+        (
+            WireFormat::OpenAiResponses,
+            json!({"model": "nvidia/nvidia/nemotron-3.5-super-vl", "input": "hello"}),
+            None,
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"model": "nvidia/nvidia/nemotron-3.5-super-vl", "messages": [{"role": "user", "content": "hello"}]}),
+            None,
+        ),
+        (
+            WireFormat::AnthropicMessages,
+            json!({
+                "model": "nvidia/nvidia/nemotron-3.5-super-vl",
+                "max_tokens": 64,
+                "cache_control": {"type": "ephemeral"},
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            Some(json!({"type": "ephemeral"})),
+        ),
+    ] {
+        let output = engine
+            .translate_request(source, WireFormat::AnthropicMessages, &body, &policy)?
+            .body;
+        assert_eq!(output.get("cache_control"), expected.as_ref());
+    }
+    Ok(())
+}
+
+#[test]
 fn non_anthropic_formats_add_cache_control_for_anthropic_models_unless_disabled() -> TestResult {
     let engine = TranslationEngine::default();
     let default_policy = TranslationPolicy::default();
@@ -5893,5 +6010,66 @@ fn non_anthropic_formats_add_cache_control_for_anthropic_models_unless_disabled(
         )?
         .body;
     assert!(converse_other.get("additionalModelRequestFields").is_none());
+    Ok(())
+}
+
+#[test]
+fn stop_sequences_follow_target_limits_and_loss_policy() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let strict = TranslationPolicy {
+        lossy_conversion_policy: LossyConversionPolicy::Reject,
+        ..normalized_policy()
+    };
+    let chat = engine.translate_request(
+        WireFormat::AmazonConverse,
+        WireFormat::OpenAiChat,
+        &json!({
+            "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+            "inferenceConfig": {"stopSequences": []}
+        }),
+        &strict,
+    )?;
+    assert!(chat.body.get("stop").is_none());
+    assert!(chat.diagnostics.is_empty());
+
+    for (target, path, limit) in [
+        (WireFormat::OpenAiChat, "/stop", 4),
+        (
+            WireFormat::AmazonConverse,
+            "/inferenceConfig/stopSequences",
+            2500,
+        ),
+        (WireFormat::OpenAiResponses, "/stop", 0),
+    ] {
+        let stops: Vec<_> = (0..=limit).map(|i| format!("END{i}")).collect();
+        let body = json!({
+            "model": "test", "max_tokens": 100, "stop_sequences": stops,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let mut request = engine
+            .decode_request(WireFormat::AnthropicMessages, &body, &policy)?
+            .request;
+        assert_eq!(request.output.stop_sequences.as_ref(), Some(&stops));
+        let encoded = engine.encode_request(target, &request, &policy)?;
+        assert_eq!(encoded.diagnostics.len(), 1);
+        assert_eq!(encoded.diagnostics[0].code, "lossy_conversion");
+        if limit == 0 {
+            assert!(encoded.body.pointer(path).is_none());
+            assert!(encoded.body.get("stop_sequences").is_none());
+        } else {
+            assert_eq!(encoded.body.pointer(path), Some(&json!(&stops[..limit])));
+        }
+        assert!(matches!(
+            engine.encode_request(target, &request, &strict),
+            Err(TranslationError::LossyConversion(_))
+        ));
+        request.output.stop_sequences = Some(stops[..limit].to_vec());
+        let exact = engine.encode_request(target, &request, &strict)?;
+        assert!(exact.diagnostics.is_empty());
+        if limit > 0 {
+            assert_eq!(exact.body.pointer(path), encoded.body.pointer(path));
+        }
+    }
     Ok(())
 }

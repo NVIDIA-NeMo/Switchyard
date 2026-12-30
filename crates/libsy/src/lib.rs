@@ -7,7 +7,7 @@
 mod core;
 pub use core::algorithm::{
     Algorithm, AnswerSummary, Call, CallDecision, CallModel, Driver, RoutingOutcome, RuntimeModels,
-    Step, StepStream, drive,
+    SessionGuard, Step, StepStream, drive,
 };
 pub use core::classifier::{Classification, Classifier, Score};
 pub use core::processor::{Event, Processor};
@@ -23,8 +23,8 @@ pub use algorithms::composite::{CompositeJudgeConfig, CompositeRouter};
 pub use algorithms::infra::InfraPolicy;
 pub use algorithms::llm_class::{
     CapabilityJudgeConfig, CustomClassifierConfig, CustomClassifierPolicy, DEFAULT_UNMATCHED_STEPS,
-    DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig, LlmCapabilityConfig,
-    LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig,
+    DecisionChoice, DecisionJudgeConfig, DecisionThreshold, DirectClassifierConfig,
+    LlmCapabilityConfig, LlmClassifierConfig, LlmTaskClassifier, TaskClassifierConfig,
 };
 pub use algorithms::noop::Noop;
 pub use algorithms::passthrough::Passthrough;

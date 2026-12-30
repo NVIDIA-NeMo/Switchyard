@@ -269,8 +269,16 @@ def test_reflection_transient_retries(prompt_case, tmp_path, monkeypatch, error_
     assert (output / "prompt.txt").exists()
 
 
-def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("json_output", [False, True])
+def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys, json_output):
     path, calls, tasks, reflections = prompt_case
+    reflect = LM.__call__
+
+    def reflect_with_diagnostic(self, request):
+        print("Reflection provider diagnostic")
+        return reflect(self, request)
+
+    monkeypatch.setattr(LM, "__call__", reflect_with_diagnostic)
     # Duplicate inputs exercise grouping through the CLI and reflection path.
     for target in ("a", "b"):
         records = [asdict(t.outcomes[target]) for t in tasks]
@@ -299,6 +307,8 @@ def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
         "--output-dir",
         str(output),
     ]
+    if json_output:
+        args.append("--json")
     assert main(args) == 0
     report = json.loads((output / "result.json").read_text())
     assert report["mode"] == "prompt" and report["status"] == "selected"
@@ -316,9 +326,15 @@ def test_prompt_only_cli(prompt_case, tmp_path, monkeypatch, capsys):
     heldout = [t.task_instruction for t in tasks if t.task_id in cohorts["heldout"]]
     assert reflections and all(text not in request for request in reflections for text in heldout)
     assert all(text not in json.dumps(calls) for text in heldout)
-    summary = capsys.readouterr().out
-    assert "Prompt selected on validation" in summary and "Validation BCE:" in summary
-    assert "Objective:" not in summary and "Targets met" not in summary
+    captured = capsys.readouterr()
+    if json_output:
+        assert json.loads(captured.out) == report
+        assert "Reflection provider diagnostic" in captured.err
+    if not json_output:
+        assert "Prompt selected on validation" in captured.out
+        assert "Validation BCE:" in captured.out
+        assert "Reflection provider diagnostic" in captured.out
+        assert "Objective:" not in captured.out and "Targets met" not in captured.out
     count = len(calls)
     for invalid in (
         args + ["--objectives", '{"maximize":"mean_reward"}'],

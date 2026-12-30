@@ -240,6 +240,59 @@ impl Metadata {
     pub fn is_subagent_work(&self) -> bool {
         self.is_delegated_work
     }
+
+    /// Identifies this conversation stream for per-session state.
+    ///
+    /// Returns `None` when `session_id` is missing or empty, or when `is_subagent` is
+    /// set without a non-empty `agent_id`, so an unidentifiable child does not share
+    /// the parent session's state.
+    pub fn session_key(&self) -> Option<SessionKey> {
+        let session_id = self
+            .session_id
+            .as_deref()
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        let agent_id = self
+            .agent_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if self.is_subagent && agent_id.is_none() {
+            return None;
+        }
+        Some(SessionKey {
+            session_id,
+            agent_id,
+        })
+    }
+}
+
+/// Identifies a conversation stream for per-session routing state.
+///
+/// A parent session and its sub-agents may share a `session_id` while carrying distinct
+/// `agent_id` values. Keying state by both keeps their routing state separate.
+///
+/// Use [`Metadata::session_key`] to build a key from request metadata; it filters empty
+/// IDs and returns `None` for sub-agents that lack an `agent_id`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SessionKey {
+    /// Stable identifier for the session or conversation.
+    pub session_id: String,
+    /// Optional agent identifier distinguishing agents within a session.
+    pub agent_id: Option<String>,
+}
+
+impl SessionKey {
+    /// Creates a key for a non-empty `session_id` and an optional `agent_id`.
+    ///
+    /// An empty `agent_id` is normalized to `None`. Prefer [`Metadata::session_key`]
+    /// when deriving keys from request metadata.
+    pub fn new(session_id: impl Into<String>, agent_id: Option<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            agent_id: agent_id.filter(|id| !id.is_empty()),
+        }
+    }
 }
 
 /// Returns `(parent_agent_id, is_subagent, is_delegated_work)` from the headers.

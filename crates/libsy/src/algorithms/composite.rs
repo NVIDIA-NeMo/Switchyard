@@ -187,7 +187,7 @@ impl CompositeRouter {
                 )?)
             }
             CompositeJudgeConfig::Custom(config) => {
-                LlmTaskClassifier::custom_classifier(&config, true)?
+                LlmTaskClassifier::custom_classifier(&config, true, false)?
             }
         };
         Ok(TierSetter {

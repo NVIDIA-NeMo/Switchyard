@@ -13,7 +13,9 @@ use serde_json::Value;
 use switchyard_protocol::{Category, ContentBlock, McpContent, Message, Role};
 
 mod decision;
-pub use decision::{DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig};
+pub use decision::{
+    DecisionChoice, DecisionJudgeConfig, DecisionThreshold, DirectClassifierConfig,
+};
 use decision::{DecisionClassifier, DirectClassifier};
 
 use super::escalation;
@@ -1092,7 +1094,7 @@ impl LlmTaskClassifier {
 
     fn build_custom(default_target: Category, config: CustomClassifierConfig) -> Result<Self> {
         Self::from_classifier(
-            Self::custom_classifier(&config, false)?,
+            Self::custom_classifier(&config, false, false)?,
             ClassifierRouteConfig {
                 default_target,
                 classify_trigger: config.classify_trigger,
@@ -1119,6 +1121,7 @@ impl LlmTaskClassifier {
     pub(crate) fn custom_classifier(
         config: &CustomClassifierConfig,
         fail_open: bool,
+        strict_verdicts: bool,
     ) -> Result<Arc<dyn Classifier>> {
         config.validate()?;
         let contract =
@@ -1143,7 +1146,8 @@ impl LlmTaskClassifier {
             ),
             policy,
         )
-        .with_error_recovery(fail_open);
+        .with_error_recovery(fail_open)
+        .with_strict_verdicts(strict_verdicts);
         let classifier = if fail_open {
             classifier.with_evidence(|_, verdict| {
                 verdict.map(|_| serde_json::json!({"source": "llm-classifier"}))

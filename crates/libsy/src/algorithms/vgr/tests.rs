@@ -207,6 +207,15 @@ fn trajectory_labels_agree_with_tool_failure_counts() {
         ("done", Some(true), true),
         (r#"{"exit_code":0,"error":"expected failure"}"#, None, false),
         (r#"{"exit_code":0}"#, Some(true), false),
+        // Empty error values alone do not imply failure.
+        (
+            r#"{"output":{"record_id":"alpha","value":"17.30"},"error":null}"#,
+            Some(false),
+            false,
+        ),
+        (r#"{"content":"saved","error":""}"#, None, false),
+        (r#"{"content":"saved","error":false}"#, None, false),
+        (r#"{"error":{"code":404}}"#, Some(false), true),
         ("done", None, false),
     ] {
         let session = request(vec![

@@ -214,6 +214,86 @@ fn finish_closes_only_open_replayed_converse_blocks() {
     );
 }
 
+// A terminal marker must retain tool-use completion even without a finish-reason chunk.
+#[test]
+fn chat_tool_call_finishes_converse_with_tool_use_reason() {
+    let engine = TranslationEngine::default();
+    for (finish_reason, is_async) in [
+        (Some("tool_calls"), false),
+        (None, false),
+        (Some("length"), false),
+        (Some("tool_calls"), true),
+        (None, true),
+        (Some("length"), true),
+    ] {
+        let mut source = vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_weather","type":"function","function":{"name":"lookup_","arguments":"{\"city\":"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"\"Paris\"}"}}]}}]}),
+        ];
+        if let Some(reason) = finish_reason {
+            source.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]}));
+        }
+        let events: Vec<Value> = if is_async {
+            let mut sse: String = source
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            sse.push_str("data: [DONE]\n\n");
+            let decoded = engine
+                .decode_stream(WireFormat::OpenAiChat, stream::iter([Ok(sse.into_bytes())]))
+                .unwrap();
+            block_on(
+                engine
+                    .encode_stream(CONVERSE, decoded, None)
+                    .unwrap()
+                    .try_collect(),
+            )
+            .unwrap()
+        } else {
+            let mut state = StreamTranslationState::new(WireFormat::OpenAiChat, CONVERSE);
+            let mut events = Vec::new();
+            for event in source {
+                events.extend(
+                    engine
+                        .translate_event(&mut state, WireFormat::OpenAiChat, CONVERSE, &event)
+                        .unwrap(),
+                );
+            }
+            events.extend(engine.finish_stream(&mut state, CONVERSE).unwrap());
+            assert!(
+                engine
+                    .finish_stream(&mut state, CONVERSE)
+                    .unwrap()
+                    .is_empty()
+            );
+            events
+        };
+        let tools: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["contentBlockStart"]["start"].get("toolUse"))
+            .collect();
+        assert_eq!(
+            tools,
+            [&json!({"name":"lookup_weather","toolUseId":"call_weather"})]
+        );
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| event["contentBlockDelta"]["delta"]["toolUse"]["input"].as_str())
+            .collect();
+        assert_eq!(arguments, r#"{"city":"Paris"}"#);
+        let stop_reason = if finish_reason == Some("length") {
+            "max_tokens"
+        } else {
+            "tool_use"
+        };
+        assert_eq!(
+            events.last().unwrap(),
+            &json!({"messageStop":{"stopReason":stop_reason}}),
+            "finish_reason={finish_reason:?}, is_async={is_async}"
+        );
+    }
+}
+
 #[test]
 fn converse_distinguishes_upstream_exceptions_from_invalid_frames() {
     block_on(async {

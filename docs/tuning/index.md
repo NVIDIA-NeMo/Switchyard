@@ -13,7 +13,7 @@ use Examples to see how to evaluate candidates and choose a configuration.
 
 Examples walks through the stage router. Each algorithm has its own controls:
 
-- [Stage router](../routing_algorithms/stage_router_routing.md#knob-reference): every route key, [how `confidence_threshold` works](../routing_algorithms/stage_router_routing.md#tuning-confidence_threshold), and [how to calibrate it from run data](../routing_algorithms/stage_router_routing.md#calibrating-the-threshold-from-run-data).
+- [Stage router](../routing_algorithms/stage_router_routing.md#knob-reference): every route key, [how `confidence_threshold` works](../routing_algorithms/stage_router_routing.md#tuning-confidence_threshold), [how to calibrate it from run data](../routing_algorithms/stage_router_routing.md#calibrating-the-threshold-from-run-data), and [how to choose the cache-aware limit](../routing_algorithms/stage_router_routing.md#choosing-a-limit).
 - [LLM classifier](../routing_algorithms/llm_classifier_routing.md#tuning-options): thresholds, judge context, and when the judge runs.
 - [Escalation router](../routing_algorithms/escalation_router_routing.md#tuning-options): confirmations and judge window.
 - [Advisor gate](../routing_algorithms/advisor_gate_routing.md#tuning): review count and stall limits, with the benchmarked settings.

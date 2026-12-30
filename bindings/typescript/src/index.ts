@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { createRequire } from "node:module";
+import { loadNative } from "./native.js";
 
 export * from "./algorithm.js";
 export { TranslationEngine, TranslationError, WireFormat } from "./translation.js";
@@ -104,8 +104,7 @@ interface NativeComposite {
   start(messages: string, state: string | null): NativeRun;
 }
 
-const native: { NativeComposite: new (options: string) => NativeComposite } =
-  createRequire(import.meta.url)("./switchyard.node");
+const native = loadNative() as { NativeComposite: new (options: string) => NativeComposite };
 
 function abortError(): Error {
   return Object.assign(new Error("Routing cancelled"), { name: "AbortError", code: "ABORT_ERR" });

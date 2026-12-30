@@ -146,7 +146,6 @@ premium = {{ id = "premium/model", llm_client = "answers" }}
 [decision_clients.router]
 format = "openai_decisions"
 endpoint = "{endpoint}/v1/decisions"
-api_key_env = "SWITCHYARD_DIRECT_DECISIONS_TEST_KEY"
 timeout_ms = 2000
 [decision_targets.router]
 id = "router-model"
@@ -170,15 +169,7 @@ unused = []
 #[tokio::test]
 async fn direct_mode_serves_the_selected_group() -> Result<(), Box<dyn std::error::Error>> {
     let server = MockServer::start().await;
-    // This unique variable is only read while constructing this client.
-    unsafe {
-        std::env::set_var("SWITCHYARD_DIRECT_DECISIONS_TEST_KEY", "test-key");
-    }
-    let runner = Runner::from_toml(&direct_config(&server.uri()));
-    unsafe {
-        std::env::remove_var("SWITCHYARD_DIRECT_DECISIONS_TEST_KEY");
-    }
-    let runner = runner?;
+    let runner = Runner::from_toml(&direct_config(&server.uri()))?;
     // The choice routes even though another option has the higher probability.
     Mock::given(method("POST")).and(path("/v1/decisions"))
         .and(body_partial_json(json!({"model": "router-model", "questions": [{
@@ -221,6 +212,8 @@ async fn direct_mode_serves_the_selected_group() -> Result<(), Box<dyn std::erro
         .await?;
     assert_eq!(output.selected_model, "premium");
     let requests = server.received_requests().await.unwrap();
+    // direct_config sets no api_key_env.
+    assert!(!requests[0].headers.contains_key("authorization"));
     let decision: Value = serde_json::from_slice(&requests[0].body)?;
     assert_eq!(
         decision["input"],

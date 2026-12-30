@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
     Category, ChoiceOption, DecisionKind, DecisionQuestion, DecisionRequest, DecisionResponse,
-    DecisionValue, Message, ModelId, Request, Response,
+    DecisionValue, Message, ModelId, Probability, Request, Response, Role,
 };
 
 use crate::algorithms::llm_class::TaskInput;
@@ -66,7 +66,14 @@ fn choice_question(instructions: String, choices: Vec<DecisionChoice>) -> Decisi
 }
 
 /// Builds a request that asks `question` about the selected conversation messages.
-fn route_request(messages: &[Message], question: &DecisionQuestion) -> Result<DecisionRequest> {
+fn route_request(
+    driver: &Driver,
+    mut messages: Vec<Message>,
+    question: &DecisionQuestion,
+) -> Result<DecisionRequest> {
+    if let Some(context) = driver.decision_context() {
+        messages.insert(0, Message::text(Role::Developer, context));
+    }
     Ok(DecisionRequest {
         model: None,
         input: serde_json::to_value(messages)
@@ -161,8 +168,79 @@ impl DecisionJudgeConfig {
     }
 }
 
+/// Compare a numeric score or the combined probability of a group of choices.
+#[derive(Debug, Clone)]
+pub struct DecisionThreshold {
+    cutoff: f64,
+    choices: Vec<String>,
+}
+
+impl DecisionThreshold {
+    /// Use a raw score when choices are omitted. Choice IDs must be distinct.
+    pub fn new(cutoff: f64, choices: Option<Vec<String>>) -> std::result::Result<Self, String> {
+        if !cutoff.is_finite() {
+            return Err("cutoff must be finite".into());
+        }
+        if let Some(ids) = &choices {
+            if !(0.0..=1.0).contains(&cutoff) {
+                return Err("decision cutoff must be between 0 and 1".into());
+            }
+            if ids.is_empty() || ids.iter().any(|id| id.trim().is_empty()) {
+                return Err("expected nonempty choice IDs".into());
+            }
+            if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+                return Err("choice IDs must be unique".into());
+            }
+        }
+        Ok(Self {
+            cutoff,
+            choices: choices.unwrap_or_default(),
+        })
+    }
+
+    fn compare(&self, score: f64) -> (f64, bool) {
+        (score, score > self.cutoff)
+    }
+
+    /// Return the raw score and whether it strictly exceeds the cutoff.
+    pub fn evaluate_score(&self, score: f64) -> std::result::Result<(f64, bool), String> {
+        if !self.choices.is_empty() {
+            return Err("expected choice probabilities".into());
+        }
+        if !score.is_finite() {
+            return Err("score must be finite".into());
+        }
+        Ok(self.compare(score))
+    }
+
+    /// Sum the named probabilities and compare their total with the cutoff.
+    pub fn evaluate_choices(
+        &self,
+        probabilities: &BTreeMap<String, Probability>,
+    ) -> std::result::Result<(f64, bool), String> {
+        if self.choices.is_empty() {
+            return Err("expected a numeric score".into());
+        }
+        let mut score = 0.0;
+        for id in &self.choices {
+            let Some(&Probability(p)) = probabilities.get(id) else {
+                return Err(format!("missing probability for {id}"));
+            };
+            if !(0.0..=1.0).contains(&p) {
+                return Err("decision probability must be between 0 and 1".into());
+            }
+            score += p;
+        }
+        // Allow only roundoff from summing the selected probabilities.
+        if score > 1.0 + f64::EPSILON * self.choices.len() as f64 {
+            return Err("combined probability exceeds 1".into());
+        }
+        Ok(self.compare(score.min(1.0)))
+    }
+}
+
 pub(super) struct DecisionClassifier {
-    config: DecisionJudgeConfig,
+    threshold: DecisionThreshold,
     input: TaskInput,
     fail_open: bool,
     question: DecisionQuestion,
@@ -185,7 +263,10 @@ impl DecisionClassifier {
             std::mem::take(&mut config.choices),
         );
         Ok(Self {
-            config,
+            threshold: DecisionThreshold {
+                cutoff: config.cutoff.unwrap_or(DEFAULT_CUTOFF),
+                choices: vec![config.apply_cutoff_to],
+            },
             input,
             fail_open,
             question,
@@ -197,7 +278,7 @@ impl DecisionClassifier {
         decision: DecisionRequest,
         driver: &Driver,
         judge: &ModelId,
-    ) -> Result<f64> {
+    ) -> Result<(f64, bool)> {
         let response = driver.call_decision(decision, judge.clone()).await?;
         let DecisionValue::Choice { probabilities, .. } = route_value(&response, judge)? else {
             return Err(LibsyError::invalid_decision(
@@ -205,26 +286,9 @@ impl DecisionClassifier {
                 "expected a route choice",
             ));
         };
-        // The selected option can differ from the cutoff event, so only the
-        // configured option's probability is used.
-        let score_option = &self.config.apply_cutoff_to;
-        let score = probabilities
-            .as_ref()
-            .and_then(|map| map.get(score_option))
-            .map(|p| p.0)
-            .ok_or_else(|| {
-                LibsyError::invalid_decision(
-                    judge.clone(),
-                    format!("missing probability for {score_option}"),
-                )
-            })?;
-        if !(0.0..=1.0).contains(&score) {
-            return Err(LibsyError::invalid_decision(
-                judge.clone(),
-                "decision probability must be between 0 and 1",
-            ));
-        }
-        Ok(score)
+        self.threshold
+            .evaluate_choices(probabilities.as_ref().unwrap_or(&BTreeMap::new()))
+            .map_err(|message| LibsyError::invalid_decision(judge.clone(), message))
     }
 }
 
@@ -240,10 +304,9 @@ impl Classifier for DecisionClassifier {
         let judge = driver.first_model_for(&Category::Judge)?;
         let capable = driver.first_model_for(&Category::Capable)?;
         let efficient = driver.first_model_for(&Category::Efficient)?;
-        let messages = self.input.messages(request);
-        let decision = route_request(&messages, &self.question)?;
-        let score = match self.try_score(decision, driver, judge).await {
-            Ok(score) => score,
+        let decision = route_request(driver, self.input.messages(request), &self.question)?;
+        let (score, matched) = match self.try_score(decision, driver, judge).await {
+            Ok(result) => result,
             Err(error) if self.fail_open => {
                 return Ok(unavailable(
                     driver,
@@ -254,8 +317,7 @@ impl Classifier for DecisionClassifier {
             }
             Err(error) => return Err(error),
         };
-        let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);
-        let (target, category) = if score > cutoff {
+        let (target, category) = if matched {
             (capable, Category::Capable)
         } else {
             (efficient, Category::Efficient)
@@ -264,7 +326,7 @@ impl Classifier for DecisionClassifier {
             "source": "decision_classifier",
             "verdict": category.as_str(),
             "capable_score": score,
-            "capable_threshold": cutoff,
+            "capable_threshold": self.threshold.cutoff,
         });
         let selected = Score {
             target: target.clone(),
@@ -370,7 +432,7 @@ impl Classifier for DirectClassifier {
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
         let judge = driver.first_model_for(&Category::Judge)?;
-        let decision = route_request(&self.input.messages(request), &self.question)?;
+        let decision = route_request(driver, self.input.messages(request), &self.question)?;
         let category = match self.try_select(decision, driver, judge).await {
             Ok(category) => category,
             Err(error) if self.config.fail_open => {
