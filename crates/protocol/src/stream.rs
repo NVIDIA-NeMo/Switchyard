@@ -118,6 +118,22 @@ impl LlmResponseStreamEvent {
     pub fn replace_normalized(self, normalized: Vec<LlmResponseChunk>) -> Self {
         Self::new(normalized)
     }
+
+    /// Whether the preserved provider event carries an explicit `content_policy_violation` code.
+    pub fn is_content_policy_violation(&self) -> bool {
+        let Some(raw) = self.preservation.as_ref().map(ProviderStreamEvent::raw) else {
+            return false;
+        };
+        [
+            raw.get("error"),
+            raw.get("response")
+                .and_then(|response| response.get("error")),
+            Some(raw),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|error| error.get("code").and_then(Value::as_str) == Some("content_policy_violation"))
+    }
 }
 
 impl From<LlmResponseChunk> for LlmResponseStreamEvent {
@@ -160,8 +176,10 @@ impl LlmResponse {
             LlmResponse::Stream(mut stream) => {
                 let mut accumulator = ResponseAccumulator::new();
                 while let Some(item) = stream.next().await {
-                    for chunk in item?.normalized {
-                        push_checked_chunk(&mut accumulator, chunk)?;
+                    let event = item?;
+                    let policy_denial = event.is_content_policy_violation();
+                    for chunk in event.normalized {
+                        push_checked_chunk(&mut accumulator, chunk, policy_denial)?;
                     }
                 }
                 Ok(accumulator.finish())
@@ -277,6 +295,7 @@ impl AggLlmResponse {
 fn push_checked_chunk(
     accumulator: &mut ResponseAccumulator,
     chunk: LlmResponseChunk,
+    policy_denial: bool,
 ) -> Result<(), LlmClientError> {
     match chunk {
         LlmResponseChunk::DecodeError { message } => {
@@ -284,7 +303,17 @@ fn push_checked_chunk(
         }
         LlmResponseChunk::StreamError { message } => Err(LlmClientError::UpstreamHttp {
             status: MID_STREAM_UPSTREAM_STATUS,
-            body: message,
+            body: if policy_denial {
+                serde_json::json!({
+                    "error": {
+                        "code": "content_policy_violation",
+                        "message": message,
+                    }
+                })
+                .to_string()
+            } else {
+                message
+            },
             headers: Box::default(),
         }),
         chunk => {
@@ -693,6 +722,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn responses_failed_policy_denial_preserves_code_across_buffering() {
+        let response = LlmResponse::Stream(Box::pin(stream::iter([Ok(
+            LlmResponseStreamEvent::preserved(
+                crate::WireFormat::OpenAiResponses,
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "error": {
+                            "code": "content_policy_violation",
+                            "message": "maximum context length phrase under policy denial"
+                        }
+                    }
+                }),
+                vec![LlmResponseChunk::StreamError {
+                    message: "maximum context length phrase under policy denial".to_string(),
+                }],
+            ),
+        )])));
+
+        let error = block_on(response.into_agg()).expect_err("expected buffered stream error");
+        assert!(error.is_content_policy_violation());
     }
 
     #[test]

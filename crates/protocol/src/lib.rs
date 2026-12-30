@@ -15,6 +15,7 @@ pub mod infra;
 pub mod llm;
 pub mod metadata;
 pub mod model_id;
+pub mod provider_key_redactor;
 pub mod stream;
 
 pub use category::*;
@@ -27,6 +28,7 @@ pub use infra::*;
 pub use llm::*;
 pub use metadata::*;
 pub use model_id::*;
+pub use provider_key_redactor::*;
 pub use stream::*;
 
 /// Builds a single-turn request: one user message carrying `prompt`, for `model`.

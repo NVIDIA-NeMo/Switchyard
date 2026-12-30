@@ -25,12 +25,22 @@ where
     F: Fn(&Value) -> bool,
 {
     if let Ok(value) = serde_json::from_str::<Value>(body) {
-        if structured_check(&value) {
-            return true;
-        }
         let error = value.get("error").or_else(|| {
             (value.get("object").and_then(Value::as_str) == Some("error")).then_some(&value)
         });
+        if value
+            .get("error")
+            .filter(|err| err.is_object())
+            .unwrap_or(&value)
+            .get("code")
+            .and_then(Value::as_str)
+            == Some("content_policy_violation")
+        {
+            return false;
+        }
+        if structured_check(&value) {
+            return true;
+        }
         return error
             .and_then(|err| err.get("message"))
             .and_then(Value::as_str)
@@ -92,6 +102,18 @@ mod tests {
     #[test]
     fn non_match_returns_false() {
         let body = r#"{"error":{"message":"rate limit exceeded"}}"#;
+        assert!(!is_overflow_body(body, never, PHRASES));
+    }
+
+    #[test]
+    fn flat_converse_policy_denial_is_not_context_overflow() {
+        let body = r#"{"code":"content_policy_violation","message":"Input is too long for requested model."}"#;
+        assert!(!is_overflow_body(body, |_| false, &["input is too long"]));
+    }
+
+    #[test]
+    fn policy_denial_is_not_context_overflow() {
+        let body = r#"{"error":{"code":"content_policy_violation","message":"blocked for context window"}}"#;
         assert!(!is_overflow_body(body, never, PHRASES));
     }
 }
