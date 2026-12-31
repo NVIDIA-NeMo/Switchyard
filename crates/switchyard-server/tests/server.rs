@@ -2346,6 +2346,192 @@ base_threshold = 0.5
     Ok(())
 }
 
+/// The classifier and weak targets share one provider model id but sit on different
+/// clients, and only the classifier declares `extra_body`. The judge's parameters
+/// must reach the classifier call alone; the weak answer must be served at provider
+/// defaults, not with the judge's `reasoning_effort` and `temperature`.
+#[tokio::test]
+async fn shared_model_targets_keep_their_own_extra_body() -> TestResult {
+    let judge_upstream = MockUpstream::start().await?;
+    let model_upstream = MockUpstream::start().await?;
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+
+[llm_clients.judge_provider]
+format = "openai_chat"
+base_url = "{judge_url}"
+
+[llm_clients.model_provider]
+format = "openai_chat"
+base_url = "{model_url}"
+
+[targets.classifier]
+id = "model/classifier"
+llm_client = "judge_provider"
+extra_body = {{ reasoning_effort = "none", temperature = 0 }}
+
+[targets.strong]
+id = "model/strong"
+llm_client = "model_provider"
+
+[targets.weak]
+id = "model/classifier"
+llm_client = "model_provider"
+
+[routes.classify]
+id = "switchyard/classify"
+type = "llm_classifier"
+classifier_target = "classifier"
+strong_target = "strong"
+weak_target = "weak"
+base_threshold = 0.5
+"#,
+        judge_url = judge_upstream.base_url,
+        model_url = model_upstream.base_url,
+    ))?;
+    let app = build_switchyard_router(state);
+
+    let response = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "switchyard/classify",
+            "messages": [{"role": "user", "content": "bounded task"}]
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    let judge_calls = judge_upstream.calls.lock().await;
+    assert_eq!(judge_calls.len(), 1, "expected one classifier call");
+    assert_eq!(judge_calls[0]["model"], "model/classifier");
+    assert_eq!(judge_calls[0]["reasoning_effort"], "none");
+    assert_eq!(judge_calls[0]["temperature"], 0);
+    drop(judge_calls);
+
+    let model_calls = model_upstream.calls.lock().await;
+    assert_eq!(model_calls.len(), 1, "expected one serving call");
+    assert_eq!(model_calls[0]["model"], "model/classifier");
+    assert!(
+        model_calls[0].get("reasoning_effort").is_none(),
+        "classifier extra_body leaked into the weak call: {}",
+        model_calls[0]
+    );
+    assert!(
+        model_calls[0].get("temperature").is_none(),
+        "classifier extra_body leaked into the weak call: {}",
+        model_calls[0]
+    );
+    Ok(())
+}
+
+/// Same shape as above, but the classifier and weak targets share one `llm_client`
+/// as well as one provider model id. Each target still keeps its own backend, so a
+/// passthrough call to the weak target must not carry the classifier's `extra_body`.
+#[tokio::test]
+async fn shared_model_targets_on_one_client_keep_their_own_extra_body() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{base_url}"
+
+[targets.classifier]
+id = "model/classifier"
+llm_client = "upstream"
+extra_body = {{ reasoning_effort = "none", temperature = 0 }}
+
+[targets.strong]
+id = "model/strong"
+llm_client = "upstream"
+
+[targets.weak]
+id = "model/classifier"
+llm_client = "upstream"
+
+[routes.auto]
+id = "switchyard/classify"
+type = "llm_classifier"
+classifier_target = "classifier"
+strong_target = "strong"
+weak_target = "weak"
+base_threshold = 0.5
+
+[routes.weak-only]
+id = "switchyard/weak-only"
+type = "passthrough"
+target = "weak"
+"#,
+        base_url = upstream.base_url,
+    ))?;
+    let app = build_switchyard_router(state);
+
+    let response = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "switchyard/weak-only",
+            "messages": [{"role": "user", "content": "bounded task"}]
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let calls = upstream.calls.lock().await;
+    assert_eq!(calls.len(), 1, "expected one passthrough call");
+    assert_eq!(calls[0]["model"], "model/classifier");
+    assert!(
+        calls[0].get("reasoning_effort").is_none(),
+        "classifier extra_body leaked into the passthrough weak call: {}",
+        calls[0]
+    );
+    assert!(
+        calls[0].get("temperature").is_none(),
+        "classifier extra_body leaked into the passthrough weak call: {}",
+        calls[0]
+    );
+    drop(calls);
+
+    upstream.calls.lock().await.clear();
+    let response = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "switchyard/classify",
+            "messages": [{"role": "user", "content": "bounded task"}]
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let calls = upstream.calls.lock().await;
+    assert_eq!(calls.len(), 2, "expected classifier and weak calls");
+    let judge_call = calls
+        .iter()
+        .find(|call| call.get("response_format").is_some())
+        .expect("classifier call carries the verdict schema");
+    assert_eq!(judge_call["reasoning_effort"], "none");
+    assert_eq!(judge_call["temperature"], 0);
+    let weak_call = calls
+        .iter()
+        .find(|call| call.get("response_format").is_none())
+        .expect("weak call carries no verdict schema");
+    assert!(
+        weak_call.get("reasoning_effort").is_none(),
+        "classifier extra_body leaked into the weak call: {weak_call}"
+    );
+    assert!(
+        weak_call.get("temperature").is_none(),
+        "classifier extra_body leaked into the weak call: {weak_call}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn decision_removes_api_keys_from_selected_and_fallback_urls() -> TestResult {
     let judge_upstream = MockUpstream::start().await?;
