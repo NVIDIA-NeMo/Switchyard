@@ -286,7 +286,7 @@ pub struct DecisionJudgeRouteConfig {
 
 /// Settings for an `llm_classifier` route. Which fields are required depends on
 /// the [`ClassifierMode`]; using a field from the wrong mode is an error.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmClassifierRouteConfig {
     /// Target the judge is called through. Never a routing destination itself.
@@ -350,6 +350,38 @@ pub struct LlmClassifierRouteConfig {
     pub response_schema: Option<String>,
     /// Custom mode: how to read the chosen target out of the verdict.
     pub policy: Option<ClassifierPolicyConfig>,
+}
+
+impl Default for LlmClassifierRouteConfig {
+    fn default() -> Self {
+        Self {
+            classifier_target: String::new(),
+            mode: None,
+            strong_target: None,
+            weak_target: None,
+            base_threshold: None,
+            threshold_step: None,
+            unmatched_steps: None,
+            fail_open: None,
+            classify_trigger: ClassifyTrigger::default(),
+            message_hash_fallback: false,
+            recent_turn_window: None,
+            judge_max_images: None,
+            // A derived default would give 0 here, which then fails validation
+            // for Rust callers using `..Default::default()`.
+            judge_char_budget: DEFAULT_JUDGE_CHAR_BUDGET,
+            prompt: None,
+            response_format_type: ClassifierResponseFormat::default(),
+            max_output_tokens: 0,
+            judge_deadline_ms: None,
+            escalation: None,
+            decision: None,
+            models: None,
+            default_target: None,
+            response_schema: None,
+            policy: None,
+        }
+    }
 }
 
 /// Routing policy applied only to delegated sub-agent work, nested inside a
@@ -2588,6 +2620,11 @@ fn resolve_runtime_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_classifier_route_config_default_judge_char_budget() {
+        assert_eq!(LlmClassifierRouteConfig::default().judge_char_budget, 18000);
+    }
 
     #[test]
     fn composite_profile_defaults() -> AlgorithmResult<()> {

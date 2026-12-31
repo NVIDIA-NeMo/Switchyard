@@ -242,51 +242,149 @@ fn clip_to_budget(messages: &mut Vec<Message>, budget: usize) {
     messages.retain(|message| !message.content.is_empty());
 }
 
+/// The tool pair a block belongs to, as `(id, is_result)`, for ordinary and MCP calls.
+fn tool_pair(block: &ContentBlock) -> Option<(&str, bool)> {
+    match block {
+        ContentBlock::ToolCall(call) => Some((call.id.as_str(), false)),
+        ContentBlock::ToolResult(result) => Some((result.tool_call_id.as_str(), true)),
+        ContentBlock::Mcp(McpContent::Call { call, .. }) => Some((call.id.as_str(), false)),
+        ContentBlock::Mcp(McpContent::Result(result)) => Some((result.tool_call_id.as_str(), true)),
+        _ => None,
+    }
+}
+
+/// Drops whole non-clippable anchor blocks, largest first and with their pair,
+/// until fixed anchor content fits within `char_budget` with room for text.
+/// Returns the ids of dropped calls, whose tail results must go too.
+fn drop_oversized_anchor_blocks(
+    kept: &mut [(usize, Message)],
+    char_budget: usize,
+) -> HashSet<String> {
+    let mut dropped_calls: HashSet<String> = HashSet::new();
+    loop {
+        let fixed: usize = kept.iter().map(|(_, m)| fixed_message_chars(m)).sum();
+        if fixed < char_budget {
+            break;
+        }
+        // The largest non-clippable anchor block, with its pair id when it has one.
+        let largest = kept
+            .iter()
+            .flat_map(|(_, m)| m.content.iter())
+            .filter(|block| {
+                !matches!(
+                    block,
+                    ContentBlock::Text { .. } | ContentBlock::Refusal { .. }
+                )
+            })
+            .max_by_key(|block| block_chars(block));
+        let Some(largest) = largest.filter(|block| block_chars(block) > 0) else {
+            break;
+        };
+        let pair_id = tool_pair(largest).map(|(id, _)| id.to_string());
+        let largest = largest.clone();
+        let mut removed_largest = false;
+        for (_, message) in kept.iter_mut() {
+            message
+                .content
+                .retain(|block| match (&pair_id, tool_pair(block)) {
+                    (Some(id), Some((block_id, is_result))) if block_id == id => {
+                        if !is_result {
+                            dropped_calls.insert(id.clone());
+                        }
+                        false
+                    }
+                    _ if !removed_largest && block == &largest => {
+                        removed_largest = true;
+                        false
+                    }
+                    _ => true,
+                });
+        }
+    }
+
+    dropped_calls
+}
+
 /// Keeps the opening task and the last `recent_turn_window` turns after it that fit
 /// within `char_budget`, returning whether [`clip_to_budget`] is needed.
 ///
 /// A window of `0` keeps the anchors alone. Inline system and developer messages are
-/// kept ahead of the task when `include_inline_instructions` is true. Selects by
-/// reference and clones only what survives.
-fn trim_messages<'a>(
-    messages: &'a [Message],
+/// kept ahead of the task when `include_inline_instructions` is true. Each kept
+/// message carries its index in `messages`.
+///
+/// Anchors are always kept, so an anchor holding an oversized tool result would
+/// otherwise bypass the budget: [`clip_to_budget`] never clips tool blocks and would
+/// zero the task text instead. Selection therefore drops whole non-clippable anchor
+/// blocks, largest first and with their pair, until the fixed anchor content leaves
+/// room for the task text. A tail result answering a dropped anchor call goes too,
+/// so pairs are never split.
+fn trim_messages(
+    messages: &[Message],
     recent_turn_window: usize,
     char_budget: usize,
     include_inline_instructions: bool,
-    omit_images_on: Option<&'a Message>,
-) -> (Vec<&'a Message>, bool) {
+    omit_images_on: Option<usize>,
+) -> (Vec<(usize, Message)>, bool) {
     let is_instruction = |message: &Message| matches!(message.role, Role::System | Role::Developer);
-    let mut kept: Vec<&Message> = if include_inline_instructions {
-        messages.iter().filter(|m| is_instruction(m)).collect()
+    let mut kept: Vec<(usize, Message)> = if include_inline_instructions {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| is_instruction(m))
+            .map(|(idx, m)| (idx, m.clone()))
+            .collect()
     } else {
         Vec::new()
     };
     let Some(task) = messages.iter().position(is_user_turn) else {
-        let needs_clip = kept.iter().map(|m| message_chars(m, false)).sum::<usize>() > char_budget;
+        drop_oversized_anchor_blocks(&mut kept, char_budget);
+        let needs_clip = kept
+            .iter()
+            .map(|(_, m)| message_chars(m, false))
+            .sum::<usize>()
+            > char_budget;
         return (kept, needs_clip);
     };
-    kept.push(&messages[task]);
+    kept.push((task, messages[task].clone()));
 
+    let dropped_calls = drop_oversized_anchor_blocks(&mut kept, char_budget);
     let anchor_chars: usize = kept
         .iter()
-        .map(|message| {
-            message_chars(
-                message,
-                omit_images_on.is_some_and(|latest| std::ptr::eq(latest, *message)),
-            )
-        })
+        .map(|(idx, message)| message_chars(message, omit_images_on == Some(*idx)))
         .sum();
     let tail: Vec<&Message> = messages[task + 1..]
         .iter()
         .filter(|m| !is_instruction(m))
         .collect();
+    let tail_indices: Vec<usize> = messages[task + 1..]
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !is_instruction(m))
+        .map(|(idx, _)| task + 1 + idx)
+        .collect();
+    let omit_tail = omit_images_on.and_then(|idx| {
+        tail_indices
+            .iter()
+            .position(|&tail_idx| tail_idx == idx)
+            .map(|pos| tail[pos])
+    });
     let (start, tail_needs_clip) = window_start(
         &tail,
         recent_turn_window,
         char_budget.saturating_sub(anchor_chars),
-        omit_images_on,
+        omit_tail,
     );
-    kept.extend(&tail[start..]);
+    for (pos, message) in tail.iter().enumerate().skip(start) {
+        let mut message = (*message).clone();
+        if !dropped_calls.is_empty() {
+            message.content.retain(
+                |block| !matches!(tool_pair(block), Some((id, true)) if dropped_calls.contains(id)),
+            );
+        }
+        if !message.content.is_empty() {
+            kept.push((tail_indices[pos], message));
+        }
+    }
     (kept, anchor_chars > char_budget || tail_needs_clip)
 }
 
@@ -327,14 +425,14 @@ fn window_start(
         // Blocks reverse too, so a call answers a result only when it precedes it inside
         // one message as well as across messages.
         for block in message.content.iter().rev() {
-            match block {
-                ContentBlock::ToolResult(result) => {
-                    unpaired.insert(result.tool_call_id.as_str());
+            match tool_pair(block) {
+                Some((id, true)) => {
+                    unpaired.insert(id);
                 }
-                ContentBlock::ToolCall(call) => {
-                    unpaired.remove(call.id.as_str());
+                Some((id, false)) => {
+                    unpaired.remove(id);
                 }
-                _ => {}
+                None => {}
             }
         }
         if chars > char_budget {
@@ -405,24 +503,40 @@ impl TaskInput {
     }
 
     fn messages_within_budget(&self, request: &Request, budget: usize) -> Vec<Message> {
+        let all = &request.llm_request.messages;
         let omit_images_on = (self.judge_max_images == Some(0))
-            .then(|| latest_task_message(&request.llm_request.messages))
-            .flatten();
+            .then(|| latest_task_message(all))
+            .flatten()
+            .and_then(|latest| all.iter().position(|m| std::ptr::eq(latest, m)));
         let (selected, needs_clip) = match self.recent_turn_window {
             Some(window) => trim_messages(
-                &request.llm_request.messages,
+                all,
                 window,
                 budget,
                 !self.omit_inline_instructions,
                 omit_images_on,
             ),
-            None => (task_messages(&request.llm_request.messages), false),
+            None => (
+                task_messages(all)
+                    .into_iter()
+                    .map(|message| {
+                        (
+                            all.iter()
+                                .position(|m| std::ptr::eq(message, m))
+                                .unwrap_or(usize::MAX),
+                            message.clone(),
+                        )
+                    })
+                    .collect(),
+                false,
+            ),
         };
         let mut unbudgeted_chars = 0usize;
         let mut messages: Vec<Message> = selected
             .into_iter()
-            .filter_map(|message| {
-                let omit = omit_images_on.is_some_and(|latest| std::ptr::eq(latest, message));
+            .filter_map(|(idx, message)| {
+                let message = &message;
+                let omit = omit_images_on == Some(idx);
                 let content: Vec<_> = message
                     .content
                     .iter()
@@ -472,16 +586,24 @@ impl ClassifierInput for TaskInput {
                 .count();
             if count > limit
                 && self.recent_turn_window.is_none_or(|window| {
+                    // Trim with the same reserved budget `build_messages` uses, so
+                    // validation never rejects a message the judge never receives.
+                    let latest_idx = request
+                        .llm_request
+                        .messages
+                        .iter()
+                        .position(|m| std::ptr::eq(latest, m));
                     trim_messages(
                         &request.llm_request.messages,
                         window,
-                        self.judge_char_budget,
+                        self.judge_char_budget
+                            .saturating_sub(TRAILING_ROUTING_INSTRUCTION.chars().count()),
                         !self.omit_inline_instructions,
                         None,
                     )
                     .0
                     .iter()
-                    .any(|message| std::ptr::eq(latest, *message))
+                    .any(|(idx, _)| Some(*idx) == latest_idx)
                 })
             {
                 return Err(LibsyError::InvalidRequest {
@@ -2701,7 +2823,7 @@ mod tests {
         let kept: Vec<_> = trim_messages(&messages, 5, DEFAULT_JUDGE_CHAR_BUDGET, true, None)
             .0
             .into_iter()
-            .cloned()
+            .map(|(_, message)| message)
             .collect();
 
         assert_eq!(
@@ -2737,7 +2859,7 @@ mod tests {
         let kept: Vec<_> = trim_messages(&messages, 4, DEFAULT_JUDGE_CHAR_BUDGET, true, None)
             .0
             .into_iter()
-            .cloned()
+            .map(|(_, message)| message)
             .collect();
 
         assert_eq!(
@@ -2771,7 +2893,7 @@ mod tests {
         let kept: Vec<_> = trim_messages(&messages, 3, DEFAULT_JUDGE_CHAR_BUDGET, true, None)
             .0
             .into_iter()
-            .cloned()
+            .map(|(_, message)| message)
             .collect();
 
         assert_eq!(
@@ -3135,6 +3257,133 @@ mod tests {
             decision_messages.last(),
             Some(&Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION))
         );
+    }
+
+    #[test]
+    fn a_window_drops_an_oversized_opening_task_tool_result_and_keeps_the_task() {
+        let request = messages_request(vec![
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::Text {
+                        text: "initial task".to_string(),
+                    },
+                    ContentBlock::ToolResult(ToolResult {
+                        tool_call_id: "call-big".to_string(),
+                        content: vec![ContentBlock::Text {
+                            text: "x".repeat(500),
+                        }],
+                        is_error: None,
+                    }),
+                ],
+            ),
+            Message::text(Role::Assistant, "later turn"),
+        ]);
+
+        let built = budgeted_input(Some(4), 256).build_messages(&State::default(), &request);
+
+        assert!(
+            payload_chars(&built) <= 256,
+            "got {} chars: {built:?}",
+            payload_chars(&built)
+        );
+        assert!(built.contains(&Message::text(Role::User, "initial task")));
+        assert!(
+            !built
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| matches!(block, ContentBlock::ToolResult(_))),
+            "oversized tool result must be dropped whole, not clipped: {built:?}"
+        );
+        assert_eq!(
+            built.last(),
+            Some(&Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION))
+        );
+    }
+
+    #[test]
+    fn a_window_drops_an_orphaned_mcp_result_when_budget_cuts_pair() {
+        let mcp_call = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Mcp(McpContent::Call {
+                server_name: "server".to_string(),
+                call: ToolCall {
+                    id: "mcp-big".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: serde_json::json!({ "body": "a".repeat(300) }),
+                },
+            })],
+        );
+        let mcp_result = Message::new(
+            Role::Tool,
+            vec![ContentBlock::Mcp(McpContent::Result(ToolResult {
+                tool_call_id: "mcp-big".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "tool output".to_string(),
+                }],
+                is_error: None,
+            }))],
+        );
+        let request = messages_request(vec![
+            Message::text(Role::User, "initial task"),
+            mcp_call,
+            mcp_result.clone(),
+            Message::text(Role::Assistant, "newest reply"),
+        ]);
+
+        let built = budgeted_input(Some(6), 300).build_messages(&State::default(), &request);
+
+        assert!(payload_chars(&built) <= 300);
+        assert!(
+            !built.contains(&mcp_result),
+            "orphaned MCP result must be dropped when its call does not fit: {built:?}"
+        );
+        assert!(built.contains(&Message::text(Role::Assistant, "newest reply")));
+    }
+
+    #[test]
+    fn image_validation_uses_the_reserved_budget_build_messages_uses() -> Result<()> {
+        let image = ContentBlock::Image {
+            source: ImageSource::Url {
+                url: "https://example.test/image.png".into(),
+                detail: None,
+            },
+        };
+        let latest = Message::new(
+            Role::User,
+            vec![
+                ContentBlock::Text {
+                    text: "u".repeat(100),
+                },
+                image.clone(),
+                image,
+            ],
+        );
+        let request = messages_request(vec![
+            Message::text(Role::User, "initial task"),
+            latest.clone(),
+            Message::text(Role::Assistant, "a".repeat(100)),
+        ]);
+        let mut input = budgeted_input(Some(2), 256);
+        input.judge_max_images = Some(1);
+
+        // The latest message fits the full budget but not the budget left after
+        // reserving the trailing instruction, so the judge never receives it.
+        let built = input.build_messages(&State::default(), &request);
+        assert!(!built.contains(&latest));
+        input.validate_request(&request)?;
+
+        // When the latest message does reach the judge, the image cap still applies.
+        let kept_request = messages_request(vec![
+            Message::text(Role::User, "initial task"),
+            latest,
+            Message::text(Role::Assistant, "ok"),
+        ]);
+        assert!(matches!(
+            input.validate_request(&kept_request),
+            Err(LibsyError::InvalidRequest { .. })
+        ));
+        Ok(())
     }
 
     #[test]
