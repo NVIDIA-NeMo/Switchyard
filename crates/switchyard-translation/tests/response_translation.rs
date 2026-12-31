@@ -494,6 +494,22 @@ fn url_citations_survive_chat_responses_and_converse_translation() -> TestResult
         );
         assert_eq!(output["choices"][0]["message"]["annotations"], shifted);
     }
+
+    // An empty refusal marker must preserve point citations in the message text.
+    let mut marked = chat;
+    let message = &mut marked["choices"][0]["message"];
+    message["refusal"] = json!("");
+    message["annotations"][0]["url_citation"]["end_index"] = json!(13);
+    let rebuilt = engine.translate_response(
+        WireFormat::OpenAiChat,
+        WireFormat::OpenAiChat,
+        &marked,
+        &normalized_policy(),
+    )?;
+    assert_eq!(
+        rebuilt.body["choices"][0]["message"],
+        marked["choices"][0]["message"]
+    );
     Ok(())
 }
 
@@ -675,8 +691,13 @@ fn buffered_refusals_survive_translation() -> TestResult {
         );
     }
 
-    for (finish, expected) in [("length", "max_tokens"), ("tool_calls", "tool_use")] {
-        let mut message = json!({"role": "assistant", "content": "partial", "refusal": ""});
+    for (finish, marker, expected) in [
+        ("length", "", "max_tokens"),
+        ("tool_calls", "", "tool_use"),
+        ("length", refusal, "max_tokens"),
+        ("tool_calls", refusal, "tool_use"),
+    ] {
+        let mut message = json!({"role": "assistant", "content": "partial", "refusal": marker});
         if finish == "tool_calls" {
             message["tool_calls"] = json!([shell_tool_call()]);
         }
@@ -688,6 +709,13 @@ fn buffered_refusals_survive_translation() -> TestResult {
             &policy,
         )?;
         assert_eq!(anthropic.body["stop_reason"], expected, "{finish}");
+        assert!(anthropic.body["stop_details"].is_null());
+        if !marker.is_empty() {
+            assert_eq!(
+                anthropic.body["content"][1],
+                json!({"type": "text", "text": marker})
+            );
+        }
     }
     Ok(())
 }
@@ -1846,6 +1874,18 @@ fn responses_stop_reason_precedence_and_fallbacks() -> TestResult {
             Some(expected),
             "{body}"
         );
+    }
+
+    for (output, tool_index) in [(json!([tool, refusal]), 0), (json!([refusal, tool]), 1)] {
+        let anthropic = engine.translate_response(
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+            &json!({"status": "completed", "output": output}),
+            &normalized_policy(),
+        )?;
+        assert_eq!(anthropic.body["stop_reason"], "tool_use");
+        assert_eq!(anthropic.body["content"][tool_index]["type"], "tool_use");
+        assert_eq!(anthropic.body["content"][1 - tool_index]["text"], "No");
     }
     Ok(())
 }

@@ -2602,7 +2602,7 @@ fn responses_parallel_tools_stream_immediately_to_converse() -> TestResult {
 // reports: Anthropic and Converse `tool_use`, Chat `tool_calls`. Anthropic's tool runners dispatch on it;
 // `end_turn` makes them return the unfinished tool-use turn without running the tool. A bare
 // `response.completed` with no output array falls back to the argument deltas already decoded,
-// while a text-only stream still reports no reason.
+// while a completed text-only stream reports `EndTurn`.
 #[test]
 fn responses_function_call_stream_ends_with_tool_use_on_every_wire() -> TestResult {
     let engine = TranslationEngine::default();

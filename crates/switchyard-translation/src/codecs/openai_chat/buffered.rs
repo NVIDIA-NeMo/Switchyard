@@ -464,6 +464,9 @@ impl FormatCodec for OpenAiChatCodec {
                     }
                     ContentBlock::Refusal { text } => {
                         refusal.get_or_insert_with(String::new).push_str(text);
+                        if text.is_empty() {
+                            continue;
+                        }
                         let refusal_len = text.chars().count();
                         // IR offsets include refusal text; Chat content excludes it.
                         for citation in &mut url_citations {

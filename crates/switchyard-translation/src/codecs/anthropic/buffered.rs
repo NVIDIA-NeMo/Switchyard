@@ -515,14 +515,12 @@ impl FormatCodec for AnthropicMessagesCodec {
         let mut diagnostics = Vec::new();
         let output = response.first_output();
         let (content, refusal) = output
-            .map(|output| encode_anthropic_content(&output.content, &mut diagnostics, policy))
+            .map(|output| encode_anthropic_content(output, &mut diagnostics, policy))
             .transpose()?
             .unwrap_or_else(|| (vec![json!({"type": "text", "text": ""})], None));
-        let normalized_stop_reason = if refusal.is_some() {
-            Some(StopReason::Refusal)
-        } else {
-            output.and_then(|output| output.stop_reason)
-        };
+        let normalized_stop_reason = output
+            .and_then(|output| output.stop_reason)
+            .or(refusal.is_some().then_some(StopReason::Refusal));
         let body = json!({
             "id": response.id.clone().unwrap_or_else(|| "msg_switchyard".to_string()),
             "type": "message",
@@ -1132,23 +1130,33 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
 
 // Encodes response content while honoring the lossy-conversion policy.
 fn encode_anthropic_content(
-    content: &[ContentBlock],
+    output: &ResponseOutput,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
 ) -> Result<(Vec<Value>, Option<String>)> {
     let mut blocks = Vec::new();
     let mut refusal = None::<String>;
-    for block in content {
+    for block in &output.content {
         crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
         if let ContentBlock::Refusal { text } = block {
-            refusal.get_or_insert_with(String::new).push_str(text);
-        } else {
-            blocks.extend(encode_one_anthropic_response_block(
-                block,
-                diagnostics,
-                policy,
-            )?);
+            // Only a refusal stop can carry the explanation in stop_details.
+            // For other stops, keep the explanation in its original text position.
+            if matches!(
+                output.stop_reason,
+                None | Some(StopReason::Refusal | StopReason::ContentFilter)
+            ) {
+                refusal.get_or_insert_with(String::new).push_str(text);
+                continue;
+            }
+            if text.is_empty() {
+                continue;
+            }
         }
+        blocks.extend(encode_one_anthropic_response_block(
+            block,
+            diagnostics,
+            policy,
+        )?);
     }
     if blocks.is_empty() && refusal.is_none() {
         blocks.push(json!({"type": "text", "text": ""}));
