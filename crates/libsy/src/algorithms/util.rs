@@ -34,3 +34,97 @@ pub(crate) fn decisive(target: &ModelId) -> Classification {
 
 /// Default completion budget for internal classifier and escalation judge calls.
 pub(crate) const DEFAULT_JUDGE_MAX_OUTPUT_TOKENS: u64 = 4_096;
+
+/// Default character budget for messages sent to a classifier or escalation judge.
+pub const DEFAULT_JUDGE_CHAR_BUDGET: usize = 18_000;
+
+pub(crate) const fn default_judge_char_budget() -> usize {
+    DEFAULT_JUDGE_CHAR_BUDGET
+}
+
+/// Smallest accepted `judge_char_budget`, leaving room for framing such as the
+/// trailing routing instruction or escalation coverage header.
+pub(crate) const MIN_JUDGE_CHAR_BUDGET: usize = 256;
+
+/// Separator marking where [`truncate_middle`] dropped a message's interior.
+pub(crate) const TRIM_MARKER: &str = " ...[trimmed] ";
+
+/// Rejects judge character budgets too small to hold required judge framing.
+pub(crate) fn validate_judge_char_budget(budget: usize) -> crate::Result<()> {
+    if budget < MIN_JUDGE_CHAR_BUDGET {
+        return Err(crate::LibsyError::AlgorithmError {
+            message: format!(
+                "judge_char_budget must be at least {MIN_JUDGE_CHAR_BUDGET}, got {budget}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Keeps the head and tail of `text` within `limit` characters.
+///
+/// The head gets two thirds of the surviving budget: the opening command, task,
+/// or error signature carries more signal than trailing output.
+pub(crate) fn truncate_middle(text: &str, limit: usize) -> String {
+    if text.len() <= limit || text.chars().nth(limit).is_none() {
+        return text.to_string();
+    }
+    let marker_len = TRIM_MARKER.chars().count();
+    if limit <= marker_len {
+        return text.chars().take(limit).collect();
+    }
+    let keep = limit - marker_len;
+    let head = keep * 2 / 3;
+    let tail = keep - head;
+    let head_end = text
+        .char_indices()
+        .nth(head)
+        .map_or(text.len(), |(idx, _)| idx);
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(tail - 1)
+        .map_or(0, |(idx, _)| idx);
+    let mut out = String::with_capacity(head_end + TRIM_MARKER.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(TRIM_MARKER);
+    out.push_str(&text[tail_start..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_middle_never_exceeds_limit() {
+        let text = "a".repeat(40) + &"z".repeat(40);
+        let trimmed = truncate_middle(&text, 50);
+        assert_eq!(trimmed.chars().count(), 50);
+        assert!(trimmed.starts_with('a'));
+        assert!(trimmed.ends_with('z'));
+        assert!(trimmed.contains(TRIM_MARKER));
+
+        assert_eq!(truncate_middle("short", 50), "short");
+        for limit in [
+            0,
+            1,
+            TRIM_MARKER.chars().count(),
+            TRIM_MARKER.chars().count() + 1,
+            20,
+        ] {
+            let clipped = truncate_middle(&text, limit);
+            assert!(
+                clipped.chars().count() <= limit,
+                "limit {limit}: got {} chars ({clipped:?})",
+                clipped.chars().count()
+            );
+        }
+
+        let multibyte = "α".repeat(30) + &"ω".repeat(30);
+        let clipped = truncate_middle(&multibyte, 25);
+        assert_eq!(clipped.chars().count(), 25);
+        assert!(clipped.starts_with('α'));
+        assert!(clipped.ends_with('ω'));
+    }
+}
