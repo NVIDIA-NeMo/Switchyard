@@ -631,9 +631,9 @@ pub struct StageClassifierConfig {
     /// for an uncertain verdict and twice for unsupported.
     #[serde(default)]
     pub threshold_step: Option<f64>,
-    /// How often the judge runs. Composite honors it. A standalone stage route
-    /// rejects any value other than `every_request`, because its fallback judge
-    /// runs on every ambiguous turn and retains no verdict.
+    /// How often the judge runs. Composite honors it, and a stage route's
+    /// fallback judge honors it too: a retaining trigger keeps the verdict
+    /// for the rest of the user turn or the session.
     #[serde(default)]
     pub classify_trigger: ClassifyTrigger,
     /// Reuses the session's target by hashing the first user message when no
