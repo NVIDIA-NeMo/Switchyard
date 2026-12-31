@@ -172,6 +172,11 @@ fn decode_openai_chat_stream(
         };
         let choice_index = choice.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+            if delta.get("function_call").is_some_and(Value::is_object) {
+                return vec![LlmResponseChunk::DecodeError {
+                    message: super::LEGACY_FUNCTION_CALL.into(),
+                }];
+            }
             if let Some(details) = delta
                 .get("reasoning_details")
                 .and_then(Value::as_array)
@@ -592,5 +597,18 @@ mod tests {
 
         assert_eq!(event["model"], "served/model");
         assert_eq!(event["system_fingerprint"], "fp_provider_specific");
+    }
+
+    #[test]
+    fn legacy_function_call_returns_decode_error() {
+        let expected = "Legacy function_call is not supported by Switchyard";
+        let call = json!({"name": "lookup", "arguments": "{}"});
+        let event = json!({"choices": [{"index": 0, "delta": {"function_call": call}}]});
+        assert_eq!(
+            OpenAiChatStreamCodec.decode_event(&mut Default::default(), &event),
+            [LlmResponseChunk::DecodeError {
+                message: expected.into()
+            }]
+        );
     }
 }

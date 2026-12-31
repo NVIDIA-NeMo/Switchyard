@@ -325,11 +325,7 @@ impl FormatCodec for OpenAiChatCodec {
         Ok(EncodedRequest { body, diagnostics })
     }
 
-    fn decode_response(
-        &self,
-        body: &Value,
-        _policy: &TranslationPolicy,
-    ) -> Result<DecodedResponse> {
+    fn decode_response(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedResponse> {
         let object = object(body, "$")?;
         // `abort`, `error` and `repetition` mean the generation did not complete.
         if let Some(reason @ ("abort" | "error" | "repetition")) = object
@@ -343,6 +339,7 @@ impl FormatCodec for OpenAiChatCodec {
                 error: json!({ "message": format!("provider finished with finish_reason \"{reason}\"") }),
             });
         }
+        let mut diagnostics = Vec::new();
         let mut response = AggLlmResponse {
             id: object
                 .get("id")
@@ -360,7 +357,7 @@ impl FormatCodec for OpenAiChatCodec {
             preservation: capture_response_preservation(
                 WireFormat::OpenAiChat,
                 &Value::Object(object.clone()),
-                _policy,
+                policy,
             ),
         };
         if let Some(choice) = object
@@ -374,6 +371,9 @@ impl FormatCodec for OpenAiChatCodec {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            if message.get("function_call").is_some_and(Value::is_object) {
+                push_lossy(&mut diagnostics, policy, super::LEGACY_FUNCTION_CALL)?;
+            }
             let refusal = message
                 .get("refusal")
                 .and_then(Value::as_str)
@@ -431,7 +431,7 @@ impl FormatCodec for OpenAiChatCodec {
 
         Ok(DecodedResponse {
             response,
-            diagnostics: Vec::new(),
+            diagnostics,
         })
     }
 
@@ -1423,5 +1423,26 @@ pub(crate) fn openai_finish_reason(reason: StopReason) -> &'static str {
         | StopReason::StopSequence
         | StopReason::Unknown
         | StopReason::Error => "stop",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_function_call_reports_lossy_conversion() -> Result<()> {
+        let expected = "Legacy function_call is not supported by Switchyard";
+        let call = json!({"name": "lookup", "arguments": "{}"});
+        let body = json!({"choices": [{
+            "message": {"role": "assistant", "content": null, "function_call": call},
+            "finish_reason": "function_call"
+        }]});
+        let decoded = OpenAiChatCodec.decode_response(&body, &Default::default())?;
+        assert_eq!(
+            decoded.diagnostics,
+            [TranslationDiagnostic::warning("lossy_conversion", expected)]
+        );
+        Ok(())
     }
 }
