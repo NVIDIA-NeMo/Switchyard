@@ -10,6 +10,7 @@
 //!
 //! All logic is pure and deterministic — no I/O, no shared state.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -1455,7 +1456,7 @@ fn build_signal(
     let mut failure_fingerprints = Vec::new();
     let mut repeated_failure = false;
     for (text, is_error) in &tool_texts[sev_start..] {
-        let (sev, _patterns) = classify_text(text);
+        let (sev, _patterns) = classify_signal_text(text);
         // Explicit failure is at least hard; retain stronger text diagnostics.
         let sev = if *is_error { sev.max(HARD) } else { sev };
         if sev > severity {
@@ -1607,23 +1608,32 @@ pub(crate) fn classify_text(text: &str) -> (f32, Vec<String>) {
 /// Stable identity for a material failure. Soft non-zero exits need an explicit
 /// failure flag to count as a repeated mistake.
 fn failure_fingerprint(text: &str, is_error: bool) -> Option<String> {
-    let (severity, patterns) = classify_text(text);
+    let (severity, patterns) = classify_signal_text(text);
     if severity < HARD && !is_error {
         return None;
     }
 
-    let lower = text.to_lowercase();
+    let lower = tool_diagnostic_text(text).to_lowercase();
     let diagnostic = lower
         .lines()
         .find(|line| is_failure_diagnostic(line))
         .or_else(|| lower.lines().find(|line| !line.trim().is_empty()))
         .unwrap_or_default();
-    let normalized = normalize_failure_text(diagnostic);
+    // A Jest header identifies the suite by path; different suites are not retries.
+    let normalized = if let Some(suite) = diagnostic.trim().strip_prefix("fail ") {
+        let suite = suite.split_once(" (").map_or(suite, |(path, _)| path);
+        format!("fail {}", suite.trim()).chars().take(240).collect()
+    } else {
+        normalize_failure_text(diagnostic)
+    };
     Some(format!("{}|{normalized}", patterns.join(",")))
 }
 
 fn is_failure_diagnostic(line: &str) -> bool {
     let line = line.trim();
+    if line.starts_with("fail ") {
+        return true;
+    }
     [
         "error",
         "exception",
@@ -1723,6 +1733,110 @@ fn has_patch_failure(lower: &str) -> bool {
     })
 }
 
+/// Reads terminal output from known tool envelopes and removes terminal color codes.
+fn tool_diagnostic_text(text: &str) -> Cow<'_, str> {
+    static COLORS: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").ok());
+    let output = if text.trim_start().starts_with('{') {
+        serde_json::Deserializer::from_str(text)
+            .into_iter::<Value>()
+            .next()
+            .and_then(|value| value.ok())
+            .filter(|value| {
+                value.get("exit_code").is_some()
+                    && !value["error"]
+                        .as_str()
+                        .is_some_and(|error| !error.trim().is_empty())
+            })
+            .and_then(|mut value| match value.get_mut("output")?.take() {
+                Value::String(output) if !output.is_empty() => Some(output),
+                _ => None,
+            })
+    } else {
+        None
+    };
+    let text = output.map_or(Cow::Borrowed(text), Cow::Owned);
+    let Some(colors) = COLORS.as_ref() else {
+        return text;
+    };
+    match colors.replace_all(&text, "") {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(text) => Cow::Owned(text),
+    }
+}
+
+/// Adds test status only after Stage has filtered successful reads of saved logs.
+fn classify_signal_text(text: &str) -> (f32, Vec<String>) {
+    let (severity, patterns) = classify_text(text);
+    let severity = if severity < HARD
+        && has_test_failure_summary(&tool_diagnostic_text(text).to_lowercase())
+    {
+        HARD
+    } else {
+        severity
+    };
+    (severity, patterns)
+}
+
+/// Recognizes failed test summaries without treating prose mentioning failures as status.
+fn has_test_failure_summary(lower: &str) -> bool {
+    lower.lines().any(|line| {
+        let line = line.trim().trim_matches('=').trim();
+        let summary = ["test result: failed.", "test suites:", "tests:"]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+            .unwrap_or(line)
+            .trim();
+        let counts = if let Some((counts, elapsed)) = summary.split_once(" in ") {
+            let elapsed = elapsed
+                .split_once(" (")
+                .filter(|(_, clock)| {
+                    clock.strip_suffix(')').is_some_and(|clock| {
+                        clock.contains(':') && clock.chars().all(|c| c.is_ascii_digit() || c == ':')
+                    })
+                })
+                .map_or(elapsed, |(seconds, _)| seconds);
+            if !elapsed
+                .strip_suffix('s')
+                .is_some_and(|seconds| seconds.parse::<f64>().is_ok())
+            {
+                return false;
+            }
+            counts.strip_suffix("; finished").unwrap_or(counts)
+        } else {
+            summary
+        };
+        let counts = counts.trim_end_matches(';');
+        has_nonzero_failure_count(counts)
+            && counts.split([',', ';']).all(|count| {
+                count
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(count, status)| {
+                        count.parse::<u64>().is_ok()
+                            && matches!(
+                                status.trim(),
+                                "passed"
+                                    | "failed"
+                                    | "error"
+                                    | "errors"
+                                    | "skipped"
+                                    | "deselected"
+                                    | "xfailed"
+                                    | "xpassed"
+                                    | "warning"
+                                    | "warnings"
+                                    | "rerun"
+                                    | "reruns"
+                                    | "total"
+                                    | "ignored"
+                                    | "measured"
+                                    | "filtered out"
+                            )
+                    })
+            })
+    })
+}
+
 /// Shell "not found" line (e.g. `git: not found`, `sh: 1: git: not found`)
 /// anchored to end-of-line so it still fires when the caller has trimmed the
 /// tool result's trailing newline, without matching prose that merely mentions
@@ -1768,7 +1882,7 @@ fn phrase_followed_by_nonzero_integer(lower: &str, phrase: &str) -> bool {
 fn compute_no_error_streak(tool_texts: &[(String, bool)]) -> u32 {
     let mut streak = 0u32;
     for (text, is_error) in tool_texts.iter().rev() {
-        let (sev, _) = classify_text(text);
+        let (sev, _) = classify_signal_text(text);
         if *is_error || sev > 0.0 {
             break;
         }
@@ -1782,7 +1896,7 @@ fn detect_tests_passed(tool_texts: &[(String, bool)], recent_window: usize) -> b
     let recent = &tool_texts[start..];
     let after_latest_failure = recent
         .iter()
-        .rposition(|(text, is_error)| *is_error || classify_text(text).0 > 0.0)
+        .rposition(|(text, is_error)| *is_error || classify_signal_text(text).0 > 0.0)
         .map_or(recent, |index| &recent[index + 1..]);
     after_latest_failure.iter().any(|(text, _)| {
         let lower = text.to_lowercase();
@@ -1966,17 +2080,122 @@ mod tests {
 
     #[test]
     fn different_failures_are_not_repeated() {
-        let request = with_messages(vec![
-            tr("error[E0308]: mismatched types"),
-            tr("error[E0509]: cannot move out"),
-        ]);
-        assert!(!ToolSignals::from_request(&request, None).repeated_failure);
+        for (first, second) in [
+            (
+                "error[E0308]: mismatched types",
+                "error[E0509]: cannot move out",
+            ),
+            (
+                "FAIL tests/a.test.js\nTests: 1 failed, 2 passed, 3 total",
+                "FAIL tests/b.test.js\nTests: 1 failed, 2 passed, 3 total",
+            ),
+            (
+                "FAIL /tmp/test1.test.js\nTests: 1 failed, 2 passed, 3 total",
+                "FAIL /tmp/test2.test.js\nTests: 1 failed, 2 passed, 3 total",
+            ),
+            (
+                r#"{"output":"details","exit_code":1,"error":"permission denied"}"#,
+                r#"{"output":"details","exit_code":1,"error":"authentication failed"}"#,
+            ),
+        ] {
+            let request = with_messages(vec![tr(first), tr(second)]);
+            assert!(!ToolSignals::from_request(&request, None).repeated_failure);
+        }
     }
 
     #[test]
     fn one_material_failure_is_not_repeated() {
         let request = with_messages(vec![tr("Connection refused on port 8000")]);
         assert!(!ToolSignals::from_request(&request, None).repeated_failure);
+    }
+
+    /// Failed summaries must participate in repetition detection without failure flags.
+    #[test]
+    fn repeated_test_failures_escalate() {
+        use crate::algorithms::util::stage::{PickOutcome, PickerMode, Tier, pick_tier};
+
+        for summary in [
+            "=== 1 failed, 2 passed in 0.1s ===",
+            "=== 1 failed, 2 passed in 60.00s (0:01:00) ===",
+            "Test Suites: 1 failed, 1 total\nTests: 2 failed, 2 total",
+            "FAIL tests/a.test.js\nTests: 1 failed, 2 passed, 3 total",
+            "\u{1b}[31m=== 1 failed in 0.10s ===\u{1b}[0m",
+            "\u{1b}[31m1 failed\u{1b}[0m\u{1b}[31m in 0.02s\u{1b}[0m",
+            r#"{"output":"Tests: 1 failed, 2 passed, 3 total","exit_code":1,"error":null}"#,
+            "test result: FAILED. 1 passed; 1 failed;",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; finished in 0.1s",
+        ] {
+            let mut request = with_messages(vec![tr(summary)]);
+            let signal = ToolSignals::from_request(&request, None);
+            assert_eq!(signal.severity, HARD, "{summary}");
+            assert!(!signal.repeated_failure, "{summary}");
+            assert!(!signal.tests_passed, "{summary}");
+            assert!(
+                matches!(
+                    pick_tier(&signal, PickerMode::EfficientFirst, 0.5),
+                    PickOutcome::ConsultClassifier {
+                        default_tier: Tier::Efficient,
+                        ..
+                    }
+                ),
+                "{summary}"
+            );
+
+            request.llm_request.messages.push(tr(summary));
+            let signal = ToolSignals::from_request(&request, None);
+            assert!(signal.repeated_failure, "{summary}");
+            assert!(
+                matches!(
+                    pick_tier(&signal, PickerMode::EfficientFirst, 0.5),
+                    PickOutcome::Resolved {
+                        tier: Tier::Capable,
+                        ..
+                    }
+                ),
+                "{summary}"
+            );
+
+            request.llm_request.messages.push(tr("3 passed in 0.1s"));
+            let recovered = ToolSignals::from_request(&request, Some(1));
+            assert_eq!(recovered.severity, 0.0, "{summary}");
+            assert!(!recovered.repeated_failure, "{summary}");
+            assert!(recovered.tests_passed, "{summary}");
+        }
+    }
+
+    #[test]
+    fn successful_test_summaries_and_prose_are_not_failures() {
+        for text in [
+            "=== 3 passed, 0 failed in 0.1s ===",
+            "Tests: 0 failed, 3 passed, 3 total",
+            "test result: ok. 3 passed; 0 failed; 0 ignored",
+            "The example prints 1 failed, 2 passed in 0.1s",
+            "1 failed attempt was retried successfully",
+            "1 failed in the example output",
+            "Tests: 1 failed attempt was retried successfully",
+            "test result: ok. 3 passed; 0 failed; documentation mentions 1 error",
+            "1 failed in 0.1s but was retried successfully",
+            "\u{1b}[32m3 passed, 0 failed in 0.1s\u{1b}[0m",
+            r#"{"output":"Tests: 0 failed, 3 passed, 3 total","exit_code":0,"error":null}"#,
+        ] {
+            let signal = ToolSignals::from_request(&with_messages(vec![tr(text)]), None);
+            assert_eq!(signal.severity, 0.0, "{text}");
+        }
+    }
+
+    /// A successful read of an old test log is not a new execution failure.
+    #[test]
+    fn retrieved_test_failures_do_not_escalate() {
+        for call in [tc("Read"), bash("cat test.log")] {
+            let mut request = call_with_result(call, tr("Tests: 1 failed, 2 passed, 3 total"));
+            request
+                .llm_request
+                .messages
+                .extend(request.llm_request.messages.clone());
+            let signal = ToolSignals::from_request(&request, None);
+            assert_eq!(signal.severity, 0.0);
+            assert!(!signal.repeated_failure);
+        }
     }
 
     /// Explicit failures count even without diagnostic text and cannot signal recovery.

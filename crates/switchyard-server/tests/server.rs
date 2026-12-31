@@ -3184,6 +3184,66 @@ hold_turns = 0
     Ok(())
 }
 
+/// Repeated test failures must affect decision-only routing without calling a target.
+#[tokio::test]
+async fn stage_decision_escalates_repeated_test_failures() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let app = build_switchyard_router(load_test_config(&format!(
+        r#"
+schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{}"
+[targets.capable]
+id = "model/strong"
+llm_client = "upstream"
+[targets.efficient]
+id = "model/weak"
+llm_client = "upstream"
+[routes.stage]
+id = "stage"
+type = "stage_router"
+capable_target = "capable"
+efficient_target = "efficient"
+picker = "efficient_first"
+confidence_threshold = 0.5
+hold_turns = 0
+"#,
+        upstream.base_url
+    ))?);
+    let mut messages = vec![json!({"role": "user", "content": "Fix the failing test."})];
+    for (index, target) in ["efficient", "capable"].into_iter().enumerate() {
+        let id = format!("test-{index}");
+        messages.push(json!({"role": "assistant", "tool_calls": [{
+            "id": id, "type": "function", "function": {
+                "name": "Bash", "arguments": "{\"command\":\"npm test\"}"
+            }
+        }]}));
+        messages.push(json!({"role": "tool", "tool_call_id": id,
+            "content": "Tests: 1 failed, 2 passed, 3 total"
+        }));
+        let response = send(
+            &app,
+            "POST",
+            "/v1/decision",
+            Some(json!({
+                "input_format": "openai_chat",
+                "request": {"model": "stage", "messages": messages}
+            })),
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::OK);
+        let body = response.json()?;
+        assert_eq!(body["selected"]["target"], target);
+        if index == 1 {
+            assert_eq!(body["metadata"]["evidence"]["source"], "override");
+        }
+        assert!(body["response"].is_null());
+    }
+    assert!(upstream.models().await.is_empty());
+    Ok(())
+}
+
 /// Anthropic failure flags must affect routing before translating to Responses.
 #[tokio::test]
 async fn stage_route_honors_anthropic_tool_result_errors() -> TestResult {
