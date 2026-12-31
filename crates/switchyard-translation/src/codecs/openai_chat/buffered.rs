@@ -374,10 +374,9 @@ impl FormatCodec for OpenAiChatCodec {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            let refusal = message
-                .get("refusal")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty());
+            let refusal = message.get("refusal").and_then(Value::as_str);
+            let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
+            let stop_reason = map_openai_finish_reason(finish_reason, refusal.is_some());
             let mut content = match message.get("content") {
                 // decode_openai_content would turn absent response text into an empty text block.
                 None | Some(Value::Null) => Vec::new(),
@@ -390,7 +389,10 @@ impl FormatCodec for OpenAiChatCodec {
                 )?,
             };
             prepend_openai_reasoning_blocks(&mut content, &message);
-            if let Some(text) = refusal {
+            // An empty marker preserves a streamed refusal only when the finish reason allows it.
+            if let Some(text) = refusal
+                && (!text.is_empty() || stop_reason == StopReason::Refusal)
+            {
                 content.push(ContentBlock::Refusal {
                     text: text.to_string(),
                 });
@@ -406,12 +408,6 @@ impl FormatCodec for OpenAiChatCodec {
                     }
                 }
             }
-            let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
-            let stop_reason = if refusal.is_some() && matches!(finish_reason, Some("stop") | None) {
-                StopReason::ContentFilter
-            } else {
-                map_openai_finish_reason(finish_reason)
-            };
             response.outputs.push(ResponseOutput {
                 url_citations: message
                     .get("annotations")
@@ -452,7 +448,9 @@ impl FormatCodec for OpenAiChatCodec {
         let mut diagnostics = Vec::new();
         let output = response.first_output();
         let mut content = String::new();
-        let mut refusal = None::<String>;
+        let mut refusal = output
+            .filter(|output| output.stop_reason == Some(StopReason::Refusal))
+            .map(|_| String::new());
         let mut url_citations = output
             .map(|output| output.url_citations.clone())
             .unwrap_or_default();
@@ -466,6 +464,9 @@ impl FormatCodec for OpenAiChatCodec {
                     }
                     ContentBlock::Refusal { text } => {
                         refusal.get_or_insert_with(String::new).push_str(text);
+                        if text.is_empty() {
+                            continue;
+                        }
                         let refusal_len = text.chars().count();
                         // IR offsets include refusal text; Chat content excludes it.
                         for citation in &mut url_citations {
@@ -1402,12 +1403,14 @@ pub(crate) fn encode_openai_usage(usage: &Usage) -> Value {
 }
 
 /// Maps OpenAI finish reasons to normalized stop reasons.
-pub(crate) fn map_openai_finish_reason(reason: Option<&str>) -> StopReason {
+pub(crate) fn map_openai_finish_reason(reason: Option<&str>, saw_refusal: bool) -> StopReason {
     match reason {
         Some("length") => StopReason::MaxTokens,
         Some("tool_calls") | Some("function_call") => StopReason::ToolUse,
         Some("content_filter") => StopReason::ContentFilter,
+        Some("stop") | None if saw_refusal => StopReason::Refusal,
         Some("stop") | None => StopReason::EndTurn,
+        Some("abort" | "error" | "repetition") => StopReason::Error,
         _ => StopReason::Unknown,
     }
 }
@@ -1421,6 +1424,10 @@ pub(crate) fn openai_finish_reason(reason: StopReason) -> &'static str {
         // Chat defines `stop` for both natural completion and a matched stop sequence.
         StopReason::EndTurn
         | StopReason::StopSequence
+        | StopReason::Refusal
+        | StopReason::ContextWindowExceeded
+        | StopReason::MalformedModelOutput
+        | StopReason::MalformedToolUse
         | StopReason::Unknown
         | StopReason::Error => "stop",
     }

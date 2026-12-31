@@ -335,24 +335,31 @@ impl FormatCodec for OpenAiResponsesCodec {
         let body = crate::util::object(body, "$")?;
         // Providers can return HTTP 200 when generation fails. Check `status`
         // before treating an empty `output` as a completed turn.
-        if body.get("status").and_then(Value::as_str) == Some("failed") {
-            return Err(TranslationError::UpstreamFailure {
-                error: body
-                    .get("error")
-                    .filter(|error| error.is_object())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        json!({ "message": "provider reported status \"failed\" without error details" })
-                    }),
-            });
-        }
+        let mut stop_reason = match body.get("status").and_then(Value::as_str) {
+            Some("failed") => {
+                return Err(TranslationError::UpstreamFailure {
+                    error: body
+                        .get("error")
+                        .filter(|error| error.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            json!({ "message": "provider reported status \"failed\" without error details" })
+                        }),
+                });
+            }
+            Some("incomplete") => {
+                decode_incomplete_reason(body.get("incomplete_details"), StopReason::EndTurn)
+            }
+            _ => StopReason::EndTurn,
+        };
         let mut diagnostics = Vec::new();
         let mut content = Vec::new();
         let mut role = Role::Assistant;
-        let mut stop_reason = None;
         let mut has_output = false;
         let mut url_citations = Vec::new();
         let mut text_offset = 0;
+        let mut has_refusal = false;
+        let mut has_tool_call = false;
         if let Some(items) = body.get("output").and_then(Value::as_array) {
             for item in items {
                 if let Some(output) = decode_responses_output_item(item, &mut diagnostics, policy)?
@@ -375,22 +382,20 @@ impl FormatCodec for OpenAiResponsesCodec {
                         })
                         .sum::<usize>();
                     content.extend(output.content);
-                    if output.stop_reason.is_some() && stop_reason != Some(StopReason::ToolUse) {
-                        stop_reason = output.stop_reason;
+                    match output.stop_reason {
+                        Some(StopReason::ToolUse) => has_tool_call = true,
+                        Some(StopReason::Refusal) => has_refusal = true,
+                        _ => {}
                     }
                 }
             }
         }
-        // The incomplete reason is on the response, not the output items.
-        if body.get("status").and_then(Value::as_str) == Some("incomplete") {
-            match body
-                .get("incomplete_details")
-                .and_then(|details| details.get("reason"))
-                .and_then(Value::as_str)
-            {
-                Some("max_output_tokens") => stop_reason = Some(StopReason::MaxTokens),
-                Some("content_filter") => stop_reason = Some(StopReason::ContentFilter),
-                _ => {}
+        // An explicit incomplete reason takes precedence over all output items.
+        if stop_reason == StopReason::EndTurn {
+            if has_tool_call {
+                stop_reason = StopReason::ToolUse;
+            } else if has_refusal {
+                stop_reason = StopReason::Refusal;
             }
         }
         let outputs = vec![if has_output {
@@ -398,7 +403,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 url_citations,
                 role,
                 content,
-                stop_reason,
+                stop_reason: Some(stop_reason),
             }
         } else {
             ResponseOutput {
@@ -407,8 +412,7 @@ impl FormatCodec for OpenAiResponsesCodec {
                 content: vec![ContentBlock::Text {
                     text: String::new(),
                 }],
-                // An incomplete response can have no output items.
-                stop_reason: stop_reason.or(Some(StopReason::EndTurn)),
+                stop_reason: Some(stop_reason),
             }
         }];
         let response = AggLlmResponse {
@@ -455,7 +459,7 @@ impl FormatCodec for OpenAiResponsesCodec {
         }
         let incomplete_reason = response
             .first_output()
-            .and_then(responses_incomplete_reason);
+            .and_then(|output| responses_incomplete_reason(output.stop_reason));
         let status = if incomplete_reason.is_some() {
             "incomplete"
         } else {
@@ -1849,7 +1853,7 @@ fn decode_responses_output_item(
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Refusal { .. }))
             {
-                StopReason::ContentFilter
+                StopReason::Refusal
             } else {
                 StopReason::EndTurn
             };
@@ -1959,19 +1963,22 @@ fn decode_responses_url_citations(content: Option<&Value>) -> Vec<crate::UrlCita
     citations
 }
 
-// Returns the `incomplete_details.reason` for an output that stopped early. A refusal block
-// means the model declined in its own words, which Responses reports as `completed`.
-fn responses_incomplete_reason(output: &ResponseOutput) -> Option<&'static str> {
-    match output.stop_reason {
+pub(super) fn decode_incomplete_reason(
+    details: Option<&Value>,
+    fallback: StopReason,
+) -> StopReason {
+    match details.and_then(|details| details["reason"].as_str()) {
+        Some("max_output_tokens") => StopReason::MaxTokens,
+        Some("content_filter") => StopReason::ContentFilter,
+        Some(_) => StopReason::Unknown,
+        None => fallback,
+    }
+}
+
+pub(super) fn responses_incomplete_reason(reason: Option<StopReason>) -> Option<&'static str> {
+    match reason {
         Some(StopReason::MaxTokens) => Some("max_output_tokens"),
-        Some(StopReason::ContentFilter)
-            if !output
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::Refusal { .. })) =>
-        {
-            Some("content_filter")
-        }
+        Some(StopReason::ContentFilter) => Some("content_filter"),
         _ => None,
     }
 }
@@ -2030,8 +2037,17 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                         _ => {}
                     }
                 }
+                // Aggregated streams carry the explanation in ordinary text.
+                if output.stop_reason == Some(StopReason::Refusal)
+                    && !output
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Refusal { .. }))
+                {
+                    content.push(json!({"type": "refusal", "refusal": ""}));
+                }
                 let reasoning = reasoning_text_from_blocks(&output.content, "\n");
-                let status = if responses_incomplete_reason(output).is_some() {
+                let status = if responses_incomplete_reason(output.stop_reason).is_some() {
                     "incomplete"
                 } else {
                     "completed"

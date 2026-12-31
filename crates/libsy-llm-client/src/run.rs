@@ -1474,7 +1474,7 @@ mod tests {
     use switchyard_libsy::{Driver, RoutingOutcome};
     use switchyard_protocol::{
         ContentBlock, LlmResponse, LlmResponseChunk, LlmResponseStreamEvent, Message, Role,
-        ToolResult, completion_text, text_request, text_response,
+        StopReason, ToolResult, completion_text, text_request, text_response,
     };
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1601,7 +1601,7 @@ mod tests {
                             text: "streamed".to_string(),
                         },
                         LlmResponseChunk::MessageStop {
-                            reason: Some("stop".to_string()),
+                            reason: Some(StopReason::EndTurn),
                         },
                     ])),
                     FirstOutcome::MidStreamError => Ok(stream_response(vec![
@@ -1613,7 +1613,7 @@ mod tests {
                             message: "stream failed".to_string(),
                         },
                         LlmResponseChunk::MessageStop {
-                            reason: Some("stop".into()),
+                            reason: Some(StopReason::EndTurn),
                         },
                     ])),
                     FirstOutcome::MidStreamDecodeError => Ok(stream_response(vec![
@@ -1625,7 +1625,7 @@ mod tests {
                             message: "decode failed".to_string(),
                         },
                         LlmResponseChunk::MessageStop {
-                            reason: Some("stop".into()),
+                            reason: Some(StopReason::EndTurn),
                         },
                     ])),
                 };
@@ -2320,7 +2320,7 @@ mod tests {
         for failed in [false, true] {
             let mut chunks = vec![
                 LlmResponseChunk::MessageStop {
-                    reason: Some("stop".into()),
+                    reason: Some(StopReason::EndTurn),
                 },
                 LlmResponseChunk::Usage(usage.clone()),
             ];
@@ -3374,7 +3374,7 @@ mod tests {
                 arguments_delta: Some("{}".to_string()),
             },
             LlmResponseChunk::MessageStop {
-                reason: Some("tool_use".to_string()),
+                reason: Some(StopReason::ToolUse),
             },
         ]);
         response.set_served_model(&ModelId::from("weak"));
@@ -3512,7 +3512,7 @@ mod tests {
                 text: "done".to_string(),
             },
             LlmResponseChunk::MessageStop {
-                reason: Some("stop".to_string()),
+                reason: Some(StopReason::EndTurn),
             },
         ]);
         streamed.set_served_model(&model);

@@ -189,6 +189,10 @@ fn stop_reason_name(reason: StopReason) -> &'static str {
         StopReason::MaxTokens => "max_tokens",
         StopReason::ToolUse => "tool_use",
         StopReason::ContentFilter => "content_filter",
+        StopReason::Refusal => "refusal",
+        StopReason::ContextWindowExceeded => "context_window_exceeded",
+        StopReason::MalformedModelOutput => "malformed_model_output",
+        StopReason::MalformedToolUse => "malformed_tool_use",
         StopReason::Error => "error",
         StopReason::Unknown => "unknown",
     }
@@ -334,7 +338,7 @@ impl ClientStreamObserver {
             }
             LlmResponseChunk::Usage(usage) => record_gen_ai_usage(&self.span, usage),
             LlmResponseChunk::MessageStop { reason } => {
-                record_finish_reasons(&self.span, reason.iter().cloned());
+                record_finish_reasons(&self.span, reason.iter().copied().map(stop_reason_name));
                 self.complete();
             }
             LlmResponseChunk::DecodeError { message } => {

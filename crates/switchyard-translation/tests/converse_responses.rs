@@ -199,9 +199,17 @@ fn normalizes_stop_reasons_and_keeps_native_distinctions_without_preservation() 
         ("max_tokens", StopReason::MaxTokens, false),
         ("content_filtered", StopReason::ContentFilter, false),
         ("guardrail_intervened", StopReason::ContentFilter, true),
-        ("malformed_model_output", StopReason::Error, true),
-        ("malformed_tool_use", StopReason::Error, true),
-        ("model_context_window_exceeded", StopReason::Unknown, true),
+        (
+            "malformed_model_output",
+            StopReason::MalformedModelOutput,
+            false,
+        ),
+        ("malformed_tool_use", StopReason::MalformedToolUse, false),
+        (
+            "model_context_window_exceeded",
+            StopReason::ContextWindowExceeded,
+            false,
+        ),
         ("future_reason", StopReason::Unknown, true),
     ] {
         let mut body = response(json!([{"text":"done"}]));

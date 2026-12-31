@@ -5,14 +5,14 @@
 
 use serde_json::{Map, Value, json};
 
-use super::buffered::decode_anthropic_refusal;
+use super::buffered::{anthropic_stop_reason, decode_anthropic_refusal, map_anthropic_stop_reason};
 use crate::codecs::stream::{
     StreamCodec, StreamTranslationState, record_source_identity, state_source_is,
     target_message_id_or_source_message_id, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
 use crate::util::sanitize_anthropic_tool_use_id;
-use crate::{ContentBlockKind, LlmResponseChunk};
+use crate::{ContentBlockKind, LlmResponseChunk, StopReason};
 
 /// Stream codec for Anthropic Messages events.
 pub struct AnthropicMessagesStreamCodec;
@@ -151,7 +151,8 @@ fn decode_anthropic_stream(
             {
                 // Remember the provider stop reason: Anthropic delivers it here, on
                 // `message_delta`, while the terminal `message_stop` carries none of its own.
-                if stop_reason == "refusal" && state.stop_reason.as_deref() != Some("refusal") {
+                let reason = map_anthropic_stop_reason(Some(stop_reason));
+                if reason == StopReason::Refusal && state.stop_reason != Some(StopReason::Refusal) {
                     out.push(LlmResponseChunk::TextDelta {
                         index: 0,
                         text: decode_anthropic_refusal(
@@ -161,18 +162,18 @@ fn decode_anthropic_stream(
                         ),
                     });
                 }
-                state.stop_reason = Some(stop_reason.to_string());
+                state.stop_reason = Some(reason);
                 out.push(LlmResponseChunk::MessageStop {
-                    reason: Some(stop_reason.to_string()),
+                    reason: Some(reason),
                 });
             }
             out
         }
         // Anthropic's terminal `message_stop` carries no reason of its own; replay the one
         // remembered from `message_delta` so a chunk accumulator keeps the real stop reason
-        // (e.g. `max_tokens`) instead of overwriting it with a reasonless `EndTurn`.
+        // (e.g. `max_tokens`) instead of overwriting it with a missing reason.
         Some("message_stop") => vec![LlmResponseChunk::MessageStop {
-            reason: state.stop_reason.clone(),
+            reason: state.stop_reason,
         }],
         Some("error") => vec![LlmResponseChunk::StreamError {
             message: object
@@ -301,7 +302,7 @@ fn encode_anthropic_stream(
             Vec::new()
         }
         LlmResponseChunk::MessageStop { reason } => {
-            state.stop_reason = reason.or_else(|| state.stop_reason.clone());
+            state.stop_reason = reason.or(state.stop_reason);
             Vec::new()
         }
         LlmResponseChunk::StreamError { message } | LlmResponseChunk::DecodeError { message } => {
@@ -346,8 +347,8 @@ fn finish_anthropic_stream(state: &mut StreamTranslationState) -> Vec<Value> {
 
     if !state.emitted_content_block
         && !matches!(
-            state.stop_reason.as_deref(),
-            Some("refusal" | "content_filter")
+            state.stop_reason,
+            Some(StopReason::Refusal | StopReason::ContentFilter)
         )
     {
         out.push(json!({
@@ -359,8 +360,8 @@ fn finish_anthropic_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     }
 
     if !state.emitted_message_delta {
-        let stop_reason = anthropic_stop_reason(state.stop_reason.as_deref());
-        let stop_details = anthropic_stop_details(&stop_reason);
+        let stop_reason = anthropic_stop_reason(state.stop_reason.unwrap_or(StopReason::EndTurn));
+        let stop_details = anthropic_stop_details(stop_reason);
         let mut delta = json!({
             "stop_reason": stop_reason,
             "stop_sequence": Value::Null,
@@ -818,19 +819,6 @@ fn anthropic_message_id(state: &StreamTranslationState) -> String {
         id.to_string()
     } else {
         format!("msg_{id}")
-    }
-}
-
-// Maps provider stop reasons into Anthropic's stop-reason vocabulary.
-fn anthropic_stop_reason(reason: Option<&str>) -> String {
-    match reason {
-        Some("length") => "max_tokens".to_string(),
-        Some("tool_calls") | Some("function_call") => "tool_use".to_string(),
-        Some("content_filter" | "refusal") => "refusal".to_string(),
-        Some(reason @ ("end_turn" | "max_tokens" | "tool_use" | "stop_sequence")) => {
-            reason.to_string()
-        }
-        _ => "end_turn".to_string(),
     }
 }
 

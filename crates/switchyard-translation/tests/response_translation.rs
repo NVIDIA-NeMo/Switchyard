@@ -8,7 +8,7 @@ pub mod common;
 use futures::{TryStreamExt, executor::block_on};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
-use switchyard_protocol::text_response;
+use switchyard_protocol::{LlmResponse, ToolCall, text_response};
 use switchyard_translation::{
     ContentBlock, PreservationPolicy, ProviderExtensions, StopReason, TranslationEngine,
     TranslationPolicy, WireFormat, encode_stream,
@@ -494,6 +494,22 @@ fn url_citations_survive_chat_responses_and_converse_translation() -> TestResult
         );
         assert_eq!(output["choices"][0]["message"]["annotations"], shifted);
     }
+
+    // An empty refusal marker must preserve point citations in the message text.
+    let mut marked = chat;
+    let message = &mut marked["choices"][0]["message"];
+    message["refusal"] = json!("");
+    message["annotations"][0]["url_citation"]["end_index"] = json!(13);
+    let rebuilt = engine.translate_response(
+        WireFormat::OpenAiChat,
+        WireFormat::OpenAiChat,
+        &marked,
+        &normalized_policy(),
+    )?;
+    assert_eq!(
+        rebuilt.body["choices"][0]["message"],
+        marked["choices"][0]["message"]
+    );
     Ok(())
 }
 
@@ -582,9 +598,47 @@ fn buffered_refusals_survive_translation() -> TestResult {
         );
         assert_eq!(
             output.stop_reason,
-            Some(StopReason::ContentFilter),
+            Some(StopReason::Refusal),
             "{source:?} decoded stop reason"
         );
+
+        let events = block_on(
+            encode_stream(decoded.clone().into_stream(), WireFormat::OpenAiChat, None)?
+                .try_collect::<Vec<_>>(),
+        )?;
+        let deltas: Vec<_> = events
+            .iter()
+            .map(|event| &event["choices"][0]["delta"])
+            .collect();
+        assert!(deltas.iter().any(|delta| delta["content"] == refusal));
+        assert!(deltas.iter().any(|delta| delta["refusal"] == ""));
+
+        // Only text and the stop reason remain after aggregation. Rebuilding
+        // either OpenAI format must restore the marker without repeating text.
+        let agg = block_on(LlmResponse::Stream(decoded.clone().into_stream()).into_agg())?;
+        assert_eq!(agg.outputs[0].stop_reason, Some(StopReason::Refusal));
+        assert_eq!(
+            agg.outputs[0].content,
+            [ContentBlock::Text {
+                text: refusal.into()
+            }]
+        );
+        for target in [WireFormat::OpenAiChat, WireFormat::OpenAiResponses] {
+            let rebuilt = engine.encode_response(target, &agg, &policy)?.body;
+            let round_trip = engine.decode_response(target, &rebuilt, &policy)?.response;
+            assert_eq!(round_trip.outputs[0].stop_reason, Some(StopReason::Refusal));
+            assert_eq!(
+                round_trip.outputs[0].content,
+                [
+                    ContentBlock::Text {
+                        text: refusal.into()
+                    },
+                    ContentBlock::Refusal {
+                        text: String::new()
+                    },
+                ]
+            );
+        }
 
         let converse = engine.encode_response(WireFormat::AmazonConverse, &decoded, &policy)?;
         assert_eq!(converse.body["stopReason"], "content_filtered");
@@ -614,7 +668,7 @@ fn buffered_refusals_survive_translation() -> TestResult {
             json!({"role": "assistant", "content": null, "refusal": refusal}),
             "{source:?} to Chat"
         );
-        assert_eq!(chat["choices"][0]["finish_reason"], "content_filter");
+        assert_eq!(chat["choices"][0]["finish_reason"], "stop");
 
         let responses = engine
             .encode_response(WireFormat::OpenAiResponses, &decoded, &policy)?
@@ -635,6 +689,33 @@ fn buffered_refusals_survive_translation() -> TestResult {
             anthropic["stop_details"],
             json!({"type": "refusal", "category": null, "explanation": refusal})
         );
+    }
+
+    for (finish, marker, expected) in [
+        ("length", "", "max_tokens"),
+        ("tool_calls", "", "tool_use"),
+        ("length", refusal, "max_tokens"),
+        ("tool_calls", refusal, "tool_use"),
+    ] {
+        let mut message = json!({"role": "assistant", "content": "partial", "refusal": marker});
+        if finish == "tool_calls" {
+            message["tool_calls"] = json!([shell_tool_call()]);
+        }
+        let body = json!({"choices": [{"index": 0, "message": message, "finish_reason": finish}]});
+        let anthropic = engine.translate_response(
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+            &body,
+            &policy,
+        )?;
+        assert_eq!(anthropic.body["stop_reason"], expected, "{finish}");
+        assert!(anthropic.body["stop_details"].is_null());
+        if !marker.is_empty() {
+            assert_eq!(
+                anthropic.body["content"][1],
+                json!({"type": "text", "text": marker})
+            );
+        }
     }
     Ok(())
 }
@@ -1756,6 +1837,59 @@ fn incomplete_responses_source_survives_translation() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn responses_stop_reason_precedence_and_fallbacks() -> TestResult {
+    use StopReason::{EndTurn, MaxTokens, Refusal, ToolUse};
+
+    let engine = TranslationEngine::default();
+    let message = json!({"type": "message", "content": [{"type": "output_text", "text": "Hi"}]});
+    let refusal = json!({"type": "message", "content": [{"type": "refusal", "refusal": "No"}]});
+    let tool =
+        json!({"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"});
+    let reasoning = json!({"type": "reasoning", "summary": []});
+    let no_status = json!({"incomplete_details": null});
+    let incomplete = json!({"status": "incomplete", "incomplete_details": null});
+    let completed = json!({"status": "completed", "incomplete_details": null});
+    let truncated = json!({
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"}
+    });
+    for (mut body, output, expected) in [
+        (no_status.clone(), json!([message]), EndTurn),
+        (no_status, json!([reasoning]), EndTurn),
+        (incomplete.clone(), json!([message]), EndTurn),
+        (incomplete.clone(), json!([reasoning]), EndTurn),
+        (incomplete.clone(), json!([tool]), ToolUse),
+        (incomplete, json!([]), EndTurn),
+        (completed.clone(), json!([reasoning]), EndTurn),
+        (completed.clone(), json!([refusal, message]), Refusal),
+        (completed, json!([tool, refusal]), ToolUse),
+        (truncated, json!([tool]), MaxTokens),
+    ] {
+        body["output"] = output;
+        let decoded =
+            engine.decode_response(WireFormat::OpenAiResponses, &body, &normalized_policy())?;
+        assert_eq!(
+            decoded.response.outputs[0].stop_reason,
+            Some(expected),
+            "{body}"
+        );
+    }
+
+    for (output, tool_index) in [(json!([tool, refusal]), 0), (json!([refusal, tool]), 1)] {
+        let anthropic = engine.translate_response(
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+            &json!({"status": "completed", "output": output}),
+            &normalized_policy(),
+        )?;
+        assert_eq!(anthropic.body["stop_reason"], "tool_use");
+        assert_eq!(anthropic.body["content"][tool_index]["type"], "tool_use");
+        assert_eq!(anthropic.body["content"][1 - tool_index]["text"], "No");
+    }
+    Ok(())
+}
+
 // Incomplete responses can carry a stop reason even when the output list is empty.
 #[test]
 fn incomplete_responses_reason_reaches_other_clients() -> TestResult {
@@ -1946,7 +2080,7 @@ fn content_filter_and_refusal_translate_across_formats() -> TestResult {
             &TranslationPolicy::default(),
         )?
         .body;
-    assert_eq!(output["choices"][0]["finish_reason"], "content_filter");
+    assert_eq!(output["choices"][0]["finish_reason"], "stop");
     assert_eq!(output["choices"][0]["message"]["content"], "Partial answer");
     assert_eq!(
         output["choices"][0]["message"]["refusal"],
@@ -2137,5 +2271,118 @@ fn buffered_responses_to_chat_preserves_upstream_inference_cost_and_provider_cos
         output["usage"]["cost_details"]["upstream_inference_cost"],
         0.0000089
     );
+    Ok(())
+}
+
+// Start from normalized IR so provider replay cannot mask an encoder mismatch.
+#[test]
+fn buffered_and_streaming_stop_reasons_match() -> TestResult {
+    use StopReason::*;
+    use WireFormat::{AmazonConverse, AnthropicMessages, OpenAiChat, OpenAiResponses};
+
+    let engine = TranslationEngine::default();
+    let policy = normalized_policy();
+    let context = "model_context_window_exceeded";
+    let schema = "schema_enforcement_failed";
+    for (reason, chat, incomplete, anthropic, converse) in [
+        (EndTurn, "stop", None, "end_turn", "end_turn"),
+        (StopSequence, "stop", None, "stop_sequence", "stop_sequence"),
+        (
+            MaxTokens,
+            "length",
+            Some("max_output_tokens"),
+            "max_tokens",
+            "max_tokens",
+        ),
+        (ToolUse, "tool_calls", None, "tool_use", "tool_use"),
+        (
+            ContentFilter,
+            "content_filter",
+            Some("content_filter"),
+            "refusal",
+            "content_filtered",
+        ),
+        (Refusal, "stop", None, "refusal", "content_filtered"),
+        (ContextWindowExceeded, "stop", None, context, context),
+        (
+            MalformedModelOutput,
+            "stop",
+            None,
+            schema,
+            "malformed_model_output",
+        ),
+        (MalformedToolUse, "stop", None, schema, "malformed_tool_use"),
+        (Error, "stop", None, "end_turn", "end_turn"),
+        (Unknown, "stop", None, "end_turn", "end_turn"),
+    ] {
+        let mut response = text_response(None, "answer");
+        let output = &mut response.outputs[0];
+        output.stop_reason = Some(reason);
+        if reason == ToolUse {
+            output.content = vec![ContentBlock::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "lookup".into(),
+                arguments: json!({}),
+            })];
+        } else if reason == Refusal {
+            output.content = vec![ContentBlock::Refusal {
+                text: "declined".into(),
+            }];
+        }
+        for (format, buffered, streamed, expected) in [
+            (
+                OpenAiChat,
+                "/choices/0/finish_reason",
+                "/choices/0/finish_reason",
+                chat,
+            ),
+            (
+                AnthropicMessages,
+                "/stop_reason",
+                "/delta/stop_reason",
+                anthropic,
+            ),
+            (
+                AmazonConverse,
+                "/stopReason",
+                "/messageStop/stopReason",
+                converse,
+            ),
+            (
+                OpenAiResponses,
+                "/status",
+                "/response/status",
+                if incomplete.is_some() {
+                    "incomplete"
+                } else {
+                    "completed"
+                },
+            ),
+        ] {
+            let body = engine.encode_response(format, &response, &policy)?.body;
+            assert_eq!(
+                body.pointer(buffered),
+                Some(&json!(expected)),
+                "{format:?} {reason:?}"
+            );
+            let events = block_on(
+                encode_stream(response.clone().into_stream(), format, None)?
+                    .try_collect::<Vec<_>>(),
+            )?;
+            let stops: Vec<_> = events
+                .iter()
+                .filter_map(|event| event.pointer(streamed).and_then(Value::as_str))
+                .filter(|status| *status != "in_progress")
+                .collect();
+            assert_eq!(stops, [expected], "{format:?} {reason:?}");
+            if format == OpenAiResponses {
+                let terminal = events.last().ok_or("missing Responses event")?;
+                assert_eq!(terminal["type"], format!("response.{expected}"));
+                let details = json!(incomplete.map(|reason| json!({"reason": reason})));
+                assert_eq!(body["incomplete_details"], details);
+                assert_eq!(terminal["response"]["incomplete_details"], details);
+            }
+        }
+    }
     Ok(())
 }

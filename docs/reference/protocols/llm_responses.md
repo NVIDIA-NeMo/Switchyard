@@ -78,6 +78,34 @@ The Responses decoder tracks output items. It keeps reasoning open until
 `response.completed` or `response.incomplete` because the final response can
 include encrypted reasoning that was absent from `response.output_item.done`.
 
+## Stop reasons
+
+Buffered `ResponseOutput.stop_reason` and streaming `MessageStop.reason` both
+use `Option<StopReason>`. When constructing normalized JSON, use the enum's
+snake_case spelling. For example, Chat `stop`, `length`, and `tool_calls` become
+`end_turn`, `max_tokens`, and `tool_use`. A missing reason stays absent during
+aggregation. An unrecognized reason becomes `unknown`.
+
+A `refusal` means the model declined to answer. Switchyard encodes it in Chat
+Completions as `finish_reason: "stop"` with a `refusal` field. When a provider
+filter stops generation, Switchyard uses `finish_reason: "content_filter"`.
+Streams carry the refusal explanation as text. When rebuilding an aggregated
+stream, Chat and Responses add an empty refusal marker to avoid repeating
+the text.
+
+Switchyard decodes `model_context_window_exceeded` from Anthropic and Converse as
+`context_window_exceeded`. Converse distinguishes `malformed_model_output`
+from `malformed_tool_use`. Both map to Anthropic's narrower
+`schema_enforcement_failed`, which decodes as `malformed_model_output`.
+
+When rebuilding a response, Switchyard maps context window limits, malformed
+model output, malformed tool use, generic errors, and unknown reasons to
+`stop` in Chat Completions and `completed` in Responses. Anthropic and Converse
+use `end_turn` for generic errors and unknown reasons.
+
+These fallbacks lose information about why generation stopped. Use same-format
+replay to retain the original reason.
+
 ## Stream lifetime and preservation
 
 Pass original <a href="../../../rust/switchyard_protocol/stream/struct.LlmResponseStreamEvent.html"><code>LlmResponseStreamEvent</code></a> values through when exact same-format

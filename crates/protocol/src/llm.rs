@@ -712,6 +712,14 @@ pub enum StopReason {
     ToolUse,
     /// Provider safety or content filtering stopped generation.
     ContentFilter,
+    /// The model declined to answer.
+    Refusal,
+    /// Generation reached the model's context window limit.
+    ContextWindowExceeded,
+    /// The model's output was malformed or failed schema validation.
+    MalformedModelOutput,
+    /// The model produced a malformed tool call.
+    MalformedToolUse,
     /// Generation terminated because of an error.
     Error,
     /// Provider stop reason with no normalized equivalent.

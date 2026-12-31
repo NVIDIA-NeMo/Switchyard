@@ -614,19 +614,21 @@ fn close_structured_output_objects(schema: &mut Value) {
     }
 }
 
-fn decode_stop_reason(reason: &str) -> StopReason {
+pub(super) fn decode_stop_reason(reason: &str) -> StopReason {
     match reason {
         "end_turn" => StopReason::EndTurn,
         "stop_sequence" => StopReason::StopSequence,
         "tool_use" => StopReason::ToolUse,
         "max_tokens" => StopReason::MaxTokens,
         "content_filtered" | "guardrail_intervened" => StopReason::ContentFilter,
-        "malformed_model_output" | "malformed_tool_use" => StopReason::Error,
+        "malformed_model_output" => StopReason::MalformedModelOutput,
+        "malformed_tool_use" => StopReason::MalformedToolUse,
+        "model_context_window_exceeded" => StopReason::ContextWindowExceeded,
         _ => StopReason::Unknown,
     }
 }
 
-fn encode_stop_reason(reason: StopReason) -> &'static str {
+pub(super) fn encode_stop_reason(reason: StopReason) -> &'static str {
     match reason {
         // Converse has no generic error or unknown reason. Without a native reason,
         // use end_turn to return the response without guessing why generation stopped.
@@ -634,7 +636,10 @@ fn encode_stop_reason(reason: StopReason) -> &'static str {
         StopReason::StopSequence => "stop_sequence",
         StopReason::ToolUse => "tool_use",
         StopReason::MaxTokens => "max_tokens",
-        StopReason::ContentFilter => "content_filtered",
+        StopReason::ContentFilter | StopReason::Refusal => "content_filtered",
+        StopReason::MalformedModelOutput => "malformed_model_output",
+        StopReason::MalformedToolUse => "malformed_tool_use",
+        StopReason::ContextWindowExceeded => "model_context_window_exceeded",
     }
 }
 
