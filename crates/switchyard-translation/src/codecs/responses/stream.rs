@@ -18,9 +18,11 @@ use crate::codecs::stream::{
 };
 use crate::format::{FormatId, WireFormat};
 use crate::llm::Usage;
-use crate::{ContentBlockKind, LlmResponseChunk};
+use crate::{ContentBlockKind, LlmResponseChunk, StopReason};
 
-use super::buffered::encode_responses_usage;
+use super::buffered::{
+    decode_incomplete_reason, encode_responses_usage, responses_incomplete_reason,
+};
 
 /// Stream codec for OpenAI Responses API events.
 pub struct OpenAiResponsesStreamCodec;
@@ -165,7 +167,7 @@ fn decode_responses_stream(
             .and_then(Value::as_str)
             .map(|text| {
                 if event_type == Some("response.refusal.delta") {
-                    state.stop_reason = Some("refusal".to_string());
+                    state.stop_reason = Some(StopReason::Refusal);
                 }
                 let index = event
                     .get("output_index")
@@ -375,21 +377,16 @@ fn decode_responses_stream(
             // tool, not because the assistant was done. The buffered decoder reports tool
             // use for such output; the stream must too, or stop-reason-driven tool loops
             // (Anthropic `tool_use`, Chat `tool_calls`) stop without running the tool.
-            // Carries the Anthropic spelling because every encoder already maps it.
             let reason = if event_type == Some("response.incomplete") {
-                let reason = match event
-                    .pointer("/response/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                {
-                    Some("content_filter") => "content_filter",
-                    _ => "max_tokens",
-                };
-                Some(reason.to_string())
+                // Keep the historical token-limit fallback only for a missing reason.
+                Some(decode_incomplete_reason(
+                    event.pointer("/response/incomplete_details"),
+                    StopReason::MaxTokens,
+                ))
+            } else if state.decoded_tool_call {
+                Some(StopReason::ToolUse)
             } else {
-                state
-                    .stop_reason
-                    .clone()
-                    .or_else(|| state.decoded_tool_call.then(|| "tool_use".to_string()))
+                state.stop_reason.or(Some(StopReason::EndTurn))
             };
             out.push(LlmResponseChunk::MessageStop { reason });
             out
@@ -590,7 +587,7 @@ fn encode_responses_chunk(
             Vec::new()
         }
         LlmResponseChunk::MessageStop { reason } => {
-            state.stop_reason = reason.or_else(|| state.stop_reason.clone());
+            state.stop_reason = reason.or(state.stop_reason);
             Vec::new()
         }
         LlmResponseChunk::DecodeError { message } | LlmResponseChunk::StreamError { message } => {
@@ -607,12 +604,7 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     if state.finished {
         return Vec::new();
     }
-    // A `refusal` stop is not listed: Responses reports a model refusal as `completed`.
-    let incomplete_reason = match state.stop_reason.as_deref() {
-        Some("length" | "max_tokens") => Some("max_output_tokens"),
-        Some("content_filter") => Some("content_filter"),
-        _ => None,
-    };
+    let incomplete_reason = responses_incomplete_reason(state.stop_reason);
     let (event_type, status) = if incomplete_reason.is_some() {
         ("response.incomplete", "incomplete")
     } else {
@@ -621,7 +613,7 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     let incomplete_details = incomplete_reason.map(|reason| json!({ "reason": reason }));
     let mut out = open_held_reasoning(state, None);
     out.extend(ensure_responses_created(state));
-    let refusal = state.stop_reason.as_deref() == Some("refusal");
+    let refusal = state.stop_reason == Some(StopReason::Refusal);
     finish_responses_text(state, &mut out, status, refusal);
     let mut reasoning_items: Vec<(usize, usize)> = state
         .response_reasoning
@@ -1057,7 +1049,7 @@ fn decode_responses_refusal(
     content_index: usize,
     text: &str,
 ) -> Vec<LlmResponseChunk> {
-    state.stop_reason = Some("refusal".to_string());
+    state.stop_reason = Some(StopReason::Refusal);
     let decoded = state
         .decoded_response_text
         .entry(index)
@@ -1202,7 +1194,7 @@ fn encode_responses_text_delta(
     let mut out = Vec::new();
     // Anthropic refusal details follow the text block stop and belong to the
     // same message. Other deltas can implicitly start a new block.
-    if state.stop_reason.as_deref() != Some("refusal") {
+    if state.stop_reason != Some(StopReason::Refusal) {
         finish_stopped_text(state, &mut out);
     }
     state.text_source_index = Some(index);

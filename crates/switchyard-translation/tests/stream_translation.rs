@@ -286,7 +286,7 @@ fn normalized_custom_source_finishes_without_source_codec() -> TestResult {
                 text: "hello".to_string(),
             },
             LlmResponseChunk::MessageStop {
-                reason: Some("end_turn".to_string()),
+                reason: Some(StopReason::EndTurn),
             },
         ],
     );
@@ -305,7 +305,11 @@ fn normalized_custom_source_finishes_without_source_codec() -> TestResult {
 
 #[test]
 fn chat_refusal_tracks_each_choice_and_preserves_finish_reasons() {
-    for finish_reason in ["stop", "length", "content_filter"] {
+    for (finish_reason, expected) in [
+        ("stop", StopReason::Refusal),
+        ("length", StopReason::MaxTokens),
+        ("content_filter", StopReason::ContentFilter),
+    ] {
         let source = WireFormat::OpenAiChat;
         let mut state = StreamTranslationState::default();
         for delta in [json!({"refusal": ""}), json!({"content": "Later text."})] {
@@ -329,17 +333,10 @@ fn chat_refusal_tracks_each_choice_and_preserves_finish_reasons() {
             decoded,
             vec![
                 LlmResponseChunk::MessageStop {
-                    reason: Some("stop".to_string())
+                    reason: Some(StopReason::EndTurn)
                 },
                 LlmResponseChunk::MessageStop {
-                    reason: Some(
-                        if finish_reason == "stop" {
-                            "refusal"
-                        } else {
-                            finish_reason
-                        }
-                        .to_string()
-                    )
+                    reason: Some(expected)
                 },
             ]
         );
@@ -1048,7 +1045,7 @@ fn refusal_stream_translates_to_anthropic() -> TestResult {
                 || event["choices"][0]["finish_reason"] == "stop"
             {
                 expected.push(LlmResponseChunk::MessageStop {
-                    reason: Some("refusal".to_string()),
+                    reason: Some(StopReason::Refusal),
                 });
             }
             let decoded = engine.decode_stream_event(&mut decoder, source, event)?;
@@ -2179,7 +2176,7 @@ fn anthropic_thinking_stream_deltas_do_not_become_openai_chat_content() -> TestR
 // A real Anthropic stream carries its stop reason on `message_delta` and then always
 // sends a reasonless `message_stop`. Decoding both and folding the chunks must preserve
 // the provider reason (here `max_tokens`) — the terminal `message_stop` must not emit a
-// second, reasonless `MessageStop` that the accumulator would fold to `EndTurn`.
+// second, reasonless `MessageStop` that would clear the accumulated reason.
 #[test]
 fn anthropic_message_stop_does_not_overwrite_max_tokens_stop_reason() -> TestResult {
     let mut state =
@@ -2694,7 +2691,7 @@ fn responses_function_call_stream_ends_with_tool_use_on_every_wire() -> TestResu
     assert_eq!(
         last,
         vec![LlmResponseChunk::MessageStop {
-            reason: Some("tool_use".to_string())
+            reason: Some(StopReason::ToolUse)
         }]
     );
 
@@ -2704,7 +2701,9 @@ fn responses_function_call_stream_ends_with_tool_use_on_every_wire() -> TestResu
     decode_stream_event(&mut state, WireFormat::OpenAiResponses, &text);
     assert_eq!(
         decode_stream_event(&mut state, WireFormat::OpenAiResponses, &bare_completed),
-        vec![LlmResponseChunk::MessageStop { reason: None }]
+        vec![LlmResponseChunk::MessageStop {
+            reason: Some(StopReason::EndTurn)
+        }]
     );
     Ok(())
 }
@@ -3773,7 +3772,12 @@ fn responses_stream_decodes_encrypted_reasoning_item_into_details() -> TestResul
     };
     assert_eq!(
         repeated.normalized(),
-        &[stop.clone(), LlmResponseChunk::MessageStop { reason: None }]
+        &[
+            stop.clone(),
+            LlmResponseChunk::MessageStop {
+                reason: Some(StopReason::EndTurn)
+            }
+        ]
     );
 
     let mut state = StreamTranslationState::new(format, format);
@@ -3788,7 +3792,9 @@ fn responses_stream_decodes_encrypted_reasoning_item_into_details() -> TestResul
         &[
             encrypted,
             stop,
-            LlmResponseChunk::MessageStop { reason: None }
+            LlmResponseChunk::MessageStop {
+                reason: Some(StopReason::EndTurn)
+            }
         ]
     );
 
@@ -4839,6 +4845,104 @@ fn converse_parallel_tool_stops_preserve_call_order() -> TestResult {
             assert_eq!(first[3], json!({"type":"content_block_stop","index":1}));
             assert!(tail.iter().all(|e| e["type"] != "content_block_stop"));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn normalized_stop_reasons_preserve_same_format_events() -> TestResult {
+    use StopReason::*;
+    use WireFormat::{AmazonConverse, AnthropicMessages, OpenAiChat, OpenAiResponses};
+
+    let engine = TranslationEngine::default();
+    let check = |format: WireFormat, raw: Value, reason: StopReason| -> TestResult {
+        let mut state = StreamTranslationState::new(format, format);
+        let event = engine.decode_stream_event(&mut state, format, raw.clone())?;
+        assert_eq!(
+            event.normalized().last(),
+            Some(&LlmResponseChunk::MessageStop {
+                reason: Some(reason),
+            }),
+            "{raw}"
+        );
+        assert_eq!(
+            engine.encode_stream_event(&mut state, format, event)?,
+            [raw]
+        );
+        Ok(())
+    };
+
+    for (wire, reason) in [
+        ("abort", Error),
+        ("error", Error),
+        ("repetition", Error),
+        ("function_call", ToolUse),
+        ("future_reason", Unknown),
+    ] {
+        check(
+            OpenAiChat,
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":wire}]}),
+            reason,
+        )?;
+    }
+    for (wire, reason) in [
+        ("schema_enforcement_failed", MalformedModelOutput),
+        ("model_context_window_exceeded", ContextWindowExceeded),
+        ("pause_turn", Unknown),
+    ] {
+        let delta = json!({"stop_reason":wire});
+        check(
+            AnthropicMessages,
+            json!({"type":"message_delta","delta":delta}),
+            reason,
+        )?;
+        let body = json!({"type":"message","role":"assistant","content":[],"stop_reason":wire});
+        let decoded =
+            engine.decode_response(AnthropicMessages, &body, &common::normalized_policy())?;
+        assert_eq!(decoded.response.outputs[0].stop_reason, Some(reason));
+    }
+    for (wire, reason) in [
+        ("guardrail_intervened", ContentFilter),
+        ("malformed_model_output", MalformedModelOutput),
+        ("malformed_tool_use", MalformedToolUse),
+        ("model_context_window_exceeded", ContextWindowExceeded),
+        ("future_reason", Unknown),
+    ] {
+        check(
+            AmazonConverse,
+            json!({"messageStop":{"stopReason":wire}}),
+            reason,
+        )?;
+    }
+    let refusal = json!({"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"declined"}]});
+    let text = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]});
+    for output in [[&refusal, &text], [&text, &refusal]] {
+        let body = json!({"status":"completed","output":output});
+        check(
+            OpenAiResponses,
+            json!({"type":"response.completed","response":body}),
+            Refusal,
+        )?;
+        let decoded =
+            engine.decode_response(OpenAiResponses, &body, &common::normalized_policy())?;
+        assert_eq!(decoded.response.outputs[0].stop_reason, Some(Refusal));
+    }
+    for wire in [
+        "max_messages",
+        "steered",
+        "reasoning_deadline_exceeded",
+        "future_reason",
+    ] {
+        let body = json!({"status":"incomplete","incomplete_details":{"reason":wire},
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]});
+        check(
+            OpenAiResponses,
+            json!({"type":"response.incomplete","response":body}),
+            Unknown,
+        )?;
+        let decoded =
+            engine.decode_response(OpenAiResponses, &body, &common::normalized_policy())?;
+        assert_eq!(decoded.response.outputs[0].stop_reason, Some(Unknown));
     }
     Ok(())
 }

@@ -1732,7 +1732,7 @@ async fn streamed_usage_updates_the_client_call_span() -> switchyard_libsy::Resu
     assert!(matches!(
         otel_attribute(&otel_span, "gen_ai.response.finish_reasons"),
         Some(OtelValue::Array(OtelArray::String(reasons)))
-            if reasons.len() == 1 && reasons[0].as_str() == "stop"
+            if reasons.len() == 1 && reasons[0].as_str() == "end_turn"
     ));
     Ok(())
 }

@@ -16,7 +16,7 @@ use crate::codecs::responses::OpenAiResponsesStreamCodec;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::Usage;
-use crate::{ContentBlockKind, LlmResponseChunk};
+use crate::{ContentBlockKind, LlmResponseChunk, StopReason};
 
 /// Mutable state accumulated while translating one streaming response.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -43,7 +43,7 @@ pub struct StreamTranslationState {
     pub(crate) converse: ConverseStreamState,
     pub(crate) output_tokens_seen: u64,
     pub(crate) saw_backend_usage: bool,
-    pub(crate) stop_reason: Option<String>,
+    pub(crate) stop_reason: Option<StopReason>,
     pub(crate) emitted_message_delta: bool,
 
     pub(crate) next_content_index: usize,
@@ -381,12 +381,11 @@ pub(crate) fn encode_response_stream_event(
             ..,
             LlmResponseChunk::TextDelta { .. },
             LlmResponseChunk::MessageStop {
-                reason: Some(reason),
+                reason: Some(StopReason::Refusal),
             },
         ] = normalized.as_slice()
-        && reason == "refusal"
     {
-        state.stop_reason = Some(reason.clone());
+        state.stop_reason = Some(StopReason::Refusal);
     }
     normalized
         .into_iter()

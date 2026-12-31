@@ -120,7 +120,7 @@ mod tests {
     use futures::{Stream, StreamExt, stream};
     use serde_json::{Value, json};
     use switchyard_protocol::{
-        LlmClientError, LlmResponseChunk, LlmResponseStreamEvent, completion_text,
+        LlmClientError, LlmResponseChunk, LlmResponseStreamEvent, StopReason, completion_text,
     };
 
     use super::{
@@ -205,7 +205,7 @@ mod tests {
             }
             .into()),
             Ok(LlmResponseChunk::MessageStop {
-                reason: Some("stop".to_string()),
+                reason: Some(StopReason::EndTurn),
             }
             .into()),
         ])
@@ -378,7 +378,7 @@ mod tests {
             }
             .into()),
             Ok(LlmResponseChunk::MessageStop {
-                reason: Some("stop".to_string()),
+                reason: Some(StopReason::EndTurn),
             }
             .into()),
         ])
@@ -433,7 +433,7 @@ mod tests {
             }
             .into()),
             Ok(LlmResponseChunk::MessageStop {
-                reason: Some("stop".to_string()),
+                reason: Some(StopReason::EndTurn),
             }
             .into()),
             Ok(LlmResponseChunk::Usage(switchyard_protocol::llm::Usage {

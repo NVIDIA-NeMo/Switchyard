@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use switchyard_protocol::LlmClientError;
 
+use super::buffered::{decode_stop_reason, encode_stop_reason};
 use super::{decode_usage, new_response_id, usage_fields};
 use crate::codecs::stream::{StreamCodec, StreamTranslationState};
 use crate::format::{FormatId, WireFormat};
-use crate::{ContentBlockKind, LlmResponseChunk};
+use crate::{ContentBlockKind, LlmResponseChunk, StopReason};
 
 /// Tracks source blocks and destination blocks independently during translation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -122,13 +123,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
                 LlmResponseChunk::ContentBlockStop { kind, index }
             }
             "messageStop" => {
-                let reason = data["stopReason"].as_str().map(|reason| {
-                    match reason {
-                        "content_filtered" | "guardrail_intervened" => "content_filter",
-                        other => other,
-                    }
-                    .to_owned()
-                });
+                let reason = data["stopReason"].as_str().map(decode_stop_reason);
                 LlmResponseChunk::MessageStop { reason }
             }
             "metadata" => match data.get("usage") {
@@ -288,7 +283,7 @@ impl StreamCodec for AmazonConverseStreamCodec {
                 }
             }
             LlmResponseChunk::MessageStop { reason } => {
-                stop_message(state, &mut out, reason.as_deref());
+                stop_message(state, &mut out, reason);
             }
         }
         out
@@ -389,7 +384,11 @@ fn emit_block_delta(
     out.push(delta_event(index, body));
 }
 
-fn stop_message(state: &mut StreamTranslationState, out: &mut Vec<Value>, reason: Option<&str>) {
+fn stop_message(
+    state: &mut StreamTranslationState,
+    out: &mut Vec<Value>,
+    reason: Option<StopReason>,
+) {
     start_message(state, out);
     // Sources such as Chat can leave blocks open until message end.
     for index in std::mem::take(&mut state.converse.open_blocks) {
@@ -403,16 +402,7 @@ fn stop_message(state: &mut StreamTranslationState, out: &mut Vec<Value>, reason
         fail_message(state, out, "Converse tool use requires a tool ID and name");
         return;
     }
-    let reason = match reason {
-        Some("tool_calls" | "function_call" | "tool_use") => "tool_use",
-        Some("length" | "max_tokens") => "max_tokens",
-        Some("content_filter" | "content_filtered" | "refusal") => "content_filtered",
-        Some("stop_sequence") => "stop_sequence",
-        Some("malformed_model_output") => "malformed_model_output",
-        Some("malformed_tool_use") => "malformed_tool_use",
-        Some("model_context_window_exceeded") => "model_context_window_exceeded",
-        _ => "end_turn",
-    };
+    let reason = encode_stop_reason(reason.unwrap_or(StopReason::EndTurn));
     out.push(json!({"messageStop":{"stopReason":reason}}));
     state.finished = true;
 }

@@ -1694,7 +1694,7 @@ mod tests {
                 text: "lo".to_string(),
             },
             LlmResponseChunk::MessageStop {
-                reason: Some("stop".to_string()),
+                reason: Some(StopReason::EndTurn),
             },
         ]);
         let (selected_model, response) = test_drive(orch, request(), serve).await?;

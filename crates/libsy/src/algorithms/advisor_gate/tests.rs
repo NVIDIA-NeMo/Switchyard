@@ -186,7 +186,7 @@ fn text_stream_events(text: &str) -> Vec<LlmResponseStreamEvent> {
             "anthropic_messages",
             serde_json::json!({"type": "message_stop"}),
             vec![LlmResponseChunk::MessageStop {
-                reason: Some("end_turn".to_string()),
+                reason: Some(StopReason::EndTurn),
             }],
         ),
     ]

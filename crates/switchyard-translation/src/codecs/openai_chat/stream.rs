@@ -5,14 +5,16 @@
 
 use serde_json::{Map, Value, json};
 
-use super::buffered::{decode_openai_usage, encode_openai_usage};
-use crate::LlmResponseChunk;
+use super::buffered::{
+    decode_openai_usage, encode_openai_usage, map_openai_finish_reason, openai_finish_reason,
+};
 use crate::codecs::common::{first_nonempty_string, reasoning_text_from_details};
 use crate::codecs::stream::{
     StreamCodec, StreamTranslationState, observe_replayed_chunks, record_source_identity,
     state_source_is, string_field, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
+use crate::{LlmResponseChunk, StopReason};
 
 /// Stream codec for OpenAI Chat Completions chunks.
 pub struct OpenAiChatStreamCodec;
@@ -58,12 +60,7 @@ impl StreamCodec for OpenAiChatStreamCodec {
         let mut chunks = flush_chat_tool_names(state);
         if !chunks.is_empty() {
             chunks.push(LlmResponseChunk::MessageStop {
-                reason: Some(
-                    state
-                        .stop_reason
-                        .clone()
-                        .unwrap_or_else(|| "tool_calls".to_string()),
-                ),
+                reason: Some(state.stop_reason.unwrap_or(StopReason::ToolUse)),
             });
         }
         chunks
@@ -253,14 +250,10 @@ fn decode_openai_chat_stream(
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             out.extend(flush_chat_tool_names(state));
             let saw_refusal = state.chat_refusal_choices.remove(&choice_index);
-            let reason = if saw_refusal && reason == "stop" {
-                "refusal"
-            } else {
-                reason
-            };
-            state.stop_reason = Some(reason.to_string());
+            let reason = map_openai_finish_reason(Some(reason), saw_refusal);
+            state.stop_reason = Some(reason);
             out.push(LlmResponseChunk::MessageStop {
-                reason: Some(reason.to_string()),
+                reason: Some(reason),
             });
         }
     }
@@ -401,7 +394,7 @@ fn encode_openai_chat_stream(
                 return Vec::new();
             }
             let mut out = Vec::new();
-            if reason.as_deref() == Some("refusal") {
+            if reason == Some(StopReason::Refusal) {
                 // Text was already emitted. Preserve the refusal signal without repeating it.
                 out.push(openai_stream_chunk(
                     state,
@@ -414,7 +407,7 @@ fn encode_openai_chat_stream(
             out.push(openai_stream_chunk(
                 state,
                 json!({}),
-                Some(openai_finish_reason(reason.as_deref())),
+                Some(openai_finish_reason(reason.unwrap_or(StopReason::EndTurn))),
                 state
                     .saw_backend_usage
                     .then(|| encode_openai_usage(&state.usage)),
@@ -438,7 +431,7 @@ fn finish_openai_chat_stream(state: &mut StreamTranslationState) -> Vec<Value> {
     encode_openai_chat_stream(
         state,
         LlmResponseChunk::MessageStop {
-            reason: state.stop_reason.clone(),
+            reason: state.stop_reason,
         },
     )
 }
@@ -447,7 +440,7 @@ fn finish_openai_chat_stream(state: &mut StreamTranslationState) -> Vec<Value> {
 fn openai_stream_chunk(
     state: &StreamTranslationState,
     delta: Value,
-    finish_reason: Option<String>,
+    finish_reason: Option<&str>,
     usage: Option<Value>,
 ) -> Value {
     let mut payload = json!({
@@ -523,55 +516,9 @@ fn openai_stream_id(state: &StreamTranslationState) -> String {
     }
 }
 
-// Maps provider stop reasons into OpenAI's finish-reason vocabulary.
-fn openai_finish_reason(reason: Option<&str>) -> String {
-    match reason {
-        Some("end_turn") | Some("stop_sequence") | None => "stop".to_string(),
-        Some("max_tokens") => "length".to_string(),
-        Some("tool_use") => "tool_calls".to_string(),
-        Some("guardrail_intervened" | "content_filtered") => "content_filter".to_string(),
-        // Chat has no model-error finish reason; match the buffered conversion's fallback.
-        Some(
-            "refusal"
-            | "malformed_model_output"
-            | "malformed_tool_use"
-            | "model_context_window_exceeded",
-        ) => "stop".to_string(),
-        Some(other) => other.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn maps_converse_stop_reasons_to_chat_finish_reasons() {
-        for (reason, expected) in [
-            ("end_turn", "stop"),
-            ("tool_use", "tool_calls"),
-            ("max_tokens", "length"),
-            ("stop_sequence", "stop"),
-            ("guardrail_intervened", "content_filter"),
-            ("content_filtered", "content_filter"),
-            ("malformed_model_output", "stop"),
-            ("malformed_tool_use", "stop"),
-            ("model_context_window_exceeded", "stop"),
-        ] {
-            let emitted = OpenAiChatStreamCodec.encode_event(
-                &mut StreamTranslationState::default(),
-                LlmResponseChunk::MessageStop {
-                    reason: Some(reason.to_owned()),
-                },
-            );
-            let terminal: Vec<_> = emitted
-                .iter()
-                .flat_map(|event| event["choices"].as_array().unwrap())
-                .filter_map(|choice| choice["finish_reason"].as_str())
-                .collect();
-            assert_eq!(terminal, [expected], "{reason}");
-        }
-    }
 
     #[test]
     fn recognizes_stream_completion() {

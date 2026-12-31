@@ -212,8 +212,8 @@ impl AggLlmResponse {
     /// downstream expects `LlmResponse::Stream` — for instance when `stream: true` was
     /// requested and the algorithm had to aggregate before it could return.
     ///
-    /// This conversion is lossy: only text, reasoning, and tool-call content has
-    /// a synthetic chunk representation. Refusals, tool results, media, files,
+    /// This conversion is lossy: refusal text shares the ordinary text delta and
+    /// its refusal signal travels in the stop reason. Tool results, media, files,
     /// MCP activity, unknown blocks, response extensions, and preservation metadata are omitted.
     pub fn into_stream(self) -> LlmResponseStream {
         let mut chunks: Vec<LlmResponseChunk> = Vec::new();
@@ -225,7 +225,7 @@ impl AggLlmResponse {
         for (output_index, output) in self.outputs.into_iter().enumerate() {
             for block in output.content {
                 match block {
-                    ContentBlock::Text { text } => {
+                    ContentBlock::Text { text } | ContentBlock::Refusal { text } => {
                         chunks.push(LlmResponseChunk::TextDelta {
                             index: output_index,
                             text,
@@ -260,11 +260,7 @@ impl AggLlmResponse {
                 }
             }
             chunks.push(LlmResponseChunk::MessageStop {
-                reason: output.stop_reason.and_then(|r| {
-                    serde_json::to_value(r)
-                        .ok()
-                        .and_then(|v| v.as_str().map(String::from))
-                }),
+                reason: output.stop_reason,
             });
         }
         chunks.push(LlmResponseChunk::Usage(self.usage));
@@ -367,8 +363,8 @@ pub enum LlmResponseChunk {
     Usage(Usage),
     /// Ends a response message.
     MessageStop {
-        /// Provider stop-reason string before normalization.
-        reason: Option<String>,
+        /// Normalized reason, if the stream supplied one.
+        reason: Option<StopReason>,
     },
     /// Reports that an inbound stream event could not be decoded.
     DecodeError {
@@ -471,7 +467,7 @@ impl ResponseAccumulator {
             }
             LlmResponseChunk::Usage(usage) => self.usage = usage,
             LlmResponseChunk::MessageStop { reason } => {
-                self.stop_reason = Some(stop_reason_from_str(reason.as_deref()));
+                self.stop_reason = reason;
             }
             LlmResponseChunk::DecodeError { .. } | LlmResponseChunk::StreamError { .. } => {}
         }
@@ -527,22 +523,6 @@ fn parse_tool_arguments(arguments: &str) -> Value {
     serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.to_string()))
 }
 
-/// Map a provider stop-reason string (as carried by [`LlmResponseChunk::MessageStop`])
-/// to a normalized [`StopReason`], covering the common OpenAI and Anthropic spellings.
-fn stop_reason_from_str(reason: Option<&str>) -> StopReason {
-    match reason {
-        Some("length" | "max_tokens") => StopReason::MaxTokens,
-        Some("tool_calls" | "function_call" | "tool_use") => StopReason::ToolUse,
-        // Anthropic spells a content-policy stop `refusal`; the buffered codec
-        // already maps it (anthropic/buffered.rs, map_anthropic_stop_reason).
-        Some("content_filter" | "refusal") => StopReason::ContentFilter,
-        Some("stop" | "end_turn") | None => StopReason::EndTurn,
-        Some("stop_sequence") => StopReason::StopSequence,
-        Some("error") => StopReason::Error,
-        Some(_) => StopReason::Unknown,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
@@ -579,7 +559,7 @@ mod tests {
                 ..Usage::default()
             }),
             LlmResponseChunk::MessageStop {
-                reason: Some("length".to_string()),
+                reason: Some(StopReason::MaxTokens),
             },
         ]);
         assert_eq!(agg.id.as_deref(), Some("id1"));
@@ -595,31 +575,10 @@ mod tests {
     }
 
     #[test]
-    fn stop_reason_spellings_normalize_the_same_streamed_as_buffered() {
-        // A stop reason has to mean the same thing whether the response arrived
-        // buffered or was folded out of a stream. The expectations here are the
-        // ones the codecs apply to a buffered body.
-        for (reason, expected) in [
-            ("length", StopReason::MaxTokens),
-            ("max_tokens", StopReason::MaxTokens),
-            ("tool_calls", StopReason::ToolUse),
-            ("tool_use", StopReason::ToolUse),
-            ("content_filter", StopReason::ContentFilter),
-            ("refusal", StopReason::ContentFilter),
-            ("stop", StopReason::EndTurn),
-            ("end_turn", StopReason::EndTurn),
-            ("stop_sequence", StopReason::StopSequence),
-            ("error", StopReason::Error),
-        ] {
-            let agg = fold(vec![LlmResponseChunk::MessageStop {
-                reason: Some(reason.to_string()),
-            }]);
-
-            assert_eq!(
-                agg.outputs.first().and_then(|output| output.stop_reason),
-                Some(expected),
-                "stop reason {reason:?}"
-            );
+    fn aggregation_preserves_missing_and_unknown_reasons() {
+        for reason in [None, Some(StopReason::Unknown)] {
+            let agg = fold(vec![LlmResponseChunk::MessageStop { reason }]);
+            assert_eq!(agg.outputs[0].stop_reason, reason);
         }
     }
 
@@ -712,7 +671,7 @@ mod tests {
                 arguments_delta: Some("\"rust\"}".to_string()),
             },
             LlmResponseChunk::MessageStop {
-                reason: Some("tool_calls".to_string()),
+                reason: Some(StopReason::ToolUse),
             },
         ]);
         assert_eq!(agg.outputs[0].stop_reason, Some(StopReason::ToolUse));

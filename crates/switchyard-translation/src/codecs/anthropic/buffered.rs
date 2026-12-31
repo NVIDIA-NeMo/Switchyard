@@ -519,7 +519,7 @@ impl FormatCodec for AnthropicMessagesCodec {
             .transpose()?
             .unwrap_or_else(|| (vec![json!({"type": "text", "text": ""})], None));
         let normalized_stop_reason = if refusal.is_some() {
-            Some(StopReason::ContentFilter)
+            Some(StopReason::Refusal)
         } else {
             output.and_then(|output| output.stop_reason)
         };
@@ -1471,11 +1471,13 @@ pub(super) fn decode_anthropic_refusal(details: Option<&Value>) -> String {
 }
 
 // Maps Anthropic stop reasons to normalized stop reasons.
-fn map_anthropic_stop_reason(reason: Option<&str>) -> StopReason {
+pub(super) fn map_anthropic_stop_reason(reason: Option<&str>) -> StopReason {
     match reason {
         Some("max_tokens") => StopReason::MaxTokens,
         Some("tool_use") => StopReason::ToolUse,
-        Some("refusal") => StopReason::ContentFilter,
+        Some("refusal") => StopReason::Refusal,
+        Some("model_context_window_exceeded") => StopReason::ContextWindowExceeded,
+        Some("schema_enforcement_failed") => StopReason::MalformedModelOutput,
         Some("end_turn") | None => StopReason::EndTurn,
         Some("stop_sequence") => StopReason::StopSequence,
         _ => StopReason::Unknown,
@@ -1483,11 +1485,15 @@ fn map_anthropic_stop_reason(reason: Option<&str>) -> StopReason {
 }
 
 // Maps normalized stop reasons back to Anthropic's vocabulary.
-fn anthropic_stop_reason(reason: StopReason) -> &'static str {
+pub(super) fn anthropic_stop_reason(reason: StopReason) -> &'static str {
     match reason {
         StopReason::MaxTokens => "max_tokens",
         StopReason::ToolUse => "tool_use",
-        StopReason::ContentFilter => "refusal",
+        StopReason::ContentFilter | StopReason::Refusal => "refusal",
+        StopReason::ContextWindowExceeded => "model_context_window_exceeded",
+        StopReason::MalformedModelOutput | StopReason::MalformedToolUse => {
+            "schema_enforcement_failed"
+        }
         StopReason::EndTurn | StopReason::Error | StopReason::Unknown => "end_turn",
         StopReason::StopSequence => "stop_sequence",
     }
@@ -1498,7 +1504,7 @@ fn anthropic_stop_reason(reason: StopReason) -> &'static str {
 // The IR refusal text is opaque; a category prefix must not be parsed back out.
 fn anthropic_stop_details(reason: StopReason, explanation: Option<&str>) -> Value {
     match reason {
-        StopReason::ContentFilter => json!({
+        StopReason::ContentFilter | StopReason::Refusal => json!({
             "type": "refusal",
             "category": Value::Null,
             "explanation": explanation,

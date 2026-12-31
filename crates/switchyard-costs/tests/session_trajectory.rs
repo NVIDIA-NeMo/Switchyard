@@ -517,7 +517,7 @@ fn buffered_and_stream_aggregated_responses_have_identical_annotations() {
         });
     }
     accumulator.push(LlmResponseChunk::MessageStop {
-        reason: Some("tool_calls".into()),
+        reason: Some(StopReason::ToolUse),
     });
     accumulator.push(LlmResponseChunk::Usage(buffered.usage.clone()));
     let streamed = accumulator.finish();
