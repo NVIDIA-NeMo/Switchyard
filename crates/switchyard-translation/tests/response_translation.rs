@@ -138,6 +138,53 @@ fn chat_tool_arguments_keep_invalid_json_as_strings() -> TestResult {
     Ok(())
 }
 
+// Backends may send an empty string when a tool takes no arguments. Streams already
+// aggregate that to `{}`; buffered replies and request history must agree.
+#[test]
+fn empty_tool_arguments_decode_as_empty_object() -> TestResult {
+    let engine = TranslationEngine::default();
+    let policy = TranslationPolicy::default();
+    let chat_message = json!({"role": "assistant", "content": null, "tool_calls": [{
+        "id": "call_1", "type": "function", "function": {"name": "list_files", "arguments": ""}
+    }]});
+    let responses_item = json!({"type": "function_call", "call_id": "call_1",
+        "name": "list_files", "arguments": ""});
+    for (source, request, response) in [
+        (
+            WireFormat::OpenAiChat,
+            json!({"model": "fixture", "messages": [chat_message]}),
+            json!({"choices": [{"message": chat_message, "finish_reason": "tool_calls"}]}),
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({"model": "fixture", "input": [responses_item]}),
+            json!({"output": [responses_item]}),
+        ),
+    ] {
+        let decoded = engine.decode_request(source, &request, &policy)?.request;
+        let anthropic = engine
+            .encode_request(WireFormat::AnthropicMessages, &decoded, &policy)?
+            .body;
+        assert_eq!(anthropic["messages"][0]["content"][0]["input"], json!({}));
+        // Same-format requests still replay the caller's original body.
+        assert_eq!(
+            engine.encode_request(source, &decoded, &policy)?.body,
+            request
+        );
+
+        let decoded = engine.decode_response(source, &response, &policy)?.response;
+        let anthropic = engine
+            .encode_response(WireFormat::AnthropicMessages, &decoded, &policy)?
+            .body;
+        assert_eq!(anthropic["content"][0]["input"], json!({}));
+        let responses = engine
+            .encode_response(WireFormat::OpenAiResponses, &decoded, &normalized_policy())?
+            .body;
+        assert_eq!(responses["output"][0]["arguments"], "{}");
+    }
+    Ok(())
+}
+
 #[test]
 fn responses_native_output_is_preserved_or_rejected() -> TestResult {
     use switchyard_translation::{StreamTranslationState, TranslationError};

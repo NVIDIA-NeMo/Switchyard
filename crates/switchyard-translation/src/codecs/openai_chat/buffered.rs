@@ -877,8 +877,12 @@ pub(crate) fn decode_openai_tool_call(
 }
 
 /// Parses stringified tool-call arguments when possible.
+///
+/// An empty string means the call has no arguments, as in the stream aggregator.
+/// Other text that is not JSON stays a string.
 pub(crate) fn parse_arguments(value: &Value) -> Value {
     match value {
+        Value::String(text) if text.is_empty() => json!({}),
         Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
         other => other.clone(),
     }

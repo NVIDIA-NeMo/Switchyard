@@ -116,12 +116,15 @@ pub fn custom_tool_names(extensions: &ProviderExtensions) -> HashSet<String> {
 /// arguments when the model did not use the `input` convention.
 pub fn input_from_arguments(arguments: &Value) -> String {
     match arguments {
+        // No arguments at all means no input, not the text `{}`.
+        Value::Object(object) if object.is_empty() => String::new(),
         Value::Object(object) => match object.get(INPUT_ARGUMENT) {
             Some(Value::String(input)) => input.clone(),
             Some(other) => other.to_string(),
             None => arguments.to_string(),
         },
         Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(object)) if object.is_empty() => String::new(),
             Ok(Value::Object(object)) => match object.get(INPUT_ARGUMENT) {
                 Some(Value::String(input)) => input.clone(),
                 _ => text.clone(),
@@ -234,6 +237,9 @@ mod tests {
         assert_eq!(input_from_arguments(&json!({"input": "ls -la"})), "ls -la");
         assert_eq!(input_from_arguments(&json!("{\"input\":\"pwd\"}")), "pwd");
         assert_eq!(input_from_arguments(&json!("raw text")), "raw text");
+        assert_eq!(input_from_arguments(&json!({})), "");
+        assert_eq!(input_from_arguments(&json!("{}")), "");
+        assert_eq!(input_from_arguments(&json!("")), "");
         assert_eq!(
             input_from_arguments(&json!({"cmd": "x"})),
             "{\"cmd\":\"x\"}"
