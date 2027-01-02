@@ -18,7 +18,7 @@ use crate::codecs::common::{
 use crate::codecs::media::{
     ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
 };
-use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
+use crate::codecs::openai_chat::{decode_file_source, decode_image_source, parse_arguments};
 use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
@@ -2169,12 +2169,7 @@ fn encode_responses_reasoning_output(
 
 fn decode_tool_arguments(item: &Map<String, Value>) -> Value {
     item.get("arguments")
-        .map(|value| {
-            value
-                .as_str()
-                .and_then(|text| serde_json::from_str(text).ok())
-                .unwrap_or_else(|| value.clone())
-        })
+        .map(parse_arguments)
         .unwrap_or_else(|| json!({}))
 }
 

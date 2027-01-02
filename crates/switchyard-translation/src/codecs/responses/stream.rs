@@ -825,19 +825,25 @@ fn finish_responses_tool(
         .response_item_id
         .clone()
         .unwrap_or_else(|| responses_item_id(state, "fc", output_index));
+    // The source is done with this call, so empty text means it has no arguments.
+    let arguments = if tool.arguments.is_empty() {
+        "{}"
+    } else {
+        tool.arguments.as_str()
+    };
     out.push(json!({
         "type": "response.function_call_arguments.done",
         "item_id": item_id,
         "output_index": output_index,
         "name": tool.name.clone().unwrap_or_default(),
-        "arguments": tool.arguments,
+        "arguments": arguments,
     }));
     let item = json!({
         "type": "function_call",
         "id": item_id,
         "call_id": tool.id.clone().unwrap_or_else(|| format!("call_{output_index}")),
         "name": tool.name.clone().unwrap_or_default(),
-        "arguments": tool.arguments,
+        "arguments": arguments,
         "status": "completed",
     });
     out.push(json!({

@@ -2770,6 +2770,62 @@ fn chat_tool_call_index_counts_tool_calls_not_content_blocks() -> TestResult {
     Ok(())
 }
 
+// Chat backends may send no argument text for a tool without parameters. The finished
+// call must still carry a JSON object, while deltas relay only what the source sent.
+#[test]
+fn chat_empty_tool_arguments_finish_as_empty_object_in_responses() -> TestResult {
+    for (fragments, expected) in [
+        (vec![""], "{}"),
+        (vec!["", "{\"path\":", "\"src\"}"], "{\"path\":\"src\"}"),
+    ] {
+        let engine = TranslationEngine::default();
+        let mut state = StreamTranslationState::default();
+        let mut events = Vec::new();
+        for (position, fragment) in fragments.iter().enumerate() {
+            let mut call = json!({"index": 0, "function": {"arguments": fragment}});
+            if position == 0 {
+                call["id"] = json!("call_1");
+                call["type"] = json!("function");
+                call["function"]["name"] = json!("list_files");
+            }
+            let event = json!({"id": "chatcmpl-1", "model": "m",
+                "choices": [{"index": 0, "delta": {"tool_calls": [call]}}]});
+            events.extend(engine.translate_event(
+                &mut state,
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                &event,
+            )?);
+        }
+        events.extend(engine.translate_event(
+            &mut state,
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            &json!({"id": "chatcmpl-1", "model": "m",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        )?);
+        events.extend(engine.finish_stream(&mut state, WireFormat::OpenAiResponses)?);
+
+        let deltas: String = events
+            .iter()
+            .filter(|event| event["type"] == "response.function_call_arguments.delta")
+            .filter_map(|event| event["delta"].as_str())
+            .collect();
+        assert_eq!(deltas, fragments.concat());
+        let finished: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event["type"].as_str()? {
+                "response.function_call_arguments.done" => Some(&event["arguments"]),
+                "response.output_item.done" => Some(&event["item"]["arguments"]),
+                "response.completed" => Some(&event["response"]["output"][0]["arguments"]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished, [expected; 3]);
+    }
+    Ok(())
+}
+
 #[test]
 fn anthropic_empty_tool_input_survives_stream_translation() -> TestResult {
     let engine = TranslationEngine::default();
