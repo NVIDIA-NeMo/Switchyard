@@ -135,9 +135,10 @@ static BASH_WRITE_PATTERNS: &[&str] = &[
 ];
 
 /// Redirects to `/dev/null` discard output, so they do not write a file.
+/// The group keeps the character that ends the path, so `/dev/null.log` stays.
 static NULL_REDIRECT: LazyLock<Regex> = LazyLock::new(|| {
     // The pattern is a constant.
-    Regex::new(r"[0-9&]?>>?\s*/dev/null\b").expect("constant null redirect pattern")
+    Regex::new(r#"[0-9&]?>>?\s*/dev/null([\s;|&)"'`]|$)"#).expect("constant null redirect pattern")
 });
 
 /// Python file-write expressions, which only indicate a write when an
@@ -568,7 +569,7 @@ fn classify_tool_call_with_semantics(
         && let Some(command) = command
         && let Some(cmd) = command_text(command)
     {
-        let cmd = NULL_REDIRECT.replace_all(&cmd, "");
+        let cmd = NULL_REDIRECT.replace_all(&cmd, "$1");
         // Write/edit redirection trumps read-like operands.
         if BASH_WRITE_PATTERNS.iter().any(|p| cmd.contains(p)) || shell_command_is_write(&cmd) {
             return ToolSemantic::Mutate(MutationKind::Write);
@@ -3271,7 +3272,15 @@ mod tests {
         for (command, expected) in [
             ("rg needle src 2> /dev/null", ToolSemantic::Observe),
             ("git diff > /dev/null", ToolSemantic::Observe),
+            (
+                "(rg a src > /dev/null 2> /dev/null; rg b src 2> /dev/null)",
+                ToolSemantic::Observe,
+            ),
             ("make > /dev/null 2>&1", ToolSemantic::Unknown),
+            (
+                "cat notes.md > /dev/null.log",
+                ToolSemantic::Mutate(MutationKind::Write),
+            ),
             (
                 "cat notes.md > /tmp/out 2> /dev/null",
                 ToolSemantic::Mutate(MutationKind::Write),
