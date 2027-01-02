@@ -134,6 +134,12 @@ static BASH_WRITE_PATTERNS: &[&str] = &[
     "<< eof",
 ];
 
+/// Redirects to `/dev/null` discard output, so they do not write a file.
+static NULL_REDIRECT: LazyLock<Regex> = LazyLock::new(|| {
+    // The pattern is a constant.
+    Regex::new(r"[0-9&]?>>?\s*/dev/null\b").expect("constant null redirect pattern")
+});
+
 /// Python file-write expressions, which only indicate a write when an
 /// interpreter is running them rather than a search looking for them.
 static PYTHON_WRITE_PATTERNS: &[&str] = &["write_text(", "writelines(", ".write("];
@@ -562,6 +568,7 @@ fn classify_tool_call_with_semantics(
         && let Some(command) = command
         && let Some(cmd) = command_text(command)
     {
+        let cmd = NULL_REDIRECT.replace_all(&cmd, "");
         // Write/edit redirection trumps read-like operands.
         if BASH_WRITE_PATTERNS.iter().any(|p| cmd.contains(p)) || shell_command_is_write(&cmd) {
             return ToolSemantic::Mutate(MutationKind::Write);
@@ -3257,6 +3264,25 @@ mod tests {
             classify_tool_call("Bash", Some("cat /etc/hosts > /tmp/out")),
             ToolSemantic::Mutate(MutationKind::Write),
         );
+    }
+
+    #[test]
+    fn discarded_output_is_not_a_write() {
+        for (command, expected) in [
+            ("rg needle src 2> /dev/null", ToolSemantic::Observe),
+            ("git diff > /dev/null", ToolSemantic::Observe),
+            ("make > /dev/null 2>&1", ToolSemantic::Unknown),
+            (
+                "cat notes.md > /tmp/out 2> /dev/null",
+                ToolSemantic::Mutate(MutationKind::Write),
+            ),
+        ] {
+            assert_eq!(
+                classify_tool_call("Bash", Some(command)),
+                expected,
+                "{command}"
+            );
+        }
     }
 
     #[test]
